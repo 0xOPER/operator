@@ -85,8 +85,9 @@ call log, and that row is the record: it is live while today's charter and
 team still allow it (a bare name that is not denied, a seat that still holds
 a network grant, a profile that carries the rule, a lifetime within today's
 `declared_ttl`, under today's `declared_max`). `runs/reach-declared.json` is a
-cache of the live ones and grants nothing of its own (`bin/reach.py
---selftest`, arms H). In the seat's jail the egress proxy is then
+cache of the live ones and grants nothing of its own, and `reach allow` holds
+a lock around its read-then-write, so two declarers at once cannot each see
+room for one more (`bin/reach.py --selftest`, arms H; row `RC-allow-lock`). In the seat's jail the egress proxy is then
 the only door: the standard proxy variables are set for every CLI and tool,
 each connection is one log row under the attempt's `egress/`, and a host
 outside the policy is refused. The broker is never proxied. Port 443 is

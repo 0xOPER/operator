@@ -38,6 +38,7 @@ All notable changes to OPERATOR are documented in this file.
 - `OPERATOR_CONTAINER_CLI` is honoured inside a selftest only (the review's open question 8). The shipped fixture isolates nothing, and the variable was a host-level switch that turned the door into "run it with this": a leftover value in the engine's environment now refuses every run, naming the fix. 1 selftest arm; 1 new neuter row.
 - The `rule-of-two` waiver is flagged for a seat that holds `env` for an environment with any `mounts` together with `network`, as it is for `read` with `network` (the review's open question 9). 3 selftest arms; 1 neuter row.
 - The egress proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`), wherever it sits (the review's open question 10): encrypted ClientHello would hide the real name behind an allowed front. The name is now read after the whole extension list, so an extension placed after the SNI is seen. 4 selftest arms; 1 neuter row.
+- `reach allow` holds a lock around its read-then-write (the review's open question 11): two declarers at once could each see room for one more. The second now waits for the first and reads what it wrote. 1 selftest arm; 1 new neuter row; 2 rows re-anchored.
 
 ### Documentation & Branding
 - Added `docs/charter.md`: the charter design in progress — the schema, signed environments, reach profiles, the manager's verbs, the reserved questions with every escalation kind mapped to a stop class, the default charters, the control audit and the adopted decisions. Design only; nothing in it changes a `v0.1.0` claim.

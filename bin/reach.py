@@ -32,7 +32,9 @@ usage: reach.py policy <program-dir> --seat <seat>
        reach.py --selftest
 exit: 0 ok, 1 refused or a finding, 2 usage or VOID
 """
+import contextlib
 import datetime
+import fcntl
 import ipaddress
 import json
 import os
@@ -61,6 +63,7 @@ PROFILES = {"closed": (), "dev": ("registries", "docs", "vcs", "declared"),
 PROXY_PORT = 3129           # the egress face inside the jail
 DEFAULT_TTL = 3600          # a declaration's life when the charter names none
 DECLARED_FILE = os.path.join("runs", "reach-declared.json")   # outside the signed closure
+DECLARED_LOCK = os.path.join("runs", ".reach-declared.lock")   # the declarers' lock, beside it
 
 
 class Void(Exception):
@@ -309,6 +312,26 @@ def _is_address(host):
     return True
 
 
+def _declared_lock(prog):
+    """The declarers' lock (the review's open question 11): allow()'s
+    read-then-write is one held section, so two declarers at once can't each
+    see room for one more. It waits for the one before it, then reads what
+    that one wrote."""
+    path = os.path.join(prog, DECLARED_LOCK)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+# the assignment, not the decorator: a line reading "@" + "contextlib." is an
+# e-mail shape to the release lint's history step (bin/run.py does the same)
+declared_lock = contextlib.contextmanager(_declared_lock)
+
+
 def allow(prog, seat, host, by="cli"):
     """net.allow (docs/charter.md): one host on 443 for one seat, for the
     charter's declared lifetime and inside its declared number. It widens a
@@ -339,18 +362,19 @@ def allow(prog, seat, host, by="cli"):
         raise Refused(f"{host} is on the charter's deny list: net.allow never touches it")
     if covers(reach, host)[0]:
         raise Refused(f"{host} is already inside the charter's reach: nothing to declare")
-    live = declared_of(prog)
-    for d in live:
-        if d["seat"] == seat and d["host"] == host:
-            raise Refused(f"{host} is declared for seat {seat} until {d['until']}")
-    if len(live) >= reach["declared_max"]:
-        raise Refused(f"{len(live)} hosts are declared and the charter's declared_max is "
-                      f"{reach['declared_max']}: the first expires at "
-                      f"{min(d['until'] for d in live)}, or the owner raises declared_max")
-    now = time.time()
-    entry = {"host": host, "seat": seat, "until": stamp(now + reach["declared_ttl"]),
-             "by": by, "at": stamp(now)}
-    entry["receipt"] = _store(prog, live + [entry], entry)
+    with declared_lock(prog):
+        live = declared_of(prog)
+        for d in live:
+            if d["seat"] == seat and d["host"] == host:
+                raise Refused(f"{host} is declared for seat {seat} until {d['until']}")
+        if len(live) >= reach["declared_max"]:
+            raise Refused(f"{len(live)} hosts are declared and the charter's declared_max is "
+                          f"{reach['declared_max']}: the first expires at "
+                          f"{min(d['until'] for d in live)}, or the owner raises declared_max")
+        now = time.time()
+        entry = {"host": host, "seat": seat, "until": stamp(now + reach["declared_ttl"]),
+                 "by": by, "at": stamp(now)}
+        entry["receipt"] = _store(prog, live + [entry], entry)
     return entry
 
 
@@ -729,6 +753,35 @@ def selftest():
         check([d["host"] for d in declared_of(prog)] == ["docs.example.net", "second.example.net",
                                                         "rowtime.example.net", "fresh.example.net"],
               "H the next declaration joins the live ones, in the log's order")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 8\ndeclared_ttl = 3600\n')   # room for what follows
+        # H one declarer at a time (the review's open question 11): the
+        # read-then-write is one held section, so a second declarer waits and
+        # then reads what the first wrote. The lock is held here, by this
+        # thread: the other declarer must still be waiting when it is released
+        import threading
+        lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        outcome = []
+
+        def second_declarer():
+            try:
+                outcome.append(allow(prog, "w", "locked.example.net"))
+            except (Refused, Void, Locked) as e:
+                outcome.append(e)
+        waiter = threading.Thread(target=second_declarer)
+        waiter.start()
+        deadline = time.monotonic() + 0.6
+        while not outcome and time.monotonic() < deadline:
+            time.sleep(0.01)
+        waiting = waiter.is_alive() and not outcome
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        waiter.join(timeout=30)
+        check(waiting and outcome and isinstance(outcome[0], dict)
+              and [d["host"] for d in declared_of(prog)][-1] == "locked.example.net",
+              f"H a second declarer waits for the lock, then reads what was written: "
+              f"waiting={waiting} {outcome}")
         me = os.path.abspath(__file__)
 
         def at_the_door(*args):

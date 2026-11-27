@@ -261,7 +261,9 @@ turn. The log is the record: a live declaration is a `net-allow` row read
 back under today's charter and team (a bare name that is not denied, a seat
 that still holds a grant, a profile that still carries the rule, a lifetime
 within today's `declared_ttl`, today's `declared_max` with the oldest first);
-the store under `runs/` is a cache and grants nothing of its own
+the store under `runs/` is a cache and grants nothing of its own, and
+`reach allow` holds a lock around its read-then-write (arm H; row
+`RC-allow-lock`)
 (`bin/reach.py --selftest`, arms H; rows `RC-declared-log`, `RC-declared-rule`,
 `RC-declared-host`, `RC-declared-denied`, `RC-declared-grant`,
 `RC-declared-expiry`, `RC-declared-count`). Open: `read` (neither the plan nor this charter says yet what it
