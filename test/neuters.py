@@ -2193,4 +2193,29 @@ NEUTERS = [
     ('CT-label-line', CT,
      '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"',
      '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k) and k != REVIEWED_ONLY) or "no rows"'),
+
+    # --- linters and type checks as their own derived rows (M3): each is found by the
+    # config it reads, and pins that config, so a worker cannot loosen the check ---
+    ('DV-lint-unconfigured', DV,
+     '    ruff = [c for c in ("ruff.toml", ".ruff.toml") if c in files] or (\n'
+     '        ["pyproject.toml"] if "[tool.ruff" in pyproject else [])',
+     '    ruff = ["pyproject.toml"]'),
+    ('DV-lint-oracle', DV,
+     '        out.append({"id": "lint.ruff", "cmd": "python3 -m ruff check .", "oracle": ruff,',
+     '        out.append({"id": "lint.ruff", "cmd": "python3 -m ruff check .", "oracle": [],'),
+    ('DV-lint-flake8', DV,
+     '    if flake8:\n',
+     '    if False:\n'),
+    ('DV-type-mypy', DV,
+     '    if mypy:\n',
+     '    if False:\n'),
+    ('DV-type-tsc', DV,
+     '    if "tsconfig.json" in files:\n',
+     '    if False:\n'),
+    ('DV-lint-cargo', DV,
+     '    if "Cargo.toml" in files:\n        out.append({"id": "lint.cargo", "cmd": "cargo clippy --quiet",',
+     '    if False:\n        out.append({"id": "lint.cargo", "cmd": "cargo clippy --quiet",'),
+    ('DV-vet-go', DV,
+     '    if "go.mod" in files:\n        out.append({"id": "vet.go", "cmd": "go vet ./...",',
+     '    if False:\n        out.append({"id": "vet.go", "cmd": "go vet ./...",'),
 ]

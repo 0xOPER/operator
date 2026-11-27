@@ -324,9 +324,11 @@ the prior round riding the next pack.
 the tree at a commit (no checkout) and writes contract rows for the runners it
 knows: pytest and unittest, the `test`, `check` and `lint` targets of a
 Makefile, the `test`, `lint` and `typecheck` scripts of a `package.json`,
-cargo and go. Each row's oracle pins what the runner reads (the test
-directory, the config, the lockfile), so a worker cannot weaken the check it
-is held to. `--at <commit>` reads that commit. Paste the rows into
+cargo and go; and the linters and type checks the tree configures: ruff,
+flake8 and mypy by their config, tsc by `tsconfig.json`, go vet and cargo
+clippy with their toolchain. A linter with no config in the tree is not
+derived. Each row's oracle pins what the runner reads (the test directory,
+the config, the lockfile), so a worker cannot weaken the check it is held to. `--at <commit>` reads that commit. Paste the rows into
 `contract.toml` and sign.
 
 `derive pin <program-dir> <run-parent> --at <commit>` runs every derived row

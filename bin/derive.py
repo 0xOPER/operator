@@ -4,8 +4,11 @@
 `derive.py rows <work-repo>` reads the tree at a commit (no checkout) and names
 the runners it knows how to find: pytest and unittest, the test, check and
 lint targets of a Makefile, the test, lint and typecheck scripts of a
-package.json, cargo and go. For each it writes a contract row whose oracle
-pins what the runner reads, so a worker cannot weaken the check it is held to.
+package.json, cargo and go; and the linters and type checks a tree configures:
+ruff, flake8 and mypy, TypeScript's tsc, go vet and cargo clippy. For each it
+writes a contract row whose oracle pins what the runner reads, so a worker
+cannot weaken the check it is held to. A linter with no config in the tree is
+not derived: the engine does not guess a project's law.
 
 `derive.py pin <program-dir> <run-parent> --at <commit>` runs every derived row
 once at the commit, through the same jail every check runs in, and says which
@@ -39,7 +42,8 @@ TIMEOUT = 600
 # every id detect() can name. run.py reads it to know which contract rows are derived
 DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",
                          "make.lint", "npm.test", "npm.lint", "npm.typecheck",
-                         "cargo.test", "go.test"))
+                         "cargo.test", "go.test", "lint.ruff", "lint.flake8",
+                         "type.mypy", "type.tsc", "lint.cargo", "vet.go"))
 
 
 class Void(Exception):
@@ -82,6 +86,48 @@ def _tests_dir(files):
         if any(f.startswith(d + "/") and TEST_FILE_RE.search(f) for f in files):
             return d
     return None
+
+
+def _section(body, name):
+    """Whether an ini-style file holds the section `name` itself (not a override of it)."""
+    return re.search(r"(?m)^\[" + re.escape(name) + r"\]", body) is not None
+
+
+def _linters(files, read):
+    """The linters and type checks a tree configures, each pinning the config it
+    reads. ruff, flake8 and mypy are derived only when a config names them; tsc
+    comes with tsconfig.json, go vet with go.mod and cargo clippy with Cargo.toml."""
+    out = []
+    pyproject, setup_cfg, tox_ini = read("pyproject.toml"), read("setup.cfg"), read("tox.ini")
+    ruff = [c for c in ("ruff.toml", ".ruff.toml") if c in files] or (
+        ["pyproject.toml"] if "[tool.ruff" in pyproject else [])
+    if ruff:
+        out.append({"id": "lint.ruff", "cmd": "python3 -m ruff check .", "oracle": ruff,
+                    "what": "the ruff linter"})
+    flake8 = ([".flake8"] if ".flake8" in files else []) + [
+        c for c, body in (("setup.cfg", setup_cfg), ("tox.ini", tox_ini)) if _section(body, "flake8")]
+    if flake8:
+        out.append({"id": "lint.flake8", "cmd": "python3 -m flake8", "oracle": flake8,
+                    "what": "the flake8 linter"})
+    mypy = (["mypy.ini"] if "mypy.ini" in files else []) + (
+        ["pyproject.toml"] if "[tool.mypy" in pyproject else []) + [
+            c for c, body in (("setup.cfg", setup_cfg),) if _section(body, "mypy")]
+    if mypy:
+        out.append({"id": "type.mypy", "cmd": "python3 -m mypy .", "oracle": mypy,
+                    "what": "the mypy type check"})
+    if "tsconfig.json" in files:
+        out.append({"id": "type.tsc", "cmd": "./node_modules/.bin/tsc --noEmit -p tsconfig.json",
+                    "oracle": ["tsconfig.json"], "what": "the TypeScript type check"})
+    if "Cargo.toml" in files:
+        out.append({"id": "lint.cargo", "cmd": "cargo clippy --quiet",
+                    "oracle": ["Cargo.toml"] + [c for c in ("Cargo.lock", "clippy.toml",
+                                                            ".clippy.toml") if c in files],
+                    "what": "cargo clippy"})
+    if "go.mod" in files:
+        out.append({"id": "vet.go", "cmd": "go vet ./...",
+                    "oracle": ["go.mod"] + (["go.sum"] if "go.sum" in files else []),
+                    "what": "go vet"})
+    return out
 
 
 def detect(files, read):
@@ -129,6 +175,7 @@ def detect(files, read):
         found.append({"id": "go.test", "cmd": "go test ./...",
                       "oracle": ["go.mod"] + (["go.sum"] if "go.sum" in files else []),
                       "what": "the go suite"})
+    found += _linters(files, read)
     return found
 
 
@@ -320,13 +367,41 @@ def selftest():
         # a broken package.json is no finding: nothing is derived from it
         r = repo_of({"package.json": "{not json"})
         check(ids(r) == [], "D a package.json that doesn't parse derives nothing")
-        # cargo and go
+        # cargo and go: the suite, and the linter each toolchain ships
         r = repo_of({"Cargo.toml": "[package]\nname = 'x'\n"})
-        check(ids(r) == ["cargo.test"], f"E a cargo tree: {ids(r)}")
+        check(ids(r) == ["cargo.test", "lint.cargo"], f"E a cargo tree: {ids(r)}")
         r = repo_of({"go.mod": "module x\n", "go.sum": ""})
         got = detect(*tree_of(r)[1:])
-        check([g["id"] for g in got] == ["go.test"] and got[0]["oracle"] == ["go.mod", "go.sum"],
+        check([g["id"] for g in got] == ["go.test", "vet.go"]
+              and got[0]["oracle"] == ["go.mod", "go.sum"]
+              and [g["oracle"] for g in got] == [["go.mod", "go.sum"], ["go.mod", "go.sum"]],
               f"E a go tree with its sum: {got}")
+        # J linters and type checks as their own rows, each pinning the config it reads
+        r = repo_of({"pyproject.toml": "[tool.ruff]\nline-length = 100\n\n[tool.mypy]\nstrict = true\n",
+                     "tests/test_a.py": "x = 1\n", "tsconfig.json": "{}\n", "go.mod": "module x\n",
+                     "go.sum": "", "Cargo.toml": "[package]\nname = 'x'\n", "Cargo.lock": "",
+                     ".flake8": "[flake8]\nmax-line-length = 100\n"})
+        got = detect(*tree_of(r)[1:])
+        check([(g["id"], g["cmd"], g["oracle"]) for g in got
+               if g["id"].split(".")[0] in ("lint", "type", "vet")] == [
+                ("lint.ruff", "python3 -m ruff check .", ["pyproject.toml"]),
+                ("lint.flake8", "python3 -m flake8", [".flake8"]),
+                ("type.mypy", "python3 -m mypy .", ["pyproject.toml"]),
+                ("type.tsc", "./node_modules/.bin/tsc --noEmit -p tsconfig.json", ["tsconfig.json"]),
+                ("lint.cargo", "cargo clippy --quiet", ["Cargo.toml", "Cargo.lock"]),
+                ("vet.go", "go vet ./...", ["go.mod", "go.sum"])],
+              f"J a tree's linters and type checks are rows, each pinning its config: {got}")
+        r = repo_of({"setup.cfg": "[flake8]\nmax-line-length = 120\n\n[mypy]\nignore_missing_imports = True\n",
+                     "tox.ini": "[flake8]\nmax-line-length = 80\n", "ruff.toml": "line-length = 90\n",
+                     "mypy.ini": "[mypy]\nstrict = True\n"})
+        got = detect(*tree_of(r)[1:])
+        check([(g["id"], g["oracle"]) for g in got] == [
+                ("lint.ruff", ["ruff.toml"]),
+                ("lint.flake8", ["setup.cfg", "tox.ini"]),
+                ("type.mypy", ["mypy.ini", "setup.cfg"])],
+              f"J the ini configs count, and a dedicated file outranks pyproject: {got}")
+        r = repo_of({"tests/test_a.py": "x = 1\n", "pyproject.toml": "[tool.black]\nline-length = 88\n"})
+        check(ids(r) == ["tests.unittest"], "J a linter with no config in the tree is not derived")
         # nothing
         r = repo_of({"README.md": "hi\n"})
         check(ids(r) == [], "F a tree with no runner derives no row")
@@ -336,9 +411,11 @@ def selftest():
                                  "check:\n\ttrue\n\nlint:\n\ttrue\n",
                      "package.json": json.dumps({"scripts": {"test": "jest", "lint": "eslint .",
                                                              "typecheck": "tsc"}}),
-                     "Cargo.toml": "[package]\nname = 'x'\n", "go.mod": "module x\n"})
+                     "Cargo.toml": "[package]\nname = 'x'\n", "go.mod": "module x\n",
+                     "pyproject.toml": "[tool.ruff]\n[tool.mypy]\n", "tsconfig.json": "{}\n",
+                     ".flake8": "[flake8]\n"})
         check(set(ids(r)) | set(ids(repo_of({"tests/test_a.py": "x = 1\n"}))) == set(DERIVED_IDS)
-              and len(ids(r)) == 9,
+              and len(ids(r)) == 15,
               f"I every id a tree can derive is in DERIVED_IDS: {ids(r)}")
         # --at reads that commit, not the working tree
         r = repo_of({"pytest.ini": "[pytest]\n", "tests/test_a.py": "x = 1\n"})
@@ -407,7 +484,10 @@ def first_level():
         with open(os.path.join(prog, "roles", "w.md"), "w", encoding="utf-8") as f:
             f.write("w\n")
         # unittest only: pytest is not a dependency of this suite
+        # a linter the tree configures is its own row: red at the pin in a jail
+        # without the tool, and said so (a derived row is a starting point)
         rd, parent, sha = spawn_mod._world(home, "d1", {
+            "pyproject.toml": "[tool.mypy]\nstrict = true\n",
             "src/a.py": "def add(a, b):\n    return a + b\n",
             "tests/test_add.py": "import os, sys, unittest\n"
                                  "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
@@ -433,10 +513,14 @@ def first_level():
             f.write("schema = 2\n\n" + to_toml(rows_of(detect(*tree_of(parent)[1:]), "writer", "reviewer")))
         try:
             doc = contract_mod.load(prog)
-            check(sorted(doc["by_id"]) == ["tests.unittest"], f"L0 the tree derives its unittest row: {sorted(doc['by_id'])}")
+            check(sorted(doc["by_id"]) == ["tests.unittest", "type.mypy"],
+                  f"L0 the tree derives its unittest row and its configured type check: {sorted(doc['by_id'])}")
             at_green = pin(prog, parent, green_sha)
             check(at_green and at_green[0]["id"] == "tests.unittest" and at_green[0]["known_red"] is False,
                   f"L1 a passing suite is green at the commit: {at_green}")
+            by_id_g = {r["id"]: r for r in at_green}
+            check(by_id_g.get("type.mypy", {}).get("known_red") is True,
+                  f"L1b a configured type check is its own row, red at the pin without the tool: {at_green}")
             at_red = pin(prog, parent)
             check(at_red and at_red[0]["known_red"] is True,
                   f"L2 a failing test is the known-red baseline, said not hidden: {at_red}")
