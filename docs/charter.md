@@ -120,7 +120,11 @@ user = "1000:1000"                 # never root
 Rules (`bin/environment.py`, built):
 
 - The engine is the only container client. A worker or the manager never sees
-  a container socket.
+  a container socket. No host-level switch turns the door into "run it on the
+  host": the runtime is the signed spec's `runtime`, and the one override is
+  read inside a selftest only, by a marker a suite sets in its own process
+  (`bin/environment.py --selftest`, arms D11, D11b; rows `EN-seam`,
+  `EN-seam-suite`).
 - The caller supplies only an environment name, an argv and a work directory.
   Everything else comes from the signed spec, and the arm ruling is verified
   before every run: an edited environment is an unsigned program. It is

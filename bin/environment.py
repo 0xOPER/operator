@@ -31,7 +31,8 @@ usage: environment.py validate <program-dir> [--json]
 env: OPERATOR_HOME, CALL_LOG_FILE, CONTRACT_REPO and CONTRACT_PIN when the arm
      ruling closes over a base commit (or the run that holds them: --run, and
      the worker's own run at the door), OPERATOR_CONTAINER_CLI (test seam: a
-     fixture under test/ in the runtime's shape), OPERATOR_REQUIRE_LIVE=1
+     fixture under test/ in the runtime's shape, honoured inside a selftest
+     only), OPERATOR_REQUIRE_LIVE=1
      (the first-level suite's live container arms may not skip: exit 2)
 exit: 0 the command's own code, 1 refused or a finding, 2 usage or VOID,
       3 the call log is locked
@@ -501,9 +502,25 @@ def require_signed(prog, run_name=None, run_dir=None):
 # --- the door: the only container client ------------------------------------------------
 
 
+# said by a suite in its own process (selftest_mode) and by nothing else: no
+# environment variable can say it, so there is no host-level switch that turns
+# the door into "run it on the host" (review, open question 8)
+_SELFTEST = False
+
+
+def selftest_mode():
+    """A suite calls this, in its own process, before it uses the fixture
+    runtime: the one way OPERATOR_CONTAINER_CLI is honoured."""
+    global _SELFTEST
+    _SELFTEST = True
+
+
 def runtime_cli(spec):
     seam = os.environ.get("OPERATOR_CONTAINER_CLI")
     if seam:
+        if not _SELFTEST:
+            raise Refused("OPERATOR_CONTAINER_CLI is honoured inside a selftest only: the shipped "
+                          "fixture isolates nothing, so it is never a runtime of choice; unset it")
         real = os.path.realpath(seam)
         if not real.startswith(os.path.join(ROOT, "test") + os.sep) or not os.access(real, os.X_OK):
             raise Refused("OPERATOR_CONTAINER_CLI names a fixture under test/ or stays unset: "
@@ -1126,6 +1143,7 @@ def selftest():
     """The room suite: the charter's laws, the contract row's laws, and the argv the
     door builds, all against test/lib/fake-container.py. The real daemon is the
     first-level suite's."""
+    selftest_mode()
     import ruling as ruling_mod
     ok, bad = [0], [0]
 
@@ -1486,6 +1504,15 @@ def selftest():
         refused(lambda: run(["true"], timeout=1), "test seam",
                 "D11 the runtime seam stays under test/")
         os.environ["OPERATOR_CONTAINER_CLI"] = FAKE
+        # D11b no host-level switch turns the door into "run it on the host"
+        # (the review's open question 8): the override is read inside a
+        # selftest only, a marker the suite sets in its own process
+        globals()["_SELFTEST"] = False
+        try:
+            refused(lambda: run(["true"], timeout=1), "selftest only",
+                    "D11b outside a selftest the override refuses, the fixture or not")
+        finally:
+            selftest_mode()
         write(cpath, charter_text(limits=LIMITS.replace('"64m"', '"32m"')))
         refused(lambda: run(["true"]), "no longer closes as it did when signed",
                 "D12 an edited environment is an unsigned program")
@@ -1865,6 +1892,7 @@ def first_level():
     """The real daemon: the flags hold, the limits kill, the sealed overlay is the
     pin's, and a worker's jail sees no container socket. A host that can't run
     them skips and says so; with OPERATOR_REQUIRE_LIVE=1 that skip is VOID."""
+    selftest_mode()
     import ruling as ruling_mod
     ok, bad = [0], [0]
 
@@ -2042,6 +2070,9 @@ def first_level():
 
 
 if __name__ == "__main__":
+    # one module, however it is entered: another tool's `import environment`
+    # and this script must share the suite's marker (_SELFTEST)
+    sys.modules.setdefault("environment", sys.modules[__name__])
     try:
         sys.exit(main(sys.argv))
     except (Finding, Refused) as e:

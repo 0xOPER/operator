@@ -5227,6 +5227,8 @@ def first_level():
                                "CALL_LOG_FILE": os.path.join(home, "call-log.tsv"),
                                "FAKE_CONTAINER_DIR": rec_sb,
                                "OPERATOR_CONTAINER_CLI": os.path.join(ROOT, "test", "lib", "fake-container.py")})
+            import environment as env_sb
+            env_sb.selftest_mode()      # this suite uses the fixture runtime, and says so
             for key in ("CONTRACT_REPO", "CONTRACT_PIN"):
                 os.environ.pop(key, None)
             prog_sb = _program(base, "fl-env-budget",
