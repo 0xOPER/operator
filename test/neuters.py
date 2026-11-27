@@ -61,6 +61,7 @@ EP = "bin/egress-proxy.py"
 DM = "bin/demo.py"
 LE = "bin/lint-spawn.py"
 PN = "bin/panel.py"
+FT = "profiles/templates/feature/checks/docs_check.py"
 
 NEUTERS = [
     # state defaults
@@ -578,10 +579,32 @@ NEUTERS = [
 
     # --- R3 C4b: the plan template's forge test ---
     # the planted hollow fails the lint (or the plan's checks are hollow)
+    # Retexted (M3, evidence): the lint now refuses the existence check too, so a
+    # check that can fail is no longer `test -f`; the forge also plants the
+    # existence hollow, and plan-template-check.sh runs it against a lint that
+    # blesses existence to see the forge go red.
     ("PL-forge-hollow", PL,
-     '    hollow = "true"  # the canonical hollow: passes when the goal is unmet',
-     '    hollow = "test -f src/works"  # a check that can fail',
+     '    for hollow in ("true", "test -f src/works"):',
+     '    for hollow in ("python3 -m unittest tests.test_a",):',
      "test/plan-template-check.sh"),
+    ("PL-forge-existence", PL,
+     '    for hollow in ("true", "test -f src/works"):',
+     '    for hollow in ("true",):',
+     "test/plan-template-check.sh"),
+    ("PL-existence", PL2,
+     '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")',
+     '    return False',
+     "test/plan-template-check.sh"),
+    ("FT-plan-sample", "profiles/templates/plan/plan.md",
+     "check: `env PYTHONPATH=. python3 -m unittest tests.test_first`",
+     "check: `test -f src/a.py`",
+     "test/plan-template-check.sh"),
+    ("RT-no-quote", RP,
+     "    if not QUOTE_RE.search(text):\n"
+     "        bad.append(\"no quote to verify: a report with no '>' quote line cites nothing\")",
+     '    if False:\n'
+     "        bad.append(\"no quote to verify: a report with no '>' quote line cites nothing\")",
+     "test/citation-seal-check.sh"),
     # a trivial HEAD refuses the lint: `true || ...` short-circuits at the
     # head, a shape the tail regex never sees (the whole-line TRIVIAL branch
     # subsumes single words, so THIS row rides the begins-trivial branch)
@@ -2142,4 +2165,29 @@ NEUTERS = [
      '        _save_run(rd, {**load_run(rd), **baseline})',
      '        pass',
      'bin/run.py --first-level'),
+
+    # --- templates ship checks that can fail (M3): the feature template's docs row
+    # reads the document (a title, a section, prose, no placeholder), the plan
+    # template's sample goals run the work, and the research template's citation row
+    # is red on a report with nothing to verify ---
+    ('FT-docs-anything', FT,
+     '    return 1 if bad else 0',
+     '    return 0',
+     'bin/init.py --selftest'),
+    ('FT-docs-words', FT,
+     '    if words < MIN_WORDS:',
+     '    if False:',
+     'bin/init.py --selftest'),
+    ('FT-docs-section', FT,
+     '    if not sections:',
+     '    if False:',
+     'bin/init.py --selftest'),
+    ('FT-docs-code', FT,
+     '        if in_code:\n            continue',
+     '        if False:\n            continue',
+     'bin/init.py --selftest'),
+    ('FT-docs-row', 'profiles/templates/feature/contract.toml',
+     'cmd = "python3 -I $PROG/checks/docs_check.py docs/feature.md"',
+     "cmd = \"grep -q '^# ..*' docs/feature.md\"",
+     'bin/contract.py --first-level'),
 ]

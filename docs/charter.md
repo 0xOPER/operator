@@ -382,10 +382,20 @@ More power to act needs stronger evidence law, not weaker.
   each task's mix on its line. A task whose machine rows are all
   `reviewed-only` says on its line that it closes on reviewed-only evidence
   only. A human row counts when its row ruling is signed.
-- **Templates ship checks that can fail.** The starter's `docs` row goes green
-  on a four-byte file; it is replaced.
+- **Templates ship checks that can fail.** The starter's `docs` row went green
+  on a four-byte file. Built: it now reads the document
+  (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
+  least 40 words of prose, no placeholder), so four bytes with a heading are
+  red. The plan template's lint refuses a goal check that only asks that a
+  path exists, its forge plants that hollow beside the always-true one, and
+  its sample goals run tests. The research template's citation row is red on
+  a report with nothing to verify. Every shipped template's rows go red on
+  the hollow twin of an honest candidate (the first-level arms D8, D9, D10 of
+  `bin/contract.py`).
 
-The rest of this section is M3, not built.
+What remains of this section: a receipt beats a note, which is the manager's
+`evidence.attach` (M4); linters and type checks as their own derived rows; and
+the gate's reading of the known red.
 
 ## 9. Default charters
 
@@ -467,7 +477,7 @@ control is removed.
 
 | What | Why it is theatre | Re-homed in | Status |
 |---|---|---|---|
-| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | the label is built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; the lint and the templates follow |
+| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; an existence-class anchor refuses; the shipped templates' rows go red on a hollow twin |
 | refusing all network to a worker that holds no secret and delivers through the write gate | blocks work, not the threat | M2 | open |
 | human-only `review_red` after three tries | a person rubber-stamping an LLM's opinion at 2 AM | M4 | open |
 | re-arming to raise a budget | the owner as a budget clerk | M4 | open |
@@ -495,7 +505,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest. Open: the templates, linters and type checks as their own rows, the gate's reading of the known red |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates. Open: linters and type checks as their own rows, the gate's reading of the known red, a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

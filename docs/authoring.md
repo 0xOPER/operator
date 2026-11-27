@@ -374,13 +374,19 @@ prefixes; the grammar accepts them, for an adapter that can.
 `bin/operator.sh init <dir> --template <name>` ships three starter templates
 (copy them with `init`; never edit files under `profiles/` in place):
 
-- **feature** -- one writer, one reviewer, the smallest honest team.
+- **feature** -- one writer, one reviewer, the smallest honest team. Its docs
+  row reads the document (`checks/docs_check.py`: a title, a section, at
+  least 40 words of prose, no placeholder), so four bytes with a heading are
+  red; its test row carries the candidate's own tests (`test_paths`) and
+  refuses a suite that passes on the base.
 - **plan** -- goals with lint (short-circuits, trivial heads, bare literals
-  refuse) and a forge test that catches its own planted hollow.
+  and existence checks refuse) and a forge test that plants an always-true
+  check and an existence check and must see the lint refuse both. The sample
+  goals run tests: a check that a file exists is met by any file.
 - **research** -- the citation law: sources fetched once through the engine,
   bodies sealed by a content-hash manifest, quotes verbatim from sealed
   bodies only, `[n]` mapped from the numbered closing list only. A fabricated
-  URL or quote stays red.
+  URL or quote stays red, and so does a report with nothing to verify.
 
 The repository also includes `profiles/migration/contract.toml` as a reference
 contract example for migration-style tasks.

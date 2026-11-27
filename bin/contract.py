@@ -3751,12 +3751,13 @@ def first_level():
     if os.path.isdir(_rf8):
         _f8 = sorted(os.listdir(_rf8))[-1]
         _rf8_txt = open(os.path.join(_rf8, _f8), errors="replace").read()[:120]
-    check(r.returncode == 0, f"D8 report.write greens first: rc={r.returncode} "
-          f"runfile={_rf8_txt!r}")
+    check(r.returncode == 0 and "evidence=sealed" in r.stdout and REVIEWED_ONLY not in r.stdout,
+          f"D8 report.write greens first, and can fail (its hollow twin is red): "
+          f"rc={r.returncode} out={r.stdout.strip()[:120]}")
     r2 = rt_run("citations.check")
-    check(r2.returncode == 0 and "green" in r2.stdout,
-          f"D8 an honest quote greens: rc={r2.returncode} "
-          f"err={r2.stderr.strip()[:200]} out={r2.stdout.strip()[:120]}")
+    check(r2.returncode == 0 and "evidence=sealed" in r2.stdout and REVIEWED_ONLY not in r2.stdout,
+          f"D8 an honest quote greens, and the row can fail (a report with nothing to "
+          f"verify is red): rc={r2.returncode} out={r2.stdout.strip()[:120]}")
     rt_commit("L\n\n> words never written [1]\n\n1. " + _u + "\n", "lie")
     rt_run("report.write")
     r3 = rt_run("citations.check")
@@ -3814,9 +3815,15 @@ def first_level():
         f.write("v=1\n")
     with open(os.path.join(p_repo, "src", "b.py"), "w") as f:
         f.write("v=1\n")
-    with open(os.path.join(p_repo, "plan.md"), "w") as f:
-        f.write("# Plan\n\n## g.one\n\ndesc: first\ncheck: `test -f src/a.py`\n"
-                "\n## g.two\n\ndesc: second\ncheck: `test -f src/b.py`\n")
+    # the shipped sample plan, met by the tests it runs
+    _sh9.copy(os.path.join(ROOT, "profiles", "templates", "plan", "plan.md"),
+             os.path.join(p_repo, "plan.md"))
+    os.makedirs(os.path.join(p_repo, "tests"), exist_ok=True)
+    for n, mod in (("first", "a"), ("second", "b")):
+        with open(os.path.join(p_repo, "tests", f"test_{n}.py"), "w") as f:
+            f.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                    f"    def test_{n}(self):\n        import src.{mod}\n"
+                    f"        self.assertEqual(src.{mod}.v, 1)\n")
     _sh9.copytree(os.path.join(ROOT, "profiles", "templates", "plan",
                                "checks"),
                   os.path.join(p_repo, "checks"))
@@ -3838,12 +3845,13 @@ def first_level():
                               stdin=subprocess.DEVNULL)
 
     r = plan_run("goals.lint")
-    check(r.returncode == 0 and "green" in r.stdout,
-          f"D9 the lint row greens on real goals: {r.stdout.strip()[:90]}")
+    check(r.returncode == 0 and "evidence=sealed" in r.stdout and REVIEWED_ONLY not in r.stdout,
+          f"D9 the lint row greens on real goals, and can fail (its hollow twin is red): "
+          f"{r.stdout.strip()[:120]}")
     r = plan_run("goals.forge")
-    check(r.returncode == 0 and "green" in r.stdout,
-          f"D9 the forge row greens when the hollow is caught: "
-          f"{r.stdout.strip()[:260]}")
+    check(r.returncode == 0 and "evidence=sealed" in r.stdout and REVIEWED_ONLY not in r.stdout,
+          f"D9 the forge row greens when the hollow is caught, and can fail: "
+          f"{r.stdout.strip()[:120]}")
     # a hollow plan reds the lint row
     with open(os.path.join(p_repo, "plan.md"), "w") as f:
         f.write("# Plan\n\n## x\n\ndesc: hollow\ncheck: `true`\n")
@@ -3853,7 +3861,102 @@ def first_level():
                    capture_output=True, env=e9v)
     r = plan_run("goals.lint")
     check(r.returncode == 1, "D9 a hollow plan reds the lint row")
+    # a goal whose check only asks that a path exists is met by any file: red
+    with open(os.path.join(p_repo, "plan.md"), "w") as f:
+        f.write("# Plan\n\n## g.one\n\ndesc: first\ncheck: `test -f src/a.py`\n")
+    subprocess.run(["git", "-C", p_repo, "add", "-A"], capture_output=True, env=e9v)
+    subprocess.run(["git", "-C", p_repo, "commit", "-qm", "existence"], capture_output=True, env=e9v)
+    r = plan_run("goals.lint")
+    lint_outs = sorted((fn for fn in os.listdir(os.path.join(prog9, "runs"))
+                        if fn.startswith("goals.lint.")), key=lambda fn: os.path.getmtime(
+                            os.path.join(prog9, "runs", fn)))
+    with open(os.path.join(prog9, "runs", lint_outs[-1]), encoding="utf-8", errors="replace") as f:
+        lint_tail = f.read()
+    check(r.returncode == 1 and "only asks that a path exists" in lint_tail,
+          f"D9 an existence-class goal reds the lint row: {lint_tail[-160:]}")
     _sh9.rmtree(base9, ignore_errors=True)
+    # D10 the shipped feature template, live (evidence, M3): copied as `init` copies
+    # it, against a repository that did the work. The honest candidate is green on
+    # both rows and neither is reviewed-only; four bytes with a heading red the docs
+    # row (the old row went green on them); a test suite that cannot fail reds impl
+    # by its own base control
+    base10 = tempfile.mkdtemp(prefix="feat10.")
+    ft_prog, ft_repo = os.path.join(base10, "prog"), os.path.join(base10, "repo")
+    _sh9.copytree(os.path.join(ROOT, "profiles", "templates", "feature"), ft_prog)
+    os.makedirs(os.path.join(ft_repo, "src"))
+    os.makedirs(os.path.join(ft_repo, ".git", "info"))
+    with open(os.path.join(ft_repo, ".git", "info", "attributes"), "w") as f:
+        f.write(ATTRIBUTES + "\n")
+    with open(os.path.join(ft_repo, "src", "calc.py"), "w") as f:
+        f.write("def add(a, b):\n    return a - b\n")
+    git("init", "-q", cwd=ft_repo)
+    git("add", "-A", cwd=ft_repo)
+    git("commit", "-qm", "base", cwd=ft_repo)
+    ft_pin = git("rev-parse", "HEAD", cwd=ft_repo)
+
+    def ft_put(rel, body):
+        fp = os.path.join(ft_repo, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w") as f:
+            f.write(body)
+
+    def ft_commit(msg):
+        git("add", "-A", cwd=ft_repo)
+        git("commit", "-qm", msg, "--allow-empty", cwd=ft_repo)
+        return git("rev-parse", "HEAD", cwd=ft_repo)
+
+    def ft_run(row, arm_id):
+        e10 = dict(os.environ, CONTRACT_REPO=ft_repo, CONTRACT_TIP="HEAD",
+                   CONTRACT_PIN=ft_pin, CONTRACT_ARM=arm_id,
+                   CALL_LOG_FILE=os.path.join(base10, "cl10.tsv"))
+        return subprocess.run([sys.executable, os.path.abspath(__file__), "run", ft_prog, row],
+                              capture_output=True, text=True, env=e10, stdin=subprocess.DEVNULL)
+
+    REAL10 = ("import os, sys, unittest\n"
+              "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+              "from src.calc import add\n\n\nclass T(unittest.TestCase):\n"
+              "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+    ft_put("src/calc.py", "def add(a, b):\n    return a + b\n")
+    ft_put("tests/test_calc.py", REAL10)
+    ft_put("docs/feature.md", "# Adding two numbers\n\n## What it does\n\n"
+           "`add(a, b)` returns the sum of its two arguments. Before this change it "
+           "returned their difference, which every caller read as a wrong result; the "
+           "sum is what the name has always promised, and what the tests now check.\n\n"
+           "## How to call it\n\nCall `add(a, b)` with two numbers and read the result: "
+           "`add(2, 3)` is `5`. The function is pure and changes nothing it reads.\n")
+    ft_commit("the work")
+    r = ft_run("impl", "ft1")
+    check(r.returncode == 0 and "evidence=author-reachable" in r.stdout and REVIEWED_ONLY not in r.stdout,
+          f"D10 the template's impl row greens on real work and can fail: {r.stdout.strip()[:110]}")
+    r = ft_run("docs", "ft1")  # impl is green under this arm: its dependency is met
+    check(r.returncode == 0 and "evidence=author-reachable" in r.stdout and REVIEWED_ONLY not in r.stdout,
+          f"D10 the template's docs row greens on a document and can fail: {r.stdout.strip()[:110]}")
+    # the four bytes as the delivery itself, one step from the pin: a row with a
+    # dependency must also be red at the step parent, and a real document there
+    # would be the chain's refusal, not the check's
+    git("reset", "-q", "--hard", ft_pin, cwd=ft_repo)
+    ft_put("src/calc.py", "def add(a, b):\n    return a + b\n")
+    ft_put("tests/test_calc.py", REAL10)
+    ft_put("docs/feature.md", "# ab")
+    ft_commit("four bytes")
+    ft_run("impl", "ft3")
+    r = ft_run("docs", "ft3")
+    docs_out = sorted((fn for fn in os.listdir(os.path.join(ft_prog, "runs"))
+                        if fn.startswith("docs.")), key=lambda fn: os.path.getmtime(
+                            os.path.join(ft_prog, "runs", fn)))[-1]
+    with open(os.path.join(ft_prog, "runs", docs_out), encoding="utf-8", errors="replace") as f:
+        docs_tail = f.read()
+    check(r.returncode == 1 and "red    docs rc=1" in r.stdout and "no section" in docs_tail,
+          f"D10 four bytes with a heading red the docs row: {r.stdout.strip()[:110]} {docs_tail[-160:]}")
+    git("reset", "-q", "--hard", ft_pin, cwd=ft_repo)
+    ft_put("src/calc.py", "def add(a, b):\n    return a + b\n")
+    ft_put("tests/test_calc.py", "import unittest\n\n\nclass T(unittest.TestCase):\n"
+           "    def test_vac(self):\n        self.assertTrue(True)\n")
+    ft_commit("a suite that cannot fail")
+    r = ft_run("impl", "ft4")
+    check(r.returncode == 1 and "vacuous" in r.stdout,
+          f"D10 a suite that cannot fail reds impl by its base control: {r.stdout.strip()[:110]}")
+    _sh9.rmtree(base10, ignore_errors=True)
     # A the export is the commit: no .git, the file is there, output capped, result keyed
     prog_with("test -f src/a.py && test ! -e .git && echo ran")
     r = run_row(arm="a")
