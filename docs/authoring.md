@@ -153,7 +153,10 @@ and closes with it: a run in flight is killed.
   reservation/turn cap, and USD is estimated from `broker.py`'s model price
   table).
 - `rule-of-two` -- waives overlapping write/external-input combinations when
-  flagged by `team validate`.
+  flagged by `team validate`. Today it is flagged for a seat that holds `read`
+  and `network` together, and for one that holds `env` for an environment with
+  any `mounts` together with `network` (`bin/team.py --selftest`, arms F;
+  row `TM-rule-two-env`).
 - `unreviewed-rows` -- waives rows without an independent reviewer.
 - `same-family-review` -- required if a worker and its reviewer share the same
   model family.

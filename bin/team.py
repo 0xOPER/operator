@@ -368,6 +368,14 @@ def check_grant(sname, kind, value):
                               "(words, no shell syntax) or *")
 
 
+def _mounts_an_environment(prog, names):
+    """Whether any environment a seat names mounts a host path (the review's
+    open question 9): beside a network grant that is read-and-egress in one
+    seat, as a `read` grant beside `network` is."""
+    envs = _charter_environments(prog)
+    return any(envs.get(n, {}).get("mounts") for n in names or [])
+
+
 def load_contract(prog, name):
     """Loads contract.toml's rows for the cross-checks. Only what validate needs."""
     path = os.path.join(prog, name)
@@ -515,9 +523,12 @@ def cmd_validate(prog, waivers):
         if "usd" in b and "budget=advisory" not in waivables:
             waivables.append("budget=advisory")
             notes.append(f"needs-waiver budget=advisory: seat {sname} has a usd cap nothing enforces before R4's broker")
-        if seat.get("read") and seat.get("network"):
+        sensitive = ("read grants" if seat.get("read") else
+                     "an environment with host mounts" if seat.get("env")
+                     and _mounts_an_environment(prog, seat["env"]) else "")
+        if sensitive and seat.get("network"):
             waivables.append("rule-of-two")
-            notes.append(f"needs-waiver rule-of-two: seat {sname} holds read grants and network effects together")
+            notes.append(f"needs-waiver rule-of-two: seat {sname} holds {sensitive} and network effects together")
         if seat.get("write"):
             reviewed = [r for r in rows if r.get("seat") == sname and r.get("reviewer")]
             unreviewed = [r for r in rows if r.get("seat") == sname and not r.get("reviewer")]
@@ -736,6 +747,35 @@ human = true
         f.write('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n')   # the charter covers the grant
     r = run_(d, env=with_manifests(*ALL))
     check(r.returncode == 0 and "needs-waiver rule-of-two" in r.stdout, f"F rule of two: {r.stdout}")
+    # F rule of two with an environment (the review's open question 9): a seat
+    # that holds env for an environment with any mounts, together with
+    # network, needs the signed waiver as read and network do. An environment
+    # without mounts doesn't ask, and neither does env alone
+    def env_team(extra):
+        return BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                            'adapter = "claude-code"\n' + extra + '[seat.rev]', 1)
+    ENV_CHARTER = ('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n\n[[environment.tests]]\n'
+                   'image = "sha256:' + "c" * 64 + '"\nruntime = "docker"\nuser = "1000:1000"\n{mounts}'
+                   '\n  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 300\n')
+    d = prog(env_team('env = ["tests"]\nnetwork = ["pypi.org"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]'))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "needs-waiver rule-of-two: seat worker holds an environment "
+          "with host mounts and network effects together" in r.stdout,
+          f"F rule of two, an environment with mounts and network: {r.stdout}")
+    d = prog(env_team('env = ["tests"]\nnetwork = ["pypi.org"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts=""))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "rule-of-two" not in r.stdout,
+          f"F an environment without mounts beside network asks for no waiver: {r.stdout}")
+    d = prog(env_team('env = ["tests"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]'))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "rule-of-two" not in r.stdout,
+          f"F an environment with mounts and no network asks for no waiver: {r.stdout}")
     # F-net the charter bounds a seat's reach: a host outside it refuses by name
     for hosts, why in ((['outside.test'], "outside the charter's reach"), (["*"], "closed")):
         netx = BASE.replace('adapter = "claude-code"\n[seat.rev]',

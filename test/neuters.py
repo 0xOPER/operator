@@ -817,6 +817,11 @@ NEUTERS = [
     # ONE law: inside the engine's tree or state, or an ANCESTOR of either,
     # crosses it; and the state is OPERATOR_HOME or where bin/lib/paths puts it
     # when unset, so an unset home protects the default state all the same
+    ("TM-rule-two-env", TM,
+     '                     "an environment with host mounts" if seat.get("env")\n'
+     '                     and _mounts_an_environment(prog, seat["env"]) else "")',
+     '                     "" if seat.get("env")\n'
+     '                     and _mounts_an_environment(prog, seat["env"]) else "")'),
     ("TM-engine-ancestor", TM,
      '                mine.startswith(real + os.sep):',
      '                False:'),
