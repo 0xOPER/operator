@@ -171,7 +171,10 @@ with `env = ["tests"]`; the container sees only what the worker stages into its
 work directory, never the worker's repository. One request never ends the
 door for its turn: an argument that does not encode is refused, and a request
 the door cannot answer is `void` (`bin/environment.py --selftest`, arm F3h;
-rows `EN-door-argv-utf8`, `EN-door-survive`).
+rows `EN-door-argv-utf8`, `EN-door-survive`). Its waits have deadlines: a
+request that never arrives whole is cut, and a call to the runtime that never
+answers is `void` (arms F3i, F3j; rows `EN-door-read-deadline`,
+`EN-runtime-deadline`).
 
 ## 5. Reach
 

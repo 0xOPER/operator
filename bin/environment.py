@@ -103,6 +103,8 @@ ENV_WORK = "/w/envwork"           # the seat's staged directory in the jail; /wo
 ENV_CLIENT = "/engine/op-env.py"  # the jailed client (bin/lib/op-env.py), read-only
 DOOR_OUT = 16 * 1024              # what one answer carries back to the jail
 DOOR_IN = 512 * 1024              # the largest request the door reads
+DOOR_READ = 10                    # seconds the door waits for one request to arrive whole
+RUNTIME_CALL = 120                # seconds any one call to the runtime may take
 MAX_ARGS, MAX_ARG = 64, 4096
 WORK_FILES, WORK_BYTES = 20000, 1024 * 1024 * 1024   # the receipt's fingerprint budget, at most
 
@@ -130,6 +132,16 @@ def die(msg, code):
 
 def sh(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+
+
+def runtime_sh(argv, **kw):
+    """One call to the container runtime, with a deadline: a daemon that hangs
+    is VOID, never a thread of the door held for good (review F12)."""
+    try:
+        return sh(argv, timeout=RUNTIME_CALL, **kw)
+    except subprocess.TimeoutExpired:
+        raise Void(f"the runtime didn't answer `{argv[1] if len(argv) > 1 else argv[0]}` "
+                   f"within {RUNTIME_CALL} s")
 
 
 def short_dir():
@@ -478,7 +490,7 @@ def runtime_cli(spec):
 
 def require_image(cli, spec):
     image = spec["image"]
-    r = sh([cli, "image", "inspect", "--format", "{{.Id}}", image])
+    r = runtime_sh([cli, "image", "inspect", "--format", "{{.Id}}", image])
     if r.returncode != 0:
         raise Refused(f"image {image} isn't present locally and the engine never pulls; "
                       f"bring it yourself: {spec['runtime']} pull {image}")
@@ -592,37 +604,42 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     cname = "op-env-" + os.urandom(6).hex()
     argv = run_argv(cli, spec, name, cname, work, cmd, env_pairs, mounts, cwd, work_mount)
     t0 = time.monotonic()
-    r = sh(argv)
+    r = runtime_sh(argv)
     if r.returncode != 0:
         raise Void(f"{spec['runtime']} run refused: {(r.stderr or r.stdout).strip()[:300]}")
     timed_out, aborted, oom, gave_up, rc, out = False, False, False, False, None, b""
     floor = int(os.environ.get("OPERATOR_DISK_FLOOR") or 512 * 1024 * 1024)
     try:
         while rc is None:
-            st = sh([cli, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", cname])
+            st = runtime_sh([cli, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+                             cname])
             parts = st.stdout.split()
             if st.returncode == 0 and len(parts) == 3 and parts[0] != "running":
                 rc, oom = int(parts[1]), parts[2] == "true"
                 break
             if abort is not None and abort.is_set() and not aborted:
                 aborted = True
-                sh([cli, "kill", cname])
+                runtime_sh([cli, "kill", cname])
             left = time.monotonic() - t0
             if left > limit or shutil.disk_usage(work).free < floor:
                 if not timed_out:
                     timed_out = True
-                    sh([cli, "kill", cname])
+                    runtime_sh([cli, "kill", cname])
                 if left > limit + KILL_GRACE:
                     gave_up = True
                     break
             time.sleep(POLL)
         if rc is None:
             rc = 125 if gave_up else 124
-        logs = subprocess.run([cli, "logs", cname], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        try:
+            logs = subprocess.run([cli, "logs", cname], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                  timeout=RUNTIME_CALL)
+        except subprocess.TimeoutExpired:
+            raise Void(f"the runtime didn't answer `logs` within {RUNTIME_CALL} s")
         out = (logs.stdout or b"")[:cap]
     finally:
-        sh([cli, "rm", "-f", cname])
+        runtime_sh([cli, "rm", "-f", cname])
     if timed_out:
         rc = 124
     if aborted:
@@ -812,6 +829,7 @@ class Door:
         while not self.abort.is_set():
             try:
                 conn, _ = srv.accept()
+                conn.settimeout(DOOR_READ)   # a request arrives whole, or the connection is cut
             except OSError:
                 break
             with conn:
@@ -1515,10 +1533,10 @@ def selftest():
         a = ask(door.sock, "--env", "t", "--")
         check(a.returncode == 2, "F3b an empty command is a bad ask")
 
-        def raw(sock_path, obj, as_text=False):
+        def raw(sock_path, obj, as_text=False, timeout=120):
             """Asks the door without the client, so the door's own laws are what answer."""
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(120)
+            s.settimeout(timeout)
             s.connect(sock_path)
             s.sendall(json.dumps(obj).encode("utf-8"))
             s.shutdown(socket.SHUT_WR)
@@ -1544,7 +1562,12 @@ def selftest():
             check("timeout is a number of seconds" in r.get("refused", ""),
                   f"F3f the door refuses a timeout that isn't seconds up to a day ({t_bad!r}): {r}")
         # F3g the door reads a bounded request: past DOOR_IN it stops reading and
-        # refuses, without waiting for the client's end of stream
+        # refuses, without waiting for the client's end of stream. The read
+        # deadline is set past this arm's own wait for the answer, so that only
+        # the cap can give it (with the deadline inside the wait, a door that
+        # read for ever would answer too, ten seconds on, and the row survive)
+        real_read_g = DOOR_READ
+        globals()["DOOR_READ"] = 60
         held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         held.settimeout(20)   # a bound on failure only: the answer comes at once
         held.connect(door.sock)
@@ -1561,6 +1584,7 @@ def selftest():
                 reply_g = b""
         finally:
             held.close()
+            globals()["DOOR_READ"] = real_read_g
         check(b"a request is one JSON object" in reply_g,
               f"F3g a request past the door's cap is cut off and refused: {reply_g[:80]!r}")
         check(door._thread.is_alive(), "F3g the door's thread survived both")
@@ -1581,6 +1605,30 @@ def selftest():
               and a.returncode == 1 and "isn't granted to this seat" in a.stderr and door._thread.is_alive(),
               f"F3h a request the door can't answer is void, and the door still serves: {r[:120]!r} "
               f"rc={a.returncode}")
+        # F3i the door's waits have deadlines (review F12): a connection that
+        # sends nothing is cut after DOOR_READ seconds, so it holds neither the
+        # door nor the turn's end. The second ask's answer is what this waits on
+        real_read, real_call = DOOR_READ, RUNTIME_CALL
+        globals()["DOOR_READ"] = 0.2
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.connect(door.sock)
+        try:
+            try:
+                r = raw(door.sock, {"env": "nope", "argv": ["true"]}, timeout=5)
+                cut = "refused" in r and "isn't granted to this seat" in r["refused"]
+            except OSError:
+                cut, r = False, "no answer in 5 s"
+            check(cut, f"F3i a connection that sends nothing doesn't hold the door: the next ask is served: {r}")
+        finally:
+            held.close()
+            globals()["DOOR_READ"] = real_read
+        # F3j every call to the runtime has one too: a daemon that hangs is VOID
+        globals()["RUNTIME_CALL"] = 0.3
+        try:
+            refused(lambda: runtime_sh(["sh", "-c", "exec sleep 60"]), "didn't answer",
+                    "F3j a runtime call that doesn't answer in time is VOID, not a thread held", void=True)
+        finally:
+            globals()["RUNTIME_CALL"] = real_call
         a = ask(os.path.join(adir_f, "no.sock"), "--env", "t", "--", "true")
         check(a.returncode == 2 and "no environment socket" in a.stderr,
               "F3d a jail without the socket says so")
