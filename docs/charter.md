@@ -168,7 +168,10 @@ the engine, so a worker can iterate against the real environment mid-task
 without ever holding the daemon), and the manager's `env.run` verb (M4). Every call is validated the same way, logged the same
 way and capped by the seat's purse. A seat names the environments it may call
 with `env = ["tests"]`; the container sees only what the worker stages into its
-work directory, never the worker's repository.
+work directory, never the worker's repository. One request never ends the
+door for its turn: an argument that does not encode is refused, and a request
+the door cannot answer is `void` (`bin/environment.py --selftest`, arm F3h;
+rows `EN-door-argv-utf8`, `EN-door-survive`).
 
 ## 5. Reach
 

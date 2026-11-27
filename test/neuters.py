@@ -1822,6 +1822,15 @@ NEUTERS = [
     ('EN-door-charge', 'bin/environment.py',
      '        self.used += float(meta["secs"])',
      '        pass'),
+    # review F11: one request never kills the seat's door for the turn. An
+    # argument that doesn't encode is refused by name, and a handler that
+    # raises is answered as void, the thread still serving (arm F3h)
+    ('EN-door-argv-utf8', 'bin/environment.py',
+     '        if not all(_utf8_ok(c) for c in cmd):',
+     '        if False:'),
+    ('EN-door-survive', 'bin/environment.py',
+     "                except Exception as e:   # one request never kills the seat's door for the turn",
+     "                except KeyboardInterrupt as e:   # one request never kills the seat's door for the turn"),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',

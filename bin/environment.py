@@ -175,6 +175,16 @@ def _intext(v):
     return isinstance(v, str) and bool(v) and "\x00" not in v and not any(ord(c) < 32 for c in v)
 
 
+def _utf8_ok(text):
+    """Whether `text` encodes as UTF-8. A lone surrogate doesn't: it would raise
+    out of the runtime call."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _hosts(v):
     return isinstance(v, list) and all(isinstance(h, str) and HOST_RE.fullmatch(h) for h in v)
 
@@ -819,7 +829,12 @@ class Door:
                 except (ValueError, UnicodeDecodeError):
                     req = None
                 try:
-                    conn.sendall(json.dumps(self._handle(req), sort_keys=True).encode("utf-8") + b"\n")
+                    reply = json.dumps(self._handle(req), sort_keys=True).encode("utf-8") + b"\n"
+                except Exception as e:   # one request never kills the seat's door for the turn
+                    reply = json.dumps({"rc": None, "void": f"the door could not answer this request: "
+                                            f"{type(e).__name__}"}, sort_keys=True).encode("utf-8") + b"\n"
+                try:
+                    conn.sendall(reply)
                 except OSError:
                     pass
 
@@ -844,6 +859,11 @@ class Door:
                            for c in cmd):
             return self._refuse("argv must be a non-empty list of strings",
                                 f"at most {MAX_ARGS} arguments of {MAX_ARG} bytes each")
+        if not all(_utf8_ok(c) for c in cmd):
+            # a lone surrogate passes every check above and raises out of the
+            # runtime call, before anything is launched (review F11)
+            return self._refuse("argv must be UTF-8 text",
+                                "an argument that doesn't encode can't reach the runtime")
         t = req.get("timeout")
         if t is not None and not (_number(t) and 0 < t <= 86400):
             return self._refuse("timeout is a number of seconds, at most a day",
@@ -1495,7 +1515,7 @@ def selftest():
         a = ask(door.sock, "--env", "t", "--")
         check(a.returncode == 2, "F3b an empty command is a bad ask")
 
-        def raw(sock_path, obj):
+        def raw(sock_path, obj, as_text=False):
             """Asks the door without the client, so the door's own laws are what answer."""
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(120)
@@ -1509,7 +1529,7 @@ def selftest():
                     break
                 data += chunk
             s.close()
-            return json.loads(data.decode("utf-8"))
+            return data.decode("utf-8", "replace") if as_text else json.loads(data.decode("utf-8"))
         a = ask(door.sock, "--env", "t", "--timeout", "x", "--", "true")
         check(a.returncode == 2, "F3c a timeout that isn't seconds is a bad ask")
         r1 = raw(door.sock, {"env": "t", "argv": []})
@@ -1544,6 +1564,23 @@ def selftest():
         check(b"a request is one JSON object" in reply_g,
               f"F3g a request past the door's cap is cut off and refused: {reply_g[:80]!r}")
         check(door._thread.is_alive(), "F3g the door's thread survived both")
+        # F3h one request never kills the seat's door for the rest of the turn
+        # (review F11: an argument holding a lone surrogate raised out of the
+        # runtime call and took the thread with it). It is refused by name now;
+        # and whatever the handler raises is answered as void
+        r = raw(door.sock, {"env": "t", "argv": ["echo", "\ud800"]})
+        check("refused" in r and "UTF-8" in r["refused"],
+              f"F3h an argument that doesn't encode as UTF-8 is refused by name: {r}")
+        door._handle = lambda req: 1 / 0      # a handler that raises, for one request
+        try:
+            r = raw(door.sock, {"env": "t", "argv": ["true"]}, as_text=True)
+        finally:
+            del door._handle
+        a = ask(door.sock, "--env", "nope", "--", "true")
+        check('"void"' in r and "ZeroDivisionError" in r and "could not answer" in r
+              and a.returncode == 1 and "isn't granted to this seat" in a.stderr and door._thread.is_alive(),
+              f"F3h a request the door can't answer is void, and the door still serves: {r[:120]!r} "
+              f"rc={a.returncode}")
         a = ask(os.path.join(adir_f, "no.sock"), "--env", "t", "--", "true")
         check(a.returncode == 2 and "no environment socket" in a.stderr,
               "F3d a jail without the socket says so")
