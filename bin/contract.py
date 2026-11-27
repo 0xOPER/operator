@@ -942,7 +942,32 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
             with open(dst, "wb") as wf:
                 wf.write(blob.stdout)
             if new_mode == "100755":
-                os.chmod(dst, 0o755)
+                # git's exec bit rides for the owner alone: the check jail runs as this
+                # same user, and the export is a 0700 scratch tree nothing else reads
+                os.chmod(dst, 0o700)
+
+
+def _body_of(p):
+    with open(p) as f:
+        return f.read()
+
+
+def _copy_transplanted(src, dst, is_tree):
+    """A candidate's transplanted tests land in the export as they are: a symlink is
+    copied as the link, never followed. copytree with symlinks=False follows one on the
+    host, outside any jail, and copies whatever it names into the export the check jail
+    is handed -- a file, or a whole directory."""
+    if is_tree:
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst)
+    # ...and an executable among them rides for the owner alone, as it does when the
+    # candidate diff lands one (git's archive gives it 0777, less the umask)
+    landed = [os.path.join(root_d, fn) for root_d, _, fns in os.walk(dst) for fn in fns] \
+        if is_tree else [dst]
+    for landed_p in landed:
+        if not os.path.islink(landed_p) and os.lstat(landed_p).st_mode & 0o111:
+            os.chmod(landed_p, 0o700)
 
 
 _RESERVED_GUARD_ENV = frozenset({
@@ -1148,10 +1173,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                     shutil.rmtree(dst_tp, ignore_errors=True)
                 elif os.path.lexists(dst_tp):
                     os.unlink(dst_tp)
-                if tp_typ == "tree":
-                    shutil.copytree(src_tp, dst_tp, symlinks=False)
-                else:
-                    shutil.copy2(src_tp, dst_tp)
+                _copy_transplanted(src_tp, dst_tp, tp_typ == "tree")
         for o_path, o_typ in resolved_oracles:
             arch = subprocess.Popen(["git", "-C", repo, "archive", pin, "--", o_path],
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
@@ -2811,6 +2833,96 @@ deps = ["tests.frozen"]
         check(got_obst, "K8c obstructed parent directory raises Finding instead of raw OSError")
     finally:
         shutil.rmtree(adv_base, ignore_errors=True)
+
+    # K9 the candidate's exec bit rides for the owner alone: a 100755 file lands in the
+    # export executable (the check jail runs as this same user) and no wider, and a
+    # 100644 file the candidate touched gains no exec bit
+    tmp9 = tempfile.mkdtemp(prefix="execbit.")
+    try:
+        r9 = os.path.join(tmp9, "r.git")
+        e9 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_COMMITTER_NAME="t",
+                  GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
+        os.makedirs(r9)
+        subprocess.run(["git", "-C", r9, "init", "-q"], capture_output=True, env=e9)
+        os.makedirs(os.path.join(r9, ".git", "info"), exist_ok=True)
+        with open(os.path.join(r9, ".git", "info", "attributes"), "w") as f:
+            f.write(ATTRIBUTES + "\n")
+        for nm in ("tool.sh", "keep.sh"):
+            with open(os.path.join(r9, nm), "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+        subprocess.run(["git", "-C", r9, "add", "-A"], capture_output=True, env=e9)
+        subprocess.run(["git", "-C", r9, "commit", "-qm", "base"], capture_output=True, env=e9)
+        pin9 = subprocess.run(["git", "-C", r9, "rev-parse", "HEAD"], capture_output=True,
+                              text=True, env=e9).stdout.strip()
+        os.chmod(os.path.join(r9, "tool.sh"), 0o755)
+        with open(os.path.join(r9, "keep.sh"), "a") as f:
+            f.write("# touched by the candidate\n")
+        subprocess.run(["git", "-C", r9, "add", "-A"], capture_output=True, env=e9)
+        subprocess.run(["git", "-C", r9, "commit", "-qm", "candidate"], capture_output=True, env=e9)
+        cand9 = subprocess.run(["git", "-C", r9, "rev-parse", "HEAD"], capture_output=True,
+                               text=True, env=e9).stdout.strip()
+        x9 = os.path.join(tmp9, "x")
+        os.mkdir(x9)
+        export_commit(r9, pin9, x9)
+        _apply_candidate_diff(r9, pin9, cand9, x9, None, [], "k9")
+        tool9, keep9 = os.path.join(x9, "tool.sh"), os.path.join(x9, "keep.sh")
+        m_tool = os.lstat(tool9).st_mode & 0o777
+        m_keep = os.lstat(keep9).st_mode & 0o777
+        with open(keep9) as f:
+            body9 = f.read()
+        check(m_tool == 0o700 and os.access(tool9, os.X_OK),
+              f"K9a the candidate's exec bit rides for the owner alone: {m_tool:o}")
+        check(m_keep & 0o111 == 0 and "# touched" in body9,
+              f"K9b a touched candidate file with no exec bit gains none: {m_keep:o}")
+    finally:
+        shutil.rmtree(tmp9, ignore_errors=True)
+
+    # K10 a symlink the candidate plants under its transplanted tests lands as the link,
+    # never as what it names: copytree used to follow it on the host, and a file or a
+    # whole directory the engine's user can read was copied into the jail's export
+    tmp10 = tempfile.mkdtemp(prefix="transplant.")
+    try:
+        host10, else10 = os.path.join(tmp10, "host-only"), os.path.join(tmp10, "elsewhere")
+        os.makedirs(else10)
+        with open(host10, "w") as f:
+            f.write("HOST-ONLY\n")
+        with open(os.path.join(else10, "inner.txt"), "w") as f:
+            f.write("INNER\n")
+        src10, dst10 = os.path.join(tmp10, "tests"), os.path.join(tmp10, "x", "tests")
+        os.makedirs(os.path.join(src10, "sub"))
+        os.makedirs(os.path.dirname(dst10))
+        with open(os.path.join(src10, "test_new.py"), "w") as f:
+            f.write("x = 1\n")
+        os.symlink(host10, os.path.join(src10, "leak"))
+        os.symlink(else10, os.path.join(src10, "sub", "up"))
+        _copy_transplanted(src10, dst10, True)
+        foreign10 = [p for root_d, _, files in os.walk(dst10)
+                     for p in (os.path.join(root_d, fn) for fn in files)
+                     if not os.path.islink(p) and _body_of(p).strip() in ("HOST-ONLY", "INNER")]
+        check(os.path.islink(os.path.join(dst10, "leak"))
+              and os.path.islink(os.path.join(dst10, "sub", "up")) and not foreign10,
+              f"K10 a symlink under the transplanted tests lands as the link, never as what it names: {foreign10}")
+        _copy_transplanted(os.path.join(src10, "test_new.py"), os.path.join(tmp10, "x", "one.py"), False)
+        check(_body_of(os.path.join(tmp10, "x", "one.py")) == "x = 1\n",
+              "K10b a transplanted test file lands whole")
+        # K10c ...and an executable among them rides for the owner alone, as it does
+        # when the candidate diff lands one (K9a)
+        src11, dst11 = os.path.join(tmp10, "t11"), os.path.join(tmp10, "x11")
+        os.makedirs(src11)
+        for nm11, txt11 in (("run.sh", "#!/bin/sh\nexit 0\n"), ("test_ok.py", "y = 2\n")):
+            with open(os.path.join(src11, nm11), "w") as f:
+                f.write(txt11)
+        os.chmod(os.path.join(src11, "run.sh"), 0o755)
+        _copy_transplanted(src11, dst11, True)
+        m_run = os.lstat(os.path.join(dst11, "run.sh")).st_mode & 0o777
+        m_py = os.lstat(os.path.join(dst11, "test_ok.py")).st_mode & 0o777
+        check(m_run == 0o700 and m_py & 0o111 == 0,
+              f"K10c a transplanted executable rides for the owner alone: {m_run:o} {m_py:o}")
+        _copy_transplanted(os.path.join(src11, "run.sh"), os.path.join(tmp10, "one.sh"), False)
+        check(os.lstat(os.path.join(tmp10, "one.sh")).st_mode & 0o777 == 0o700,
+              "K10d a transplanted executable file rides for the owner alone")
+    finally:
+        shutil.rmtree(tmp10, ignore_errors=True)
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1

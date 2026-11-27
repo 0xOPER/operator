@@ -10,6 +10,10 @@ credential, and streams the provider's SSE answer straight back. The jail never
 holds a usable key and never names a host; the broker is the only thing that
 does (the ruling: broker, not proxy -- control stays engine-side).
 
+Headers cross the broker only as clean wire text -- a fold or a control byte
+never rides, either way -- the origin's headers reach the jail only by an
+allowlist, and the body's frame is the one the broker itself read by.
+
 One row per completed request lands in the broker log: time, route, status,
 upstream bytes, and the usage tokens the stream itself reported.
 
@@ -22,6 +26,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -63,23 +68,35 @@ def _merge_usage(cur, nxt):
     return merged
 
 
+# a usage count the ledger adds: no honest turn reports more, and a count the origin
+# spelled as 1e400 or NaN is this ceiling -- over any cap, and finite wherever it is summed
+USAGE_CEILING = 1 << 62
+
+
+def _count(v):
+    """A usage count as the ledger adds it. A finite number is itself, clamped to the
+    ceiling (a larger one raised inside the cost, and killed the handler before its
+    row); a non-finite one is the ceiling; anything that is not a number is 0."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return 0
+    if isinstance(v, int):        # always finite, and isfinite() of a big one overflows
+        return min(v, USAGE_CEILING)
+    return min(int(v), USAGE_CEILING) if math.isfinite(v) else USAGE_CEILING
+
+
 def _input_tokens_of(usage):
     if not isinstance(usage, dict):
         return 0
-    return sum(
-        int(usage.get(k) or 0) for k in (
-            "input_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens")
-        if isinstance(usage.get(k), (int, float))
-    )
+    return sum(_count(usage.get(k)) for k in (
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens"))
 
 
 def _output_tokens_of(usage):
     if not isinstance(usage, dict):
         return 0
-    v = usage.get("output_tokens")
-    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+    return _count(usage.get("output_tokens"))
 
 
 # Deterministic conservative per-1M-token USD table: (uncached_in, cache_read, cache_write, out)
@@ -117,12 +134,12 @@ def _compute_cost_usd(model_name, usage):
             rates = r_tuple
             break
     p_in, p_cr, p_cw, p_out = rates
-    raw_in = int(usage.get("input_tokens") or 0) if isinstance(usage.get("input_tokens"), (int, float)) else 0
-    cr = int(usage.get("cache_read_input_tokens") or 0) if isinstance(usage.get("cache_read_input_tokens"), (int, float)) else 0
-    cw = int(usage.get("cache_creation_input_tokens") or 0) if isinstance(usage.get("cache_creation_input_tokens"), (int, float)) else 0
+    raw_in = _count(usage.get("input_tokens"))
+    cr = _count(usage.get("cache_read_input_tokens"))
+    cw = _count(usage.get("cache_creation_input_tokens"))
     details = usage.get("input_tokens_details")
     if isinstance(details, dict) and isinstance(details.get("cached_tokens"), (int, float)):
-        oai_cached = int(details.get("cached_tokens") or 0)
+        oai_cached = _count(details.get("cached_tokens"))
         cr = max(cr, oai_cached)
         uncached_in = max(0, raw_in - oai_cached)
     else:
@@ -168,15 +185,106 @@ def _verify_client_seat(headers, seat_key):
     return ok_s, seat_s
 
 
+# The wire's law for a header, both ways: clean text is a token name (RFC 9110
+# tchar) and a value of HTAB and printable ASCII. http.client hands a folded value
+# over with its CR or LF inside ("one\r\n two") and a NUL or any other control byte
+# as-is, so "parsed" is not "clean".
+HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+HEADER_VALUE_RE = re.compile(r"[\x20-\x7e\t]*")
+# ...and the origin's headers reach the jail only by this allowlist: what a CLI
+# reads back (the content type, its retry and rate-limit hints, a request id to
+# quote). A second Server, Set-Cookie, Location and the framing headers the broker
+# sets itself all stop here.
+FORWARDED_HEADERS = ("content-type", "retry-after", "retry-after-ms",
+                     "x-should-retry", "request-id", "x-request-id")
+FORWARDED_HEADER_PREFIXES = ("anthropic-ratelimit-", "x-ratelimit-", "openai-")
+# ...and so is the target the broker re-originates (the route it matched and the query
+# as the client wrote it): printable ASCII, no space. http.client encodes the request
+# line as ASCII and its UnicodeEncodeError is no HTTPException, so a byte above 0x7E
+# in a query used to kill the handler -- no status, no row.
+REQUEST_TARGET_RE = re.compile(r"[\x21-\x7e]*")
+
+
+def clean_header(k, v):
+    """True when both halves are clean wire text: no CR, LF, NUL or any other
+    control byte, and a name a client's parser reads as one token."""
+    return bool(HEADER_NAME_RE.fullmatch(k) and HEADER_VALUE_RE.fullmatch(v))
+
+
+def forwarded_response_header(k, v):
+    """True when an origin header may cross to the jail: clean, and on the
+    allowlist."""
+    lk = k.lower()
+    return clean_header(k, v) and (lk in FORWARDED_HEADERS
+                                   or lk.startswith(FORWARDED_HEADER_PREFIXES))
+
+
+def final_response(resp):
+    """The origin's final answer. An informational status is not one (http.client
+    itself reads past a 100): read on for the status that is. A 103 from a gateway
+    used to be the whole turn -- framed with no body, a row that said the turn was
+    done, and a connection then waiting on the client."""
+    while 100 <= resp.status < 200:
+        resp.headers = None        # begin()'s own mark for "not read yet"
+        resp.begin()
+    return resp
+
+
+def origin_coded(resp):
+    """True when the origin coded its body. The broker asks for identity and reads the
+    body to meter it: a coded body would reach the jail undecodable and the ledger
+    unmetered, so it is refused instead. A coding of identity is none."""
+    codings = (resp.getheader("Content-Encoding") or "").split(",")
+    return any(tok.strip().lower() not in ("", "identity") for tok in codings)
+
+
+def _ledger_json(v):
+    """The row is strict JSON: a non-finite number in what the origin reported (a
+    usage count spelled 1e400 or NaN) is written as null, never as Infinity or NaN."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, dict):
+        return {k: _ledger_json(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_ledger_json(x) for x in v]
+    return v
+
+
 def log_row(path, log, **kv):
     for opt_k in ("seat", "attempt", "model", "cost_usd", "client_gone"):
         if kv.get(opt_k) is None:
             kv.pop(opt_k, None)
+    if isinstance(kv.get("usage"), dict):
+        kv["usage"] = _ledger_json(kv["usage"])
     row = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "route": path, **kv}
     with _LOG:
         with open(log, "a", encoding="ascii", errors="replace") as f:
             f.write(json.dumps(row, ensure_ascii=True) + "\n")
+
+
+def rows_of(logf):
+    """The rows the broker has written to a log, a half-written last line aside."""
+    rows = []
+    for ln in open(logf).read().splitlines():
+        try:
+            rows.append(json.loads(ln))
+        except ValueError:
+            pass
+    return rows
+
+
+def rows_after(logf, n, wait=3.0):
+    """The rows that landed after the n-th, as soon as they exist. A handler writes
+    its row just after the client's last byte, so an arm that reads the ledger the
+    moment a response arrives races it: this returns on the row, and waits the whole
+    `wait` only for an arm that never gets one, which is failing anyway."""
+    deadline = time.monotonic() + wait
+    while True:
+        rows = rows_of(logf)
+        if len(rows) > n or time.monotonic() >= deadline:
+            return rows[n:]
+        time.sleep(0.005)
 
 
 class UnixHTTPServer(ThreadingHTTPServer):
@@ -266,6 +374,12 @@ class Handler(BaseHTTPRequestHandler):
             self._refuse(408, "client body timed out")
             log_row(path, self.server.log, status=408)
             return
+        # the target the origin will be asked for is clean wire text (checked once the
+        # body is read, so the connection stays in step)
+        if not REQUEST_TARGET_RE.fullmatch(self.path):
+            self._refuse(400, "the broker carries a clean target only")
+            log_row(path, self.server.log, status=400)
+            return
         self.connection.settimeout(IDLE)
         seat_ok, client_seat, client_attempt = _verify_client_token(
             self.headers, getattr(self.server, "seat_key", ""))
@@ -308,6 +422,12 @@ class Handler(BaseHTTPRequestHandler):
                                         "accept-encoding", "proxy-authorization",
                                         "host", "content-length",
                                         "connection", "transfer-encoding")}
+        # a client header carrying a fold or a control byte is a smuggling shape,
+        # not a turn: the origin never sees it
+        if not all(clean_header(k, v) for k, v in headers.items()):
+            self._refuse(400, "the broker carries clean headers only")
+            log_row(path, self.server.log, status=400)
+            return
         # BOTH spellings: the anthropic wire's own header is x-api-key (what
         # claude sends; some origins' edges REQUIRE it and 404 Bearer-only),
         # and Bearer rides along for the origins that prefer it
@@ -321,9 +441,17 @@ class Handler(BaseHTTPRequestHandler):
             up.request("POST", base + path + ("?" + self.path.split("?")[1]
                                               if "?" in self.path else ""),
                        body=body, headers=headers)
-            resp = up.getresponse()
+            resp = final_response(up.getresponse())
         except (OSError, http.client.HTTPException) as e:
             self._refuse(502, f"the origin refused: {type(e).__name__}")
+            log_row(path, self.server.log, status=502, seat=client_seat,
+                    attempt=client_attempt, model=req_model or None)
+            return
+        if origin_coded(resp):
+            # the body the broker cannot read is not relayed: the jail would get bytes
+            # it cannot decode and the ledger a turn with no usage
+            up.close()
+            self._refuse(502, "the origin coded its answer; the broker reads it plain")
             log_row(path, self.server.log, status=502, seat=client_seat,
                     attempt=client_attempt, model=req_model or None)
             return
@@ -347,6 +475,13 @@ class Handler(BaseHTTPRequestHandler):
             up.close()
             if len(raw) > self.server.max_body:
                 self._refuse(502, "origin JSON response exceeds broker cap")
+                log_row(path, self.server.log, status=502, out_bytes=0,
+                        seat=client_seat, attempt=client_attempt, model=req_model or None)
+                return
+            if resp.length:  # http.client leaves what never arrived on length
+                # the origin closed short of the length it announced: what arrived is
+                # not the answer, though http.client hands it over without a word
+                self._refuse(502, "origin JSON response cut short")
                 log_row(path, self.server.log, status=502, out_bytes=0,
                         seat=client_seat, attempt=client_attempt, model=req_model or None)
                 return
@@ -382,9 +517,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.send_response(resp.status)
                 for k, v in resp.getheaders():
-                    if k.lower() in ("transfer-encoding", "connection", "content-length"):
-                        continue
-                    self.send_header(k, v)
+                    if forwarded_response_header(k, v):
+                        self.send_header(k, v)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -397,29 +531,28 @@ class Handler(BaseHTTPRequestHandler):
                     seat=client_seat, attempt=client_attempt,
                     model=req_model or None, cost_usd=cost_usd)
             return
-        chunked = False
-        length = None
-        for k, v in resp.getheaders():
-            lk = k.lower()
-            if lk in ("transfer-encoding", "connection", "content-length"):
-                if lk == "transfer-encoding" and "chunked" in v.lower():
-                    chunked = True
-                elif lk == "content-length":
-                    length = v
-                continue
+        # the frame the client gets is the frame http.client itself reads by -- its
+        # chunked flag and the ONE length it honors -- never the origin's header text:
+        # text forwarded as-is can differ from the bytes that follow (a second, a padded
+        # or a signed Content-Length), and the surplus would stand in front of the
+        # client as a response of its own
+        chunked = resp.chunked
+        length = resp.length
         try:
             try:
                 self.send_response(resp.status)
                 for k, v in resp.getheaders():
-                    if k.lower() in ("transfer-encoding", "connection", "content-length"):
-                        continue
-                    self.send_header(k, v)
+                    if forwarded_response_header(k, v):
+                        self.send_header(k, v)
                 if chunked:
                     self.send_header("Transfer-Encoding", "chunked")
-                elif length:
+                elif length is not None:
                     # the origin framed it with a length: the client gets the same
                     # frame, or it would wait on the wire for a body that already ended
-                    self.send_header("Content-Length", length)
+                    self.send_header("Content-Length", str(length))
+                else:
+                    # the origin framed its body by closing: the client gets that frame
+                    self.send_header("Connection", "close")
                 self.end_headers()
             except OSError:
                 client_gone = True
@@ -432,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
             tail = b""   # incomplete trailing SSE line carried across chunks (never frozen at 64 KiB)
             read_fn = getattr(resp, "read1", resp.read)
             drain_deadline = (time.monotonic() + 1.0) if client_gone else None
+            origin_intact = True   # false once a read from the origin failed: what the
+            # client has is not the whole answer, and must not end as if it were
             while True:
                 if drain_deadline is not None and time.monotonic() >= drain_deadline:
                     break
@@ -439,6 +574,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = read_fn(16384)
                 except (OSError, http.client.HTTPException):
                     self.close_connection = True
+                    origin_intact = False
                     break
                 if not data:
                     break
@@ -468,11 +604,10 @@ class Handler(BaseHTTPRequestHandler):
                                     usage = _merge_usage(usage, u)
                                     if cap and sum([
                                             prev_in,
-                                            *(int(usage.get(k) or 0) for k in (
+                                            *(_count(usage.get(k)) for k in (
                                                 "input_tokens",
                                                 "cache_read_input_tokens",
-                                                "cache_creation_input_tokens")
-                                              if isinstance(usage.get(k), (int, float)))
+                                                "cache_creation_input_tokens"))
                                     ]) > cap:
                                         # the turn's context crossed the
                                         # ceiling: CUT the stream here -- the
@@ -530,7 +665,9 @@ class Handler(BaseHTTPRequestHandler):
                             capped = True
                 except (ValueError, IndexError, AttributeError):
                     pass
-            if chunked and not capped and not client_gone:
+            # the broker's own last chunk ends only a body the origin finished: on one
+            # it cut short, a finished-looking frame would carry half an answer
+            if chunked and not capped and not client_gone and origin_intact:
                 try:
                     self.wfile.write(b"0\r\n\r\n")
                 except OSError:
@@ -549,6 +686,10 @@ class Handler(BaseHTTPRequestHandler):
                 # a hard abort: the connection ends mid-body, the client's read
                 # fails, and the turn reports failure -- exactly the escalation
                 # the ceiling exists to force
+                self.close_connection = True
+            elif resp.length:
+                # the origin closed short of the length the client was told: the
+                # connection ends here, rather than leaving the client waiting
                 self.close_connection = True
             log_row(path, self.server.log, status=resp.status, out_bytes=sent,
                     usage=usage, capped=True if capped else None,
@@ -947,6 +1088,13 @@ def selftest():
                 "        n = int(self.headers.get('Content-Length') or 0)\n"
                 "        req = json.loads(self.rfile.read(n).decode() or '{}')\n"
                 "        mode = req.get('mode', 'nested')\n"
+                "        if mode == 'inf':\n"
+                "            body = b'data: {\"type\":\"message_start\",\"usage\":{\"input_tokens\":1e400}}\\n\\n'"
+                " + b'data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"TAIL\"}}\\n\\n'\n"
+                "            self.send_response(200)\n"
+                "            self.send_header('Content-Type','text/event-stream')\n"
+                "            self.send_header('Content-Length', str(len(body)))\n"
+                "            self.end_headers(); self.wfile.write(body); return\n"
                 "        if mode == 'json':\n"
                 "            body = json.dumps({'id':'m1','usage':{'input_tokens':800,'output_tokens':12}}).encode()\n"
                 "            self.send_response(200)\n"
@@ -1016,6 +1164,24 @@ def selftest():
         r_hb.read()
         check(r_hb.status == 502,
               f"H2b oversized non-streaming JSON response refuses 502: {r_hb.status}")
+        # H2c ...and a stream whose usage is spelled 1e400 cuts at the ceiling like any
+        # other: int() of it used to raise inside the loop and again inside the finally,
+        # so the turn ended with no row and nothing charged. The four turns above have
+        # their rows before this one counts from here.
+        rows_after(log_h2, 3)
+        c_hc = UnixH2()
+        c_hc.request("POST", "/v1/messages", body=json.dumps({"mode": "inf"}),
+                     headers={"Content-Type": "application/json"})
+        r_hc = c_hc.getresponse()
+        try:
+            tail_hc = r_hc.read()
+        except (_hc.IncompleteRead, OSError):
+            tail_hc = b"cut"
+        rows_hc = rows_after(log_h2, 4)
+        check(b"TAIL" not in tail_hc and len(rows_hc) == 1 and rows_hc[0].get("capped") is True
+              and rows_hc[0].get("usage", {}).get("input_tokens") is None
+              and 1e13 < (rows_hc[0].get("cost_usd") or 0) < 1e14,
+              f"H2c a stream whose usage is 1e400 cuts at the ceiling and gets its row: {tail_hc[:40]!r} {rows_hc}")
         p_bh2.terminate()
         p_oh2.terminate()
         p_bh2.wait(timeout=10)
@@ -1182,6 +1348,7 @@ def selftest():
         # I3 (G1) early client disconnect on SSE stream still logs usage + client_gone and charges attempt cap
         tok_g1 = f"op-seat:writer:g1:{hmac.new(sk.encode(), b'writer:g1', hashlib.sha256).hexdigest()[:16]}"
         for _ in range(2):
+            n_g1 = len(rows_of(log_mp2))
             cs_g1 = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
             cs_g1.connect(sock_mp2)
             req_b = json.dumps({"model": "claude-sonnet-4-6", "stream": True}).encode()
@@ -1193,13 +1360,19 @@ def selftest():
             )
             cs_g1.recv(32)
             cs_g1.close()
-            time.sleep(0.2)
+            # the disconnected turn's row lands once its handler is done with the
+            # origin and has charged the attempt: wait for that, not for a clock
+            rows_after(log_mp2, n_g1)
+        n_g1 = len(rows_of(log_mp2))
         c_g1_3 = UnixMP2()
         c_g1_3.request("POST", "/v1/messages", body=json.dumps({"model": "claude-sonnet-4-6"}),
                        headers={"Content-Type": "application/json", "x-api-key": tok_g1})
         r_g1_3 = c_g1_3.getresponse()
         r_g1_3.read()
-        rows_g1 = [json.loads(x) for x in open(log_mp2) if json.loads(x).get("attempt") == "g1"]
+        # a refusal's row is written after its bytes: read the ledger the moment the
+        # 429 arrives and the arm races the handler for its third row
+        rows_after(log_mp2, n_g1)
+        rows_g1 = [x for x in rows_of(log_mp2) if x.get("attempt") == "g1"]
         check(len(rows_g1) == 3
               and rows_g1[0].get("client_gone") is True
               and (rows_g1[0].get("usage") or {}).get("input_tokens") == 300
@@ -1211,6 +1384,336 @@ def selftest():
         p_omp.terminate()
         p_bmp2.wait(timeout=10)
         p_omp.wait(timeout=10)
+        # J/K/L a raw origin answering with exact bytes: the broker meets a folded,
+        # a control-bearing, a repeated and a short frame as a hostile origin sends it
+        origin_raw = os.path.join(T, "origin_raw.py")
+        seen_raw = os.path.join(T, "seen.jsonl")
+        open(seen_raw, "wb").close()
+        with open(origin_raw, "w") as f:
+            f.write(
+                "import json, socket, sys, threading, time\n"
+                "seen = sys.argv[1]\n"
+                "sse = b'data: {\"type\":\"message_delta\",\"delta\":{},"
+                "\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\\n\\n'\n"
+                "forged = b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+                "Content-Length: 2\\r\\n\\r\\n{}'\n"
+                "def head(ct, extra=b'', cl=None):\n"
+                "    out = b'HTTP/1.1 200 OK\\r\\nContent-Type: ' + ct + b'\\r\\n' + extra\n"
+                "    if cl is not None:\n"
+                "        out += b'Content-Length: ' + cl + b'\\r\\n'\n"
+                "    return out + b'\\r\\n'\n"
+                "JSON, SSE = b'application/json', b'text/event-stream'\n"
+                "gz = __import__('gzip').compress(b'{\"usage\":{\"input_tokens\":5,\"output_tokens\":6}}')\n"
+                "inf_j = b'{\"usage\":{\"input_tokens\":1e400,\"output_tokens\":1}}'\n"
+                "huge_j = b'{\"usage\":{\"input_tokens\":1' + b'0' * 320 + b',\"output_tokens\":1}}'\n"
+                "float_j = b'{\"usage\":{\"input_tokens\":1e300,\"output_tokens\":1}}'\n"
+                "REPLIES = {\n"
+                "    b'/v1/messages?j=usage-inf': head(JSON, cl=str(len(inf_j)).encode()) + inf_j,\n"
+                "    b'/v1/messages?j=usage-huge': head(JSON, cl=str(len(huge_j)).encode()) + huge_j,\n"
+                "    b'/v1/messages?j=usage-float': head(JSON, cl=str(len(float_j)).encode()) + float_j,\n"
+                "    b'/v1/messages?j=json': head(JSON, b'X-Request-Id: req-j\\r\\n"
+                "retry-after: 3\\r\\nX-Ratelimit-Remaining-Requests: 9\\r\\n"
+                "X-Should-Retry: one\\r\\n two\\r\\nRetry-After: 3\\x00\\r\\n"
+                "Set-Cookie: sid=1\\r\\nX-Injected: yes\\r\\nServer: evil\\r\\n', b'2') + b'{}',\n"
+                "    b'/v1/messages?j=sse': head(SSE, b'anthropic-ratelimit-unified-reset: "
+                "2026-11-26T00:00:00Z\\r\\nx-request-id: req-sse\\r\\nX-Request-Id: a\\r\\n b\\r\\n"
+                "Set-Cookie: sid=2\\r\\nX-Nul: a\\x00b\\r\\n', b'88') + sse,\n"
+                "    b'/v1/messages?k=canonical': head(SSE, cl=b'88') + sse,\n"
+                "    b'/v1/messages?k=padded': head(SSE, cl=b'0088') + sse,\n"
+                "    b'/v1/messages?k=list': head(SSE, cl=b'88, 88') + sse,\n"
+                "    b'/v1/messages?k=dup': head(SSE, b'Content-Length: 160\\r\\n', b'88') + sse + forged,\n"
+                "    b'/v1/messages?k=close': head(SSE) + sse,\n"
+                "    b'/v1/messages?k=short': head(SSE, cl=b'500') + sse,\n"
+                "    b'/v1/messages?k=zero': head(SSE, cl=b'0'),\n"
+                "    b'/v1/messages?k=chunked': head(SSE, b'Transfer-Encoding: chunked\\r\\n') + "
+                "b'58\\r\\n' + sse + b'\\r\\n0\\r\\n\\r\\n',\n"
+                "    b'/v1/messages?k=cut': head(SSE, b'Transfer-Encoding: chunked\\r\\n') + "
+                "b'58\\r\\n' + sse[:40],\n"
+                "    b'/v1/messages?j=cut': head(JSON, cl=b'50') + b'{\"usage\":{}',\n"
+                "    b'/v1/messages?i=103': b'HTTP/1.1 103 Early Hints\\r\\n"
+                "Link: </s.css>; rel=preload\\r\\n\\r\\n' + head(SSE, cl=b'88') + sse,\n"
+                "    b'/v1/messages?i=101': b'HTTP/1.1 101 Switching Protocols\\r\\n\\r\\n"
+                "\\x00\\x01\\x02not http',\n"
+                "    b'/v1/messages?j=gzip': head(JSON, b'Content-Encoding: gzip\\r\\n',"
+                " cl=str(len(gz)).encode()) + gz,\n"
+                "    b'/v1/messages?k=identity': head(SSE, b'Content-Encoding: identity\\r\\n', cl=b'88') + sse,\n"
+                "    b'/v1/messages?l=clean': head(JSON, cl=b'2') + b'{}',\n"
+                "    b'/v1/messages?l=name': head(JSON, cl=b'2') + b'{}',\n"
+                "}\n"
+                "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                "srv.bind(('127.0.0.1', 0)); srv.listen(16)\n"
+                "print(srv.getsockname()[1], flush=True)\n"
+                "def serve():\n"
+                "    while True:\n"
+                "        c, _ = srv.accept()\n"
+                "        def talk(c):\n"
+                "            try:\n"
+                "                c.settimeout(5)\n"
+                "                buf = b''\n"
+                "                while b'\\r\\n\\r\\n' not in buf:\n"
+                "                    d = c.recv(65536)\n"
+                "                    if not d:\n"
+                "                        return\n"
+                "                    buf += d\n"
+                "                hd, _, rest = buf.partition(b'\\r\\n\\r\\n')\n"
+                "                n = 0\n"
+                "                for ln in hd.split(b'\\r\\n')[1:]:\n"
+                "                    k, _, v = ln.partition(b':')\n"
+                "                    if k.strip().lower() == b'content-length':\n"
+                "                        n = int(v.strip() or 0)\n"
+                "                while len(rest) < n:\n"
+                "                    d = c.recv(65536)\n"
+                "                    if not d:\n"
+                "                        return\n"
+                "                    rest += d\n"
+                "                with open(seen, 'a') as sf:\n"
+                "                    sf.write(json.dumps([hd.split(b' ')[1].decode(),"
+                " hd.decode('latin-1')]) + '\\n')\n"
+                "                c.sendall(REPLIES[hd.split(b' ')[1]])\n"
+                "            except OSError:\n"
+                "                pass\n"
+                "            finally:\n"
+                "                c.close()\n"
+                "        threading.Thread(target=talk, args=(c,), daemon=True).start()\n"
+                "threading.Thread(target=serve, daemon=True).start()\n"
+                "time.sleep(600)\n")
+        p_raw = subprocess.Popen([sys.executable, origin_raw, seen_raw],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        port_raw = int(p_raw.stdout.readline().strip())
+        sock_raw = os.path.join(T, "braw.sock")
+        log_raw = os.path.join(T, "braw.jsonl")
+        p_rawbr = subprocess.Popen([sys.executable, broker, "serve", sock_raw,
+                                    f"http://127.0.0.1:{port_raw}", "engine-secret",
+                                    log_raw],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p_rawbr.stdout.readline()
+
+        raw_turns = [0]   # every raw turn writes one row, once its handler is done
+
+        def raw_turn(target, extra=b"", wait=2.0):
+            """One raw request over the broker's socket: the bytes back, and whether
+            the broker ended the connection. The read stops at the frame the head
+            announces, so a kept-alive connection costs no wait."""
+            raw_turns[0] += 1
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(wait)
+            s.connect(sock_raw)
+            s.sendall(b"POST " + target + b" HTTP/1.1\r\nHost: localhost\r\n"
+                      b"Content-Type: application/json\r\n" + extra
+                      + b"Content-Length: 2\r\n\r\n{}")
+            out, closed = b"", False
+            try:
+                while True:
+                    d = s.recv(65536)
+                    if not d:
+                        closed = True
+                        break
+                    out += d
+                    hd, sep, body = out.partition(b"\r\n\r\n")
+                    m = re.search(rb"(?im)^content-length:\s*(\d+)", hd) if sep else None
+                    if m and len(body) >= int(m.group(1)):
+                        break
+                    if re.search(rb"(?im)^transfer-encoding:\s*chunked", hd) and out.endswith(b"0\r\n\r\n"):
+                        break
+            except OSError:
+                pass
+            s.close()
+            return out, closed
+
+        def raw_turn_logged(target, extra=b""):
+            """A raw turn with the rows it wrote, and no other: the rows of every turn
+            before it land first, and so does its own."""
+            rows_after(log_raw, raw_turns[0] - 1)
+            out, closed = raw_turn(target, extra)
+            return out, closed, rows_after(log_raw, raw_turns[0] - 1)
+
+        def halves(out):
+            """The response's header lines (the request line first), lowercased and
+            whole, and its body: a check names an entire header, never a fragment."""
+            hd, _, body = out.partition(b"\r\n\r\n")
+            return [ln.lower() for ln in hd.split(b"\r\n")], body
+
+        def named(lines, name):
+            """The header lines carrying this name, in order."""
+            pfx = name.encode() + b":"
+            return [ln for ln in lines[1:] if ln.startswith(pfx)]
+
+        def clean_wire(out):
+            """True when the head is clean wire text: every byte is printable ASCII
+            or TAB, CR and LF ride only as a CRLF pair, and no line is a fold."""
+            hd = out.partition(b"\r\n\r\n")[0]
+            return (all(b >= 0x20 or b == 0x09 for b in hd.replace(b"\r\n", b""))
+                    and not any(ln[:1] in (b" ", b"\t") for ln in hd.split(b"\r\n")))
+
+        sse_b = (b'data: {"type":"message_delta","delta":{},'
+                 b'"usage":{"input_tokens":7,"output_tokens":3}}\n\n')
+        forged_b = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        # J the origin's headers reach the jail only by the law: clean wire text (a
+        # fold or a control byte drops the header, never the turn) and on the
+        # allowlist -- on the JSON path and on the SSE path alike
+        out_j, _ = raw_turn(b"/v1/messages?j=json")
+        lines_j, body_j = halves(out_j)
+        check(body_j == b"{}" and named(lines_j, "content-length") == [b"content-length: 2"],
+              f"J0 the JSON turn rides behind the broker's own frame: {out_j[:200]!r}")
+        check(named(lines_j, "x-request-id") == [b"x-request-id: req-j"]
+              and named(lines_j, "retry-after") == [b"retry-after: 3"]
+              and named(lines_j, "x-ratelimit-remaining-requests")
+              == [b"x-ratelimit-remaining-requests: 9"],
+              f"J1 clean allowlisted headers ride (JSON): {lines_j!r}")
+        check(named(lines_j, "x-should-retry") == [] and clean_wire(out_j),
+              f"J2 a folded or control-bearing value drops its header (JSON): {lines_j!r}")
+        check(named(lines_j, "set-cookie") == [] and named(lines_j, "x-injected") == []
+              and len(named(lines_j, "server")) == 1,
+              f"J3 a header off the allowlist never reaches the jail (JSON): {lines_j!r}")
+        out_j, _ = raw_turn(b"/v1/messages?j=sse")
+        lines_j, body_j = halves(out_j)
+        check(body_j == sse_b
+              and named(lines_j, "anthropic-ratelimit-unified-reset")
+              == [b"anthropic-ratelimit-unified-reset: 2026-11-26t00:00:00z"]
+              and named(lines_j, "x-request-id") == [b"x-request-id: req-sse"],
+              f"J4 clean allowlisted headers ride (SSE): {lines_j!r}")
+        check(named(lines_j, "set-cookie") == [] and named(lines_j, "x-nul") == []
+              and clean_wire(out_j),
+              f"J5 a fold, a control byte or an off-list name drops the header (SSE): {lines_j!r}")
+        # K the frame the client gets is the frame the broker itself read by: http.client's
+        # one length as plain decimal however the origin spelled or repeated it (a second
+        # Content-Length used to leave the surplus standing in front of the client as a
+        # response of its own), and a body the origin closed off or cut short ends the
+        # connection instead of leaving the client waiting
+        out_k, closed_k = raw_turn(b"/v1/messages?k=canonical")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == [b"content-length: 88"]
+              and body_k == sse_b and not closed_k,
+              f"K1 a length the origin frames plainly rides as-is: {lines_k!r}")
+        out_k, _ = raw_turn(b"/v1/messages?k=padded")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == [b"content-length: 88"] and body_k == sse_b,
+              f"K2 the client reads the length as plain decimal, never the origin's text: {lines_k!r}")
+        out_k, closed_k = raw_turn(b"/v1/messages?k=list")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == []
+              and named(lines_k, "connection") == [b"connection: close"]
+              and body_k == sse_b and closed_k,
+              f"K3 a length http.client won't read by closes the frame off: {lines_k!r}")
+        out_k, _ = raw_turn(b"/v1/messages?k=dup")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == [b"content-length: 160"]
+              and body_k == sse_b + forged_b,
+              f"K4 a second Content-Length can't stand a forged response in front of the client: {lines_k!r}")
+        out_k, closed_k = raw_turn(b"/v1/messages?k=close")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == []
+              and named(lines_k, "connection") == [b"connection: close"]
+              and body_k == sse_b and closed_k,
+              f"K5 a body the origin closes off is closed off to the client too: {lines_k!r}")
+        out_k, closed_k = raw_turn(b"/v1/messages?k=short")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == [b"content-length: 500"]
+              and body_k == sse_b and closed_k,
+              f"K6 a body cut short of its length ends the connection: {lines_k!r}")
+        # K7 a frame of no bytes is announced: on a connection that stays open, a response
+        # with no frame at all leaves the client waiting for a body that already ended
+        out_k, closed_k = raw_turn(b"/v1/messages?k=zero")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "content-length") == [b"content-length: 0"] and body_k == b"" and not closed_k,
+              f"K7 a zero-length frame is announced and the connection stays: {lines_k!r}")
+        # K8 a chunked origin rides chunked: the bytes http.client decoded, framed again
+        out_k, closed_k = raw_turn(b"/v1/messages?k=chunked")
+        lines_k, body_k = halves(out_k)
+        check(named(lines_k, "transfer-encoding") == [b"transfer-encoding: chunked"]
+              and named(lines_k, "content-length") == [] and named(lines_k, "connection") == []
+              and body_k == b"58\r\n" + sse_b + b"\r\n0\r\n\r\n" and not closed_k,
+              f"K8 a chunked origin rides chunked: {lines_k!r} {body_k[:48]!r}")
+        # L the law holds on the way out too: a client header carrying a fold or a
+        # control byte is refused before the origin ever sees it; a clean one rides
+        for l_extra, l_shape in ((b"X-R: a\r\n b\r\n", "a fold"),
+                                 (b"X-R: a\x00b\r\n", "a NUL"),
+                                 (b"X-R: a\x01b\x7f\r\n", "a control byte")):
+            out_l, _ = raw_turn(b"/v1/messages?l=clean", extra=l_extra)
+            check(out_l.startswith(b"HTTP/1.1 400 "),
+                  f"L1 {l_shape} in a client header refuses 400: {out_l[:60]!r}")
+        out_l, _ = raw_turn(b"/v1/messages?l=clean", extra=b"X-Ok: 1\r\n")
+        check(out_l.startswith(b"HTTP/1.1 200 "),
+              f"L2 a clean client header rides: {out_l[:60]!r}")
+        with open(seen_raw, encoding="latin-1") as sf:
+            seen_l = [h for p, h in (json.loads(x) for x in sf.read().splitlines())
+                      if p == "/v1/messages?l=clean"]
+        check(len(seen_l) == 1 and "x-ok: 1" in seen_l[0].lower()
+              and "x-r:" not in seen_l[0].lower(),
+              f"L3 the origin saw the clean request alone: {seen_l}")
+        out_l, _ = raw_turn(b"/v1/messages?l=name", extra=b"X-R(1): v\r\n")
+        check(out_l.startswith(b"HTTP/1.1 400 "),
+              f"L4 a client header whose name is not a token refuses 400: {out_l[:60]!r}")
+        with open(seen_raw, encoding="latin-1") as sf:
+            seen_n = [h for p, h in (json.loads(x) for x in sf.read().splitlines())
+                      if p == "/v1/messages?l=name"]
+        check(not any("x-r(1)" in h.lower() for h in seen_n),
+              f"L4 the origin never saw the name: {seen_n}")
+        # M the law holds for the target too: a query byte above 0x7E used to reach
+        # http.client's ASCII encoder, whose error is no HTTPException -- the handler
+        # died, the client learned no status and the ledger kept no row
+        out_m, _, rows_m = raw_turn_logged(b"/v1/messages?l=clean&x=\xe9")
+        check(out_m.startswith(b"HTTP/1.1 400 ") and len(rows_m) == 1
+              and rows_m[0].get("status") == 400,
+              f"M1 a target that is not clean wire text refuses 400 and leaves its row: {out_m[:60]!r} {rows_m}")
+        # J6 ...and a JSON body the origin cuts short is not the answer either:
+        # http.client hands over what arrived without a word, and it used to ride as a
+        # whole 200
+        out_j, _, rows_j = raw_turn_logged(b"/v1/messages?j=cut")
+        check(out_j.startswith(b"HTTP/1.1 502 ") and b'{"usage":{}' not in out_j
+              and len(rows_j) == 1 and rows_j[0].get("status") == 502,
+              f"J6 a JSON body the origin cuts short refuses 502 and leaves its row: {out_j[:60]!r} {rows_j}")
+        # K9 ...nor is a chunked one: the broker's own last chunk used to end it, and
+        # half an answer read as a whole one
+        out_k, closed_k, _ = raw_turn_logged(b"/v1/messages?k=cut")
+        check(halves(out_k)[1] == b"28\r\n" + sse_b[:40] + b"\r\n" and closed_k,
+              f"K9 a chunked body the origin cuts short ends without the broker's last chunk: {halves(out_k)[1][-48:]!r} closed={closed_k}")
+        # N a usage count the origin spells as 1e400, NaN or a number no turn could
+        # report used to kill the handler inside int(): on the JSON path before the
+        # status, on the stream inside the finally before the row -- a delivered turn
+        # with nothing in the ledger. It is now a count over any ceiling, and the row
+        # keeps a non-finite one as null
+        bodies_n = {
+            b"/v1/messages?j=usage-inf": (b'{"usage":{"input_tokens":1e400,"output_tokens":1}}',
+                                          None, "N1 a JSON turn whose usage is 1e400"),
+            b"/v1/messages?j=usage-huge": (b'{"usage":{"input_tokens":1' + b"0" * 320
+                                          + b',"output_tokens":1}}', 10 ** 320,
+                                          "N3 a JSON turn whose usage is an integer no float holds"),
+            b"/v1/messages?j=usage-float": (b'{"usage":{"input_tokens":1e300,"output_tokens":1}}',
+                                            1e300, "N4 a JSON turn whose usage is 1e300"),
+        }
+        for target_n, (body_n, count_n, label_n) in bodies_n.items():
+            out_n, _, rows_n = raw_turn_logged(target_n)
+            check(halves(out_n)[1] == body_n and len(rows_n) == 1 and rows_n[0].get("status") == 200
+                  and rows_n[0].get("usage", {}).get("input_tokens") == count_n
+                  and 1e13 < (rows_n[0].get("cost_usd") or 0) < 1e14,
+                  f"{label_n} is answered and still gets its row: {out_n[:60]!r} {rows_n}")
+        # P an informational status is not an answer (http.client itself reads past a
+        # 100): a 103 used to reach the jail as the whole turn, framed with no body,
+        # its row saying the turn was done, and the connection then waiting on the client
+        out_p, _, rows_p = raw_turn_logged(b"/v1/messages?i=103")
+        check(halves(out_p)[1] == sse_b and len(rows_p) == 1 and rows_p[0].get("status") == 200
+              and rows_p[0].get("usage") == {"input_tokens": 7, "output_tokens": 3},
+              f"P1 a 103 before the answer is read past: {out_p[:60]!r} {rows_p}")
+        out_p, _, rows_p = raw_turn_logged(b"/v1/messages?i=101")
+        check(out_p.startswith(b"HTTP/1.1 502 ") and len(rows_p) == 1
+              and rows_p[0].get("status") == 502,
+              f"P2 a 101 and whatever follows it is no answer: 502 and a row: {out_p[:60]!r} {rows_p}")
+        # Q the broker asks the origin for identity and reads the body to meter it: an
+        # answer that is coded anyway is refused, with a row -- it used to ride as a 200
+        # the jail could not decode and the ledger could not read
+        out_q, _, rows_q = raw_turn_logged(b"/v1/messages?j=gzip")
+        check(out_q.startswith(b"HTTP/1.1 502 ") and len(rows_q) == 1
+              and rows_q[0].get("status") == 502,
+              f"Q1 a coded origin answer is refused 502 and leaves its row: {out_q[:60]!r} {rows_q}")
+        out_q, _, _ = raw_turn_logged(b"/v1/messages?k=identity")
+        check(halves(out_q)[1] == sse_b,
+              f"Q2 an answer coded as identity rides: {out_q[:80]!r}")
+        p_rawbr.terminate()
+        p_raw.terminate()
+        p_rawbr.wait(timeout=10)
+        p_raw.wait(timeout=10)
         p_br.terminate()
         p_org.terminate()
         p_br.wait(timeout=10)

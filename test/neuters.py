@@ -2114,4 +2114,121 @@ NEUTERS = [
     ('SP-seal-own-gitdir', 'bin/spawn.py',
      'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n',
      'export GIT_WORK_TREE=/w/repo\n', SPF),
+
+# --- the broker's wire law and the export's exec bit (from main) ---
+    # --- the broker's header law (both ways) and its frame ---
+    # the origin's headers cross to the jail only as clean wire text: a folded or a
+    # control-bearing allowlisted header rides again (arms J1, J2, J4, J5)
+    ("BK-resp-header-clean", BK,
+     'return clean_header(k, v) and (lk in FORWARDED_HEADERS',
+     'return (lk in FORWARDED_HEADERS'),
+    # ...and only by the allowlist: a second Server, Set-Cookie, X-Injected ride (J3, J5)
+    ("BK-resp-header-allow", BK,
+     'or lk.startswith(FORWARDED_HEADER_PREFIXES))',
+     'or True)'),
+    # the frame the client gets is http.client's own length as plain decimal: a wrong
+    # one rides (the padded and the repeated one follow it, K1, K2, K4)
+    ("BK-resp-frame-length", BK,
+     'self.send_header("Content-Length", str(length))',
+     'self.send_header("Content-Length", str(length) + " ")'),
+    # a body the origin closed off closes the client's frame too (K3, K5)
+    ("BK-resp-frame-close", BK,
+     'self.send_header("Connection", "close")',
+     'pass'),
+    # a frame of no bytes is announced: without it a kept-alive client waits forever (K7)
+    ("BK-resp-frame-zero", BK,
+     'elif length is not None:',
+     'elif length:'),
+    # a chunked origin rides chunked (K8)
+    ("BK-resp-frame-chunked", BK,
+     'chunked = resp.chunked',
+     'chunked = False'),
+    # a body the origin cut short ends the connection instead of leaving the client
+    # waiting (K6)
+    ("BK-resp-frame-short", BK,
+     'elif resp.length:',
+     'elif False:'),
+    # ...and never finished by the broker: on a chunked body the origin cut short its
+    # own last chunk ended half an answer as a whole one (K9)
+    ("BK-resp-chunk-cut", BK,
+     'if chunked and not capped and not client_gone and origin_intact:',
+     'if chunked and not capped and not client_gone:'),
+    # ...the failed read is what marks the body as cut (K9)
+    ("BK-resp-chunk-cut-mark", BK,
+     'origin_intact = False',
+     'origin_intact = True'),
+    # ...and a JSON body http.client hands over short of its length is refused, not
+    # re-framed as a whole 200 (J6)
+    ("BK-resp-json-short", BK,
+     'if resp.length:  # http.client leaves what never arrived on length',
+     'if False:  # http.client leaves what never arrived on length'),
+    # the same law on the way out: a client header carrying a fold or a control byte
+    # reaches the origin again (L1, L3)
+    ("BK-req-header-clean", BK,
+     'if not all(clean_header(k, v) for k, v in headers.items()):',
+     'if False:'),
+    # ...and its name must be one token: anything else used to ride to the origin (L4)
+    ("BK-req-header-name", BK,
+     'return bool(HEADER_NAME_RE.fullmatch(k) and HEADER_VALUE_RE.fullmatch(v))',
+     'return bool(HEADER_VALUE_RE.fullmatch(v))'),
+    # ...and the target the broker re-originates is clean wire text too: a query byte
+    # above 0x7E used to reach http.client's ASCII encoder, which raised past every
+    # guard -- no status, no row (M1)
+    ("BK-req-target-clean", BK,
+     'if not REQUEST_TARGET_RE.fullmatch(self.path):',
+     'if False:'),
+    # a usage count the ledger adds is a finite number or the ceiling: int() of 1e400
+    # or NaN killed the handler before its row, on the JSON path before the status and
+    # on the stream inside the finally (N1, H2c)
+    ("BK-usage-count-finite", BK,
+     'return min(int(v), USAGE_CEILING) if math.isfinite(v) else USAGE_CEILING',
+     'return int(v)'),
+    # ...and a float no larger than the ceiling, or the cost leaves what a float holds (N4)
+    ("BK-usage-count-ceiling", BK,
+     'return min(int(v), USAGE_CEILING) if math.isfinite(v) else USAGE_CEILING',
+     'return int(v) if math.isfinite(v) else USAGE_CEILING'),
+    # ...an integer too: its product with a price raised the same way (N3)
+    ("BK-usage-count-int", BK,
+     'return min(v, USAGE_CEILING)',
+     'return v'),
+    # ...and the row stays strict JSON: a non-finite count is null, never Infinity (N1)
+    ("BK-usage-ledger-null", BK,
+     'if isinstance(v, float) and not math.isfinite(v):',
+     'if False:'),
+    # an informational status is not the answer: only a 100 was read past, and a 103
+    # reached the jail as a whole turn with no body (P1, P2)
+    ("BK-resp-interim-read", BK,
+     'while 100 <= resp.status < 200:',
+     'while False:'),
+    # the broker asks for identity and reads the body to meter it: an answer coded
+    # anyway is refused with a row, never relayed unread (Q1)
+    ("BK-resp-coded-refuse", BK,
+     'if origin_coded(resp):',
+     'if False:'),
+    # ...and a coding of identity is none: such an answer rides (Q2)
+    ("BK-resp-coded-identity", BK,
+     'return any(tok.strip().lower() not in ("", "identity") for tok in codings)',
+     'return any(tok.strip().lower() not in ("",) for tok in codings)'),
+    # a symlink under the candidate's transplanted tests lands as the link: followed,
+    # it copied whatever it named into the jail's export, on the host (K10)
+    ("CT-transplant-symlink", CT,
+     'shutil.copytree(src, dst, symlinks=True)',
+     'shutil.copytree(src, dst, symlinks=False)'),
+    # ...and an executable among the transplanted tests rides for the owner alone too (K10c, K10d)
+    ("CT-exec-transplant", CT,
+     'os.chmod(landed_p, 0o700)',
+     'pass'),
+    # --- the sealed check's export: the candidate's exec bit ---
+    # it rides at all: without it a script the candidate adds isn't executable (K9a)
+    ("CT-exec-bit", CT,
+     'os.chmod(dst, 0o700)',
+     'pass  # the exec bit never rides'),
+    # ...for the owner alone: no group or other bit on candidate code (K9a)
+    ("CT-exec-owner-only", CT,
+     'os.chmod(dst, 0o700)',
+     'os.chmod(dst, 0o755)'),
+    # ...and only where git recorded it: a plain candidate file gains none (K9b)
+    ("CT-exec-bit-755-only", CT,
+     'if new_mode == "100755":',
+     'if new_mode != "160000":'),
 ]
