@@ -276,15 +276,39 @@ the prior round riding the next pack.
 the tree at a commit (no checkout) and writes contract rows for the runners it
 knows: pytest and unittest, the `test`, `check` and `lint` targets of a
 Makefile, the `test`, `lint` and `typecheck` scripts of a `package.json`,
-cargo and go. Each row's oracle pins what the runner reads (the test
-directory, the config, the lockfile), so a worker cannot weaken the check it
-is held to. `--at <commit>` reads that commit. Paste the rows into
+cargo and go. `--at <commit>` reads that commit. Paste the rows into
 `contract.toml` and sign.
 
+What each row's oracle pins, and no more (`bin/derive.py --selftest`, arms A
+and E1 to E4):
+
+- pytest and unittest: the test directory and the config. The whole suite.
+- A Makefile target or a package.json script: the manifest and the lockfile.
+  A `test` one also pins the test paths its recipe or script names, when they
+  are in the tree and test-named (a test directory, a test file by its
+  shape); a source directory gives up its test files only. A `check` or
+  `lint` target names the code under check, which is never pinned.
+- cargo: `Cargo.toml`, the lockfile, `tests/` when the tree has it, and the
+  path of every `[[test]]` and `[[bench]]` target the manifest declares. The
+  unit tests inside `src/` are the work, and are not pinned.
+- go: `go.mod`, `go.sum`, and every `*_test.go`.
+
+So for make, npm, cargo and go the oracle is not the tests: a test the oracle
+does not name, a worker can rewrite or delete. A row that pins its manifest
+alone can be hollow by construction (a target that runs `true`), and it
+still loads as `sealed` and lints clean (arm H; the `reviewed-only` label
+that would say so is not built).
+
 `derive pin <program-dir> <run-parent> --at <commit>` runs every derived row
-once at the commit, through the check jail, and says which are red there: that
-is the known-red baseline, and done then means no new red. The pin reports and
-files nothing.
+twice at the commit, through the check jail: on the tree, which says which
+rows are red there (the known-red baseline: done then means no new red), and
+on a hollow twin of it, the same paths with every file outside the row's
+oracle emptied. A row that stays green on the hollow twin cannot fail on
+wrong work by itself, and the pin prints `STAYS GREEN on a hollow twin` beside
+it (`bin/derive.py --first-level`: arm L1b, a real suite goes red on the twin;
+arm L4, a suite that asserts nothing stays green; rows `DV-hollow-empty`,
+`DV-hollow-run`). The JSON carries `hollow_green` per row: true, false, or
+null when the twin could not run. The pin reports and files nothing.
 
 A derived row is a starting point. One that needs what the jail does not have
 (an installed tree, a toolchain) is red at the pin and says so.

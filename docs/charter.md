@@ -347,9 +347,15 @@ More power to act needs stronger evidence law, not weaker.
   type checks and build, and writes sealed rows over them. Rows already red at
   the pin become the known-red baseline, shown in the digest; done means no
   new red. Built (first slice): pytest, unittest, Makefile targets,
-  package.json scripts, cargo and go are found and their rows sealed; the pin
-  reports the red ones and files nothing. Open: linters and type checks as
-  their own rows, and the baseline in the run's digest.
+  package.json scripts, cargo and go are found and their rows sealed. The
+  oracle is the suite for pytest and unittest; for the other four it is the
+  manifest and the test paths the manifest names, so a worker can change the
+  tests it does not name (`docs/authoring.md`, a derived baseline). The pin
+  runs every derived row twice, on the tree (the red ones are the known-red
+  baseline) and on a hollow twin, and prints which rows stay green there
+  (`bin/derive.py --first-level`, arms L1b and L4); it files nothing and
+  labels nothing. Open: linters and type checks as their own rows, the
+  baseline in the run's digest, and the label below.
 - **Labels, not refusals, for weakness.** Every row the manager adds runs once
   against a hollow twin of the candidate (same paths, emptied bodies). A row
   that stays green is labelled `reviewed-only`.
@@ -478,7 +484,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
-| M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`. Open: the hollow twin and the `reviewed-only` label, the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
+| M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`; its pin runs each derived row on a hollow twin and prints which stay green (the fact, no label). Open: the `reviewed-only` label that reads it and the twin for every row the manager adds, the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |
