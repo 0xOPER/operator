@@ -277,7 +277,9 @@ the tree at a commit (no checkout) and writes contract rows for the runners it
 knows: pytest and unittest, the `test`, `check` and `lint` targets of a
 Makefile, the `test`, `lint` and `typecheck` scripts of a `package.json`,
 cargo and go. `--at <commit>` reads that commit. Paste the rows into
-`contract.toml` and sign.
+`contract.toml` and sign. Both names must be seat names,
+`[a-z0-9][a-z0-9._-]{0,63}`, or no rows are written (`bin/derive.py --selftest`,
+arm J).
 
 What each row's oracle pins, and no more (`bin/derive.py --selftest`, arms A
 and E1 to E4):

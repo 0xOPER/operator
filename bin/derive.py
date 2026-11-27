@@ -55,6 +55,7 @@ TEST_FILE_RE = re.compile(r"(?:^|/)test_[^/]*\.py$")
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*):")
 MAKE_TARGETS = ("test", "check", "lint")
 NPM_SCRIPTS = ("test", "lint", "typecheck")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")   # a seat's name, as bin/team.py spells it
 TEST_DIRS = ("test", "tests", "__tests__", "spec", "specs", "e2e")
 TEST_NAMED_RE = re.compile(r"^(?:test_[^/]*|[^/]*_test|[^/]*\.(?:test|spec))\.(?:py|go|rs|js|jsx|mjs|cjs"
                            r"|ts|tsx|java|rb|php)$|^(?:[-_]?tests?(?:_[^/]*)?|[^/]*_tests?)\.(?:sh|py)$")
@@ -262,8 +263,8 @@ def to_toml(rows):
         out.append(f'stage = "{r["stage"]}"')
         out.append(f'desc = "{r["desc"]}"')
         out.append('kind = "run"')
-        out.append(f'seat = "{r["seat"]}"')
-        out.append(f'reviewer = "{r["reviewer"]}"')
+        out.append(f'seat = {json.dumps(r["seat"])}')
+        out.append(f'reviewer = {json.dumps(r["reviewer"])}')
         out.append(f'cmd = {json.dumps(r["cmd"])}')
         out.append(f"timeout = {r['timeout']}")
         out.append("oracle = [" + ", ".join(json.dumps(o) for o in r["oracle"]) + "]")
@@ -400,6 +401,11 @@ def main(argv):
         if not seat or not reviewer:
             print("derive: --seat and --reviewer name who a derived row holds and who judges it",
                   file=sys.stderr)
+            return 2
+        # both land in TOML: a name is a name (bin/team.py's law), never markup
+        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):
+            print("derive: --seat and --reviewer are seat names, [a-z0-9][a-z0-9._-]{0,63} "
+                  "as team.toml spells them", file=sys.stderr)
             return 2
         try:
             _commit, files, read = tree_of(repo, at)
@@ -656,6 +662,23 @@ def selftest():
                   f"I the hollow twin empties what's outside the oracle and keeps the links: {oids}")
         finally:
             shutil.rmtree(os.path.dirname(clone), ignore_errors=True)
+        # J the names a caller gives are names (review F16: --seat 'w"]...' used
+        # to land in the TOML as markup): a seat name or no rows
+        r = repo_of({"Makefile": "test:\n\ttrue\n"})
+        me = os.path.abspath(__file__)
+        for bad_seat in ('w"]\nreviewer = "x', "w\\", "W", "w x", "w" * 65, "w/x", ""):
+            out = subprocess.run([sys.executable, "-I", me, "rows", r, "--seat", bad_seat, "--reviewer", "r"],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            check(out.returncode == 2 and not out.stdout,
+                  f"J --seat {bad_seat!r} isn't a seat name: rc={out.returncode} {out.stderr.strip()[-80:]}")
+        out = subprocess.run([sys.executable, "-I", me, "rows", r, "--seat", "w", "--reviewer", 'r" #'],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(out.returncode == 2 and not out.stdout,
+              f"J --reviewer 'r\" #' isn't a seat name: rc={out.returncode} {out.stderr.strip()[-80:]}")
+        out = subprocess.run([sys.executable, "-I", me, "rows", r, "--seat", "w.1_x", "--reviewer", "r-2", "--json"],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(out.returncode == 0 and json.loads(out.stdout)["rows"][0]["seat"] == "w.1_x",
+              f"J a well-formed seat name is taken as it is: rc={out.returncode}")
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")

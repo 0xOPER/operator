@@ -2039,7 +2039,7 @@ NEUTERS = [
      'bin/derive.py --first-level'),
     # review F10: the manifest rows pin the test paths the manifest names and
     # nothing that is source; the pin runs each row on a hollow twin and says
-    # which stay green
+    # which stay green. Review F16: --seat and --reviewer are names
     ('DV-named-make', 'bin/derive.py',
      '                named = named_test_paths(make_recipe(read("Makefile"), t), files, dirs) if t == "test" else []',
      '                named = []',
@@ -2068,6 +2068,10 @@ NEUTERS = [
      '                out.append({"id": rid, "rc": rc, "known_red": rc != 0, **hollow_of(row, prog, parent, commit)})',
      '                out.append({"id": rid, "rc": rc, "known_red": rc != 0})',
      'bin/derive.py --first-level'),
+    ('DV-seat-shape', 'bin/derive.py',
+     '        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):',
+     '        if False:',
+     'bin/derive.py --selftest'),
 
     ("SP-shell-meta", 'bin/spawn.py',
      '        shell = list(seat_doc.get("shell") or [])',
