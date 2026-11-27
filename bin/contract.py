@@ -3630,6 +3630,19 @@ deps = ["tests.frozen"]
           and format_mix(task_mix([])) == "no rows",
           "G1b only a task whose every machine row is reviewed-only closes on it alone")
 
+    # G2 the CLI's mix (advance, done): a row that ran wears the label its result
+    # earned, a row not run yet its shape's, in a fixed order with zeros left out
+    t7 = load(prog(SOUND))
+    key7 = ("tests.frozen", "c" * 7, "-")
+    lab7 = result_labels(t7, "c" * 7, "-", {key7: (0, "c1")}, {key7: {"twin": TWIN_GREEN}})
+    check(lab7 == {"tests.frozen": REVIEWED_ONLY, "ship.signoff": "human"}
+          and label_line(lab7.values()) == "1 reviewed-only, 1 human"
+          and result_labels(t7, "c" * 7, "-", {}, {})["tests.frozen"] == "sealed"
+          and result_labels(t7, "c" * 7, "-", {key7: (0, "c1")}, {key7: {"twin": TWIN_RED}})[
+              "tests.frozen"] == "sealed"
+          and label_line([]) == "no rows",
+          f"G2 the CLI's label mix wears the label each result earned: {lab7}")
+
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
 

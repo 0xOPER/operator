@@ -2190,4 +2190,7 @@ NEUTERS = [
      'cmd = "python3 -I $PROG/checks/docs_check.py docs/feature.md"',
      "cmd = \"grep -q '^# ..*' docs/feature.md\"",
      'bin/contract.py --first-level'),
+    ('CT-label-line', CT,
+     '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"',
+     '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k) and k != REVIEWED_ONLY) or "no rows"'),
 ]
