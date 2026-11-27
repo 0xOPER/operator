@@ -38,6 +38,7 @@ exit: 0 the command's own code, 1 refused or a finding, 2 usage or VOID,
       3 the call log is locked
 """
 import contextlib
+import datetime
 import hashlib
 import io
 import ipaddress
@@ -205,6 +206,15 @@ def _hosts(v):
     return isinstance(v, list) and all(isinstance(h, str) and HOST_RE.fullmatch(h) for h in v)
 
 
+def _stamp_epoch(text):
+    """The epoch of the charter's stamp (2030-01-01T00:00:00Z, UTC), or None."""
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def charter_findings(doc):
     """Every finding of one charter; an empty list is a valid charter. The sections
     later milestones enforce (purse, reach, evidence, reserved) are shape-checked
@@ -239,6 +249,12 @@ def charter_findings(doc):
     if "not_after" in standing and not (isinstance(standing["not_after"], str)
                                         and STAMP_RE.fullmatch(standing["not_after"])):
         out.append("[standing] not_after takes 2030-01-01T00:00:00Z, UTC")
+    if "not_after" in standing and _stamp_epoch(standing["not_after"]) is not None \
+            and _stamp_epoch(standing["not_after"]) <= time.time():
+        # the charter is standing until the owner says it stops: past that
+        # date nothing of it is law (the review's open question 12)
+        out.append(f"[standing] not_after has passed: the charter stood until {standing['not_after']}; "
+                   "the owner signs a new date")
     for k in ("usd", "minutes", "context"):
         if k in purse and not (_number(purse[k]) and purse[k] >= 0):
             out.append(f"[purse] {k} must be a non-negative number")
@@ -1299,6 +1315,9 @@ def selftest():
               "V18 the later milestones' sections hold their shape")
         validates("takes not_after", "V18b an unknown standing key is refused",
                   charter_text() + "\n[standing]\nuntil = \"x\"\n")
+        validates("not_after has passed: the charter stood until 2000-01-01T00:00:00Z",
+                  "V18e a charter past its not_after refuses at validate and names the date",
+                  charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n')
         validates("profile is closed, dev or research", "V18c an unknown reach profile is refused",
                   charter_text() + "\n[reach]\nprofile = \"open\"\n")
         validates("must be a non-negative number", "V18d a negative purse is refused",

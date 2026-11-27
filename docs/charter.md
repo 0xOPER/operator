@@ -69,7 +69,7 @@ identity is computed, never authored.
 |---|---|---|
 | `schema` | `1` | built |
 | `name` | the charter's name, `[a-z0-9][a-z0-9._-]{0,63}` | built |
-| `[standing]` | `not_after`. A charter is standing: one signature covers many runs until it expires | today's arm ruling (`--not-after`) |
+| `[standing]` | `not_after`. A charter is standing: one signature covers many runs until it expires | built: read at validate, a charter past it refuses and names the date (`bin/environment.py --selftest`, arm V18e; row `EN-standing`). The arm ruling's own `--not-after` stands beside it |
 | `[purse]` | ceilings: `usd`, `minutes`, `context`, `concurrency`. Ceilings only; allocation is the manager's | M4; until then `team.toml` budgets are the ceilings |
 | `[reach]` | the network policy (section 5) | M2 |
 | `[evidence]` | mutation floor, review law (section 8) | M3 |

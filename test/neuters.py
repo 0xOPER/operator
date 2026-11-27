@@ -1612,6 +1612,9 @@ NEUTERS = [
     # the mount fence's state root is the one bin/team.py computes: OPERATOR_HOME,
     # or its default when unset (arms V7, V7c, V7d); the ancestor half of the law
     # and the default itself are TM-engine-ancestor and TM-engine-default-state
+    ('EN-standing', 'bin/environment.py',
+     '            and _stamp_epoch(standing["not_after"]) <= time.time():',
+     '            and False:'),
     ('EN-mount-default-state', 'bin/environment.py',
      '    return team_mod.engine_roots()',
      '    return (os.path.realpath(ROOT),)'),
