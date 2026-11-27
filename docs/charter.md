@@ -174,7 +174,9 @@ the door cannot answer is `void` (`bin/environment.py --selftest`, arm F3h;
 rows `EN-door-argv-utf8`, `EN-door-survive`). Its waits have deadlines: a
 request that never arrives whole is cut, and a call to the runtime that never
 answers is `void` (arms F3i, F3j; rows `EN-door-read-deadline`,
-`EN-runtime-deadline`).
+`EN-runtime-deadline`). The output a run returns is read as a stream and cut
+at its cap, whatever the runtime's log holds (arms D5, D5b; rows `EN-cap`,
+`EN-log-stream`).
 
 ## 5. Reach
 

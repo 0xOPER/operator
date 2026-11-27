@@ -631,13 +631,17 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
             time.sleep(POLL)
         if rc is None:
             rc = 125 if gave_up else 124
+        logs = subprocess.Popen([cli, "logs", cname], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
-            logs = subprocess.run([cli, "logs", cname], stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                  timeout=RUNTIME_CALL)
-        except subprocess.TimeoutExpired:
-            raise Void(f"the runtime didn't answer `logs` within {RUNTIME_CALL} s")
-        out = (logs.stdout or b"")[:cap]
+            out = read_capped(logs.stdout, cap)
+        finally:
+            logs.stdout.close()   # past the cap nobody reads: the writer ends on its next write
+            try:
+                logs.wait(timeout=RUNTIME_CALL)
+            except subprocess.TimeoutExpired:
+                logs.kill()
+                logs.wait()
     finally:
         runtime_sh([cli, "rm", "-f", cname])
     if timed_out:
@@ -700,6 +704,20 @@ def work_digest(work, cap_files=None, cap_bytes=None):
                 if f.read(1):
                     capped = True   # the budget ended before the file did
     return h.hexdigest()[:16], capped
+
+
+def read_capped(stream, cap):
+    """The first `cap` bytes of a stream, read as a stream: at most one chunk
+    past the cap is ever held, whatever the stream's size (review F17: the
+    runtime's log was read whole first). The caller closes the stream, which
+    ends the writer."""
+    out = bytearray()
+    while len(out) <= cap:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out[:cap])
 
 
 def receipt(name, meta, runfile):
@@ -1334,8 +1352,23 @@ def selftest():
             os.environ["OPERATOR_DISK_FLOOR"] = "0"
         check(rc4b == 124 and meta4b["timed_out"] is True,
               f"D4b a run is killed when the disk floor is crossed: rc={rc4b} meta={meta4b}")
-        rc5, out5, _meta5 = run_env(prog, "t", work, ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' x"], cap=100)
-        check(rc5 == 0 and len(out5) == 100, f"D5 the output keeps its first bytes only: {len(out5)}")
+        rc5, out5, _meta5 = run_env(prog, "t", work, ["sh", "-c", "head -c 2000000 /dev/zero | tr '\\0' x"], cap=100)
+        check(rc5 == 0 and out5 == b"x" * 100,
+              f"D5 the output keeps its first bytes only, read as a stream (2 MiB printed, 100 kept): {len(out5)}")
+
+        class Counted:
+            """A stream of `total` bytes that counts how much was asked of it."""
+
+            def __init__(self, total):
+                self.left, self.asked = total, 0
+
+            def read(self, n):
+                n = min(n, self.left)
+                self.asked, self.left = self.asked + n, self.left - n
+                return b"x" * n
+        big = Counted(256 * 1024 * 1024)
+        check(read_capped(big, 100) == b"x" * 100 and big.asked <= 100 + 65536,
+              f"D5b the log is read as a stream: {big.asked} bytes asked of 256 MiB for a cap of 100")
         log = os.environ["CALL_LOG_FILE"]
         erows = [[kv.split("=", 1) for kv in ln.split("\t")[3].split(",")]
                  for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
