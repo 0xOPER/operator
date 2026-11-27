@@ -356,7 +356,18 @@ More power to act needs stronger evidence law, not weaker.
   `reviewed-only` unless its hollow twin stays red.
 - **Mutation floor.** A row with `test_paths` may set `min_mutation_kill`: the
   engine mutates the candidate's changed source and the row's own tests must
-  kill a share of the mutants.
+  kill a share of the mutants. Built: `scripts/ast-mutants.py`'s generator
+  makes the mutants of the changed Python source (outside the oracle, the
+  row's `test_paths` and test files); the row's check runs once per mutant
+  through the same jail, and a kill below the floor is a red row naming the
+  floor, the share and the surviving mutants' ids. The floor is the row's own
+  ask or the charter's `[evidence].min_mutation_kill`, which reaches every row
+  with `test_paths`; a row may raise it, never lower it, and nothing runs
+  without a charter. Caps: at most 40 mutants per row and a 600-second wall.
+  The sample is sized from the candidate's own measured run time and taken
+  evenly by position, so it is the same sample every time; the filed row says
+  `sampled=` when it sampled. A floor the wall cannot measure is red, never
+  silently met.
 - **A receipt beats a note.** Evidence from an environment run is an
   engine-written receipt. Anything attached by hand is shown to the reviewer as
   an unverified claim, never as a result.
@@ -475,7 +486,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors. Open: `min_mutation_kill`, the evidence mix, the templates |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor. Open: the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

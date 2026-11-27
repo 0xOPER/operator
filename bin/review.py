@@ -355,7 +355,8 @@ def pack(attempt):
                 rid = str(r.get("id", "?")).replace('"', "_")
                 clines.append(
                     f"- {rid} [{r.get('kind', '?')}/{r.get('evidence', '?')}]: "
-                    f"{st} call={r.get('call_id', '-')}")
+                    f"{st} call={r.get('call_id', '-')}"
+                    + (f" mutation: {r['mutation']}" if isinstance(r.get("mutation"), str) else ""))
                 if r.get("evidence") == _ct_ro.REVIEWED_ONLY:
                     clines.append("  reviewed-only: proves nothing by itself; the review is "
                                   "its evidence")

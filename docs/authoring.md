@@ -185,6 +185,8 @@ ro = ["tools"]                      # extra read-only binds from the program tre
 control = "tests.control"           # the twin: a dead control fails its row
 evidence = "sealed"                 # sealed | author-reachable | human
 mutable_configs = []                # optional: allowlisted runner configs left writable
+# min_mutation_kill = 0.5           # optional, with test_paths and a charter: the row's own
+                                    # tests must kill this share of the mutants (below)
 # gpu = true                        # optional: mount host nvidia devices (Voids if absent)
 # env = "tests"                     # optional: run the check in a signed environment (below)
 
@@ -260,6 +262,28 @@ the row runs, so `[ -f a ] || [ -f b ]`, `ls a`, `stat a` and a one-liner that
 stats a path are caught the same way. The measurement catches whatever is
 green once every body the seal does not pin is empty; a check that needs one
 line of a new file passes it and is weakness for the review to read.
+
+### A mutation floor (`min_mutation_kill`)
+
+A row with `test_paths` may set `min_mutation_kill = 0.5`: the engine makes the
+mutants of the candidate's changed Python source with `scripts/ast-mutants.py`'s
+generator (outside the oracle, the row's `test_paths` and test files), runs the
+row's own check once per mutant through the same jail, and the row is red when
+the tests kill less than that share. The red names the floor, the share and the
+surviving mutants' ids. A program's `charter.toml` may set
+`[evidence].min_mutation_kill` as the default for every row with `test_paths`; a
+row may raise its floor and never lower the charter's, and the floor never runs
+in a program without a charter. A row with no changed Python source to mutate
+meets it vacuously and its result says `mutants=0`.
+
+Two caps keep the cost bounded: at most 40 mutants run for one row, and their
+runs share a 600-second wall. The sample is sized from the candidate's own
+measured run time (the wall over twice that time, rounded up to a coarse rung)
+and taken evenly by position, so the same diff gives the same sample every
+time; the result row says `sampled=` when it sampled. A mutant left running to
+its own deadline (four times the candidate's run, at least 10 seconds) counts as
+killed and is reported as killed by timeout. A floor the wall cannot measure is
+red and says so: an unmeasured floor never reads as met.
 
 ### Kinds
 

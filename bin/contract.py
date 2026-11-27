@@ -71,7 +71,7 @@ ROW_KEYS = {"id": str, "stage": str, "desc": str, "kind": str, "seat": str, "rev
             "require": list, "forbid": list, "gpu": bool,
             "expect_base_fail": bool, "mutable_configs": list,
             "runner": str, "min_tests": int, "test_paths": list,
-            "diff_base": str, "env": str}
+            "diff_base": str, "env": str, "min_mutation_kill": float}
 KINDS = ("run", "ruling", "tsv", "git")
 EVIDENCE = ("sealed", "author-reachable", "human")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -105,6 +105,13 @@ EXIST_CLASS = ("expect_base_fail is an existence-class anchor here: the check st
                "on a hollow twin of the candidate (the same paths, every body the seal does "
                "not pin emptied), so on the base it fails only because a path is new. "
                + TWO_WAYS_OUT)
+# --- the mutation floor (docs/charter.md section 8) ---
+MUTANT_CAP = 40          # mutants one row runs, at most
+MUTATION_WALL = 600      # seconds of mutant runs one row spends, at most
+MUTANT_SLOW = 4          # a mutant's own deadline: this many times the candidate's rung
+MUTANT_TIMEOUT_MIN = 10  # ... and never fewer seconds
+RUNGS = (0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)   # coarse run times, in seconds
+TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|conftest\.py)$")
 
 
 def as_cap():
@@ -251,6 +258,156 @@ def _kept(rel, files_k, paths_k):
         elif rel == k or rel.startswith(k + "/"):
             return True
     return False
+
+
+# --- the mutation floor: the row's own tests against mutants of the changed source ---
+
+_MUTAGEN = None
+
+
+def _mutagen():
+    """scripts/ast-mutants.py's generator, loaded once: the deterministic generator
+    the project already scores itself with."""
+    global _MUTAGEN
+    if _MUTAGEN is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "ast_mutants", os.path.join(ROOT, "scripts", "ast-mutants.py"))
+        _MUTAGEN = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_MUTAGEN)
+    return _MUTAGEN
+
+
+def changed_source(repo, base, commit, keep):
+    """The candidate's changed Python source between `base` and `commit`, outside
+    what `keep` names (the oracle, the row's own tests) and outside test files:
+    [(path, bytes)], in path order."""
+    r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames",
+                        "--name-only", base, commit],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise Void(f"git diff-tree {base[:12]}..{commit[:12]} failed")
+    out = []
+    names = r.stdout.decode("utf-8", "surrogateescape").splitlines()
+    for rel in sorted(p for p in names if p.strip()):
+        if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):
+            continue
+        blob = subprocess.run(["git", "-C", repo, "show", f"{commit}:{rel}"],
+                              capture_output=True, stdin=subprocess.DEVNULL)
+        if blob.returncode == 0:
+            out.append((rel, blob.stdout))
+    return out
+
+
+def mutants_of(sources):
+    """The generator's mutants over each source, in its own order. A source that is
+    not utf-8 Python yields none."""
+    gen = _mutagen()
+    out = []
+    for rel, raw in sources:
+        try:
+            out.extend(gen.generate_for_source(rel, raw.decode("utf-8")))
+        except (UnicodeDecodeError, SyntaxError, ValueError):
+            continue
+    return out
+
+
+def mutant_budget(t_c):
+    """(rung, how many mutants the wall cap allows), from the candidate's own
+    measured run time: the run time taken up to a coarse rung, so timing noise
+    moves the count rarely; then the wall cap over twice that, since a mutant may
+    run slower than the candidate; and never past the cap. Never fewer than one."""
+    rung = next((r for r in RUNGS if r >= t_c), RUNGS[-1])
+    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))
+
+
+def mutant_deadline(row_timeout, rung):
+    """One mutant's own deadline, in seconds: the row's, unless a few times the
+    candidate's run is shorter, so a mutant that hangs cannot hold the floor for the
+    row's whole timeout; and never fewer than MUTANT_TIMEOUT_MIN."""
+    return int(min(row_timeout, max(MUTANT_TIMEOUT_MIN, MUTANT_SLOW * rung)))
+
+
+def sample_mutants(mutants, n):
+    """`n` of `mutants`, evenly spaced by position: the same list gives the same
+    sample every time, first and last included. Fewer than `n` gives all of them."""
+    if len(mutants) <= n:
+        return list(mutants)
+    if n == 1:
+        return mutants[:1]
+    last = len(mutants) - 1
+    return [mutants[i] for i in sorted({round(i * last / (n - 1)) for i in range(n)})]
+
+
+def judge_mutants(floor, killed, total, survived, timeouts=0, sampled=""):
+    """(rc, note, facts). Below the floor is red, and the note names the floor, the
+    share and the surviving mutants' ids; at or above it is green with the count
+    filed. A mutant the row's check left running to its deadline counts as killed."""
+    facts = {"mutants": str(total), "killed": str(killed)}
+    if timeouts:
+        facts["timeouts"] = str(timeouts)
+    if sampled:
+        facts["sampled"] = sampled
+    share = killed / total
+    if share >= floor:
+        return 0, b"", facts
+    ids = [f"{m['id']} ({m['file']}:{m['line']})" for m in survived]
+    note = (f"\n[contract] mutation floor {floor:g} not met: the row's own tests killed "
+            f"{killed} of {total} mutants ({share:.2f}); survived: " + ", ".join(ids[:12])
+            + (f" (+{len(ids) - 12} more)" if len(ids) > 12 else "")
+            + (f"; {timeouts} killed by timeout" if timeouts else "")
+            + (f"; sampled {sampled.replace('of', ' of ')}, evenly spaced by position"
+               if sampled else "") + "\n")
+    return 1, note.encode("utf-8"), facts
+
+
+def _apply_mutant(export, mutate, row_id):
+    """One mutant of the candidate's source over the export: the same bytes with one
+    span replaced, at the offsets the generator scored it."""
+    rel, start, end, repl = mutate
+    fp = os.path.join(export, rel)
+    if os.path.islink(fp) or not os.path.isfile(fp):
+        raise Void(f"row {row_id}: mutant target {rel!r} is not a regular file in the export")
+    with open(fp, "rb") as f:
+        raw = f.read()
+    with open(fp, "wb") as f:
+        f.write(raw[:start] + repl.encode("utf-8") + raw[end:])
+
+
+def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep, t_c):
+    """The row's own tests against the mutants of its changed source, each one a
+    full run_check on the candidate's export with one span replaced and nothing
+    filed. Returns what judge_mutants returns. A floor the wall cap cannot measure
+    is red and says so: an unmeasured floor never reads as met."""
+    muts = mutants_of(changed_source(repo, base, commit, keep))
+    if not muts:
+        return 0, b"", {"mutants": "0"}
+    floor = row["mutation_floor"]
+    rung, n = mutant_budget(t_c)
+    picked = sample_mutants(muts, n)
+    sampled = f"{len(picked)}of{len(muts)}" if len(picked) < len(muts) else ""
+    budget = mutant_deadline(row["timeout"], rung)
+    t0 = time.monotonic()
+    killed, timeouts, survived = 0, 0, []
+    for i, m in enumerate(picked, 1):
+        if time.monotonic() - t0 > MUTATION_WALL:
+            note = (f"\n[contract] the mutation floor ran out of its wall budget "
+                    f"({MUTATION_WALL} s) after {i - 1} of {len(picked)} mutants "
+                    f"({killed} killed): split the change or make the suite faster; "
+                    f"the floor is {floor:g}\n")
+            facts = {"mutants": str(i - 1), "killed": str(killed)}
+            if sampled:
+                facts["sampled"] = sampled
+            return 1, note.encode("utf-8"), facts
+        rc_m = run_check(dict(row, timeout=budget), prog, repo, commit, arm, results,
+                         prog_key, record_log=False,
+                         mutate=(m["file"], m["start_byte"], m["end_byte"], m["repl"]))[0]
+        if rc_m == 0:
+            survived.append(m)
+        else:
+            killed += 1
+            timeouts += rc_m == 124
+    return judge_mutants(floor, killed, len(picked), survived, timeouts, sampled)
 
 
 def load(prog):
@@ -407,6 +564,13 @@ def load(prog):
             if not isinstance(tp, list) or not tp or not all(isinstance(x, str) for x in tp):
                 raise Finding(f"row {rid}: test_paths must be a non-empty list of paths")
             check_oracle_list(rid, tp)
+        if "min_mutation_kill" in row:
+            mk = row["min_mutation_kill"]
+            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:
+                raise Finding(f"row {rid}: min_mutation_kill is a share between 0 and 1, not {mk!r}")
+            if not row.get("test_paths"):
+                raise Finding(f"row {rid}: min_mutation_kill requires test_paths: "
+                              "the floor is measured on the row's own tests")
         if "diff_base" in row:
             if kind != "git":
                 raise Finding(f"row {rid}: only a git row takes diff_base")
@@ -500,6 +664,8 @@ def load(prog):
                               f"is new (an existence-class anchor). {TWO_WAYS_OUT}")
         by_id[rid] = row
     env_specs = _charter_environments(prog)
+    charter_ev = _charter_evidence(prog)
+    charter_floor = charter_ev.get("min_mutation_kill") if charter_ev else None
     for rid, row in by_id.items():
         if row.get("env"):
             # the row's check leaves the jail only for an environment the owner signed
@@ -512,6 +678,24 @@ def load(prog):
                 raise Finding(f"row {rid}: timeout {row['timeout']} exceeds environment "
                               f"{row['env']}'s wall of {wall}s; lower the timeout or raise "
                               "the signed wall")
+        # the mutation floor: the row's own ask, else the charter's default. Only a
+        # row with its own tests has one, and never without a charter: evidence law
+        # is the owner's to sign, and a row may ask for more of it, never less
+        row["mutation_floor"] = None
+        if row.get("test_paths"):
+            if "min_mutation_kill" in row:
+                floor = row["min_mutation_kill"]
+                if charter_ev is None:
+                    raise Finding(f"row {rid}: min_mutation_kill needs a charter.toml: the "
+                                  "floor is evidence law the owner signs "
+                                  "([evidence].min_mutation_kill, docs/charter.md)")
+                if charter_floor is not None and floor < charter_floor:
+                    raise Finding(f"row {rid}: min_mutation_kill {floor:g} is below the "
+                                  f"charter's floor {charter_floor:g}; a row may ask for "
+                                  "more evidence, never less")
+                row["mutation_floor"] = float(floor)
+            elif charter_floor is not None:
+                row["mutation_floor"] = float(charter_floor)
     for rid, row in by_id.items():
         for d in row["deps"]:
             if d not in by_id:
@@ -1226,17 +1410,20 @@ def _verify_pytest_receipt(rec_path, guard_key, min_tests, pin_unskipped):
 
 
 def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, transplant=None,
-              check_seat_writes=True, twin=False, hollow=False):
+              check_seat_writes=True, twin=False, hollow=False, mutate=None):
     """Runs one row's check through the jail. Returns (rc, runfile_path, call_id, facts):
-    facts are the keys the result row carries beyond its rc (twin, env).
+    facts are the keys the result row carries beyond its rc (twin, mutants, env).
     Oracle paths pin at CONTRACT_PIN (the ruled base commit), never at the moving tip,
     so the overlay holds what the ruling froze.
 
     hollow=True runs the hollow twin instead of the candidate: the export is built
     the same way (pin first, the diff outside the oracle, runner configs pinned) and
     then every body the seal does not pin is emptied, so the twin cannot read an
-    oracle the candidate could not. twin=True runs a green row once against that
-    twin: a row that stays green carries the reviewed-only label."""
+    oracle the candidate could not. mutate is one mutant of the candidate's source,
+    (path, start, end, replacement), laid over the export instead. twin=True runs a
+    green row once against that twin (a row that stays green carries the
+    reviewed-only label, an expect_base_fail one refuses) and then, for a row with a
+    mutation floor, its own tests against the mutants of its changed source."""
     raw_pin = os.environ.get("CONTRACT_PIN")
     if row["oracle"] and not raw_pin:
         raise Void(f"row {row['id']}: sealed row requires CONTRACT_PIN; refusing to pin candidate tip")
@@ -1249,6 +1436,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         pin = rp.stdout.strip()
     else:
         pin = commit
+    base = pin  # what the candidate's own edits are measured from
     tmp = tempfile.mkdtemp(prefix="contract.")
     _assert_disk_floor(tmp)
     binds_ok = os.environ.get("OPERATOR_OVERLAY_OFF") != "1"
@@ -1264,6 +1452,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         resolved_oracles = _resolve_oracle_at_pin(repo, pin, row["oracle"], row["id"]) if row["oracle"] else []
         if row["oracle"] and binds_ok:
             step_base = _step_parent_of(repo, pin, commit) if check_seat_writes else commit
+            base = step_base
             export_commit(repo, step_base, export)
             allowed_writes = (
                 _seat_allowed_writes(prog, row["id"])
@@ -1381,11 +1570,15 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                             shutil.rmtree(cand_cfg, ignore_errors=True)
                         elif os.path.lexists(cand_cfg):
                             os.unlink(cand_cfg)
+        # what the seal pins: the oracle, and the row's own tests. The hollow twin
+        # keeps it and empties the rest; the mutation floor leaves it unmutated
+        keep = ([p for p, t in resolved_oracles if t == "blob"],
+                [p for p, t in resolved_oracles if t == "tree"]
+                + list(row.get("test_paths") or ()))
         if hollow:
-            # the twin of this export: the paths stay, the work leaves, the seal stays
-            hollow_export(export, ([p for p, t in resolved_oracles if t == "blob"],
-                                   [p for p, t in resolved_oracles if t == "tree"]
-                                   + list(row.get("test_paths") or ())))
+            hollow_export(export, keep)
+        if mutate is not None:
+            _apply_mutant(export, mutate, row["id"])
         prog_real = os.path.realpath(prog)
         for r in row["ro"]:
             src = r if os.path.isabs(r) else os.path.join(prog, r)
@@ -1458,6 +1651,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             *guard_env,
         )
         env_meta = None
+        t_run = time.monotonic()   # the candidate's own run time sizes the mutation floor
         if row.get("env"):
             # The environment door: the same export, the same read-only overlays
             # (the pinned oracle, the runner configs, pytest-guard's files) at the
@@ -1487,6 +1681,12 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         rc, facts, note = judge_twin(row, rc, trc)
         if note:
             kept = (kept + note)[-OUT_CAP:]
+        if twin and record_log and rc == 0 and row.get("mutation_floor") is not None:
+            rc_m, note_m, facts_m = _mutation_floor(row, prog, repo, commit, arm, results,
+                                                    prog_key, base, keep, time.monotonic() - t_run)
+            facts.update(facts_m)
+            if note_m:
+                rc, kept = rc or rc_m, (kept + note_m)[-OUT_CAP:]
         if not record_log:
             return rc, None, "base-probe", facts
         runfile = os.path.join(prog, "runs", f"{row['id']}.{commit[:12]}.out")
@@ -1552,9 +1752,11 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
 
 def kept_result(row, rc, keys):
     """A kept green counts only when it was filed measured: a run row's result must
-    carry its hollow twin's verdict, or the engine files it again. A red is kept as
-    it is (nothing to label), and so is a row the twin never runs."""
-    return rc != 0 or not twinnable(row) or "twin" in keys
+    carry its hollow twin's verdict, and its mutant count when it has a floor, or
+    the engine files it again. A red is kept as it is (nothing to label), and so is
+    a row the twin never runs."""
+    return (rc != 0 or not twinnable(row) or "twin" in keys) and (
+        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)
 
 
 def _measured_green(row, results, facts, key):
@@ -1824,6 +2026,10 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                    "call_id": cid, "tail": tail}
             if rfacts.get("env"):
                 rec["env"] = rfacts["env"]
+            if "killed" in rfacts:
+                rec["mutation"] = (f"{rfacts['killed']} of {rfacts['mutants']} mutants killed"
+                                   + (f" (sampled {rfacts['sampled'].replace('of', ' of ')})"
+                                      if rfacts.get("sampled") else ""))
             receipts.append(rec)
             if rc != 0:
                 all_ok = False
@@ -3267,6 +3473,98 @@ deps = ["tests.frozen"]
           and "reviewed-only unless its hollow twin stays red" in lint_out.getvalue(),
           f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
 
+    # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
+    # F1 the row key is a share on a row with its own tests, inside a charter, never
+    # below the charter's own floor; the charter's default reaches every row with
+    # test_paths, and no row without, and nothing runs without a charter
+    TP_ROW = ('schema = 2\n[[row]]\nid = "feat"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+              'reviewer = "y"\ncmd = "python3 -m unittest discover -s tests"\n'
+              'expect_base_fail = true\ntest_paths = ["tests"]\n')
+    CHARTER = 'schema = 1\nname = "m3"\n[evidence]\nmin_mutation_kill = 0.3\n'
+
+    def floor_files(files):
+        d = prog(files["contract"])
+        if "charter" in files:
+            with open(os.path.join(d, "charter.toml"), "w") as f:
+                f.write(files["charter"])
+        return d
+
+    def floor_of(files):
+        return load(floor_files(files))["by_id"]["feat"]["mutation_floor"]
+
+    def floor_refused(files, needle, label):
+        try:
+            load(floor_files(files))
+            check(False, label)
+        except Finding as e:
+            check(needle in str(e), f"{label}: {e}")
+
+    for bad_floor in ('min_mutation_kill = "most"', "min_mutation_kill = 1.5",
+                      "min_mutation_kill = true"):
+        floor_refused({"contract": TP_ROW + bad_floor + "\n", "charter": CHARTER},
+                      "share between 0 and 1", f"F1 {bad_floor} is no share")
+    floor_refused({"contract": 'schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+                              'seat = "x"\nreviewer = "y"\ncmd = "grep -q x a"\nmin_mutation_kill = 0.5\n',
+                   "charter": CHARTER}, "requires test_paths",
+                  "F1 a row without its own tests has no floor")
+    floor_refused({"contract": TP_ROW + "min_mutation_kill = 0.5\n"}, "needs a charter.toml",
+                  "F1 the floor never runs in a program without a charter")
+    floor_refused({"contract": TP_ROW + "min_mutation_kill = 0.2\n", "charter": CHARTER},
+                  "below the charter's floor 0.3",
+                  "F1 a row may ask for more evidence, never less")
+    check(floor_of({"contract": TP_ROW, "charter": CHARTER}) == 0.3
+          and floor_of({"contract": TP_ROW + "min_mutation_kill = 0.9\n", "charter": CHARTER}) == 0.9
+          and floor_of({"contract": TP_ROW + "min_mutation_kill = 0\n",
+                        "charter": 'schema = 1\nname = "m3"\n'}) == 0.0
+          and floor_of({"contract": TP_ROW}) is None
+          and floor_of({"contract": TP_ROW.replace('expect_base_fail = true\ntest_paths = ["tests"]\n', ""),
+                        "charter": CHARTER}) is None,
+          "F1 the charter's floor is the default for a row with its own tests; a row may raise it")
+    # F2 the wall cap over twice the candidate's run (on a coarse rung, so timing noise
+    # moves the count rarely) sizes the sample; the cap and the diff bound it
+    check(mutant_budget(0.05) == (0.25, MUTANT_CAP) and mutant_budget(3) == (4, MUTANT_CAP)
+          and mutant_budget(16) == (16, 18) and mutant_budget(16.2) == (32, 9)
+          and mutant_budget(64) == (64, 4) and mutant_budget(900) == (512, 1)
+          and mutant_deadline(600, 0.25) == 10 and mutant_deadline(600, 16) == 64
+          and mutant_deadline(60, 16) == 60,
+          f"F2 the sample is the wall cap over twice the candidate's rung: "
+          f"{[mutant_budget(t) for t in (0.05, 3, 16, 16.2, 64, 900)]}")
+    # F3 a row past the cap is sampled deterministically and evenly, ends included
+    many = [{"id": f"AM-x-{i:04d}"} for i in range(1000)]
+    s1, s2 = sample_mutants(many, MUTANT_CAP), sample_mutants(many, MUTANT_CAP)
+    check(s1 == s2 and len(s1) == MUTANT_CAP and s1[0] is many[0] and s1[-1] is many[-1]
+          and len({m["id"] for m in s1}) == MUTANT_CAP
+          and sample_mutants(many[:3], MUTANT_CAP) == many[:3] and sample_mutants(many, 1) == many[:1],
+          "F3 a row past the cap is sampled deterministically, evenly spaced, ends included")
+    # F4 the generator the project already scores itself with makes the mutants, in its
+    # order; test files are never source; what does not parse yields none
+    src_f = b"def clamp(v, lo):\n    if v < lo:\n        return lo\n    return v\n"
+    muts = mutants_of([("src/calc.py", src_f), ("src/broken.py", b"def x(:\n"),
+                       ("src/latin.py", b"v = '\xff'\n")])
+    check(len(muts) >= 2 and all(m["file"] == "src/calc.py" for m in muts)
+          and [m["id"] for m in muts] == [m["id"] for m in mutants_of([("src/calc.py", src_f)])]
+          and TEST_FILE_RE.search("tests/test_a.py") and TEST_FILE_RE.search("pkg/conftest.py")
+          and TEST_FILE_RE.search("src/x_test.py") and not TEST_FILE_RE.search("src/latest.py"),
+          f"F4 the existing generator makes the mutants, in its order: {[m['id'] for m in muts]}")
+    # F5 a kill below the floor is red, and the note names the floor, the share, the
+    # surviving mutants' ids, the timeouts and the sample; at or above it is green
+    surv = [{"id": "AM-calc-0001", "file": "src/calc.py", "line": 2}]
+    rc_f, note_f, facts_f = judge_mutants(0.5, 1, 4, surv, 1, "4of40")
+    check(rc_f == 1 and b"mutation floor 0.5 not met" in note_f
+          and b"killed 1 of 4 mutants (0.25)" in note_f and b"AM-calc-0001 (src/calc.py:2)" in note_f
+          and b"1 killed by timeout" in note_f
+          and b"sampled 4 of 40, evenly spaced by position" in note_f
+          and facts_f == {"mutants": "4", "killed": "1", "timeouts": "1", "sampled": "4of40"}
+          and judge_mutants(0.25, 1, 4, surv) == (0, b"", {"mutants": "4", "killed": "1"})
+          and judge_mutants(0.0, 0, 4, surv)[0] == 0,
+          "F5 a kill below the floor is red, naming the floor, the share and the survivors")
+    # F6 a kept green with a floor is kept only when its mutants were counted
+    frow = dict(sealed, mutation_floor=0.5)
+    check(kept_result(frow, 0, {"twin": TWIN_RED}) is False
+          and kept_result(frow, 0, {"twin": TWIN_RED, "killed": "4"}) is True
+          and kept_result(frow, 1, {}) is True and kept_result(sealed, 0, {"twin": TWIN_RED}) is True,
+          "F6 a kept green with a floor is kept only when its mutants were counted")
+
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
 
@@ -4033,6 +4331,104 @@ def first_level():
         check(got_grant_refusal, "N6d step diff strictly enforces seat b write grants against upstream files")
     finally:
         shutil.rmtree(pg_base_dir, ignore_errors=True)
+
+    # N7 the mutation floor, live through the jail: the row's own tests against the
+    # mutants of its changed source (scripts/ast-mutants.py's generator, one run_check
+    # per mutant with one span replaced). A real suite meets the floor; a seeded weak
+    # test -- one that passes on a mutant it should kill -- is refused, naming the
+    # floor, the share and the survivors; a large diff is sampled inside the cap, and
+    # the receipt says so; a floor the wall cannot measure is red, never silently met
+    mf_dir = os.path.join(base, "mf")
+    mf_repo, mf_prog = os.path.join(mf_dir, "repo"), os.path.join(mf_dir, "prog")
+    os.makedirs(os.path.join(mf_repo, "src"))
+    os.makedirs(os.path.join(mf_repo, "tests"))
+    os.makedirs(os.path.join(mf_repo, ".git", "info"))
+    with open(os.path.join(mf_repo, ".git", "info", "attributes"), "w") as f:
+        f.write(ATTRIBUTES + "\n")
+    with open(os.path.join(mf_repo, "src", "calc.py"), "w") as f:
+        f.write("def add(a, b):\n    return a - b\n\n\ndef clamp(v, lo, hi):\n    return v\n")
+    git("init", "-q", cwd=mf_repo)
+    git("add", "-A", cwd=mf_repo)
+    git("commit", "-qm", "base", cwd=mf_repo)
+    mf_pin = git("rev-parse", "HEAD", cwd=mf_repo)
+    CALC = ("def add(a, b):\n    return a + b\n\n\ndef clamp(v, lo, hi):\n"
+            "    if v < lo:\n        return lo\n    if v > hi:\n        return hi\n    return v\n")
+    REAL = ("import os, sys, unittest\n"
+            "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+            "from src.calc import add, clamp\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+            "    def test_low(self):\n        self.assertEqual(clamp(-5, 0, 10), 0)\n"
+            "    def test_high(self):\n        self.assertEqual(clamp(15, 0, 10), 10)\n"
+            "    def test_mid(self):\n        self.assertEqual(clamp(5, 0, 10), 5)\n")
+    BIG = REAL + "".join(
+        f"\n    def test_g{i}(self):\n        from src.gen{i} import g{i}\n"
+        f"        self.assertEqual(g{i}(-5, 0, 10), 0)\n"
+        f"        self.assertEqual(g{i}(15, 0, 10), 10)\n"
+        f"        self.assertEqual(g{i}(5, 0, 10), 5)\n" for i in range(24))
+    os.makedirs(mf_prog)
+    with open(os.path.join(mf_prog, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "mf"\n[evidence]\nmin_mutation_kill = 0.5\n')
+    with open(os.path.join(mf_prog, "contract.toml"), "w") as f:
+        f.write('schema = 2\n[[row]]\nid = "feat"\nstage = "s"\ndesc = "the feature and its tests"\n'
+                'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                'cmd = "env PYTHONPATH=. python3 -B -m unittest discover -s tests"\n'
+                'expect_base_fail = true\ntest_paths = ["tests"]\n')
+    mf_log = os.path.join(mf_dir, "cl.tsv")
+
+    def mf_commit(test_body, extra=""):
+        with open(os.path.join(mf_repo, "src", "calc.py"), "w") as f:
+            f.write(CALC)
+        with open(os.path.join(mf_repo, "tests", "test_calc.py"), "w") as f:
+            f.write(test_body)
+        for i in range(24 if extra else 0):
+            with open(os.path.join(mf_repo, "src", f"gen{i}.py"), "w") as f:
+                f.write(CALC.split("\n\n\n")[1].replace("clamp", f"g{i}") + "\n")
+        if extra:
+            # a test file outside test_paths is never mutated as source, nor is the
+            # suite under test_paths: the count below is the diff's source and no more
+            with open(os.path.join(mf_repo, "src", "test_util.py"), "w") as f:
+                f.write(CALC.split("\n\n\n")[1] + "\n")
+        git("add", "-A", cwd=mf_repo)
+        git("commit", "-qm", "candidate", "--allow-empty", cwd=mf_repo)
+        return git("rev-parse", "HEAD", cwd=mf_repo)
+
+    def mf_run(cand, arm_id):
+        return evaluate_task_machine_rows(mf_prog, mf_repo, cand, mf_pin, arm_id, "feat",
+                                          call_log_path=mf_log)
+
+    mf_real = mf_commit(REAL)
+    ok_mf, recs_mf, sum_mf = mf_run(mf_real, "mf1")
+    check(ok_mf and recs_mf[0]["rc"] == 0 and recs_mf[0]["evidence"] == "author-reachable"
+          and "4 of 4 mutants killed" in recs_mf[0].get("mutation", ""),
+          f"N7 a real suite meets the floor through the jail: {recs_mf}")
+    mf_weak = mf_commit(REAL.split("    def test_low")[0])  # the seeded weak test: add only
+    ok_mw, recs_mw, sum_mw = mf_run(mf_weak, "mf2")
+    tail_mw = recs_mw[0]["tail"] if recs_mw else ""
+    check(not ok_mw and recs_mw[0]["rc"] == 1 and "mutation floor 0.5 not met" in tail_mw
+          and "killed 0 of 4 mutants (0.00)" in tail_mw and "AM-calc-" in tail_mw,
+          f"N7b a seeded weak test is refused by the floor: {sum_mw} {tail_mw[-300:]}")
+    # a large diff (100 mutants): the cap binds, the sample is even, and the filed row says so
+    mf_big = mf_commit(BIG, extra="large")
+    cap_was, globals()["MUTANT_CAP"] = MUTANT_CAP, 5
+    try:
+        ok_mb, recs_mb, sum_mb = mf_run(mf_big, "mf3")
+    finally:
+        globals()["MUTANT_CAP"] = cap_was
+    with open(mf_log, encoding="utf-8") as f:
+        big_rows = [ln for ln in f.read().splitlines() if "arm=mf3" in ln and "row=feat" in ln]
+    check(ok_mb and "5 of 5 mutants killed (sampled 5 of 100)" in recs_mb[0].get("mutation", "")
+          and len(big_rows) == 1 and "sampled=5of100" in big_rows[0] and "mutants=5" in big_rows[0],
+          f"N7c a row past the cap is sampled deterministically and the receipt says so: "
+          f"{recs_mb[0].get('mutation')} {big_rows}")
+    wall_was, globals()["MUTATION_WALL"] = MUTATION_WALL, 0
+    try:
+        ok_mw2, recs_mw2, sum_mw2 = mf_run(mf_big, "mf4")
+    finally:
+        globals()["MUTATION_WALL"] = wall_was
+    tail_mw2 = recs_mw2[0]["tail"] if recs_mw2 else ""
+    check(not ok_mw2 and recs_mw2[0]["rc"] == 1 and "ran out of its wall budget (0 s)" in tail_mw2,
+          f"N7d a floor the wall cannot measure is red and says so: {sum_mw2} {tail_mw2[-200:]}")
 
     # the hollow-suite battery rides the first-level suite (it jails)
     r9 = subprocess.run([sys.executable, "-I",
