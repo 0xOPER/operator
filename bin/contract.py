@@ -30,7 +30,11 @@ twin of the candidate, the same export with every body the seal does not pin emp
 A row that stays green cannot fail on wrong work: its result carries the
 reviewed-only label, which no row writes and nothing clears. The label rides the
 row's result, the receipts the reviewer reads and the weakest link of every task
-that rests on the row; it refuses nothing and blocks no promotion.
+that rests on the row; it refuses nothing and blocks no promotion. An
+expect_base_fail row that stays green on its twin fails on the base only because a
+path is new: it refuses, naming the two honest ways out. A row with a mutation
+floor (its own min_mutation_kill, or the charter's [evidence]) must then kill that
+share of the mutants of its changed source with its own tests.
 
 usage: contract.py <validate|lint|doctor|run|advance|done|setup|amend|forge> <program-dir> [row-id]
        contract.py --selftest | --first-level
