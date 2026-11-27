@@ -144,7 +144,7 @@ Rules (`bin/environment.py`, built):
   `OPERATOR_REQUIRE_LIVE=1`, where a skip is exit 2 and never a green suite
   (arms S1 to S1c, rows `EN-require-live`, `EN-scratch-build-fails`). Those
   arms have run green on one host, the Linux VM the review-fixes work used
-  (`first-level: OK (16 checks, live container arms)`, and under the
+  (`first-level: OK (18 checks, live container arms)`, and under the
   runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
   CI's first run with the switch has not happened as this is written.
 - A spec that mounts the host root, a container socket, a system directory, the
