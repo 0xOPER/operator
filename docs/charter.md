@@ -112,7 +112,7 @@ user = "1000:1000"                 # never root
 | `devices` | `gpu` binds the host's compute devices; a `/dev` path binds that device |
 | `mounts` | host paths the environment may see, each `ro` or `rw`, at the same path inside |
 | `network` | `none`, or a reach profile (section 5) |
-| `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit |
+| `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit (arm L4 of `bin/environment.py --first-level`, against a real daemon) |
 | `user` | `uid:gid`, both above zero, and the engine's own uid, so the files a run writes stay the engine's |
 | `rootfs` | read-only unless a path is declared writable |
 | `writable` | tmpfs mounts with a size, for scratch space |
@@ -126,7 +126,15 @@ Rules (`bin/environment.py`, built):
   before every run: an edited environment is an unsigned program.
 - No network, a read-only rootfs, every capability dropped, no new privileges,
   a size-capped log, and memory, CPU, process and wall limits. A runaway is
-  killed by its memory limit.
+  killed by its memory limit. The room suite proves the argv against the
+  shipped fixture, which isolates nothing (`--selftest`, arms D2 to D4); what
+  the daemon does with it is arms L1 to L9 of `--first-level`, which CI's
+  battery job runs through `scripts/run-first-level-selftests.sh` with
+  `OPERATOR_REQUIRE_LIVE=1`, where a skip is exit 2 and never a green suite
+  (arms S1 to S1c, rows `EN-require-live`, `EN-scratch-build-fails`). Those
+  arms have run green on one host, the Linux VM the review-fixes work used
+  (`first-level: OK (16 checks, live container arms)`); CI's first run with
+  the switch has not happened as this is written.
 - A spec that mounts the host root, a container socket, a system directory, the
   engine's own tree or state (an ancestor of either included, the law a seat's
   `ro` paths keep), or anything outside its own list refuses at validate
@@ -454,7 +462,7 @@ each row by delegation.
 | # | Milestone | Un-rails | Status |
 |---|---|---|---|
 | M0 | Charter law | the signed plan | this document |
-| M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The exit is the parked program's two rows closing as machine rows |
+| M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
 | M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`. Open: the hollow twin and the `reviewed-only` label, the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |

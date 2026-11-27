@@ -222,6 +222,11 @@ NEUTERS = [
     # first-level battery
     ("RFL-mute", RFL, """if [ "$rc" = 0 ] && grep -q ': OK' "$T/out"; then""", 'if [ "$rc" = 0 ]; then'),
     ("RFL-void", RFL, 'if [ "$ok" = 0 ] || [ "$ran" -lt "$FLOOR" ]; then', "if false; then"),
+    # the first-level runner's ceiling is per tool: the daemon's client needs more
+    # address space than the 1 GiB every other tool runs under (arm F)
+    ("RFL-ceiling-live", RFL,
+     '    bin/environment.py) echo 4194304 ;;',
+     '    bin/environment.py) echo 1048576 ;;'),
     # wave job
     ("WJ-subshell", WJ, '( . "$script" ) || {', '. "$script" || {'),
     ("WJ-count", WJ, """[ "$(grep -c '^line ' "$script")" = "$(wc -l <"$LINES")" ] || {""", "true || {"),
@@ -1744,6 +1749,16 @@ NEUTERS = [
     ('EN-door-wake', 'bin/environment.py',
      '                wake.connect(self.sock)',
      '                pass'),
+    # the live arms never skip silently (review F1: CI printed `skipped` and
+    # passed on every commit): where OPERATOR_REQUIRE_LIVE=1 says this host runs
+    # them a skip is exit 2, at both places the suite can skip; and a build that
+    # fails is never read as a missing busybox (arms S1 to S1d)
+    ('EN-require-live', 'bin/environment.py',
+     '    if os.environ.get("OPERATOR_REQUIRE_LIVE") == "1":',
+     '    if False:'),
+    ('EN-scratch-build-fails', 'bin/environment.py',
+     '            return None, "the scratch image didn\'t build: " + " ".join((r.stderr or r.stdout).split())[:160]',
+     '            return None, "no static busybox to build a scratch image from"'),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',

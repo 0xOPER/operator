@@ -29,12 +29,14 @@ usage: environment.py validate <program-dir> [--json]
        environment.py --selftest | --first-level
 env: OPERATOR_HOME, CALL_LOG_FILE, CONTRACT_REPO and CONTRACT_PIN when the arm
      ruling closes over a base commit, OPERATOR_CONTAINER_CLI (test seam: a
-     fixture under test/ in the runtime's shape)
+     fixture under test/ in the runtime's shape), OPERATOR_REQUIRE_LIVE=1
+     (the first-level suite's live container arms may not skip: exit 2)
 exit: 0 the command's own code, 1 refused or a finding, 2 usage or VOID,
       3 the call log is locked
 """
 import contextlib
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -1420,6 +1422,38 @@ def selftest():
               f"F7 an edited environment refuses at the door: {a.stderr[-160:]!r}")
         door_d.close()
         sign()
+        # S the live arms never skip silently (review F1: CI printed `skipped`
+        # and passed on every commit). A host that can't run them says so; with
+        # OPERATOR_REQUIRE_LIVE=1 (CI's battery job) that is exit 2, at both
+        # places the first-level suite can skip; and a build that fails is never
+        # reported as a missing busybox
+        real_which, real_scratch = shutil.which, globals()["scratch_image"]
+        old_live = os.environ.pop("OPERATOR_REQUIRE_LIVE", None)
+        try:
+            shutil.which = lambda name, *a, **k: real_which(name, *a, **k) if name != "docker" else None
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                check(first_level() == 0 and "skipped: no container runtime" in said.getvalue(),
+                      f"S1 no runtime on PATH: the suite says it skipped: {said.getvalue()!r}")
+            os.environ["OPERATOR_REQUIRE_LIVE"] = "1"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+                check(first_level() == 2 and "VOID" in said.getvalue()
+                      and "OPERATOR_REQUIRE_LIVE" in said.getvalue(),
+                      f"S1b no runtime where the live arms are required: {said.getvalue()!r}")
+            shutil.which = lambda name, *a, **k: "/nowhere/docker" if name == "docker" else real_which(name, *a, **k)
+            globals()["scratch_image"] = lambda _cli, bb=None: (None, "no static busybox to build a scratch image from")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+                check(first_level() == 2 and "no static busybox" in said.getvalue(),
+                      f"S1c no static busybox where the live arms are required: {said.getvalue()!r}")
+            globals()["scratch_image"] = real_scratch
+            _img, why = real_scratch(FAKE, bb=sys.executable)   # a runtime that refuses the build
+            check(_img is None and why.startswith("the scratch image didn't build: "),
+                  f"S1d a build that fails says so, never 'no static busybox': {why!r}")
+        finally:
+            shutil.which, globals()["scratch_image"] = real_which, real_scratch
+            if old_live is None:
+                os.environ.pop("OPERATOR_REQUIRE_LIVE", None)
+            else:
+                os.environ["OPERATOR_REQUIRE_LIVE"] = old_live
     finally:
         for k, v in old.items():
             if v is None:
@@ -1434,8 +1468,8 @@ def selftest():
 # --- first level: the real daemon -------------------------------------------------------
 
 
-def scratch_image(cli):
-    """A local image from the host's static busybox: no registry, no pull."""
+def static_busybox():
+    """/bin/busybox when it is a static executable (ldd says so), else None."""
     bb = "/bin/busybox"
     ldd = shutil.which("ldd")
     if not (os.path.isfile(bb) and os.access(bb, os.X_OK) and ldd):
@@ -1443,6 +1477,16 @@ def scratch_image(cli):
     ldd_out = subprocess.run([ldd, bb], capture_output=True)   # says so on either stream
     if b"not a dynamic executable" not in ldd_out.stdout + ldd_out.stderr:
         return None
+    return bb
+
+
+def scratch_image(cli, bb=None):
+    """A local image from the host's static busybox: no registry, no pull.
+    Returns (image, why): the image's id, or None and why it wasn't built. No
+    static busybox is the host's fact; a build that fails says it failed."""
+    bb = bb or static_busybox()
+    if not bb:
+        return None, "no static busybox to build a scratch image from"
     ctx = tempfile.mkdtemp(prefix="envimg.")
     try:
         os.makedirs(os.path.join(ctx, "bin"))
@@ -1451,14 +1495,31 @@ def scratch_image(cli):
         with open(os.path.join(ctx, "Dockerfile"), "w") as f:
             f.write("FROM scratch\nCOPY bin /bin\n")
         r = sh([cli, "build", "-q", "-t", "op-env-selftest:local", ctx])
-        return r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
+        image = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+        if r.returncode != 0 or not DIGEST_RE.fullmatch(image):
+            return None, "the scratch image didn't build: " + " ".join((r.stderr or r.stdout).split())[:160]
+        return image, None
     finally:
         shutil.rmtree(ctx, ignore_errors=True)
 
 
+def live_skip(why):
+    """The live arms didn't run, and the suite says so. Where OPERATOR_REQUIRE_LIVE
+    is 1 (CI's battery job) that is exit 2, never a green line: a suite that
+    skipped is not a suite that passed."""
+    if os.environ.get("OPERATOR_REQUIRE_LIVE") == "1":
+        print(f"first-level: VOID (live container arms skipped: {why}. "
+              "OPERATOR_REQUIRE_LIVE=1 says this host runs them: a container "
+              "runtime on PATH, a static /bin/busybox and ldd)", file=sys.stderr)
+        return 2
+    print(f"first-level: OK (live container arms skipped: {why})")
+    return 0
+
+
 def first_level():
     """The real daemon: the flags hold, the limits kill, the sealed overlay is the
-    pin's, and a worker's jail sees no container socket."""
+    pin's, and a worker's jail sees no container socket. A host that can't run
+    them skips and says so; with OPERATOR_REQUIRE_LIVE=1 that skip is VOID."""
     import ruling as ruling_mod
     ok, bad = [0], [0]
 
@@ -1471,13 +1532,10 @@ def first_level():
 
     cli = shutil.which("docker")
     if not cli:
-        print("first-level: OK (live container arms skipped: no container runtime on this host)")
-        return 0
-    image = scratch_image(cli)
-    if not image or not DIGEST_RE.fullmatch(image):
-        print("first-level: OK (live container arms skipped: no static busybox to build a "
-              "scratch image from)")
-        return 0
+        return live_skip("no container runtime on this host")
+    image, why = scratch_image(cli)
+    if not image:
+        return live_skip(why)
     BB = "/bin/busybox"
     old = {k: os.environ.get(k) for k in ENV_KEYS_OF_SUITES}
     base = tempfile.mkdtemp(prefix="environment-fl.")
