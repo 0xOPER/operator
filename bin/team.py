@@ -113,6 +113,27 @@ def sh(argv):
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
+def engine_roots():
+    """The engine's own tree and its state, resolved: what no seat's ro path and
+    no environment's mount (bin/environment.py) may touch, in either direction.
+    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset."""
+    default_oph = os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "operator")
+    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
+
+
+def crosses_engine(real, roots=None):
+    """Whether a resolved path touches the engine's own tree or state in EITHER
+    direction: inside it, or an ANCESTOR of it (/home would cross the engine,
+    its state and every key on the machine). One law for ro paths and mounts."""
+    for mine in (engine_roots() if roots is None else roots):
+        if real == mine or real.startswith(mine + os.sep) or \
+                mine.startswith(real + os.sep):
+            return True
+    return False
+
+
 def load(prog):
     """Parses and checks team.toml against contract.toml. Finding = refused (rc 1)."""
     path = os.path.join(prog, "team.toml")
@@ -212,11 +233,6 @@ def load(prog):
                     not all(isinstance(v, str) and v for v in ros):
                 raise Finding(f"seat {sname}: ro must be a non-empty list of "
                               f"absolute paths")
-            eng = os.path.realpath(ROOT)
-            default_oph = os.path.join(
-                os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-                "operator")
-            oph = os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
             resolved = [os.path.realpath(v) for v in ros]
             if len(set(resolved)) != len(resolved):
                 raise Finding(f"seat {sname}: ro names the same path twice "
@@ -233,12 +249,10 @@ def load(prog):
                                       f"own mounts; bind a data path instead")
                 if not os.path.exists(v):
                     raise Finding(f"seat {sname}: ro {v!r} doesn't exist on this host")
-                for mine in (eng, oph):
-                    if real == mine or real.startswith(mine + os.sep) or \
-                            mine.startswith(real + os.sep):
-                        raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
-                                      f"tree or state (or names an ancestor of it); "
-                                      f"bind a data path instead")
+                if crosses_engine(real):
+                    raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
+                                  f"tree or state (or names an ancestor of it); "
+                                  f"bind a data path instead")
         if "memory" in seat:
             if not isinstance(seat["memory"], dict):
                 raise Finding(f"seat {sname}: memory must be a table of r/w scopes")
@@ -830,6 +844,32 @@ human = true
         print("skipped: F1c crown leg (no legal writable dir on this host)")
     import shutil as _sh1c
     _sh1c.rmtree(_ro_dir, ignore_errors=True)
+    # F1e the engine's ONE fence, shared with an environment's mounts
+    # (bin/environment.py, mount_refusal): a path inside the engine's tree or
+    # its state, or an ANCESTOR of either, crosses it; and the state is
+    # OPERATOR_HOME, or where bin/lib/paths puts it when unset. Called directly,
+    # so it needs no writable path outside the jail's own mounts
+    _oh, _xdg = os.environ.get("OPERATOR_HOME"), os.environ.get("XDG_STATE_HOME")
+    os.environ.pop("OPERATOR_HOME", None)
+    os.environ["XDG_STATE_HOME"] = os.path.join(engine_adapters, "xdg")
+    _dflt = os.path.join(engine_adapters, "xdg", "operator")
+    try:
+        check(crosses_engine(os.path.join(os.path.realpath(ROOT), "bin", "x"))
+              and crosses_engine(os.path.dirname(os.path.realpath(ROOT)))
+              and crosses_engine(_dflt) and crosses_engine(_dflt + os.sep + "signers")
+              and crosses_engine(os.path.dirname(_dflt)),
+              "F1e inside the engine's tree or state, or an ancestor of either, crosses it")
+        check(not crosses_engine(os.path.join(engine_adapters, "elsewhere")),
+              "F1e a path that holds no part of the engine crosses nothing")
+    finally:
+        if _oh is None:
+            os.environ.pop("OPERATOR_HOME", None)
+        else:
+            os.environ["OPERATOR_HOME"] = _oh
+        if _xdg is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = _xdg
     # F1d a seat's environments: a list of names, each one declared in the
     # charter the owner signs; env_minutes is what the seat may spend inside them
     def env_team(extra, budget=""):

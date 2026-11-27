@@ -135,8 +135,10 @@ def short_dir():
 
 
 def extra_roots():
-    home = os.environ.get("OPERATOR_HOME")
-    return (ROOT,) + ((os.path.realpath(home),) if home else ())
+    """The engine's own tree and its state: what no environment may mount, the
+    same two roots a seat's ro paths may never touch (bin/team.py)."""
+    import team as team_mod
+    return team_mod.engine_roots()
 
 
 # --- the charter ------------------------------------------------------------------------
@@ -247,6 +249,7 @@ def pin_ok(pin):
 
 def mount_refusal(host, roots=()):
     """Why an environment may not mount this host path, or None when it may."""
+    import team as team_mod
     p = os.path.normpath(host)
     if p != host or "//" in host:
         return f"{host!r}: write it as one clean absolute path"
@@ -256,9 +259,10 @@ def mount_refusal(host, roots=()):
         return f"{host!r} is a container socket: the engine is the only container client"
     if p.startswith(SYSTEM_PREFIXES):
         return f"{host!r} is a system path: a spec mounts data, never the host"
-    for root in roots:
-        if p == root or p.startswith(root + "/"):
-            return f"{host!r} is the engine's own tree or state"
+    # the ro law of bin/team.py, literal and resolved: inside the engine's tree
+    # or state, or an ANCESTOR of either, crosses it
+    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):
+        return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
     if p in RESERVED or p.startswith("/w/"):
         return f"{host!r} is a path the door uses inside the environment"
     return None
@@ -1035,8 +1039,29 @@ def selftest():
         validates("system path", "V5 /proc is refused", charter_text(mounts='["/proc/x:ro"]'))
         validates("engine's own tree", "V6 the engine's tree is refused",
                   charter_text(mounts=f'["{ROOT}/bin:ro"]'))
+        validates("names an ancestor", "V6b an ancestor of the engine's tree is refused",
+                  charter_text(mounts=f'["{os.path.dirname(ROOT)}:rw"]'))
         validates("engine's own tree", "V7 the engine's state is refused",
                   charter_text(mounts=f'["{home}/signers:ro"]'))
+        validates("names an ancestor", "V7b an ancestor of the engine's state is refused",
+                  charter_text(mounts=f'["{os.path.dirname(home)}:rw"]'))
+        # V7c with OPERATOR_HOME unset the state is where bin/team.py puts it
+        # (XDG_STATE_HOME, else ~/.local/state): inside it and across it refuse too
+        xdg = os.path.join(base, "xdg-state")
+        old_xdg = os.environ.get("XDG_STATE_HOME")
+        os.environ.pop("OPERATOR_HOME", None)
+        os.environ["XDG_STATE_HOME"] = xdg
+        try:
+            validates("engine's own tree", "V7c with OPERATOR_HOME unset the default state is refused",
+                      charter_text(mounts=f'["{xdg}/operator/sub:rw"]'))
+            validates("names an ancestor", "V7d and so is an ancestor of it",
+                      charter_text(mounts=f'["{xdg}:rw"]'))
+        finally:
+            os.environ["OPERATOR_HOME"] = home
+            if old_xdg is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_xdg
         validates("never root", "V8 root is refused", charter_text(user='"0:0"'))
         validates("limits names memory", "V9 a missing memory limit is refused",
                   charter_text(limits="cpus = 1\n  pids = 16\n  wall = 30"))

@@ -801,16 +801,23 @@ NEUTERS = [
      '                                      f"own mounts; bind a data path instead")\n'
      '                if not os.path.exists(v):\n'
      '                    raise Finding(f"seat {sname}: ro {v!r} doesn\'t exist on this host")\n'
-     '                for mine in (eng, oph):\n'
-     '                    if real == mine or real.startswith(mine + os.sep) or \\\n'
-     '                            mine.startswith(real + os.sep):\n'
-     '                        raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "',
+     '                if crosses_engine(real):\n'
+     '                    raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "',
      '                pass\n'
      '                if False:\n'
      '                    raise None\n'
-     '                for mine in (eng, oph):\n'
-     '                    if False:\n'
-     '                        raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "'),
+     '                if False:\n'
+     '                    raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "'),
+    # the engine's two fences (a seat's ro paths, an environment's mounts) share
+    # ONE law: inside the engine's tree or state, or an ANCESTOR of either,
+    # crosses it; and the state is OPERATOR_HOME or where bin/lib/paths puts it
+    # when unset, so an unset home protects the default state all the same
+    ("TM-engine-ancestor", TM,
+     '                mine.startswith(real + os.sep):',
+     '                False:'),
+    ("TM-engine-default-state", TM,
+     '    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)',
+     '    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or "")'),
     # the gate verifies adapter provenance from the run dir
     # (the full block, third line included -- the rc suffix fold orphaned the
     # two-line anchor and the ratchet read it as a parse VOID; the K4 arm
@@ -1580,8 +1587,14 @@ NEUTERS = [
      '    if p.rsplit("/", 1)[-1].endswith(".sock") or any(s in p for s in SOCKETS):\n        return f"{host!r} is a container socket: the engine is the only container client"\n',
      ''),
     ('EN-engine-tree', 'bin/environment.py',
-     '        if p == root or p.startswith(root + "/"):',
-     '        if False:'),
+     '    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):',
+     '    if False:'),
+    # the mount fence's state root is the one bin/team.py computes: OPERATOR_HOME,
+    # or its default when unset (arms V7, V7c, V7d); the ancestor half of the law
+    # and the default itself are TM-engine-ancestor and TM-engine-default-state
+    ('EN-mount-default-state', 'bin/environment.py',
+     '    return team_mod.engine_roots()',
+     '    return (os.path.realpath(ROOT),)'),
     ('EN-mountreal', 'bin/environment.py',
      '        real = os.path.realpath(host)\n        # a symlink into a refused root refuses too',
      '        real = host\n        # a symlink into a refused root refuses too'),

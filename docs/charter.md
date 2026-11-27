@@ -127,8 +127,11 @@ Rules (`bin/environment.py`, built):
 - No network, a read-only rootfs, every capability dropped, no new privileges,
   a size-capped log, and memory, CPU, process and wall limits. A runaway is
   killed by its memory limit.
-- A spec that mounts the host root, a container socket, a system directory or
-  anything outside its own list refuses at validate.
+- A spec that mounts the host root, a container socket, a system directory, the
+  engine's own tree or state (an ancestor of either included, the law a seat's
+  `ro` paths keep), or anything outside its own list refuses at validate
+  (`bin/environment.py --selftest`, arms V3 to V7d; rows `EN-engine-tree`,
+  `EN-mount-default-state`, `TM-engine-ancestor`, `TM-engine-default-state`).
 - Every run writes a receipt into the hash-chained call log: environment, image
   digest, argv hash, exit code, duration, runtime, and a fingerprint of what
   the run left in its work directory: every regular file's path and bytes,
