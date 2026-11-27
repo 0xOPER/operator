@@ -2059,6 +2059,14 @@ NEUTERS = [
     # a kill below the floor is red and names the floor, the share and the survivors;
     # a floor the wall cannot measure, or a kept green whose mutants were never
     # counted, never reads as met ---
+    ('CT-no-charter-import', CT,
+     '    if not os.path.isfile(os.path.join(prog, "charter.toml")):\n'
+     '        return None\n'
+     '    import environment as env_mod\n'
+     '    doc = env_mod.charter(prog)\n',
+     '    import environment as env_mod\n'
+     '    doc = env_mod.charter(prog)\n',
+     'test/evidence-check.py'),
     ('CT-mut-unmeasured', CT,
      '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
      '        True)', 'test/evidence-check.py'),

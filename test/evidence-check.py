@@ -16,6 +16,7 @@ exit: 0 every arm holds, 1 one failed
 """
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -292,6 +293,19 @@ def main():
           f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
 
     # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
+    # F0 a program without a charter is answered without importing environment.py:
+    # every contract load asks (each child the selftest starts, run.py, team.py),
+    # and the import is that process's to compile. Read from sys.modules, never a clock
+    f0 = prog('schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+              'seat = "x"\nreviewer = "y"\ncmd = "grep -q x a"\n')
+    r0 = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys\nsys.path.insert(0, sys.argv[2])\nimport contract\n"
+         "contract.load(sys.argv[1])\nsys.exit(1 if 'environment' in sys.modules else 0)",
+         f0, os.path.join(ROOT, "bin")], stdin=subprocess.DEVNULL)
+    check(r0.returncode == 0, f"F0 a program without a charter loads without importing "
+          f"environment.py (rc={r0.returncode})")
+
     # F1 the row key is a share on a row with its own tests, inside a charter, never
     # below the charter's own floor; the charter's default reaches every row with
     # test_paths, and no row without, and nothing runs without a charter

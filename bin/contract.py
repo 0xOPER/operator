@@ -201,7 +201,12 @@ def _charter_environments(prog):
 
 def _charter_evidence(prog):
     """The charter's `[evidence]` table, {} for a charter without one and None for a
-    program without a charter: the degenerate charter, where nothing new runs."""
+    program without a charter: the degenerate charter, where nothing new runs. A
+    program without a charter.toml is answered before anything is imported, as
+    _charter_environments answers it: every contract load asks, and importing
+    environment.py to hear "no charter" costs each asking process its compile."""
+    if not os.path.isfile(os.path.join(prog, "charter.toml")):
+        return None
     import environment as env_mod
     doc = env_mod.charter(prog)
     if doc is None:
