@@ -106,6 +106,7 @@ test/canary-walk.sh
 test/citation-seal-check.sh
 test/cleanroom.sh
 test/conformance.sh
+test/evidence-check.py
 test/fence-placement.sh
 test/forge/hollow.py
 test/forge/sealed.py

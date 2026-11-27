@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""evidence-check -- bin/contract.py's evidence arms (docs/charter.md section 8), room-safe.
+
+The hollow twin and the reviewed-only label, the exact and the measured lint
+against existence-class anchors, the mutation floor's law and its caps, the
+evidence mix: the arms that fail when one of those guards is neutered (the
+CT-* rows of test/neuters.py that name this script). They live here, not in
+contract.py --selftest, on purpose: that suite starts 63 child interpreters
+and each compiles the whole file, so every line added to it is paid 63 times
+over (measured before the move: a second on the suite, which the ratchet then
+runs again for every row that names it). The jail arms stay where their
+fixtures are, in contract.py --first-level.
+
+usage: test/evidence-check.py            (by hand: python3 -I test/evidence-check.py)
+exit: 0 every arm holds, 1 one failed
+"""
+import os
+import shutil
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin"))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+import contract as ct  # noqa: E402
+# the engine's names as the module holds them: a neutered contract.py is the one imported
+from contract import (Finding, MUTANT_CAP, REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN,  # noqa: E402
+                      TWIN_RED, cmd_lint, effective_label_of, evaluate,
+                      evaluate_task_machine_rows, format_mix, hollow_export, judge_mutants,
+                      judge_twin, kept_result, label_line, load, mutant_budget,
+                      mutant_deadline, mutants_of, record, result_evidence, result_labels,
+                      results_for, sample_mutants, task_mix, twinnable)
+
+# the fixture contract the arms load: a sealed row and a ruling row that rests on it
+SOUND = """schema = 2
+[[row]]
+id = "tests.frozen"
+stage = "design"
+desc = "Acceptance tests exist and fail on the base"
+kind = "run"
+seat = "test-author"
+reviewer = "reviewer"
+cmd = "python3 -I $PROG/tools/expect-red.py"
+oracle = ["tests"]
+
+[[row]]
+id = "ship.signoff"
+stage = "ship"
+desc = "Owner approves"
+kind = "ruling"
+seat = "owner"
+reviewer = "owner2"
+deps = ["tests.frozen"]
+"""
+
+
+def main():
+    ok = [0]
+    bad = [0]
+
+    def check(cond, label):
+        if cond:
+            ok[0] += 1
+        else:
+            bad[0] += 1
+            print(f"FAIL {label}", file=sys.stderr)
+
+    def prog(doc):
+        d = tempfile.mkdtemp(prefix="ev.")
+        with open(os.path.join(d, "contract.toml"), "w") as f:
+            f.write(doc)
+        return d
+
+    # --- evidence (M3): the hollow twin and the reviewed-only label ---------------
+    # T1 the recipe: bodies leave, paths, modes and what the seal pins stay, links
+    # are never followed (what test/forge/hollow.py knows of hollowing, one recipe)
+    tw = tempfile.mkdtemp(prefix="twin.")
+    try:
+        def put(rel, body, mode=None):
+            fp = os.path.join(tw, "x", rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "wb") as f:
+                f.write(body)
+            if mode is not None:
+                os.chmod(fp, mode)
+
+        def body(rel):
+            return open(os.path.join(tw, "x", rel), "rb").read()
+
+        os.makedirs(os.path.join(tw, "x"))
+        put("src/a.py", b"v = 1\n")
+        put("src/run.sh", b"echo hi\n", 0o755)
+        put("src/pkg/a/tests/v.txt", b"vectors\n")
+        put("tests/t.py", b"def test_a():\n    assert 1\n")
+        put("tests/data/vectors.txt", b"secret\n")
+        put("pytest.ini", b"[pytest]\n")
+        put("README.md", b"docs\n")
+        put("empty.txt", b"")
+        os.symlink("a.py", os.path.join(tw, "x", "src", "link.py"))
+        n = hollow_export(os.path.join(tw, "x"), (["pytest.ini"], ["tests", "src/pkg/**/tests"]))
+        check(n == 3 and body("src/a.py") == b"" and body("README.md") == b""
+              and body("src/run.sh") == b"" and body("src/pkg/a/tests/v.txt") == b"vectors\n"
+              and os.stat(os.path.join(tw, "x", "src", "run.sh")).st_mode & 0o111
+              and body("tests/t.py") == b"def test_a():\n    assert 1\n"
+              and body("tests/data/vectors.txt") == b"secret\n"
+              and body("pytest.ini") == b"[pytest]\n" and body("empty.txt") == b""
+              and os.path.islink(os.path.join(tw, "x", "src", "link.py"))
+              and body("src/link.py") == b"",
+              f"T1 the twin keeps paths, modes and the seal, and empties the rest: {n}")
+        n2 = hollow_export(os.path.join(tw, "x"), ([], []))
+        check(n2 == 4 and body("tests/t.py") == b"" and body("pytest.ini") == b""
+              and body("src/pkg/a/tests/v.txt") == b"" and body("src/link.py") == b"",
+              f"T1b nothing kept empties the tests too, a link is left alone: {n2}")
+    finally:
+        shutil.rmtree(tw, ignore_errors=True)
+    # T2 no row writes the label: neither a key nor an evidence value
+    for doc_ro, needle, shape in (
+        (SOUND.replace('oracle = ["tests"]', 'oracle = ["tests"]\nreviewed_only = false', 1),
+         "no row sets, clears or renames", "a key"),
+        (SOUND.replace('oracle = ["tests"]', 'oracle = ["tests"]\nevidence = "reviewed-only"', 1),
+         "no row writes the reviewed-only label", "an evidence value"),
+    ):
+        try:
+            load(prog(doc_ro))
+            check(False, f"T2 the label cannot be forged through {shape}")
+        except Finding as e:
+            check(needle in str(e), f"T2 the label cannot be forged through {shape}: {e}")
+    # T3 the label is the twin's verdict: a green is reviewed-only exactly when its
+    # hollow twin stayed green; a red, an unmeasured result and a twin that went red
+    # keep the row's own label
+    sealed = {"id": "suite", "kind": "run", "evidence": "sealed"}
+    reach = {"id": "docs", "kind": "run", "evidence": "author-reachable"}
+    check(result_evidence(reach, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_RED}) == "sealed"
+          and result_evidence(sealed, 0, None) == "sealed"
+          and result_evidence(sealed, 0, {}) == "sealed"
+          and result_evidence(sealed, 1, {"twin": TWIN_GREEN}) == "sealed",
+          "T3 a green is reviewed-only exactly when its hollow twin stayed green")
+    check(result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
+                           "require": ["docs/**"]}, 0) == REVIEWED_ONLY
+          and result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
+                               "require": ["docs/**"], "forbid": ["secrets/**"]}, 0)
+          == "author-reachable"
+          and result_evidence({"id": "t", "kind": "tsv", "evidence": "author-reachable"}, 0)
+          == "author-reachable"
+          and twinnable(sealed) and not twinnable({"kind": "run", "driver": "external"})
+          and not twinnable({"kind": "git"}),
+          "T3b a git row that only requires paths is its own hollow twin; a forbid row, "
+          "a tsv row and a verdict row are not")
+    # T4 the label is the weakest link: a task resting on a reviewed-only row says so,
+    # and one that does not rest on it is untouched
+    t4 = load(prog('schema = 2\n'
+                   '[[row]]\nid = "docs"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+                   'reviewer = "y"\ncmd = "grep -q x a.md"\n'
+                   '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+                   'reviewer = "y"\ncmd = "pytest -q"\noracle = ["tests"]\n'
+                   '[[row]]\nid = "ship"\nstage = "t"\ndesc = "d"\nkind = "ruling"\nseat = "o"\n'
+                   'reviewer = "p"\ndeps = ["docs"]\n'))
+    check(effective_label_of(t4, "ship") == "author-reachable"
+          and effective_label_of(t4, "ship", {"docs": REVIEWED_ONLY}) == REVIEWED_ONLY
+          and effective_label_of(t4, "ship", {"suite": REVIEWED_ONLY}) == "author-reachable"
+          and effective_label_of(t4, "suite", {"suite": REVIEWED_ONLY}) == REVIEWED_ONLY,
+          "T4 a reviewed-only row is the weakest link of every task that rests on it")
+    # T5 the twin's verdict rides the filed row, and an unmeasured green is not kept
+    t5_base = tempfile.mkdtemp(prefix="twin-log.")
+    old_clf = os.environ.get("CALL_LOG_FILE")
+    os.environ["CALL_LOG_FILE"] = os.path.join(t5_base, "cl.tsv")
+    try:
+        t5 = load(prog(SOUND))
+        rf = os.path.join(t5_base, "rf.out")
+        open(rf, "w").write("ok\n")
+        cid = record("tests.frozen", "c" * 40, "-", 0, rf, t5["prog_key"], pin="b" * 40,
+                     marks=(("twin", TWIN_GREEN),))
+        facts = {}
+        got = results_for(t5, "c" * 40, "-", pin="b" * 40, facts=facts)
+        fkey = ("tests.frozen", "c" * 40, "-")
+        check(got.get(fkey) == (0, cid) and facts.get(fkey, {}).get("twin") == TWIN_GREEN
+              and facts.get(fkey, {}).get("rc") == "0"
+              and result_evidence(t5["by_id"]["tests.frozen"], 0, facts.get(fkey)) == REVIEWED_ONLY
+              and not kept_result(t5["by_id"]["tests.frozen"], 0, {"rc": "0"})
+              and kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED})
+              and kept_result(t5["by_id"]["tests.frozen"], 1, {}),
+              f"T5 the twin's verdict rides the filed row: {facts}")
+    finally:
+        if old_clf is None:
+            os.environ.pop("CALL_LOG_FILE", None)
+        else:
+            os.environ["CALL_LOG_FILE"] = old_clf
+        shutil.rmtree(t5_base, ignore_errors=True)
+    # T6 the evaluators: every run row is asked for its twin, the verdict becomes the
+    # receipt's label and the summary's word, and an unmeasured kept green re-runs
+    # (run_check is scripted here: its own twin run is the first-level suite's arm)
+    t6p = prog('schema = 2\n[[row]]\nid = "docs"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+               'seat = "w"\nreviewer = "r"\ncmd = "grep -q x a.md"\n'
+               '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+               'reviewer = "r"\ncmd = "pytest -q"\noracle = ["tests"]\n')
+    t6_base = tempfile.mkdtemp(prefix="twin-ev.")
+    real_check, seen = ct.run_check, []
+
+    def scripted_check(row, *_a, record_log=True, **kw):
+        # as run_check: a verdict exists only when the caller asked for the twin
+        seen.append((row["id"], kw.get("twin", False)))
+        green = row["id"] == "docs"  # the docs row cannot fail on wrong work
+        facts = {"twin": TWIN_GREEN if green else TWIN_RED} if kw.get("twin") else {}
+        return 0, "stub.out", "c-" + row["id"], facts
+
+    ct.run_check = scripted_check
+    try:
+        norepo = os.path.join(t6_base, "norepo")
+        ok6, recs6, sum6 = evaluate_task_machine_rows(
+            t6p, norepo, "d" * 40, "e" * 40, "t6", "docs", call_log_path=os.path.join(t6_base, "none.tsv"))
+        seen6 = list(seen)
+        t6c = load(t6p)
+        red6, lines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]], {}, facts={})
+        n_seen = len(seen)
+        kept6, klines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]],
+                                  {("docs", "d" * 40, "t6"): (0, "old")}, facts={})
+        n_unmeasured = len(seen) - n_seen
+        meas6, mlines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]],
+                                  {("docs", "d" * 40, "t6"): (0, "old")},
+                                  facts={("docs", "d" * 40, "t6"): {"twin": TWIN_GREEN}})
+        check(ok6 and [r["evidence"] for r in recs6] == [REVIEWED_ONLY, "sealed"]
+              and recs6[0].get("twin") == TWIN_GREEN and recs6[1].get("twin") == TWIN_RED
+              and "docs=green[reviewed-only]" in sum6 and "suite=green[sealed]" in sum6
+              and seen6 == [("docs", True), ("suite", True)],
+              f"T6 each run row runs its twin and wears its verdict: {sum6} {seen6}")
+        check(red6 == 0 and "evidence=reviewed-only" in lines6[0]
+              and n_unmeasured == 1 and "(kept:" not in klines6[0]
+              and kept6 == 0 and "(kept: result key matches) evidence=reviewed-only" in mlines6[0],
+              f"T6b evaluate labels, re-runs an unmeasured green and keeps a measured one: "
+              f"{lines6} {klines6} {mlines6}")
+    finally:
+        ct.run_check = real_check
+        shutil.rmtree(t6_base, ignore_errors=True)
+
+    # --- refusals for lies (M3): the lint against existence-class anchors --------
+    # E1 the shape load can name exactly: a bare test/[ predicate over literals
+    # cannot carry expect_base_fail, and the refusal names both honest ways out
+    E_ROW = ('schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+             'seat = "x"\nreviewer = "y"\ncmd = ')
+    for toml_cmd, label in (('"test -f src/new.py"', "test -f"), ('"[ -e src/new.py ]"', "[ -e ]"),
+                            ('"test -s out.md"', "test -s"), ('"/bin/test -d src"', "an absolute test")):
+        try:
+            load(prog(E_ROW + toml_cmd + "\nexpect_base_fail = true\n"))
+            check(False, f"E1 {label} cannot carry expect_base_fail")
+        except Finding as e:
+            check("existence-class anchor" in str(e) and "`control` twin" in str(e)
+                  and "reviewed-only label" in str(e),
+                  f"E1 {label} cannot carry expect_base_fail, both ways out named: {e}")
+    # E2 everything else is left to the measurement: these load, the twin judges them
+    for toml_cmd in ('"[ -f a ] || [ -f b ]"', '"[ -f src/new.py ] && echo have"',
+                     '"ls src/new.py"', '"test -f xxx \\"$(cat where)\\""',
+                     '"python3 -I -c \\"import sys; sys.exit(1)\\""'):
+        try:
+            load(prog(E_ROW + toml_cmd + "\nexpect_base_fail = true\n"))
+            check(True, f"E2 {toml_cmd} loads: the measurement judges it")
+        except Finding as e:
+            check(False, f"E2 {toml_cmd} loads: the measurement judges it: {e}")
+    # E3 the measurement: a green whose hollow twin stayed green is an existence-class
+    # anchor when the row claims expect_base_fail (refused, the verdict still filed);
+    # the same green without the claim is only labelled; a twin that went red, a
+    # candidate that went red, or no twin at all changes nothing
+    e_row = {"id": "exist", "kind": "run", "evidence": "author-reachable", "expect_base_fail": True}
+    plain = {k: v for k, v in e_row.items() if k != "expect_base_fail"}
+    rc_e, facts_e, note_e = judge_twin(e_row, 0, 0)
+    rc_p, facts_p, note_p = judge_twin(plain, 0, 0)
+    check(rc_e == 1 and facts_e == {"twin": TWIN_GREEN} and b"existence-class anchor" in note_e
+          and b"`control` twin" in note_e and b"reviewed-only label" in note_e
+          and rc_p == 0 and facts_p == {"twin": TWIN_GREEN} and not note_p
+          and judge_twin(e_row, 0, 1) == (0, {"twin": TWIN_RED}, b"")
+          and judge_twin(e_row, 0, None) == (0, {}, b"")
+          and judge_twin(e_row, 3, None) == (3, {}, b"")
+          and result_evidence(plain, rc_p, facts_p) == REVIEWED_ONLY,
+          "E3 the twin refuses an expect_base_fail row that cannot fail, and labels the rest")
+    # E4 lint: a row with no anchor is no finding. It is named, so the author sees
+    # which rows will be reviewed-only unless they can fail
+    import contextlib
+    import io
+    lint_out = io.StringIO()
+    lint_rc = 0
+    try:
+        with contextlib.redirect_stdout(lint_out):
+            cmd_lint(prog('schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "real check"\n'
+                          'kind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "grep -q x a.md"\n'))
+    except SystemExit as e:
+        lint_rc = e.code or 0
+    check(lint_rc == 0 and "findings=0" in lint_out.getvalue()
+          and "unanchored=1" in lint_out.getvalue() and "unanchored a:" in lint_out.getvalue()
+          and "reviewed-only unless its hollow twin stays red" in lint_out.getvalue(),
+          f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
+
+    # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
+    # F1 the row key is a share on a row with its own tests, inside a charter, never
+    # below the charter's own floor; the charter's default reaches every row with
+    # test_paths, and no row without, and nothing runs without a charter
+    TP_ROW = ('schema = 2\n[[row]]\nid = "feat"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+              'reviewer = "y"\ncmd = "python3 -m unittest discover -s tests"\n'
+              'expect_base_fail = true\ntest_paths = ["tests"]\n')
+    CHARTER = 'schema = 1\nname = "m3"\n[evidence]\nmin_mutation_kill = 0.3\n'
+
+    def floor_files(files):
+        d = prog(files["contract"])
+        if "charter" in files:
+            with open(os.path.join(d, "charter.toml"), "w") as f:
+                f.write(files["charter"])
+        return d
+
+    def floor_of(files):
+        return load(floor_files(files))["by_id"]["feat"]["mutation_floor"]
+
+    def floor_refused(files, needle, label):
+        try:
+            load(floor_files(files))
+            check(False, label)
+        except Finding as e:
+            check(needle in str(e), f"{label}: {e}")
+
+    for bad_floor in ('min_mutation_kill = "most"', "min_mutation_kill = 1.5",
+                      "min_mutation_kill = true"):
+        floor_refused({"contract": TP_ROW + bad_floor + "\n", "charter": CHARTER},
+                      "share between 0 and 1", f"F1 {bad_floor} is no share")
+    floor_refused({"contract": 'schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+                              'seat = "x"\nreviewer = "y"\ncmd = "grep -q x a"\nmin_mutation_kill = 0.5\n',
+                   "charter": CHARTER}, "requires test_paths",
+                  "F1 a row without its own tests has no floor")
+    floor_refused({"contract": TP_ROW + "min_mutation_kill = 0.5\n"}, "needs a charter.toml",
+                  "F1 the floor never runs in a program without a charter")
+    floor_refused({"contract": TP_ROW + "min_mutation_kill = 0.2\n", "charter": CHARTER},
+                  "below the charter's floor 0.3",
+                  "F1 a row may ask for more evidence, never less")
+    check(floor_of({"contract": TP_ROW, "charter": CHARTER}) == 0.3
+          and floor_of({"contract": TP_ROW + "min_mutation_kill = 0.9\n", "charter": CHARTER}) == 0.9
+          and floor_of({"contract": TP_ROW + "min_mutation_kill = 0\n",
+                        "charter": 'schema = 1\nname = "m3"\n'}) == 0.0
+          and floor_of({"contract": TP_ROW}) is None
+          and floor_of({"contract": TP_ROW.replace('expect_base_fail = true\ntest_paths = ["tests"]\n', ""),
+                        "charter": CHARTER}) is None,
+          "F1 the charter's floor is the default for a row with its own tests; a row may raise it")
+    # F2 the wall cap over twice the candidate's run (on a coarse rung, so timing noise
+    # moves the count rarely) sizes the sample; the cap and the diff bound it
+    check(mutant_budget(0.05) == (0.25, MUTANT_CAP) and mutant_budget(3) == (4, MUTANT_CAP)
+          and mutant_budget(16) == (16, 18) and mutant_budget(16.2) == (32, 9)
+          and mutant_budget(64) == (64, 4) and mutant_budget(900) == (512, 1)
+          and mutant_deadline(600, 0.25) == 10 and mutant_deadline(600, 16) == 64
+          and mutant_deadline(60, 16) == 60,
+          f"F2 the sample is the wall cap over twice the candidate's rung: "
+          f"{[mutant_budget(t) for t in (0.05, 3, 16, 16.2, 64, 900)]}")
+    # F3 a row past the cap is sampled deterministically and evenly, ends included
+    many = [{"id": f"AM-x-{i:04d}"} for i in range(1000)]
+    s1, s2 = sample_mutants(many, MUTANT_CAP), sample_mutants(many, MUTANT_CAP)
+    check(s1 == s2 and len(s1) == MUTANT_CAP and s1[0] is many[0] and s1[-1] is many[-1]
+          and len({m["id"] for m in s1}) == MUTANT_CAP
+          and sample_mutants(many[:3], MUTANT_CAP) == many[:3] and sample_mutants(many, 1) == many[:1],
+          "F3 a row past the cap is sampled deterministically, evenly spaced, ends included")
+    # F4 the generator the project already scores itself with makes the mutants, in its
+    # order; test files are never source; what does not parse yields none
+    src_f = b"def clamp(v, lo):\n    if v < lo:\n        return lo\n    return v\n"
+    muts = mutants_of([("src/calc.py", src_f), ("src/broken.py", b"def x(:\n"),
+                       ("src/latin.py", b"v = '\xff'\n")])
+    check(len(muts) >= 2 and all(m["file"] == "src/calc.py" for m in muts)
+          and [m["id"] for m in muts] == [m["id"] for m in mutants_of([("src/calc.py", src_f)])]
+          and TEST_FILE_RE.search("tests/test_a.py") and TEST_FILE_RE.search("pkg/conftest.py")
+          and TEST_FILE_RE.search("src/x_test.py") and not TEST_FILE_RE.search("src/latest.py"),
+          f"F4 the existing generator makes the mutants, in its order: {[m['id'] for m in muts]}")
+    # F5 a kill below the floor is red, and the note names the floor, the share, the
+    # surviving mutants' ids, the timeouts and the sample; at or above it is green
+    surv = [{"id": "AM-calc-0001", "file": "src/calc.py", "line": 2}]
+    rc_f, note_f, facts_f = judge_mutants(0.5, 1, 4, surv, 1, "4of40")
+    check(rc_f == 1 and b"mutation floor 0.5 not met" in note_f
+          and b"killed 1 of 4 mutants (0.25)" in note_f and b"AM-calc-0001 (src/calc.py:2)" in note_f
+          and b"1 killed by timeout" in note_f
+          and b"sampled 4 of 40, evenly spaced by position" in note_f
+          and facts_f == {"mutants": "4", "killed": "1", "timeouts": "1", "sampled": "4of40"}
+          and judge_mutants(0.25, 1, 4, surv) == (0, b"", {"mutants": "4", "killed": "1"})
+          and judge_mutants(0.0, 0, 4, surv)[0] == 0,
+          "F5 a kill below the floor is red, naming the floor, the share and the survivors")
+    # F6 a kept green with a floor is kept only when its mutants were counted
+    frow = dict(sealed, mutation_floor=0.5)
+    check(kept_result(frow, 0, {"twin": TWIN_RED}) is False
+          and kept_result(frow, 0, {"twin": TWIN_RED, "killed": "4"}) is True
+          and kept_result(frow, 1, {}) is True and kept_result(sealed, 0, {"twin": TWIN_RED}) is True,
+          "F6 a kept green with a floor is kept only when its mutants were counted")
+
+    # --- the evidence mix (M3): one task's rows, counted by what their results earned
+    g_rows = [
+        {"id": "suite", "kind": "run", "evidence": "sealed", "oracle": ["tests"]},
+        {"id": "lint", "kind": "run", "evidence": "sealed", "oracle": ["Makefile"], "env": "tests"},
+        {"id": "docs", "kind": "run", "evidence": "author-reachable"},
+        {"id": "notes", "kind": "run", "evidence": "author-reachable"},
+        {"id": "paths", "kind": "git", "evidence": "author-reachable", "require": ["docs/**"]},
+        {"id": "sign", "kind": "ruling", "evidence": "human"},
+    ]
+    g_rec = [{"id": "suite", "rc": 0, "twin": TWIN_RED},
+             {"id": "lint", "rc": 0, "twin": TWIN_RED, "env": "tests"},
+             {"id": "docs", "rc": 0, "twin": TWIN_GREEN}, {"id": "paths", "rc": 0}]
+    g_mix = task_mix(g_rows, g_rec)
+    check(g_mix == {REVIEWED_ONLY: 2, "sealed": 2, "author-reachable": 1, "human": 1,
+                    "environment_receipts": 1, "reviewed_only_only": False}
+          and format_mix(g_mix) == "2 reviewed-only, 2 sealed, 1 author-reachable, "
+          "1 human, 1 environment receipt",
+          f"G1 a task's mix counts each label, the environment receipts and the git row: {g_mix}")
+    g_weak = task_mix([g_rows[2]], g_rec[2:])
+    check(g_weak[REVIEWED_ONLY] == 1 and g_weak["reviewed_only_only"] is True
+          and format_mix(g_weak) == "1 reviewed-only"
+          and task_mix([g_rows[0]], g_rec[:1])["reviewed_only_only"] is False
+          and task_mix([g_rows[5]])["reviewed_only_only"] is False
+          and task_mix([g_rows[2]])["reviewed_only_only"] is False
+          and format_mix(task_mix([])) == "no rows",
+          "G1b only a task whose every machine row is reviewed-only closes on it alone")
+
+    # G2 the CLI's mix (advance, done): a row that ran wears the label its result
+    # earned, a row not run yet its shape's, in a fixed order with zeros left out
+    t7 = load(prog(SOUND))
+    key7 = ("tests.frozen", "c" * 7, "-")
+    lab7 = result_labels(t7, "c" * 7, "-", {key7: (0, "c1")}, {key7: {"twin": TWIN_GREEN}})
+    check(lab7 == {"tests.frozen": REVIEWED_ONLY, "ship.signoff": "human"}
+          and label_line(lab7.values()) == "1 reviewed-only, 1 human"
+          and result_labels(t7, "c" * 7, "-", {}, {})["tests.frozen"] == "sealed"
+          and result_labels(t7, "c" * 7, "-", {key7: (0, "c1")}, {key7: {"twin": TWIN_RED}})[
+              "tests.frozen"] == "sealed"
+          and label_line([]) == "no rows",
+          f"G2 the CLI's label mix wears the label each result earned: {lab7}")
+
+
+    print(f"evidence-check: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "evidence-check: FAIL")
+    return 0 if ok[0] and not bad[0] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
