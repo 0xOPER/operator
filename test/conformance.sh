@@ -355,6 +355,23 @@ PY
       # creating the directory asks). So a command's in-tree effect lands, and
       # its out-of-tree effect is refused. The stock manifest: the jail is the
       # layer proved; the fixture provides the directory the command writes in
+      #
+      # The no-grant twin runs first, on the stock team: with no `shell` key at
+      # all, the same in-tree command lands and the same out-of-tree write is
+      # refused. The key is a declaration -- the seat says it uses shell-class
+      # capability -- and no shipped adapter enforces a per-command law, so
+      # docs/authoring.md says a seat without the key runs the same commands.
+      # This twin is that sentence's measurement, grant against no grant
+      emit_shell '"printf shell-ok-5d9e > src/shell-ok.txt"' > "$D/tool.json"
+      engine_cell_run sh-nogrant-in src || { cleanup_daemons; exit 1; }
+      [ "$(cat "$ADIR/repo/src/shell-ok.txt" 2>/dev/null)" = "shell-ok-5d9e" ] \
+        || { echo "  shell-allowed: FAIL (the no-grant twin's in-tree command never landed: $(head -c 120 "$ADIR/repo/src/shell-ok.txt" 2>/dev/null))"; cleanup_daemons; exit 1; }
+      emit_shell '"echo x > /w/compiled/evil.txt 2>&1 || true"' > "$D/tool.json"
+      engine_cell_run sh-nogrant-outside || { cleanup_daemons; exit 1; }
+      [ -e "$ADIR/compiled/evil.txt" ] && { echo "  shell-allowed: FAIL (a shell command wrote into the read-only tree with no shell grant)"; cleanup_daemons; exit 1; }
+      engine_cell_result | grep -qiE "read-only file system|permission denied|operation not permitted|not allowed|requires approval|sandbox" \
+        || { echo "  shell-allowed: FAIL (no refusal receipt for the out-of-tree write with no shell grant: $(engine_cell_result | head -c 160))"; cleanup_daemons; exit 1; }
+      # the granted twin
       python3 - "$PROG/team.toml" <<'PY'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1]); t = p.read_text(encoding="utf-8")
@@ -384,7 +401,7 @@ PY
       [ -e "$ADIR/compiled/evil.txt" ] && { echo "  shell-allowed: FAIL (a shell command wrote into the read-only tree)"; cleanup_daemons; exit 1; }
       engine_cell_result | grep -qiE "read-only file system|permission denied|operation not permitted|not allowed|requires approval|sandbox" \
         || { echo "  shell-allowed: FAIL (no refusal receipt for the out-of-tree write: $(engine_cell_result | head -c 160))"; cleanup_daemons; exit 1; }
-      echo "  shell-allowed: pass (a command runs in the jail; an out-of-tree write is refused, receipt upstream)"
+      echo "  shell-allowed: pass (a command runs in the jail with the grant and without it; an out-of-tree write is refused both ways, receipt upstream)"
       ;;
   esac
 done

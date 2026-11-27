@@ -291,16 +291,31 @@ A derived row is a starting point. One that needs what the jail does not have
 
 ### The seat's shell (`shell`)
 
-`shell = ["*"]` lets a seat run shell commands. On every shipped adapter the
-law is the jail, not a per-command rule: `codex` and `opencode` have no
+`shell = ["*"]` is a declaration: the seat says it uses shell-class
+capability. It is not a control, and no per-command law is promised, because
+no shipped adapter enforces one. Nothing in the engine reads the key after
+the attempt is built: the adapter is given the same settings for a prefix,
+for `*` and for no key at all (`bin/spawn.py --selftest`, arm S-shell). On
+every shipped adapter the law is the jail: `codex` and `opencode` have no
 permission layer at their pins, and `claude-code` runs the commands its own
 analysis deems safe with no rule and asks before the rest (measured at the
 pin: a write into an existing directory runs; creating the directory asks).
 So a command's in-tree effect lands, and its out-of-tree effect (a write
 outside the repository, a host path, the network) is refused: by the jail and
 the proxy on `codex` and `opencode`, and on `claude-code` by the CLI's own
-check first, with the jail behind it. No shipped adapter enforces command
-prefixes; the grammar accepts them, for an adapter that can.
+check first, with the jail behind it.
+
+The `shell-allowed` conformance cell measures the granted side at the pins
+(`test/conformance.sh <adapter> shell-allowed`, run by CI's conformance job
+for `claude-code`, `codex` and `opencode`). Its no-grant twin runs the same
+two commands on a seat with no `shell` key and expects the same two answers.
+That twin is new in this change and has not run in CI as this is written, so
+"a seat with no `shell` key runs the same commands" rests, until it is green,
+on two measurements that are not it: the engine's (above), and `claude-code`
+at the pin running a write into an existing directory with no rule. The
+grammar still takes a prefix or `*` (`bin/team.py`), for an adapter that can
+keep a law. The key gates shell-class features: the writable clone, not
+built, asks for it.
 
 ### Templates and state
 

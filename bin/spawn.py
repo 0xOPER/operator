@@ -1830,6 +1830,8 @@ def adapter_prepare(attempt, manifest, broker):
                           # would promise a law it does not keep. The engine's
                           # jail is what bounds a seat's commands, on every
                           # adapter; test/conformance.sh shell-allowed proves it
+                          # with the grant and, in its no-grant twin, without:
+                          # the key is a declaration, and changes nothing here
             },
             "hooks": {
                 "PreToolUse": [{"matcher": "*", "hooks": [{
@@ -3873,9 +3875,23 @@ def selftest():
                       "S-shell the seat's shell grant rides the attempt's meta")
                 with contextlib_redirect():
                     adapter_prepare(adir_sh, adapter_manifest("claude-code"), BROKER)
-                allow_sh = json.load(open(os.path.join(adir_sh, "compiled", "adapter-settings.json")))["permissions"]["allow"]
+                settings_sh = open(os.path.join(adir_sh, "compiled", "adapter-settings.json"),
+                                   encoding="utf-8").read()
+                allow_sh = json.loads(settings_sh)["permissions"]["allow"]
                 check(not any(a.startswith("Bash") for a in allow_sh),
                       f"S-shell no Bash rule promises a prefix law the CLI does not keep: {allow_sh[-3:]}")
+                # S-shell (declarative, review F9) the key is a declaration: the
+                # adapter is given the same bytes for a prefix, for `*` and for
+                # no key at all. Nothing in the engine reads it after the attempt
+                # is built; what the CLI then runs is the no-grant twin of the
+                # shell-allowed cell's to measure
+                for shell_sh in (["*"], []):
+                    _dump_meta(adir_sh, {**meta_load(adir_sh), "shell": shell_sh})
+                    with contextlib_redirect():
+                        adapter_prepare(adir_sh, adapter_manifest("claude-code"), BROKER)
+                    check(open(os.path.join(adir_sh, "compiled", "adapter-settings.json"),
+                               encoding="utf-8").read() == settings_sh,
+                          f"S-shell the adapter is given the same settings with shell = {shell_sh!r}")
             finally:
                 shutil.rmtree(adir_sh, ignore_errors=True)
             adir_sh = shell_attempt("", 2)

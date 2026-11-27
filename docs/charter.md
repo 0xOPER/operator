@@ -215,7 +215,13 @@ law, because no shipped adapter keeps a per-command law (`claude-code` runs
 the commands its own analysis deems safe with no rule and asks before the
 rest; the other two have no permission layer at their pins), so the prefix
 scoping the plan imagined waits for an
-adapter that can. The `declared` rule is built: `operator reach allow <dir>
+adapter that can. The key is a declaration, not a control: nothing in the
+engine reads it after the attempt is built, and the adapter is given the
+same settings with a prefix, with `*` and with no key (`bin/spawn.py
+--selftest`, arm S-shell). The `shell-allowed` cell's no-grant twin
+(`test/conformance.sh <adapter> shell-allowed`) measures the CLI's side, the
+same two commands on a seat with no key; it is new in this change and has
+not run in CI as this is written. The `declared` rule is built: `operator reach allow <dir>
 --seat <seat> --host <host>`, and the operator seat's `net.allow` directive,
 open one host on 443 for a seat that already holds a network grant, for
 `declared_ttl` seconds while fewer than `declared_max` are live, never a
@@ -471,7 +477,7 @@ each row by delegation.
 |---|---|---|---|
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
-| M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
+| M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
 | M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`. Open: the hollow twin and the `reviewed-only` label, the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
