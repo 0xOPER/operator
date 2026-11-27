@@ -402,6 +402,7 @@ NEUTERS = [
     ("SP-adapter-record2", SP, '    _dump_meta(attempt, meta)',
      '    pass  # dump dropped',
      "bin/fixtures.py --first-level"),
+    ('EP-ech', EP, '            if etype == 0xfe0d:', '            if False:'),
     ("EP-pin", EP, "addrs = [pinned[0]] if pinned else public_addrs(host, conn.port, resolve_fn,",
      "addrs = public_addrs(host, conn.port, resolve_fn,"),
     # demo.py: the three refusals and the missing sandbox

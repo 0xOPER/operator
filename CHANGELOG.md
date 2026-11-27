@@ -37,6 +37,7 @@ All notable changes to OPERATOR are documented in this file.
 - The charter's reach section says what a pin is (the review's open question 2): the owner's signed exception to the public-address law, which can name an address the host itself holds and so reach the host's own services. Docs only; the behaviour is as built.
 - `OPERATOR_CONTAINER_CLI` is honoured inside a selftest only (the review's open question 8). The shipped fixture isolates nothing, and the variable was a host-level switch that turned the door into "run it with this": a leftover value in the engine's environment now refuses every run, naming the fix. 1 selftest arm; 1 new neuter row.
 - The `rule-of-two` waiver is flagged for a seat that holds `env` for an environment with any `mounts` together with `network`, as it is for `read` with `network` (the review's open question 9). 3 selftest arms; 1 neuter row.
+- The egress proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`), wherever it sits (the review's open question 10): encrypted ClientHello would hide the real name behind an allowed front. The name is now read after the whole extension list, so an extension placed after the SNI is seen. 4 selftest arms; 1 neuter row.
 
 ### Documentation & Branding
 - Added `docs/charter.md`: the charter design in progress — the schema, signed environments, reach profiles, the manager's verbs, the reserved questions with every escalation kind mapped to a stop class, the default charters, the control audit and the adopted decisions. Design only; nothing in it changes a `v0.1.0` claim.

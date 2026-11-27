@@ -216,6 +216,9 @@ resolving, and that address may be one the host itself holds, so a pin can
 reach the engine host's own services, and only the owner's signature stands
 there (`bin/reach.py --selftest`, arm E: a pin rides for an allowed host
 only).
+The proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`),
+wherever it sits: encrypted ClientHello would hide the real name behind an
+allowed front (`bin/egress-proxy.py --selftest`, arms K; row `EP-ech`).
 
 "Fetch only" holds by construction: no worker or manager holds a credential,
 and the broker stays the only door that has one.
