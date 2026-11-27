@@ -1629,6 +1629,15 @@ NEUTERS = [
      '            budget = float(mins) * 60',
      '            budget = None',
      'bin/spawn.py --first-level'),
+    # review F15: a team that can't be read refuses the door; it never opens
+    # unbounded by accident (arm S-env, room)
+    ('SP-env-budget-void', 'bin/spawn.py',
+     '        except (Void, OSError) as e:\n'
+     '            raise Refused(f"the seat\'s environment budget can\'t be read (the team doesn\'t load: {e}), "\n'
+     '                          "so this turn gets no environment door: fix the team, and the next turn "\n'
+     '                          "opens it")',
+     '        except (Void, OSError) as e:\n'
+     '            budget = None'),
     ('EN-nopull', 'bin/environment.py',
      '    r = runtime_sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if r.returncode != 0:',
      '    r = runtime_sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if False:'),

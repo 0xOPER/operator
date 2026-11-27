@@ -117,7 +117,10 @@ waits on the approvals screen until it does.
 - **budget** -- accepts `usd` (team or seat ceiling; reservations settle against
   it, priced from `broker.py`'s built-in rate table), `minutes` (wall-clock
   ceiling), `context` (input-token budget that gates the next reservation), and
-  `env_minutes` (what a seat may spend inside its environments).
+  `env_minutes` (what one turn may spend inside its environments: it is per
+  turn, and every attempt's door starts with it whole; a per-seat ceiling
+  belongs to the purse, which is not built: `bin/spawn.py --selftest`, arm
+  S-env).
   Spawn reserves `min(seat, team, usd/(max_rework+1))`.
 - **env** -- the environments this seat may call in its jail, each one declared
   in `charter.toml` (see the door below).

@@ -166,7 +166,12 @@ One door serves three callers: a row's check (built), the worker itself (built:
 a seat with `env = ["tests"]` gets an environment socket in its jail, served by
 the engine, so a worker can iterate against the real environment mid-task
 without ever holding the daemon), and the manager's `env.run` verb (M4). Every call is validated the same way, logged the same
-way and capped by the seat's purse. A seat names the environments it may call
+way and capped, per turn, by the seat's `env_minutes`: each attempt's door
+starts with it whole (`bin/spawn.py --selftest`, arm S-env;
+`bin/spawn.py --first-level`, arm S-env (budget); rows `SP-env-budget-wiring`,
+`SP-env-budget-void`). A team that can't be read refuses the door rather than
+open it unbounded. A per-seat ceiling belongs to the purse (section 3, M4),
+which is not built. A seat names the environments it may call
 with `env = ["tests"]`; the container sees only what the worker stages into its
 work directory, never the worker's repository. One request never ends the
 door for its turn: an argument that does not encode is refused, and a request

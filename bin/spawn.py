@@ -1446,7 +1446,10 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True):
 def env_door(attempt, meta):
     """The environment socket of a seat with env grants (docs/charter.md): started
     here, one request at a time, and closed by the caller when the turn ends.
-    None for a seat without grants. The seat's env_minutes budget bounds it."""
+    None for a seat without grants. The seat's env_minutes budget bounds it,
+    per turn: every attempt gets its own door with the budget whole (a
+    per-seat ceiling belongs to the purse, not here). A team that can't be
+    read refuses the door: it never opens unbounded by accident (review F15)."""
     grants = meta.get("env") or []
     if not grants:
         return None
@@ -1456,11 +1459,13 @@ def env_door(attempt, meta):
     if prog:
         try:
             _, seats_doc, _ = load_team(prog)
-            mins = ((seats_doc.get(meta["seat"]) or {}).get("budget") or {}).get("env_minutes")
-            if isinstance(mins, (int, float)) and not isinstance(mins, bool):
-                budget = float(mins) * 60
-        except (Void, OSError):
-            budget = None
+        except (Void, OSError) as e:
+            raise Refused(f"the seat's environment budget can't be read (the team doesn't load: {e}), "
+                          "so this turn gets no environment door: fix the team, and the next turn "
+                          "opens it")
+        mins = ((seats_doc.get(meta["seat"]) or {}).get("budget") or {}).get("env_minutes")
+        if isinstance(mins, (int, float)) and not isinstance(mins, bool):
+            budget = float(mins) * 60
     return env_mod.Door(attempt, prog, grants, budget_secs=budget).start()
 
 
@@ -3260,6 +3265,34 @@ def selftest():
                   f"S-env the brief says where the door is: {bse[-200:]!r}")
             door_se.close()
             check(not os.path.exists(sock_se), "S-env the door's socket goes with the turn")
+            # S-env the budget (review F15): env_minutes is per turn. Each door
+            # starts with it whole; with no env_minutes the door opens unbounded,
+            # as the team says; and a team that can't be read refuses the door
+            check(door_se.budget_secs is None, "S-env no env_minutes: the door opens unbounded, as the team says")
+            with open(os.path.join(prog_se, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                        'adapter = "stub"\nwrite = ["src/**"]\nenv = ["tests"]\n[seat.w.budget]\n'
+                        'env_minutes = 1.5\n')
+            door_b1 = env_door(adir_se, meta_load(adir_se))
+            door_b1.used = 80.0                      # a turn's spend
+            door_b1.close()
+            door_b2 = env_door(adir_se, meta_load(adir_se))
+            check(door_b1.budget_secs == 90.0 and door_b2.budget_secs == 90.0 and door_b2.used == 0.0,
+                  f"S-env env_minutes reaches the door as seconds, per turn: each door starts whole "
+                  f"({door_b1.budget_secs}, {door_b2.budget_secs}, used={door_b2.used})")
+            door_b2.close()
+            real_load_team = load_team
+            globals()["load_team"] = lambda _prog: (_ for _ in ()).throw(Void("the team won't load"))
+            try:
+                try:
+                    stray = env_door(adir_se, meta_load(adir_se))
+                    stray.close()
+                    check(False, "S-env a team that can't be read opened an unbounded door")
+                except Refused as e:
+                    check("budget can't be read" in str(e) and not os.path.exists(sock_se),
+                          f"S-env a team that can't be read refuses the door, never unbounded: {e}")
+            finally:
+                globals()["load_team"] = real_load_team
         finally:
             shutil.rmtree(adir_se, ignore_errors=True)
         # S-net a seat's reach (docs/charter.md): the grant rides the meta, the
