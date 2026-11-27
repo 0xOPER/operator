@@ -342,8 +342,18 @@ More power to act needs stronger evidence law, not weaker.
   before the twin existed is not kept; the engine files it again.
 - **Refusals for lies.** An existence-class command cannot claim
   `expect_base_fail`: it fails on base only because the file is new. It may
-  anchor a row with a twin control, or carry the `reviewed-only` label. Today
-  lint accepts `test -f src/new.py` with `expect_base_fail`.
+  anchor a row with a twin control, or carry the `reviewed-only` label. Built,
+  and measured rather than listed: a row that claims `expect_base_fail` and
+  stays green on its hollow twin is refused, naming both honest ways out, and
+  the refusal is filed with the twin's verdict beside it. The measurement
+  catches every check that is green once every body the seal does not pin is
+  empty (`test`, `[`, `ls`, `find`, `stat`, a one-liner that stats a path, and
+  any chain or wrapper around them), whatever it names. It does not catch a
+  check that needs one line of a new file: that is weakness, and it rides the
+  review. Load refuses as well the one shape it can name exactly, a bare
+  `test` or `[` over literals. Lint no longer refuses a `run` row with no
+  `oracle`, `control` or `expect_base_fail`: it names the row, which carries
+  `reviewed-only` unless its hollow twin stays red.
 - **Mutation floor.** A row with `test_paths` may set `min_mutation_kill`: the
   engine mutates the candidate's changed source and the row's own tests must
   kill a share of the mutants.
@@ -465,7 +475,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
-| M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`; the hollow twin and the `reviewed-only` label. Open: the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors. Open: `min_mutation_kill`, the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

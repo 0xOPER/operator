@@ -220,12 +220,13 @@ The default derives from the shape, and an explicit label that lies refuses:
   receipts). (To hide secret test vectors from worker reads during authoring,
   store them in `$PROG` and mount via `ro = [...]`.) Sealed NEEDS an oracle: a
   sealed row with nothing pinned is a labeling lie.
-- **author-reachable** -- the checks ship in the tree the author works. Must be
-  paired with a live `control` twin (itself anchored by `oracle` or
-  `expect_base_fail`) or `expect_base_fail = true` (optionally with
-  `test_paths = ["tests"]` to transplant newly authored candidate tests onto
-  `CONTRACT_PIN` and verify they fail on the unpatched base) to pass
-  `bin/operator.sh contract lint`.
+- **author-reachable** -- the checks ship in the tree the author works. A
+  `control` twin (itself anchored by `oracle` or `expect_base_fail`) or
+  `expect_base_fail = true` (optionally with `test_paths = ["tests"]` to
+  transplant newly authored candidate tests onto `CONTRACT_PIN` and verify
+  they fail on the unpatched base) is how such a row anchors. A row with
+  neither is not a finding: `bin/operator.sh contract lint` names it, and it
+  carries `reviewed-only` unless its hollow twin stays red.
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
 - **reviewed-only** -- no row writes this one; the engine sets it on a result.
   Every green `run` row runs once more against a hollow twin of the candidate:
@@ -247,6 +248,19 @@ gate: the engine runs `cmd` on `CONTRACT_PIN` first and refuses as vacuous if
 it exits 0 on the unmodified base commit before requiring exit 0 on the
 candidate.
 
+`expect_base_fail` is a claim about *why* the check fails on the base, and the
+engine measures it: a green row also runs against its hollow twin, and a row
+that stays green there fails on the base only because a path is new. Such a
+row refuses with the verdict filed beside it (`twin=hollow-green`, rc 1),
+naming the two honest ways out: anchor the row with a `control` twin, or drop
+`expect_base_fail` and let the row carry the `reviewed-only` label. Validate
+refuses the one shape that is existence-class by construction, a bare `test`
+or `[` over literals (`test -f src/new.py`); everything else is measured when
+the row runs, so `[ -f a ] || [ -f b ]`, `ls a`, `stat a` and a one-liner that
+stats a path are caught the same way. The measurement catches whatever is
+green once every body the seal does not pin is empty; a check that needs one
+line of a new file passes it and is weakness for the review to read.
+
 ### Kinds
 
 - **run** -- `cmd` runs in the check jail; exit 0 is green. With `env = "<name>"`
@@ -257,8 +271,9 @@ candidate.
   wall, and its receipt names the environment, the image and a fingerprint of
   what the check left in `/w/out`. `contract lint`
   refuses exact trivial commands (`true`, `:`, `pass`...) as well as `|| true`
-  / `true ||` shell short-circuits, and requires every `run` row to carry an
-  `oracle`, `control`, or `expect_base_fail = true`.
+  / `true ||` shell short-circuits, and names every `run` row that carries
+  none of `oracle`, `control` or `expect_base_fail`: such a row is
+  `reviewed-only` unless its hollow twin stays red.
 - **ruling** -- a signed ruling of the named kind IS the row's green.
 - **tsv** -- the ENGINE generates the check: `file` must exist, parse, hold
   `columns` columns and at least `rows_min` rows (an EMPTY tsv is never

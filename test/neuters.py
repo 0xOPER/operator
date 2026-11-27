@@ -2001,4 +2001,31 @@ NEUTERS = [
     ('RV-reviewed-only-count', RV,
      '            if weak:',
      '            if False:'),
+
+    # --- refusals for lies (M3): the lint against existence-class anchors. The
+    # exact static shape (a bare test/[ over literals) refuses at load; everything
+    # else is measured: an expect_base_fail row whose hollow twin stays green refuses
+    # with both honest ways out; a row with no anchor carries the label, not a finding
+    ('CT-exist-bare', CT,
+     '    return bool(toks) and os.path.basename(toks[0]) in BARE_PREDICATES',
+     '    return False'),
+    ('CT-exist-bare-meta', CT,
+     '    if any(ch in cmd for ch in SHELL_META):\n        return False\n    try:\n        toks = shlex.split(cmd)',
+     '    if False:\n        return False\n    try:\n        toks = shlex.split(cmd)'),
+    ('CT-exist-measured', CT,
+     '    if trc == 0 and row.get("expect_base_fail"):\n        rc, note = 1,',
+     '    if False:\n        rc, note = 1,'),
+    ('CT-exist-ways-out', CT,
+     '        rc, note = 1, f"\\n[contract] {EXIST_CLASS}\\n".encode("utf-8")',
+     '        rc, note = 1, b"\\n[contract] existence-class anchor\\n"'),
+    ('CT-lint-unanchored', CT,
+     '            unanchored.append(row["id"])',
+     '            bad.append(f"row {row[\'id\']}: author-reachable with neither oracle, control, nor expect_base_fail")'),
+    ('CT-lint-unanchored-named', CT,
+     '    for rid in unanchored:\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "',
+     '    for rid in ():\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "'),
+    ('CT-exist-wired', CT,
+     '        rc, facts, note = judge_twin(row, rc, trc)',
+     '        rc, facts, note = rc, ({"twin": TWIN_RED} if trc == 0 else {}), b""',
+     'bin/contract.py --first-level'),
 ]

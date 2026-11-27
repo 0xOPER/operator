@@ -97,6 +97,14 @@ TRIVIAL_CMDS = {"true", "false", ":", "pass", "exit 0", "exit 1", "echo ok"}
 # --- evidence (docs/charter.md section 8) ---
 REVIEWED_ONLY = "reviewed-only"                 # no row writes it: the engine sets it on a result
 TWIN_GREEN, TWIN_RED = "hollow-green", "hollow-red"   # what the hollow twin did; rides the row
+BARE_PREDICATES = ("test", "[")   # the one existence-class shape load can name exactly
+SHELL_META = (";", "|", "&", "(", ")", "<", ">", "$", "`", "\n", "\r")
+TWO_WAYS_OUT = ("Two honest ways out: anchor the row with a `control` twin, or drop "
+                "expect_base_fail and let the row carry the reviewed-only label")
+EXIST_CLASS = ("expect_base_fail is an existence-class anchor here: the check stayed green "
+               "on a hollow twin of the candidate (the same paths, every body the seal does "
+               "not pin emptied), so on the base it fails only because a path is new. "
+               + TWO_WAYS_OUT)
 
 
 def as_cap():
@@ -189,6 +197,20 @@ def _charter_evidence(prog):
         return None
     ev = doc.get("evidence") or {}
     return ev if isinstance(ev, dict) else {}
+
+
+def _bare_predicate(cmd):
+    """True when `cmd` is one `test`/`[` command over literal operands: the existence
+    class load can name exactly, since such a command can only ask whether a path or
+    a literal is so. A substitution, a pipe, a chain or another tool is left to the
+    measurement (the hollow twin), which is the lint; this is its exact subset."""
+    if any(ch in cmd for ch in SHELL_META):
+        return False
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return False
+    return bool(toks) and os.path.basename(toks[0]) in BARE_PREDICATES
 
 
 def hollow_export(export, keep):
@@ -472,6 +494,10 @@ def load(prog):
             if not isinstance(cmd, str) or not cmd.strip():
                 raise Finding(f"row {rid}: a run row needs a cmd")
             check_path_list(f"row {rid}", ro, "an ro path")
+            if row.get("expect_base_fail") and _bare_predicate(cmd):
+                raise Finding(f"row {rid}: a bare test/[ predicate cannot carry "
+                              "expect_base_fail: it fails on the base only because a path "
+                              f"is new (an existence-class anchor). {TWO_WAYS_OUT}")
         by_id[rid] = row
     env_specs = _charter_environments(prog)
     for rid, row in by_id.items():
@@ -605,6 +631,22 @@ def twinnable(row):
     """A row with a command of its own runs against a twin. tsv and git rows are
     evaluated by the engine, and so is their twin: in the evaluators, by shape."""
     return row["kind"] == "run" and row.get("driver") != "external"
+
+
+def judge_twin(row, rc, trc):
+    """What a check's exit and its hollow twin's exit mean for the row: (rc, facts, note).
+    A red candidate is never twinned and keeps its own rc. A green whose twin stayed
+    green wears twin=hollow-green; when the row claims expect_base_fail that is the
+    lie the claim would tell (it fails on the base only because a path is new), so
+    the row refuses, and the note names the two honest ways out. Any other such row
+    carries the reviewed-only label and stays green."""
+    facts, note = {}, b""
+    if rc != 0 or trc is None:
+        return rc, facts, note
+    facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED
+    if trc == 0 and row.get("expect_base_fail"):
+        rc, note = 1, f"\n[contract] {EXIST_CLASS}\n".encode("utf-8")
+    return rc, facts, note
 
 
 def effective_label_of(contract, rid, labels=None):
@@ -1436,13 +1478,15 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             if not g_ok:
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
-        facts = {}
+        trc = None
         if twin and record_log and rc == 0 and twinnable(row):
             # a green row proves nothing until it has failed once: the same check
             # against the hollow twin, built by this same function one call deeper
             trc = run_check(row, prog, repo, commit, arm, results, prog_key,
                             record_log=False, hollow=True)[0]
-            facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED
+        rc, facts, note = judge_twin(row, rc, trc)
+        if note:
+            kept = (kept + note)[-OUT_CAP:]
         if not record_log:
             return rc, None, "base-probe", facts
         runfile = os.path.join(prog, "runs", f"{row['id']}.{commit[:12]}.out")
@@ -1990,6 +2034,7 @@ def _is_unexercised_oracle_stat(cmd_s, oracle_list):
 def cmd_lint(prog):
     contract = load(prog)
     bad = []
+    unanchored = []
     rows = contract["rows"]
     by_id = contract["by_id"]
     if not rows:
@@ -2019,12 +2064,17 @@ def cmd_lint(prog):
             if crow and not crow.get("oracle") and not crow.get("expect_base_fail"):
                 bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail")
         if not row["oracle"] and not ctl and not row.get("expect_base_fail"):
-            bad.append(f"row {row['id']}: author-reachable with neither oracle, control, nor expect_base_fail")
+            # no anchor claimed is no lie: the row carries the reviewed-only label
+            # unless its hollow twin stays red when the engine runs it
+            unanchored.append(row["id"])
     tasks = tasks_of(contract)
     print(f"lint: rows={len(rows)} stages={len(stages_of(contract))} tasks={len(tasks)} "
-          f"findings={len(bad)}")
+          f"findings={len(bad)} unanchored={len(unanchored)}")
     for b in bad:
         print(f"  {b}")
+    for rid in unanchored:
+        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "
+              "reviewed-only unless its hollow twin stays red")
     if bad:
         sys.exit(1)
 
@@ -2747,20 +2797,21 @@ deps = ["tests.frozen"]
           f"H2c dummy oracle with bare test -f rejected by lint: {r_do.stdout}")
     eff_c = load(prog(
         'schema = 2\n'
-        '[[row]]\nid = "ar"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "test -f a"\nexpect_base_fail = true\n'
+        '[[row]]\nid = "ar"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "grep -q x a"\nexpect_base_fail = true\n'
         '[[row]]\nid = "sl"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\nreviewer = "y"\ndeps = ["ar"]\ncmd = "pytest -q"\noracle = ["tests"]\n'
     ))
     check(label_of(eff_c["by_id"]["sl"]) == "sealed"
           and effective_label_of(eff_c, "sl") == "author-reachable",
           "H2d effective_label_of computes weakest-link provenance across deps")
-    ok_ebf = 'schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "real check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "test -f src/new.py"\nexpect_base_fail = true\n[[row]]\nid = "ext"\nstage = "s"\ndesc = "external review row"\nkind = "run"\ndriver = "external"\nseat = "x"\nreviewer = "y"\n'
+    ok_ebf = 'schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "real check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "grep -qx v2 src/new.py"\nexpect_base_fail = true\n[[row]]\nid = "ext"\nstage = "s"\ndesc = "external review row"\nkind = "run"\ndriver = "external"\nseat = "x"\nreviewer = "y"\n'
     r_ebf = run_verb("lint", prog(ok_ebf))
-    check(r_ebf.returncode == 0 and "findings=0" in r_ebf.stdout, f"H3 expect_base_fail and driver=external pass lint: {r_ebf.stdout}{r_ebf.stderr}")
+    check(r_ebf.returncode == 0 and "findings=0" in r_ebf.stdout and "unanchored=0" in r_ebf.stdout,
+          f"H3 a real expect_base_fail row and driver=external pass lint: {r_ebf.stdout}{r_ebf.stderr}")
     # H4 merged task rows with mismatched reviewers refuse at load
     mismatch_rev = (
         'schema = 2\n'
-        '[[row]]\nid = "a1"\nstage = "s"\ndesc = "d1"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "test -f a"\nexpect_base_fail = true\n'
-        '[[row]]\nid = "a2"\nstage = "s"\ndesc = "d2"\nkind = "run"\nseat = "x"\nreviewer = "z"\ncmd = "test -f b"\nexpect_base_fail = true\n'
+        '[[row]]\nid = "a1"\nstage = "s"\ndesc = "d1"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "grep -q x a"\nexpect_base_fail = true\n'
+        '[[row]]\nid = "a2"\nstage = "s"\ndesc = "d2"\nkind = "run"\nseat = "x"\nreviewer = "z"\ncmd = "grep -q x b"\nexpect_base_fail = true\n'
     )
     r_mr = run_verb("validate", prog(mismatch_rev))
     check(r_mr.returncode == 1 and "same reviewer" in r_mr.stderr, f"H4 task group reviewer mismatch: {r_mr.stderr}")
@@ -2909,7 +2960,7 @@ deps = ["tests.frozen"]
             'cmd = "python3 -I $PROG/checks/fetch_sources.py reports/r.md /env/sources"\n'
             'inputs = ["checks/fetch_sources.py"]\nnetwork = ["*"]\n'
             '[[row]]\nid = "r1"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
-            'seat = "w"\nreviewer = "r"\ncmd = "test -f reports/r.md"\nexpect_base_fail = true\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "grep -q r reports/r.md"\nexpect_base_fail = true\n'
         )
         os.makedirs(os.path.join(wc_prog, "checks"), exist_ok=True)
         with open(os.path.join(wc_prog, "checks", "fetch_sources.py"), "w") as f:
@@ -3159,6 +3210,62 @@ deps = ["tests.frozen"]
     finally:
         globals()["run_check"] = real_check
         shutil.rmtree(t6_base, ignore_errors=True)
+
+    # --- refusals for lies (M3): the lint against existence-class anchors --------
+    # E1 the shape load can name exactly: a bare test/[ predicate over literals
+    # cannot carry expect_base_fail, and the refusal names both honest ways out
+    E_ROW = ('schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+             'seat = "x"\nreviewer = "y"\ncmd = ')
+    for toml_cmd, label in (('"test -f src/new.py"', "test -f"), ('"[ -e src/new.py ]"', "[ -e ]"),
+                            ('"test -s out.md"', "test -s"), ('"/bin/test -d src"', "an absolute test")):
+        try:
+            load(prog(E_ROW + toml_cmd + "\nexpect_base_fail = true\n"))
+            check(False, f"E1 {label} cannot carry expect_base_fail")
+        except Finding as e:
+            check("existence-class anchor" in str(e) and "`control` twin" in str(e)
+                  and "reviewed-only label" in str(e),
+                  f"E1 {label} cannot carry expect_base_fail, both ways out named: {e}")
+    # E2 everything else is left to the measurement: these load, the twin judges them
+    for toml_cmd in ('"[ -f a ] || [ -f b ]"', '"[ -f src/new.py ] && echo have"',
+                     '"ls src/new.py"', '"test -f xxx \\"$(cat where)\\""',
+                     '"python3 -I -c \\"import sys; sys.exit(1)\\""'):
+        try:
+            load(prog(E_ROW + toml_cmd + "\nexpect_base_fail = true\n"))
+            check(True, f"E2 {toml_cmd} loads: the measurement judges it")
+        except Finding as e:
+            check(False, f"E2 {toml_cmd} loads: the measurement judges it: {e}")
+    # E3 the measurement: a green whose hollow twin stayed green is an existence-class
+    # anchor when the row claims expect_base_fail (refused, the verdict still filed);
+    # the same green without the claim is only labelled; a twin that went red, a
+    # candidate that went red, or no twin at all changes nothing
+    e_row = {"id": "exist", "kind": "run", "evidence": "author-reachable", "expect_base_fail": True}
+    plain = {k: v for k, v in e_row.items() if k != "expect_base_fail"}
+    rc_e, facts_e, note_e = judge_twin(e_row, 0, 0)
+    rc_p, facts_p, note_p = judge_twin(plain, 0, 0)
+    check(rc_e == 1 and facts_e == {"twin": TWIN_GREEN} and b"existence-class anchor" in note_e
+          and b"`control` twin" in note_e and b"reviewed-only label" in note_e
+          and rc_p == 0 and facts_p == {"twin": TWIN_GREEN} and not note_p
+          and judge_twin(e_row, 0, 1) == (0, {"twin": TWIN_RED}, b"")
+          and judge_twin(e_row, 0, None) == (0, {}, b"")
+          and judge_twin(e_row, 3, None) == (3, {}, b"")
+          and result_evidence(plain, rc_p, facts_p) == REVIEWED_ONLY,
+          "E3 the twin refuses an expect_base_fail row that cannot fail, and labels the rest")
+    # E4 lint: a row with no anchor is no finding. It is named, so the author sees
+    # which rows will be reviewed-only unless they can fail
+    import contextlib
+    import io
+    lint_out = io.StringIO()
+    lint_rc = 0
+    try:
+        with contextlib.redirect_stdout(lint_out):
+            cmd_lint(prog('schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "real check"\n'
+                          'kind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "grep -q x a.md"\n'))
+    except SystemExit as e:
+        lint_rc = e.code or 0
+    check(lint_rc == 0 and "findings=0" in lint_out.getvalue()
+          and "unanchored=1" in lint_out.getvalue() and "unanchored a:" in lint_out.getvalue()
+          and "reviewed-only unless its hollow twin stays red" in lint_out.getvalue(),
+          f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
@@ -3685,7 +3792,8 @@ def first_level():
         srv_s.shutdown()
         srv_s.server_close()
 
-    # N4 live expect_base_fail: vacuous base-passing check reds; differential check greens
+    # N4 live expect_base_fail: a check that passes on the base is vacuous and reds;
+    # a real differential (content a new file carries) greens, its hollow twin red
     ebf_base = git("rev-parse", "HEAD", cwd=repo)
     with open(os.path.join(repo, "src", "diff_feature.py"), "w") as f:
         f.write("ok = 1\n")
@@ -3696,17 +3804,40 @@ def first_level():
         f.write(
             'schema = 2\n'
             '[[row]]\nid = "vac.check"\nstage = "s"\ndesc = "vacuous"\nkind = "run"\n'
-            'seat = "w"\nreviewer = "r"\ncmd = "test -f src/a.py"\nexpect_base_fail = true\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "grep -q . tests/t.txt"\nexpect_base_fail = true\n'
             '[[row]]\nid = "diff.check"\nstage = "s"\ndesc = "differential"\nkind = "run"\n'
-            'seat = "w"\nreviewer = "r"\ncmd = "test -f src/diff_feature.py"\nexpect_base_fail = true\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "grep -qx \'ok = 1\' src/diff_feature.py"\n'
+            'expect_base_fail = true\n'
         )
     ok_ebf_all, recs_ebf, sum_ebf = evaluate_task_machine_rows(
         prog, repo, ebf_cand, ebf_base, "ebf1", "vac.check", call_log_path=logf)
     by_rid = {r["id"]: r for r in recs_ebf}
     check(not ok_ebf_all and by_rid["vac.check"]["rc"] == 1
           and "vacuous" in by_rid["vac.check"]["tail"]
-          and by_rid["diff.check"]["rc"] == 0,
+          and by_rid["diff.check"]["rc"] == 0 and by_rid["diff.check"]["evidence"] == "author-reachable",
           f"N4 expect_base_fail rejects vacuous base-pass and passes true differential: {sum_ebf} {by_rid}")
+
+    # N4b the measured lint, live: a check past the static shape (a chain, not a bare
+    # predicate) that fails on the base only because a path is new stays green on the
+    # hollow twin -- the path is there -- and refuses, naming both honest ways out
+    with open(os.path.join(prog, "contract.toml"), "w") as f:
+        f.write(
+            'schema = 2\n'
+            '[[row]]\nid = "exist.check"\nstage = "s"\ndesc = "existence-class"\nkind = "run"\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "[ -f src/diff_feature.py ] && echo have"\n'
+            'expect_base_fail = true\n'
+        )
+    ok_ex, recs_ex, sum_ex = evaluate_task_machine_rows(
+        prog, repo, ebf_cand, ebf_base, "ebf2", "exist.check", call_log_path=logf)
+    ex_tail = recs_ex[0]["tail"] if recs_ex else ""
+    check(not ok_ex and recs_ex[0]["rc"] == 1 and "existence-class anchor" in ex_tail
+          and "`control` twin" in ex_tail and "reviewed-only label" in ex_tail
+          and "red(rc=1)" in sum_ex,
+          f"N4b an existence-class anchor past the static shape is refused by its hollow twin: {sum_ex} {ex_tail[-360:]}")
+    with open(logf, encoding="utf-8") as f:
+        ex_rows = [ln for ln in f.read().splitlines() if "row=exist.check" in ln]
+    check(len(ex_rows) == 1 and "twin=hollow-green" in ex_rows[0] and "rc=1" in ex_rows[0],
+          f"N4c the refusal is filed once, with the twin's verdict beside it: {ex_rows}")
 
     # N5 pytest-guard in-process sabotage rejection (os._exit(0), atexit, monkeypatch, runtime skip,
     # sys._getframe / oracle-read audit hook), nested/file/glob oracle, & test_paths transplantation
