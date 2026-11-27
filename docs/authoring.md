@@ -227,6 +227,15 @@ The default derives from the shape, and an explicit label that lies refuses:
   `CONTRACT_PIN` and verify they fail on the unpatched base) to pass
   `bin/operator.sh contract lint`.
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
+- **reviewed-only** -- no row writes this one; the engine sets it on a result.
+  Every green `run` row runs once more against a hollow twin of the candidate:
+  the same export with every body the seal does not pin emptied (the oracle, the
+  runner configs and the row's own `test_paths` stay). A row that stays green
+  cannot fail on wrong work, so its result carries `reviewed-only` (`twin=hollow-green`
+  in the call log), its receipts say so, the reviewer's pack says so beside the
+  row, and every task that rests on the row is only as strong as it. A `git` row
+  that only `require`s paths is its own hollow twin. The label changes no exit
+  code and blocks no promotion; `evidence = "reviewed-only"` in a row refuses.
 
 ### The twin law (`control`) and differential falsifiability (`expect_base_fail`)
 

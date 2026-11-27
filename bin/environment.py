@@ -1287,7 +1287,7 @@ def selftest():
         e_rd, e_parent, e_sha = spawn_mod._world(home, "w1", {"src/a.py": "v=1\n"})
         try:
             e_row = contract_mod.load(prog)["by_id"]["e1"]
-            e_rc, e_file, e_cid = contract_mod.run_check(e_row, prog, e_parent, e_sha, "arm-st", {}, "prog-st")
+            e_rc, e_file, e_cid, _ = contract_mod.run_check(e_row, prog, e_parent, e_sha, "arm-st", {}, "prog-st")
             e_out = open(e_file, "rb").read() if e_file else b""
         except (contract_mod.Finding, contract_mod.Void, OSError) as e:
             e_rc, e_out = None, repr(e).encode()
@@ -1545,7 +1545,7 @@ def first_level():
         sign()   # as a run's own arm ruling is signed
         try:
             row = contract_mod.load(prog)["by_id"]["e1"]
-            r_rc, r_file, _cid = contract_mod.run_check(row, prog, parent, cand, "arm-fl", {}, "prog-fl")
+            r_rc, r_file, _cid, _ = contract_mod.run_check(row, prog, parent, cand, "arm-fl", {}, "prog-fl")
         finally:
             os.environ.pop("CONTRACT_REPO", None)
             os.environ.pop("CONTRACT_PIN", None)

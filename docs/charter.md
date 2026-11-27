@@ -327,7 +327,19 @@ More power to act needs stronger evidence law, not weaker.
   their own rows, and the baseline in the run's digest.
 - **Labels, not refusals, for weakness.** Every row the manager adds runs once
   against a hollow twin of the candidate (same paths, emptied bodies). A row
-  that stays green is labelled `reviewed-only`.
+  that stays green is labelled `reviewed-only`. Built: the twin is the row's own
+  sealed export, built by the one function that builds the candidate's
+  (`run_check` in `bin/contract.py`: pin first, the diff outside the oracle,
+  runner configs pinned), with every body the seal does not pin emptied. The
+  oracle, the runner configs and the row's own `test_paths` stay. A green run row
+  runs once more against it. A green that stays green wears `reviewed-only` on
+  its filed result (`twin=hollow-green` in the call log), in the task's receipts,
+  beside the row in the reviewer's pack, and as the weakest link of every task
+  that rests on the row. A git row that only requires paths is its own hollow
+  twin. No row writes the label: a `reviewed*` key is an unknown key, and
+  `evidence = "reviewed-only"` refuses at validate. The label refuses nothing: a
+  green stays green and promotes as the law already allows. A result filed
+  before the twin existed is not kept; the engine files it again.
 - **Refusals for lies.** An existence-class command cannot claim
   `expect_base_fail`: it fails on base only because the file is new. It may
   anchor a row with a twin control, or carry the `reviewed-only` label. Today
@@ -425,7 +437,7 @@ control is removed.
 
 | What | Why it is theatre | Re-homed in | Status |
 |---|---|---|---|
-| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | open |
+| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | the label is built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; the lint and the templates follow |
 | refusing all network to a worker that holds no secret and delivers through the write gate | blocks work, not the threat | M2 | open |
 | human-only `review_red` after three tries | a person rubber-stamping an LLM's opinion at 2 AM | M4 | open |
 | re-arming to raise a budget | the owner as a budget clerk | M4 | open |
@@ -453,7 +465,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
-| M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`. Open: the hollow twin and the `reviewed-only` label, the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
+| M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`; the hollow twin and the `reviewed-only` label. Open: the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

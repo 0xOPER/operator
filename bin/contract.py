@@ -25,6 +25,13 @@ lonely loopback is bridged exclusively through bin/egress-proxy.py enforcing the
 declared host allowlist. On exit 0, the staged /env directory swaps into <prog>/env
 and binds read-only at /env for every subsequent contract row.
 
+Evidence (docs/charter.md section 8): a green run row runs once more against a hollow
+twin of the candidate, the same export with every body the seal does not pin emptied.
+A row that stays green cannot fail on wrong work: its result carries the
+reviewed-only label, which no row writes and nothing clears. The label rides the
+row's result, the receipts the reviewer reads and the weakest link of every task
+that rests on the row; it refuses nothing and blocks no promotion.
+
 usage: contract.py <validate|lint|doctor|run|advance|done|setup|amend|forge> <program-dir> [row-id]
        contract.py --selftest | --first-level
 env: CONTRACT_REPO the work repo (export source), CONTRACT_TIP the commit to evaluate
@@ -87,6 +94,9 @@ RUNNER_CONFIG_NAMES = (
     "**/conftest.py", "**/*.pth", "jest.config.*", "vitest.config.*", ".mocharc.*",
 )
 TRIVIAL_CMDS = {"true", "false", ":", "pass", "exit 0", "exit 1", "echo ok"}
+# --- evidence (docs/charter.md section 8) ---
+REVIEWED_ONLY = "reviewed-only"                 # no row writes it: the engine sets it on a result
+TWIN_GREEN, TWIN_RED = "hollow-green", "hollow-red"   # what the hollow twin did; rides the row
 
 
 def as_cap():
@@ -170,6 +180,57 @@ def _charter_environments(prog):
         raise Finding(str(e))
 
 
+def _charter_evidence(prog):
+    """The charter's `[evidence]` table, {} for a charter without one and None for a
+    program without a charter: the degenerate charter, where nothing new runs."""
+    import environment as env_mod
+    doc = env_mod.charter(prog)
+    if doc is None:
+        return None
+    ev = doc.get("evidence") or {}
+    return ev if isinstance(ev, dict) else {}
+
+
+def hollow_export(export, keep):
+    """The hollow twin of a built export: every regular file loses its body and
+    keeps its path and mode, except what `keep` names -- (files, paths), the paths
+    the seal pins (the oracle, the row's own tests). A kept path is a file, a
+    directory or a glob. Links are left alone and never followed. Returns how many
+    bodies were emptied."""
+    files_k, paths_k = keep
+    n = 0
+    for root_d, dirs, files in os.walk(export):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root_d, d)))
+        for fn in files:
+            fp = os.path.join(root_d, fn)
+            if os.path.islink(fp) or not os.path.isfile(fp):
+                continue
+            rel = os.path.relpath(fp, export).replace(os.sep, "/")
+            if _kept(rel, *keep):
+                continue
+            if os.path.getsize(fp) == 0:
+                continue
+            fd = os.open(fp, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+            os.close(fd)
+            n += 1
+    return n
+
+
+def _kept(rel, files_k, paths_k):
+    """Whether the seal pins `rel`: a kept file, or under a kept path -- which may be
+    a glob naming a directory, the way an oracle pattern does."""
+    if rel in files_k:
+        return True
+    parts = rel.split("/")
+    for k in paths_k:
+        if any(c in k for c in "*?["):
+            if any(_match_repo_glob("/".join(parts[:i]), k) for i in range(1, len(parts) + 1)):
+                return True
+        elif rel == k or rel.startswith(k + "/"):
+            return True
+    return False
+
+
 def load(prog):
     """Parse and whole-table-validate. Returns the contract dict. Finding = a refused
     table (rc 1); Void = the shape of the world is wrong (rc 2)."""
@@ -249,7 +310,10 @@ def load(prog):
             raise Finding(f"row {i} isn't a table")
         for k in row:
             if k not in ROW_KEYS:
-                raise Finding(f"row {i} has unknown key {k!r}")
+                raise Finding(f"row {i} has unknown key {k!r}" + (
+                    f": the {REVIEWED_ONLY} label is the engine's, computed from the "
+                    "hollow twin's result; no row sets, clears or renames it"
+                    if "reviewed" in k.lower() else ""))
         rid = row.get("id")
         if not isinstance(rid, str) or not ID_RE.fullmatch(rid):
             raise Finding(f"row {i} has id {rid!r}: [a-z0-9][a-z0-9._-]{{0,63}}")
@@ -376,7 +440,10 @@ def load(prog):
                 else "author-reachable"))
         row["evidence"] = ev
         if ev not in EVIDENCE:
-            raise Finding(f"row {rid}: evidence must be one of {' '.join(EVIDENCE)}")
+            raise Finding(f"row {rid}: evidence must be one of {' '.join(EVIDENCE)}"
+                          + (f": no row writes the {REVIEWED_ONLY} label; the engine sets it "
+                             "on a green result whose hollow twin stayed green"
+                             if ev == REVIEWED_ONLY else ""))
         if kind == "ruling" and ev != "human":
             raise Finding(f"row {rid}: a ruling row must carry human evidence")
         if ev == "sealed" and not oracle and row.get("oracle_from") is None:
@@ -514,25 +581,50 @@ def label_of(row):
     return "sealed" if row.get("oracle") else "author-reachable"
 
 
-_PROV_RANK = {"author-reachable": 0, "human": 1, "sealed": 2}
+_PROV_RANK = {REVIEWED_ONLY: -1, "author-reachable": 0, "human": 1, "sealed": 2}
 _RANK_PROV = {v: k for k, v in _PROV_RANK.items()}
 
 
-def effective_label_of(contract, rid):
-    """Weakest-link provenance across `rid` and all transitive `deps` (plus `control`)."""
+def result_evidence(row, rc, facts=None):
+    """The label a row's result carries: its own, or reviewed-only when a green result
+    cannot fail on wrong work. A run row earns it when its check stayed green on the
+    hollow twin of the candidate (`facts` are the keys its result row carries;
+    results_for fills them). A git row that only requires paths to have changed is
+    its own hollow twin: the diff is the diff, whatever the bodies hold. A tsv row
+    never earns it: an emptied file is red by its own floor."""
+    if rc != 0:
+        return label_of(row)
+    if row["kind"] == "git":
+        return label_of(row) if row.get("forbid") else REVIEWED_ONLY
+    if (facts or {}).get("twin") == TWIN_GREEN:
+        return REVIEWED_ONLY
+    return label_of(row)
+
+
+def twinnable(row):
+    """A row with a command of its own runs against a twin. tsv and git rows are
+    evaluated by the engine, and so is their twin: in the evaluators, by shape."""
+    return row["kind"] == "run" and row.get("driver") != "external"
+
+
+def effective_label_of(contract, rid, labels=None):
+    """Weakest-link evidence across `rid` and all transitive `deps` (plus `control`).
+    `labels` maps a row id to the label its result carries: a reviewed-only row is
+    the weakest link of everything that rests on it."""
     by_id = contract["by_id"]
     if rid not in by_id:
         return "author-reachable"
+    labels = labels or {}
     seen = set()
     stack = [rid]
-    weakest = _PROV_RANK.get(label_of(by_id[rid]), 0)
+    weakest = _PROV_RANK.get(labels.get(rid) or label_of(by_id[rid]), 0)
     while stack:
         cur = stack.pop()
         if cur in seen or cur not in by_id:
             continue
         seen.add(cur)
         r = by_id[cur]
-        rk = _PROV_RANK.get(label_of(r), 0)
+        rk = _PROV_RANK.get(labels.get(cur) or label_of(r), 0)
         if rk < weakest:
             weakest = rk
         for d in r.get("deps") or ():
@@ -551,12 +643,14 @@ def call_log():
         os.environ.get("OPERATOR_HOME", os.path.join(ROOT, "state")), "call-log.tsv")
 
 
-def results_for(contract, commit, arm, pin=None):
+def results_for(contract, commit, arm, pin=None, facts=None):
     """Reads the call log and maps (row, commit, arm) -> (rc, call_id), only after the
     chain verifies, so an edited or lazily forged row never yields a kept green. A
     same-user forger who recomputes the whole chain can still plant a row: that limit
     is the call log's own, stated in its header, and the engine runs as a non-production
-    UID in CI to keep the window narrow. A row whose keys don't parse is left out."""
+    UID in CI to keep the window narrow. A row whose keys don't parse is left out.
+    `facts` (a dict) receives each result's own keys, so a kept result keeps the
+    twin verdict and the mutation count it was filed with."""
     log = call_log()
     if not os.path.isfile(log):
         return {}
@@ -583,11 +677,14 @@ def results_for(contract, commit, arm, pin=None):
                     out[(keys["row"], keys["commit"], keys["arm"])] = (int(keys["rc"]), parts[1])
                 except ValueError:
                     continue
+                if facts is not None:
+                    facts[(keys["row"], keys["commit"], keys["arm"])] = keys
     return out
 
 
-def record(row_id, commit, arm, rc, runfile, prog_key, pin=None, overlay_off=False, extra=()):
-    """Files one result row. `extra` adds keys a row's own door carries (an environment)."""
+def record(row_id, commit, arm, rc, runfile, prog_key, pin=None, overlay_off=False, extra=(), marks=()):
+    """Files one result row. `extra` adds keys a row's own door carries (an environment);
+    `marks` the keys the engine measured for the row (its hollow twin, its mutants)."""
     argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", f"check:{row_id}",
             "--key", f"prog={prog_key}", "--key", f"row={row_id}", "--key", f"commit={commit}",
             "--key", f"arm={arm}", "--key", f"rc={rc}"]
@@ -596,6 +693,8 @@ def record(row_id, commit, arm, rc, runfile, prog_key, pin=None, overlay_off=Fal
     if overlay_off:
         argv += ["--key", "overlay=off"]
     for k, v in extra:
+        argv += ["--key", f"{k}={v}"]
+    for k, v in marks:
         argv += ["--key", f"{k}={v}"]
     argv += ["--", "cat", runfile]
     r = sh(argv)
@@ -1084,10 +1183,18 @@ def _verify_pytest_receipt(rec_path, guard_key, min_tests, pin_unskipped):
     return True, ""
 
 
-def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, transplant=None, check_seat_writes=True):
-    """Runs one row's check through the jail. Returns (rc, runfile_path, call_id).
+def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, transplant=None,
+              check_seat_writes=True, twin=False, hollow=False):
+    """Runs one row's check through the jail. Returns (rc, runfile_path, call_id, facts):
+    facts are the keys the result row carries beyond its rc (twin, env).
     Oracle paths pin at CONTRACT_PIN (the ruled base commit), never at the moving tip,
-    so the overlay holds what the ruling froze."""
+    so the overlay holds what the ruling froze.
+
+    hollow=True runs the hollow twin instead of the candidate: the export is built
+    the same way (pin first, the diff outside the oracle, runner configs pinned) and
+    then every body the seal does not pin is emptied, so the twin cannot read an
+    oracle the candidate could not. twin=True runs a green row once against that
+    twin: a row that stays green carries the reviewed-only label."""
     raw_pin = os.environ.get("CONTRACT_PIN")
     if row["oracle"] and not raw_pin:
         raise Void(f"row {row['id']}: sealed row requires CONTRACT_PIN; refusing to pin candidate tip")
@@ -1129,7 +1236,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             try:
                 tp_resolved = _resolve_oracle_at_pin(repo, cand_sha, test_patterns, row["id"])
             except Void:
-                return 0, None, "transplant-missing"
+                return 0, None, "transplant-missing", {}
             td_arch = os.path.join(tmp, "tp")
             os.makedirs(td_arch, exist_ok=True)
             for tp_path, tp_typ in tp_resolved:
@@ -1139,7 +1246,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 arch.stdout.close()
                 if untar.wait() != 0 or arch.wait() != 0:
-                    return 0, None, "transplant-failed"
+                    return 0, None, "transplant-failed", {}
                 src_tp = os.path.join(td_arch, tp_path)
                 dst_tp = os.path.join(export, tp_path)
                 _assert_no_symlink_ancestors(export, tp_path, f"row {row['id']}")
@@ -1232,6 +1339,11 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                             shutil.rmtree(cand_cfg, ignore_errors=True)
                         elif os.path.lexists(cand_cfg):
                             os.unlink(cand_cfg)
+        if hollow:
+            # the twin of this export: the paths stay, the work leaves, the seal stays
+            hollow_export(export, ([p for p, t in resolved_oracles if t == "blob"],
+                                   [p for p, t in resolved_oracles if t == "tree"]
+                                   + list(row.get("test_paths") or ())))
         prog_real = os.path.realpath(prog)
         for r in row["ro"]:
             src = r if os.path.isabs(r) else os.path.join(prog, r)
@@ -1324,8 +1436,15 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             if not g_ok:
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
+        facts = {}
+        if twin and record_log and rc == 0 and twinnable(row):
+            # a green row proves nothing until it has failed once: the same check
+            # against the hollow twin, built by this same function one call deeper
+            trc = run_check(row, prog, repo, commit, arm, results, prog_key,
+                            record_log=False, hollow=True)[0]
+            facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED
         if not record_log:
-            return rc, None, "base-probe"
+            return rc, None, "base-probe", facts
         runfile = os.path.join(prog, "runs", f"{row['id']}.{commit[:12]}.out")
         os.makedirs(os.path.dirname(runfile), exist_ok=True)
         with open(runfile, "wb") as f:
@@ -1333,9 +1452,12 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         cid = record(row["id"], commit, arm, rc, runfile, prog_key,
                      pin=pin if (row["oracle"] or row.get("expect_base_fail")) else None,
                      overlay_off=not binds_ok,
+                     marks=tuple(sorted(facts.items())),
                      extra=(("env", row["env"]), ("image", env_meta["image"]),
                             ("work", env_meta["work"])) if env_meta else ())
-        return rc, runfile, cid
+        if env_meta:
+            facts["env"] = row["env"]
+        return rc, runfile, cid, facts
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1361,7 +1483,7 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
     ck = (prog_key, row["id"], row["cmd"], pin_sha, tpaths, commit if tpaths else "")
     if ck not in _BASE_FAIL_CACHE:
         tp_arg = (commit, list(tpaths)) if tpaths else None
-        brc, _, _ = run_check(row, prog, repo, pin_sha, arm, done, prog_key,
+        brc, _, _, _ = run_check(row, prog, repo, pin_sha, arm, done, prog_key,
                               record_log=False, transplant=tp_arg, check_seat_writes=False)
         _BASE_FAIL_CACHE[ck] = brc
     if _BASE_FAIL_CACHE[ck] == 0:
@@ -1373,7 +1495,7 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
         sck = (prog_key, row["id"], row["cmd"], step_base, tpaths, commit if tpaths else "", "step")
         if sck not in _BASE_FAIL_CACHE:
             stp_arg = (commit, list(tpaths)) if tpaths else None
-            src, _, _ = run_check(row, prog, repo, step_base, arm, done, prog_key,
+            src, _, _, _ = run_check(row, prog, repo, step_base, arm, done, prog_key,
                                   record_log=False, transplant=stp_arg, check_seat_writes=False)
             _BASE_FAIL_CACHE[sck] = src
         sbc = _BASE_FAIL_CACHE[sck]
@@ -1384,8 +1506,31 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
     return True, "", pin_sha
 
 
-def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False):
-    """Runs the given rows' checks as needed, deps first. Returns (red, lines)."""
+def kept_result(row, rc, keys):
+    """A kept green counts only when it was filed measured: a run row's result must
+    carry its hollow twin's verdict, or the engine files it again. A red is kept as
+    it is (nothing to label), and so is a row the twin never runs."""
+    return rc != 0 or not twinnable(row) or "twin" in keys
+
+
+def _measured_green(row, results, facts, key):
+    hit = results.get(key)
+    return bool(hit) and hit[0] == 0 and kept_result(row, hit[0], facts.get(key, {}))
+
+
+def _filed_facts(contract, commit, arm):
+    """The keys of every result filed on this tip, read once more from the log."""
+    facts = {}
+    results_for(contract, commit, arm, pin=_cli_pin(os.environ.get("CONTRACT_REPO")), facts=facts)
+    return facts
+
+
+def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, facts=None):
+    """Runs the given rows' checks as needed, deps first. Returns (red, lines).
+    `facts` are the kept results' own keys (results_for fills them); a caller that
+    brings only the results has them read here."""
+    if facts is None:
+        facts = _filed_facts(contract, commit, arm)
     lines, red = [], 0
     done = dict(results)
     order = []
@@ -1407,9 +1552,11 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False):
             lines.append(f"BLOCK {rid}: waiting on {' '.join(blocked)}")
             red += 1
             continue
-        if (rid, commit, arm) in done:
+        if (rid, commit, arm) in done and kept_result(
+                row, done[(rid, commit, arm)][0], facts.get((rid, commit, arm), {})):
             rc = done[(rid, commit, arm)][0]
-            lines.append(f"{'green' if rc == 0 else 'red':6} {rid} (kept: result key matches)")
+            lines.append(f"{'green' if rc == 0 else 'red':6} {rid} (kept: result key matches) "
+                         f"evidence={result_evidence(row, rc, facts.get((rid, commit, arm)))}")
             red += rc != 0
             continue
         ev = row.get("evidence", "author-reachable")
@@ -1472,7 +1619,7 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False):
                 lines.append(f"RED    {rid}: control {ctl!r} doesn't exist")
                 red += 1
                 continue
-            crc, _, _ = run_check(crow, prog, repo, commit, arm, done,
+            crc, _, _, _ = run_check(crow, prog, repo, commit, arm, done,
                                   contract["prog_key"])
             done[(ctl, commit, arm)] = (crc, "control")
             if crc != 0:
@@ -1493,9 +1640,12 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False):
                 lines.append(f"RED    {rid}: {bf_why} {cid}")
                 red += 1
                 continue
-        rc, runfile, cid = run_check(row, prog, repo, commit, arm, done, contract["prog_key"])
+        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,
+                                             contract["prog_key"], twin=True)
         done[(rid, commit, arm)] = (rc, cid)
-        lines.append(f"{'green' if rc == 0 else 'red':6} {rid} rc={rc} evidence={ev} "
+        facts[(rid, commit, arm)] = rfacts
+        lines.append(f"{'green' if rc == 0 else 'red':6} {rid} rc={rc} "
+                     f"evidence={result_evidence(row, rc, rfacts)} "
                      f"{os.path.basename(runfile)} {cid}")
         red += rc != 0
     return red, lines
@@ -1544,22 +1694,25 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
         os.environ["CONTRACT_ARM"] = arm or "-"
         if call_log_path:
             os.environ["CALL_LOG_FILE"] = call_log_path
-        done = results_for(contract, commit, arm or "-", pin=resolved_pin)
+        facts = {}
+        done = results_for(contract, commit, arm or "-", pin=resolved_pin, facts=facts)
         receipts = []
         all_ok = True
         for row in mrows:
             rid = row["id"]
             ev = label_of(row)
             key = (rid, commit, arm or "-")
-            if key in done:
+            if key in done and kept_result(row, done[key][0], facts.get(key, {})):
                 rc, cid = done[key]
-                receipts.append({"id": rid, "kind": row["kind"], "evidence": ev,
+                receipts.append({"id": rid, "kind": row["kind"],
+                                 "evidence": result_evidence(row, rc, facts.get(key)),
                                  "rc": rc, "call_id": cid, "kept": True, "tail": ""})
                 if rc != 0:
                     all_ok = False
                 continue
             if row["kind"] == "git":
                 rc, why = git_check(row, prog, repo, commit)
+                ev = result_evidence(row, rc)
                 runfile = os.path.join(prog, "runs", f"{rid}.{commit[:12]}.out")
                 os.makedirs(os.path.dirname(runfile), exist_ok=True)
                 with open(runfile, "w", encoding="utf-8") as f:
@@ -1592,8 +1745,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                                      "call_id": "-", "tail": f"control {ctl!r} missing"})
                     all_ok = False
                     continue
-                crc, crf, _ = run_check(crow, prog, repo, commit, arm or "-", done,
-                                        contract["prog_key"])
+                crc, crf, _, _ = run_check(crow, prog, repo, commit, arm or "-", done,
+                                           contract["prog_key"])
                 if crc != 0:
                     ctail = open(crf, encoding="utf-8", errors="replace").read()[-400:] if crf and os.path.isfile(crf) else ""
                     receipts.append({"id": rid, "kind": "run", "evidence": ev, "rc": crc,
@@ -1615,13 +1768,19 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                                      "call_id": cid_bf, "tail": bf_why[:400]})
                     all_ok = False
                     continue
-            rc, rf, cid = run_check(row, prog, repo, commit, arm or "-", done, contract["prog_key"])
+            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,
+                                            contract["prog_key"], twin=True)
+            facts[key] = rfacts
+            ev = result_evidence(row, rc, rfacts)
             tail = ""
             if rf and os.path.isfile(rf):
                 with open(rf, encoding="utf-8", errors="replace") as f:
                     tail = f.read()[-400:].strip()
-            receipts.append({"id": rid, "kind": "run", "evidence": ev, "rc": rc,
-                             "call_id": cid, "tail": tail})
+            rec = {"id": rid, "kind": "run", "evidence": ev, "rc": rc,
+                   "call_id": cid, "tail": tail}
+            if rfacts.get("env"):
+                rec["env"] = rfacts["env"]
+            receipts.append(rec)
             if rc != 0:
                 all_ok = False
         summary = "; ".join(
@@ -2113,30 +2272,54 @@ def cmd_run(prog, row_id):
         die(f"no row {row_id} in {prog}", 2)
     repo, commit = resolve()
     arm = tip_and_arm()[1]
+    facts = {}
     red, lines = evaluate(contract, prog, repo, commit, arm,
                           [contract["by_id"][row_id]],
-                          results_for(contract, commit, arm, pin=_cli_pin(repo)))
+                          results_for(contract, commit, arm, pin=_cli_pin(repo), facts=facts),
+                          facts=facts)
     print("\n".join(lines))
     sys.exit(1 if red else 0)
+
+
+LABEL_ORDER = (REVIEWED_ONLY, "sealed", "author-reachable", "human")
+
+
+def result_labels(contract, commit, arm, results, facts=None):
+    """row id -> the label its result carries on this tip: a row that ran wears the
+    label it earned (reviewed-only included), a row not run yet its shape's."""
+    facts = facts or {}
+    out = {}
+    for row in contract["rows"]:
+        key = (row["id"], commit, arm)
+        out[row["id"]] = (result_evidence(row, results[key][0], facts.get(key))
+                          if key in results else label_of(row))
+    return out
+
+
+def label_line(labels):
+    """"3 sealed, 1 reviewed-only, 1 human": a mix in a fixed order, zeros left out."""
+    counts = {}
+    for lab in labels:
+        counts[lab] = counts.get(lab, 0) + 1
+    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"
 
 
 def cmd_advance(prog):
     contract = load(prog)
     repo, commit = resolve()
     arm = tip_and_arm()[1]
-    results = results_for(contract, commit, arm, pin=_cli_pin(repo))
+    facts = {}
+    results = results_for(contract, commit, arm, pin=_cli_pin(repo), facts=facts)
     target = None
     for st in stages_of(contract):
         stage_rows = [r for r in contract["rows"] if r["stage"] == st]
-        if any(results.get((r["id"], commit, arm), (1,))[0] != 0 for r in stage_rows):
+        if any(not _measured_green(r, results, facts, (r["id"], commit, arm)) for r in stage_rows):
             target = st
             break
     if target is None:
-        counts = {}
-        for row in contract["rows"]:
-            counts[label_of(row)] = counts.get(label_of(row), 0) + 1
+        labels = result_labels(contract, commit, arm, results, facts)
         print("advance: every stage is green on the tip")
-        print("labels: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+        print("labels: " + label_line(labels.values()))
         return
     rows = [r for r in contract["rows"] if r["stage"] == target]
     print(f"advance: stage {target}")
@@ -2150,21 +2333,24 @@ def cmd_done(prog):
     contract = load(prog)
     repo, commit = resolve()
     arm = tip_and_arm()[1]
+    facts = {}
     red, lines = evaluate(contract, prog, repo, commit, arm, contract["rows"],
-                          results_for(contract, commit, arm, pin=_cli_pin(repo)))
+                          results_for(contract, commit, arm, pin=_cli_pin(repo), facts=facts),
+                          facts=facts)
     print("\n".join(lines))
+    labels = result_labels(contract, commit, arm,
+                           results_for(contract, commit, arm, pin=_cli_pin(repo), facts=facts),
+                           facts)
     counts = {}
+    for lab in labels.values():
+        counts[lab] = counts.get(lab, 0) + 1
     eff_counts = {}
     for row in contract["rows"]:
-        counts[label_of(row)] = counts.get(label_of(row), 0) + 1
-        eff = effective_label_of(contract, row["id"])
+        eff = effective_label_of(contract, row["id"], labels)
         eff_counts[eff] = eff_counts.get(eff, 0) + 1
     reviewed = sum(1 for row in contract["rows"] if row.get("reviewer"))
-    print(f"done: {counts.get('sealed', 0)} sealed, {counts.get('author-reachable', 0)} "
-          f"author-reachable ({reviewed} reviewed), {counts.get('human', 0)} human "
-          f"(effective: {eff_counts.get('sealed', 0)} sealed, "
-          f"{eff_counts.get('author-reachable', 0)} author-reachable, "
-          f"{eff_counts.get('human', 0)} human)")
+    print(f"done: {label_line(labels.values())} ({reviewed} reviewed) "
+          f"(effective: {label_line(eff_counts.keys())})")
     sys.exit(1 if red else 0)
 
 
@@ -2812,6 +2998,168 @@ deps = ["tests.frozen"]
     finally:
         shutil.rmtree(adv_base, ignore_errors=True)
 
+    # --- evidence (M3): the hollow twin and the reviewed-only label ---------------
+    # T1 the recipe: bodies leave, paths, modes and what the seal pins stay, links
+    # are never followed (what test/forge/hollow.py knows of hollowing, one recipe)
+    tw = tempfile.mkdtemp(prefix="twin.")
+    try:
+        def put(rel, body, mode=None):
+            fp = os.path.join(tw, "x", rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "wb") as f:
+                f.write(body)
+            if mode is not None:
+                os.chmod(fp, mode)
+
+        def body(rel):
+            return open(os.path.join(tw, "x", rel), "rb").read()
+
+        os.makedirs(os.path.join(tw, "x"))
+        put("src/a.py", b"v = 1\n")
+        put("src/run.sh", b"echo hi\n", 0o755)
+        put("src/pkg/a/tests/v.txt", b"vectors\n")
+        put("tests/t.py", b"def test_a():\n    assert 1\n")
+        put("tests/data/vectors.txt", b"secret\n")
+        put("pytest.ini", b"[pytest]\n")
+        put("README.md", b"docs\n")
+        put("empty.txt", b"")
+        os.symlink("a.py", os.path.join(tw, "x", "src", "link.py"))
+        n = hollow_export(os.path.join(tw, "x"), (["pytest.ini"], ["tests", "src/pkg/**/tests"]))
+        check(n == 3 and body("src/a.py") == b"" and body("README.md") == b""
+              and body("src/run.sh") == b"" and body("src/pkg/a/tests/v.txt") == b"vectors\n"
+              and os.stat(os.path.join(tw, "x", "src", "run.sh")).st_mode & 0o111
+              and body("tests/t.py") == b"def test_a():\n    assert 1\n"
+              and body("tests/data/vectors.txt") == b"secret\n"
+              and body("pytest.ini") == b"[pytest]\n" and body("empty.txt") == b""
+              and os.path.islink(os.path.join(tw, "x", "src", "link.py"))
+              and body("src/link.py") == b"",
+              f"T1 the twin keeps paths, modes and the seal, and empties the rest: {n}")
+        n2 = hollow_export(os.path.join(tw, "x"), ([], []))
+        check(n2 == 4 and body("tests/t.py") == b"" and body("pytest.ini") == b""
+              and body("src/pkg/a/tests/v.txt") == b"" and body("src/link.py") == b"",
+              f"T1b nothing kept empties the tests too, a link is left alone: {n2}")
+    finally:
+        shutil.rmtree(tw, ignore_errors=True)
+    # T2 no row writes the label: neither a key nor an evidence value
+    for doc_ro, needle, shape in (
+        (SOUND.replace('oracle = ["tests"]', 'oracle = ["tests"]\nreviewed_only = false', 1),
+         "no row sets, clears or renames", "a key"),
+        (SOUND.replace('oracle = ["tests"]', 'oracle = ["tests"]\nevidence = "reviewed-only"', 1),
+         "no row writes the reviewed-only label", "an evidence value"),
+    ):
+        try:
+            load(prog(doc_ro))
+            check(False, f"T2 the label cannot be forged through {shape}")
+        except Finding as e:
+            check(needle in str(e), f"T2 the label cannot be forged through {shape}: {e}")
+    # T3 the label is the twin's verdict: a green is reviewed-only exactly when its
+    # hollow twin stayed green; a red, an unmeasured result and a twin that went red
+    # keep the row's own label
+    sealed = {"id": "suite", "kind": "run", "evidence": "sealed"}
+    reach = {"id": "docs", "kind": "run", "evidence": "author-reachable"}
+    check(result_evidence(reach, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_RED}) == "sealed"
+          and result_evidence(sealed, 0, None) == "sealed"
+          and result_evidence(sealed, 0, {}) == "sealed"
+          and result_evidence(sealed, 1, {"twin": TWIN_GREEN}) == "sealed",
+          "T3 a green is reviewed-only exactly when its hollow twin stayed green")
+    check(result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
+                           "require": ["docs/**"]}, 0) == REVIEWED_ONLY
+          and result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
+                               "require": ["docs/**"], "forbid": ["secrets/**"]}, 0)
+          == "author-reachable"
+          and result_evidence({"id": "t", "kind": "tsv", "evidence": "author-reachable"}, 0)
+          == "author-reachable"
+          and twinnable(sealed) and not twinnable({"kind": "run", "driver": "external"})
+          and not twinnable({"kind": "git"}),
+          "T3b a git row that only requires paths is its own hollow twin; a forbid row, "
+          "a tsv row and a verdict row are not")
+    # T4 the label is the weakest link: a task resting on a reviewed-only row says so,
+    # and one that does not rest on it is untouched
+    t4 = load(prog('schema = 2\n'
+                   '[[row]]\nid = "docs"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+                   'reviewer = "y"\ncmd = "grep -q x a.md"\n'
+                   '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+                   'reviewer = "y"\ncmd = "pytest -q"\noracle = ["tests"]\n'
+                   '[[row]]\nid = "ship"\nstage = "t"\ndesc = "d"\nkind = "ruling"\nseat = "o"\n'
+                   'reviewer = "p"\ndeps = ["docs"]\n'))
+    check(effective_label_of(t4, "ship") == "author-reachable"
+          and effective_label_of(t4, "ship", {"docs": REVIEWED_ONLY}) == REVIEWED_ONLY
+          and effective_label_of(t4, "ship", {"suite": REVIEWED_ONLY}) == "author-reachable"
+          and effective_label_of(t4, "suite", {"suite": REVIEWED_ONLY}) == REVIEWED_ONLY,
+          "T4 a reviewed-only row is the weakest link of every task that rests on it")
+    # T5 the twin's verdict rides the filed row, and an unmeasured green is not kept
+    t5_base = tempfile.mkdtemp(prefix="twin-log.")
+    old_clf = os.environ.get("CALL_LOG_FILE")
+    os.environ["CALL_LOG_FILE"] = os.path.join(t5_base, "cl.tsv")
+    try:
+        t5 = load(prog(SOUND))
+        rf = os.path.join(t5_base, "rf.out")
+        open(rf, "w").write("ok\n")
+        cid = record("tests.frozen", "c" * 40, "-", 0, rf, t5["prog_key"], pin="b" * 40,
+                     marks=(("twin", TWIN_GREEN),))
+        facts = {}
+        got = results_for(t5, "c" * 40, "-", pin="b" * 40, facts=facts)
+        fkey = ("tests.frozen", "c" * 40, "-")
+        check(got.get(fkey) == (0, cid) and facts.get(fkey, {}).get("twin") == TWIN_GREEN
+              and facts.get(fkey, {}).get("rc") == "0"
+              and result_evidence(t5["by_id"]["tests.frozen"], 0, facts.get(fkey)) == REVIEWED_ONLY
+              and not kept_result(t5["by_id"]["tests.frozen"], 0, {"rc": "0"})
+              and kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED})
+              and kept_result(t5["by_id"]["tests.frozen"], 1, {}),
+              f"T5 the twin's verdict rides the filed row: {facts}")
+    finally:
+        if old_clf is None:
+            os.environ.pop("CALL_LOG_FILE", None)
+        else:
+            os.environ["CALL_LOG_FILE"] = old_clf
+        shutil.rmtree(t5_base, ignore_errors=True)
+    # T6 the evaluators: every run row is asked for its twin, the verdict becomes the
+    # receipt's label and the summary's word, and an unmeasured kept green re-runs
+    # (run_check is scripted here: its own twin run is the first-level suite's arm)
+    t6p = prog('schema = 2\n[[row]]\nid = "docs"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+               'seat = "w"\nreviewer = "r"\ncmd = "grep -q x a.md"\n'
+               '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+               'reviewer = "r"\ncmd = "pytest -q"\noracle = ["tests"]\n')
+    t6_base = tempfile.mkdtemp(prefix="twin-ev.")
+    real_check, seen = globals()["run_check"], []
+
+    def scripted_check(row, *_a, record_log=True, **kw):
+        # as run_check: a verdict exists only when the caller asked for the twin
+        seen.append((row["id"], kw.get("twin", False)))
+        green = row["id"] == "docs"  # the docs row cannot fail on wrong work
+        facts = {"twin": TWIN_GREEN if green else TWIN_RED} if kw.get("twin") else {}
+        return 0, "stub.out", "c-" + row["id"], facts
+
+    globals()["run_check"] = scripted_check
+    try:
+        norepo = os.path.join(t6_base, "norepo")
+        ok6, recs6, sum6 = evaluate_task_machine_rows(
+            t6p, norepo, "d" * 40, "e" * 40, "t6", "docs", call_log_path=os.path.join(t6_base, "none.tsv"))
+        seen6 = list(seen)
+        t6c = load(t6p)
+        red6, lines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]], {}, facts={})
+        n_seen = len(seen)
+        kept6, klines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]],
+                                  {("docs", "d" * 40, "t6"): (0, "old")}, facts={})
+        n_unmeasured = len(seen) - n_seen
+        meas6, mlines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]],
+                                  {("docs", "d" * 40, "t6"): (0, "old")},
+                                  facts={("docs", "d" * 40, "t6"): {"twin": TWIN_GREEN}})
+        check(ok6 and [r["evidence"] for r in recs6] == [REVIEWED_ONLY, "sealed"]
+              and "docs=green[reviewed-only]" in sum6 and "suite=green[sealed]" in sum6
+              and seen6 == [("docs", True), ("suite", True)],
+              f"T6 each run row runs its twin and wears its verdict: {sum6} {seen6}")
+        check(red6 == 0 and "evidence=reviewed-only" in lines6[0]
+              and n_unmeasured == 1 and "(kept:" not in klines6[0]
+              and kept6 == 0 and "(kept: result key matches) evidence=reviewed-only" in mlines6[0],
+              f"T6b evaluate labels, re-runs an unmeasured green and keeps a measured one: "
+              f"{lines6} {klines6} {mlines6}")
+    finally:
+        globals()["run_check"] = real_check
+        shutil.rmtree(t6_base, ignore_errors=True)
+
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
 
@@ -3046,6 +3394,25 @@ def first_level():
     with open(os.path.join(base, "cl.tsv")) as f:
         logtext = f.read()
     check("row=a.check" in logtext and "arm=a" in logtext and "rc=0" in logtext, f"A result row: {logtext}")
+    # TWIN (evidence, M3) live through the jail: the same row runs once more against
+    # the hollow twin -- one call deeper in run_check, the same export emptied. A row
+    # that cannot fail on wrong work wears the label and keeps its green; one that
+    # can keeps its own label; a kept green keeps the label it was filed with
+    prog_with("test -f src/a.py")
+    r = run_row(arm="tw1")
+    check(r.returncode == 0 and "evidence=reviewed-only" in r.stdout,
+          f"TWIN a row green on the hollow twin is reviewed-only: {r.stdout}{r.stderr}")
+    prog_with("grep -qx 'v = 1' src/a.py")
+    r = run_row(arm="tw2")
+    check(r.returncode == 0 and "evidence=author-reachable" in r.stdout,
+          f"TWIN a row that goes red on the hollow twin keeps its label: {r.stdout}{r.stderr}")
+    r = run_row(arm="tw2")
+    check(r.returncode == 0 and "(kept: result key matches) evidence=author-reachable" in r.stdout,
+          f"TWIN a measured green is kept with its label: {r.stdout}{r.stderr}")
+    with open(os.path.join(base, "cl.tsv")) as f:
+        logtext = f.read()
+    check("twin=hollow-green" in logtext and "twin=hollow-red" in logtext,
+          f"TWIN the twin's verdict is in the chain: {logtext[-300:]}")
     # G the gpu row: on a GPU host the nodes land inside the check jail (their
     # own dev mounts past the fresh /dev); on a gpu-less host the row Voids
     # with the fix named -- never a mysterious CUDA init failure
@@ -3243,9 +3610,10 @@ def first_level():
     r = run_row(arm="n")
     check(r.returncode == 0, f"L env and absence: {r.stdout}{r.stderr}")
     shutil.rmtree(envd)
-    # M a 60-second passing check goes green under the floor's default ceiling
+    # M a 60-second passing check goes green under the floor's default ceiling (the
+    # work is read before the minute is spent, so the hollow twin need not wait it out)
     if os.environ.get("OPERATOR_AST_MUTANTS") != "1":
-        prog_with("sleep 60 && test -f src/a.py")
+        prog_with("test \"$(cat src/a.py)\" = 'v = 1' && sleep 60")
         r = run_row(arm="o")
         check(r.returncode == 0 and "green" in r.stdout, f"M 60-second check: {r.stdout}{r.stderr}")
 

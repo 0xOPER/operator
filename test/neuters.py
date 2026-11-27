@@ -1943,4 +1943,62 @@ NEUTERS = [
     ("TM-shell-shape", 'bin/team.py',
      '            if v != "*" and not re.fullmatch(r"[A-Za-z0-9_./-][A-Za-z0-9_./ -]{0,63}( \\*)?", v):',
      '            if False and not re.fullmatch(r"[A-Za-z0-9_./-][A-Za-z0-9_./ -]{0,63}( \\*)?", v):'),
+
+    # --- evidence (M3): the hollow twin and the reviewed-only label. The twin is the
+    # candidate's own sealed export with every body the seal does not pin emptied; a
+    # green that stays green on it is labelled, and no row writes the label ---
+    ('CT-twin-hollow', CT,
+     '            fd = os.open(fp, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))',
+     '            fd = os.open(fp, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))'),
+    ('CT-twin-kept', CT,
+     '            if _kept(rel, *keep):\n                continue',
+     '            if False:\n                continue'),
+    ('CT-twin-label', CT,
+     '    if (facts or {}).get("twin") == TWIN_GREEN:\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY'),
+    ('CT-twin-forged-key', CT,
+     '                    if "reviewed" in k.lower() else ""))',
+     '                    if False else ""))'),
+    ('CT-twin-forged-value', CT,
+     '        if ev not in EVIDENCE:\n            raise Finding(',
+     '        if ev not in EVIDENCE and ev != "reviewed-only":\n            raise Finding('),
+    ('CT-twin-weakest', CT,
+     '        rk = _PROV_RANK.get(labels.get(cur) or label_of(r), 0)',
+     '        rk = _PROV_RANK.get(label_of(r), 0)'),
+    ('CT-twin-unmeasured', CT,
+     '    return rc != 0 or not twinnable(row) or "twin" in keys',
+     '    return True'),
+    ('CT-twin-facts', CT,
+     '                if facts is not None:\n                    facts[(keys["row"], keys["commit"], keys["arm"])] = keys',
+     '                if False:\n                    facts[(keys["row"], keys["commit"], keys["arm"])] = keys'),
+    ('CT-twin-marks', CT,
+     '    for k, v in marks:\n        argv += ["--key", f"{k}={v}"]',
+     '    for k, v in marks:\n        pass'),
+    ('CT-twin-ask-receipts', CT,
+     '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
+     '                                            contract["prog_key"], twin=True)',
+     '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
+     '                                            contract["prog_key"], twin=False)'),
+    ('CT-twin-ask-evaluate', CT,
+     '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
+     '                                             contract["prog_key"], twin=True)',
+     '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
+     '                                             contract["prog_key"], twin=False)'),
+    ('CT-twin-build', CT,
+     '        if hollow:',
+     '        if False:',
+     'bin/contract.py --first-level'),
+    ('CT-twin-run', CT,
+     '            trc = run_check(row, prog, repo, commit, arm, results, prog_key,\n'
+     '                            record_log=False, hollow=True)[0]',
+     '            trc = 1',
+     'bin/contract.py --first-level'),
+    ('RV-reviewed-only-note', RV,
+     '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
+     '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',
+     '                if False:\n'
+     '                    clines.append("  reviewed-only: proves nothing by itself; the review is "'),
+    ('RV-reviewed-only-count', RV,
+     '            if weak:',
+     '            if False:'),
 ]

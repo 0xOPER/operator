@@ -170,7 +170,7 @@ def pin(prog, parent, at=None):
                 out.append({"id": rid, "rc": None, "known_red": None, "why": "not in the contract"})
                 continue
             try:
-                rc, _runfile, _cid = contract_mod.run_check(row, prog, parent, commit, "derive", {},
+                rc, _runfile, _cid, _ = contract_mod.run_check(row, prog, parent, commit, "derive", {},
                                                            "derive", record_log=False)
                 out.append({"id": rid, "rc": rc, "known_red": rc != 0})
             except (contract_mod.Void, contract_mod.Finding) as e:
