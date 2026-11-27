@@ -144,8 +144,9 @@ Rules (`bin/environment.py`, built):
   `OPERATOR_REQUIRE_LIVE=1`, where a skip is exit 2 and never a green suite
   (arms S1 to S1c, rows `EN-require-live`, `EN-scratch-build-fails`). Those
   arms have run green on one host, the Linux VM the review-fixes work used
-  (`first-level: OK (16 checks, live container arms)`); CI's first run with
-  the switch has not happened as this is written.
+  (`first-level: OK (16 checks, live container arms)`, and under the
+  runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
+  CI's first run with the switch has not happened as this is written.
 - A spec that mounts the host root, a container socket, a system directory, the
   engine's own tree or state (an ancestor of either included, the law a seat's
   `ro` paths keep), or anything outside its own list refuses at validate
@@ -156,8 +157,10 @@ Rules (`bin/environment.py`, built):
   the run left in its work directory: every regular file's path and bytes,
   within a budget of 20,000 files and 1 GiB. Past the budget the rest is
   fingerprinted by name and size only, and the receipt says `workcap=1`. A
-  link is named, never read. Artifact globs chosen by the caller are not
-  built: the whole work directory is hashed.
+  link is named, never read (`--selftest`, arm D6g); that is not yet true
+  under a race, since a directory swapped for a link while the walk runs can
+  still be read through (review F7, not fixed here). Artifact globs chosen
+  by the caller are not built: the whole work directory is hashed.
 - Signing a new environment spec is reserved to the owner. Once per environment.
 - `operator environment validate <dir>` checks the charter;
   `operator environment run <dir> --env NAME [--run NAME] -- <cmd...>` is the
@@ -185,7 +188,8 @@ request that never arrives whole is cut, and a call to the runtime that never
 answers is `void` (arms F3i, F3j; rows `EN-door-read-deadline`,
 `EN-runtime-deadline`). The output a run returns is read as a stream and cut
 at its cap, whatever the runtime's log holds (arms D5, D5b; rows `EN-cap`,
-`EN-log-stream`).
+`EN-log-stream`). Not yet carried into the container: the jail's file-size
+and core limits (review F8, not fixed here).
 
 ## 5. Reach
 
@@ -262,12 +266,12 @@ back under today's charter and team (a bare name that is not denied, a seat
 that still holds a grant, a profile that still carries the rule, a lifetime
 within today's `declared_ttl`, today's `declared_max` with the oldest first);
 the store under `runs/` is a cache and grants nothing of its own, and
-`reach allow` holds a lock around its read-then-write (arm H; row
-`RC-allow-lock`)
-(`bin/reach.py --selftest`, arms H; rows `RC-declared-log`, `RC-declared-rule`,
+`reach allow` holds a lock around its read-then-write (`bin/reach.py
+--selftest`, arms H; rows `RC-declared-log`, `RC-declared-rule`,
 `RC-declared-host`, `RC-declared-denied`, `RC-declared-grant`,
-`RC-declared-expiry`, `RC-declared-count`). Open: `read` (neither the plan nor this charter says yet what it
-reaches), and the writable clone. Not buildable as the
+`RC-declared-expiry`, `RC-declared-count`, `RC-allow-lock`). Open: `read`
+(neither the plan nor this charter says yet what it reaches), and the
+writable clone. Not buildable as the
 plan first wrote it: "egress bodies" —
 an HTTPS tunnel's body is encrypted, and the broker's request bodies are the
 worker's own prompts, where key-shaped strings are often honest fixtures.

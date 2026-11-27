@@ -87,14 +87,16 @@ a network grant, a profile that carries the rule, a lifetime within today's
 `declared_ttl`, under today's `declared_max`). `runs/reach-declared.json` is a
 cache of the live ones and grants nothing of its own, and `reach allow` holds
 a lock around its read-then-write, so two declarers at once cannot each see
-room for one more (`bin/reach.py --selftest`, arms H; row `RC-allow-lock`). In the seat's jail the egress proxy is then
-the only door: the standard proxy variables are set for every CLI and tool,
-each connection is one log row under the attempt's `egress/`, and a host
-outside the policy is refused. The broker is never proxied. Port 443 is
-served; another port is a `[reach].pins` entry, which is the owner's signed
-exception to the public-address law: it can name an address the host itself
-holds, so a pin can reach the host's own services. `bin/reach.py policy <dir>
---seat <seat>` prints the policy a seat's jail runs.
+room for one more (`bin/reach.py --selftest`, arms H; row `RC-allow-lock`).
+
+In the seat's jail the egress proxy is then the only door: the standard
+proxy variables are set for every CLI and tool, each connection is one log
+row under the attempt's `egress/`, and a host outside the policy is refused.
+The broker is never proxied. Port 443 is served; another port is a
+`[reach].pins` entry, which is the owner's signed exception to the
+public-address law: it can name an address the host itself holds, so a pin
+can reach the host's own services. `bin/reach.py policy <dir> --seat <seat>`
+prints the policy a seat's jail runs.
 
 The `stub` adapter is the fixture worker: its steps come from
 `plans/<task>.json` in the program dir (engine-side authoring -- the plan is
