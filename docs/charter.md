@@ -239,7 +239,14 @@ not run in CI as this is written. The `declared` rule is built: `operator reach 
 open one host on 443 for a seat that already holds a network grant, for
 `declared_ttl` seconds while fewer than `declared_max` are live, never a
 denied host; every one is a row in the call log, and it rides the seat's next
-turn. Open: `read` (neither the plan nor this charter says yet what it
+turn. The log is the record: a live declaration is a `net-allow` row read
+back under today's charter and team (a bare name that is not denied, a seat
+that still holds a grant, a profile that still carries the rule, a lifetime
+within today's `declared_ttl`, today's `declared_max` with the oldest first);
+the store under `runs/` is a cache and grants nothing of its own
+(`bin/reach.py --selftest`, arms H; rows `RC-declared-log`, `RC-declared-rule`,
+`RC-declared-host`, `RC-declared-denied`, `RC-declared-grant`,
+`RC-declared-expiry`, `RC-declared-count`). Open: `read` (neither the plan nor this charter says yet what it
 reaches), and the writable clone. Not buildable as the
 plan first wrote it: "egress bodies" —
 an HTTPS tunnel's body is encrypted, and the broker's request bodies are the

@@ -16,10 +16,11 @@ network.
 `reach.py allow <program-dir> --seat <seat> --host <host>` is net.allow, the
 operator seat's verb (the manager inherits it): one host on 443 for one seat
 that already holds a network grant, for declared_ttl seconds while fewer than
-declared_max are live. Never a denied host, never a grant the seat lacks. The
-live declarations sit in <program>/runs/reach-declared.json, outside the
-signed closure; every one is a row in the call log; it rides the seat's next
-turn.
+declared_max are live. Never a denied host, never a grant the seat lacks.
+Every declaration is a row in the call log, and the log is the record: a
+live one is a `net-allow` row read back under today's charter and team, and
+rides the seat's next turn. <program>/runs/reach-declared.json is a cache of
+the live ones, outside the signed closure, that grants nothing of its own.
 
 `reach.py policy <program-dir> --seat <seat>` prints the egress policy the
 seat's jail runs. bin/egress-proxy.py re-reads the policy file on every
@@ -212,29 +213,92 @@ def stamp(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _epoch(text):
-    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=datetime.timezone.utc).timestamp()
+def _key_epoch(text):
+    """The epoch of a log key's stamp (2030-01-01T000000Z: the log's keys take no
+    colon), or None when it won't parse."""
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H%M%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def logged(label):
+    """The call log's rows of one label, oldest first: each row's keys, with the
+    row's id as `receipt`. The log is the engine's record; the chain itself is
+    `call-log.sh verify`'s to check."""
+    path = os.environ.get("CALL_LOG_FILE")
+    if not path:
+        import spawn as spawn_mod
+        try:
+            path = os.path.join(spawn_mod.operator_home(), "call-log.tsv")
+        except spawn_mod.Void:
+            return []
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                cols = ln.rstrip("\n").split("\t")
+                if len(cols) != 10 or cols[2] != label:
+                    continue
+                try:
+                    keys = dict(kv.split("=", 1) for kv in cols[3].split(",") if "=" in kv)
+                except ValueError:
+                    continue
+                out.append({**keys, "receipt": cols[1], "_ts": cols[0]})
+    except OSError:
+        return []
+    return out
+
+
+def _row_epoch(text):
+    """The epoch of a log row's own timestamp (2030-01-01T00:00:00Z), or None."""
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def declared_of(prog, now=None):
-    """The live declarations of a program, oldest first: host, seat, until, by
-    and at. An expired one leaves the list; it never leaves the call log,
-    where every one was a row."""
-    try:
-        with open(os.path.join(prog, DECLARED_FILE), encoding="utf-8") as f:
-            doc = json.load(f)
-    except (OSError, ValueError):
-        return []
+    """The live declarations of a program, oldest first: host, seat, until, by,
+    at and receipt. The call log is the record: every declaration is a
+    `net-allow` row, which allow() alone writes. Each row is read back under
+    today's charter and team before it is policy: a bare lower-case name that
+    is not denied, a seat that still holds a network grant, a profile that
+    still carries the declared rule, a lifetime no longer than today's ttl,
+    and today's number (the oldest stay). The store under runs/ is what
+    allow() wrote last and grants nothing of its own (review F14: a stray or
+    hand-written file was policy as read, a pin line included). An expired
+    declaration leaves the list; it never leaves the log."""
     now = time.time() if now is None else now
+    reach = reach_of(prog)
+    if reach["declared_max"] <= 0 or "declared" not in PROFILES.get(reach["profile"], ()):
+        return []
+    import team as team_mod
+    try:
+        _, seats, _ = team_mod.load(prog)
+    except (team_mod.Finding, team_mod.Void):
+        return []
     out = []
-    for d in (doc if isinstance(doc, list) else []):
-        try:
-            if isinstance(d, dict) and _epoch(d["until"]) > now:
-                out.append(d)
-        except (KeyError, TypeError, ValueError):
+    for d in logged("net-allow"):
+        host, seat = d.get("host"), d.get("seat")
+        at, until = _key_epoch(d.get("at")), _key_epoch(d.get("until"))
+        if at is None:   # a row from before the row carried `at` is dated by its own time
+            at = _row_epoch(d.get("_ts"))
+        if not (isinstance(host, str) and team_mod.HOST_RE.fullmatch(host) and ":" not in host
+                and host == host.lower() and not _is_address(host) and not denied(reach, host)):
             continue
-    return out
+        if not (seats.get(seat) or {}).get("network"):
+            continue
+        # liveness looks at `until` only: `at` need not be in the past. The wall
+        # clock can step back a second, and a row just written would drop out
+        # for that second (seen on a VM: three red runs in sixty)
+        if at is None or until is None or not now < until or until - at > reach["declared_ttl"]:
+            continue
+        out.append({"host": host, "seat": seat, "until": stamp(until), "by": d.get("by", "-"),
+                    "at": stamp(at), "receipt": d["receipt"]})
+    return out[:reach["declared_max"]]
 
 
 def _is_address(host):
@@ -303,7 +367,8 @@ def _store(prog, entries, entry):
     os.replace(tmp, path)
     argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", "net-allow",
             "--key", f"host={entry['host']}", "--key", f"seat={entry['seat']}",
-            "--key", f"until={entry['until'].replace(':', '')}", "--key", f"by={entry['by']}",
+            "--key", f"until={entry['until'].replace(':', '')}", "--key", f"at={entry['at'].replace(':', '')}",
+            "--key", f"by={entry['by']}",
             "--", "cat", path]
     r = env_mod.sh(argv)
     if r.returncode == 0 and r.stdout.strip():
@@ -550,7 +615,8 @@ def selftest():
         check(e1["until"] in (stamp(t0 + 3600), stamp(t0 + 3601)) and e1["by"] == "op"
               and e1["receipt"] and json.load(open(os.path.join(prog, DECLARED_FILE))) == [bare(e1)],
               f"H a declaration names its host, seat, expiry and receipt: {e1}")
-        check(logged() == [f"host=docs.example.net,seat=w,until={e1['until'].replace(':', '')},by=op"],
+        check(logged() == [f"host=docs.example.net,seat=w,until={e1['until'].replace(':', '')}"
+                           f",at={e1['at'].replace(':', '')},by=op"],
               f"H every declaration is a row in the call log: {logged()}")
         head = ["# the boundary: the charter's reach, narrowed to this seat", "!bad.example.org",
                 "!.bad.example.org", "api.example.org"]
@@ -560,22 +626,6 @@ def selftest():
         check(policy(prog, ["api.example.org"], seat="x") == head
               and policy(prog, ["api.example.org"]) == head,
               "H another seat's policy, and one asked without a seat, carry no declaration")
-        refused(lambda: allow(prog, "w", "docs.example.net"), "is declared for seat w until",
-                "H the same host for the same seat is refused while it is live")
-        e2 = allow(prog, "w", "second.example.net")
-        refused(lambda: allow(prog, "w", "third.example.net"), "declared_max is 2",
-                "H the charter's number is the ceiling")
-        check(len(logged()) == 2 and len(declared_of(prog)) == 2, "H two declarations, two rows")
-        check(declared_of(prog, now=time.time() + 7200) == []
-              and declared_of(prog, now=time.time() + 1800) == [bare(e1), bare(e2)],
-              "H an expired declaration is not live; a live one is, oldest first")
-        put(DECLARED_FILE, json.dumps([{"host": "old.example.net", "seat": "w", "until": stamp(time.time() - 10),
-                                        "by": "op", "at": stamp(time.time() - 4000)}]))
-        check(policy(prog, ["api.example.org"], seat="w") == head,
-              "H an expired declaration is gone from the policy")
-        allow(prog, "w", "fresh.example.net")
-        check([d["host"] for d in declared_of(prog)] == ["fresh.example.net"],
-              "H the next declaration writes the live ones only")
         # H the declaration and its row land together or not at all: a call log
         # that refuses the row leaves no declaration and the store as it was
         store_path = os.path.join(prog, DECLARED_FILE)
@@ -591,8 +641,94 @@ def selftest():
                   f"H a call log that refuses the row declares nothing: {e}")
         finally:
             os.environ["CALL_LOG_FILE"] = good_log
-        check(open(store_path, encoding="utf-8").read() == store_before and logged() == rows_before,
-              "H and the store and the log are as they were")
+        check(open(store_path, encoding="utf-8").read() == store_before and logged() == rows_before
+              and [bare(d) for d in declared_of(prog)] == [bare(e1)],
+              "H and the store, the log and the live list are as they were")
+        refused(lambda: allow(prog, "w", "docs.example.net"), "is declared for seat w until",
+                "H the same host for the same seat is refused while it is live")
+        e2 = allow(prog, "w", "second.example.net")
+        refused(lambda: allow(prog, "w", "third.example.net"), "declared_max is 2",
+                "H the charter's number is the ceiling")
+        check(len(logged()) == 2 and len(declared_of(prog)) == 2, "H two declarations, two rows")
+        check(declared_of(prog, now=time.time() + 7200) == []
+              and [bare(d) for d in declared_of(prog, now=time.time() + 1800)] == [bare(e1), bare(e2)]
+              and [d["receipt"] for d in declared_of(prog)] == [e1["receipt"], e2["receipt"]],
+              "H an expired declaration is not live; a live one is, oldest first, its receipt the log row's")
+        # H the store under runs/ is a cache, never the record (review F14: a
+        # hand-written file was policy as read, a star and a pin line included)
+        live_text = head + [f"docs.example.net until {e1['until']}", f"second.example.net until {e2['until']}"]
+        put(DECLARED_FILE, json.dumps([
+            {"host": "*", "seat": "w", "until": stamp(time.time() + 3600), "by": "op", "at": stamp(time.time())},
+            {"host": "evil.example.net\npin api.example.org 192.0.2.5 22\nsetup", "seat": "w",
+             "until": stamp(time.time() + 3600), "by": "op", "at": stamp(time.time())},
+            {"host": "gone.example.net", "seat": "w", "until": stamp(time.time() - 10), "by": "op",
+             "at": stamp(time.time() - 4000)}]))
+        check(policy(prog, ["api.example.org"], seat="w") == live_text,
+              f"H a hand-written store adds nothing and removes nothing: {policy(prog, ['api.example.org'], seat='w')}")
+        # H the log's rows are the record, each read back under today's charter
+        # and team: a row that isn't a bare name, names a denied host, a seat
+        # without a grant, a lifetime past the ttl, or a time already past
+        # is not policy
+        def forge(host, seat="w", until=None, at=None, dated=True):
+            now_f = time.time()
+            keys = (f"host={host},seat={seat},until={(until or stamp(now_f + 600)).replace(':', '')}"
+                    f",by=op" + (f",at={(at or stamp(now_f)).replace(':', '')}" if dated else ""))
+            with open(os.environ["CALL_LOG_FILE"], "a", encoding="utf-8") as f:
+                f.write("\t".join([at or stamp(now_f), "cFORGED", "net-allow", keys, "-", "-", "-", "0", "-", "-"])
+                        + "\n")
+        for host, seat, until, at, why in (("*", "w", None, None, "a star"),
+                                           ("192.0.2.5", "w", None, None, "an address"),
+                                           ("Docs.Example.Net", "w", None, None, "an upper-case name"),
+                                           ("bad.example.org", "w", None, None, "a denied host"),
+                                           ("noone.example.net", "x", None, None, "a seat without a grant"),
+                                           ("noone.example.net", "nope", None, None, "a seat not on the team"),
+                                           ("long.example.net", "w", stamp(time.time() + 7200), stamp(time.time()),
+                                            "a lifetime past the ttl"),
+                                           ("old.example.net", "w", stamp(time.time() - 10), stamp(time.time() - 4000),
+                                            "a time already past")):
+            forge(host, seat, until, at)
+            check(policy(prog, ["api.example.org"], seat="w") == live_text,
+                  f"H a log row that is {why} is not policy: {host}")
+        # H a row from before the row carried `at` is dated by its own time, so
+        # a declaration made before that change lives out its lifetime; and by
+        # that time it can already have passed
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 8\ndeclared_ttl = 3600\n')   # room for what follows
+        forge("rowtime.example.net", dated=False)
+        check([d["host"] for d in declared_of(prog)][-1] == "rowtime.example.net",
+              f"H a row without `at` is dated by the row's own time: {declared_of(prog)[-1:]}")
+        forge("rowpast.example.net", until=stamp(time.time() - 10), at=stamp(time.time() - 4000), dated=False)
+        check(not any(d["host"] == "rowpast.example.net" for d in declared_of(prog)),
+              "H and by that time it can already have passed")
+        # H today's charter rules the live list: a closed rule empties it, a
+        # smaller number keeps the oldest, a shorter ttl drops the longer lives
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 2\ndeclared_ttl = 3600\n')
+        check(declared_of(prog) == [] and policy(prog, ["api.example.org"], seat="w") == head,
+              "H a profile that no longer carries the rule empties the live list")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 0\n')
+        check(declared_of(prog) == [], "H a declared_max of 0 empties the live list")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 1\ndeclared_ttl = 3600\n')
+        check([bare(d) for d in declared_of(prog)] == [bare(e1)]
+              and policy(prog, ["api.example.org"], seat="w") == head + [f"docs.example.net until {e1['until']}"],
+              f"H today's number is kept, the oldest first: {declared_of(prog)}")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 5\ndeclared_ttl = 60\n')
+        check(declared_of(prog) == [], "H a lifetime longer than today's ttl is not live")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 5\ndeclared_ttl = 3600\n')
+        put("team.toml", 'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\n')
+        check(declared_of(prog) == [], "H a seat that no longer holds a grant keeps no declaration")
+        put("team.toml", 'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\nnetwork = ["api.example.org"]\n[seat.x]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\n')
+        allow(prog, "w", "fresh.example.net")
+        check([d["host"] for d in declared_of(prog)] == ["docs.example.net", "second.example.net",
+                                                        "rowtime.example.net", "fresh.example.net"],
+              "H the next declaration joins the live ones, in the log's order")
         me = os.path.abspath(__file__)
 
         def at_the_door(*args):

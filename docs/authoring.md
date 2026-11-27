@@ -78,7 +78,15 @@ subdomains alone, as the proxy reads it. `net.allow` never touches either.
 One function decides whether a host is denied, for validate, for the policy
 writer and for `net.allow` (`bin/reach.py --selftest`, arms C1, C2, D1, D2
 and H; `bin/environment.py --selftest`, arm V19b; rows `RC-deny-subdomain`,
-`RC-deny-lines`, `RC-netallow-deny`, `EN-reach-dot`). In the seat's jail the egress proxy is then
+`RC-deny-lines`, `RC-netallow-deny`, `EN-reach-dot`).
+
+A declaration of the `declared` rule (`net.allow`) is a `net-allow` row in the
+call log, and that row is the record: it is live while today's charter and
+team still allow it (a bare name that is not denied, a seat that still holds
+a network grant, a profile that carries the rule, a lifetime within today's
+`declared_ttl`, under today's `declared_max`). `runs/reach-declared.json` is a
+cache of the live ones and grants nothing of its own (`bin/reach.py
+--selftest`, arms H). In the seat's jail the egress proxy is then
 the only door: the standard proxy variables are set for every CLI and tool,
 each connection is one log row under the attempt's `egress/`, and a host
 outside the policy is refused. The broker is never proxied. Port 443 is

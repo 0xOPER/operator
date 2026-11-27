@@ -3267,13 +3267,17 @@ def selftest():
         # side is the socket, the relay leg and the proxy variables
         prog_sn = _program(home, "p-net", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
                            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
-                           'network = ["api.example.org"]\n')
+                           'network = ["api.example.org"]\n[seat.x]\nrole = "roles/w.md"\n'
+                           'adapter = "stub"\nnetwork = ["api.example.org"]\n')
         with open(os.path.join(prog_sn, "charter.toml"), "w") as f:
-            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "closed"\n'
-                    'allow = ["api.example.org"]\ndeny = ["bad.example.org"]\n'
-                    'pins = ["api.example.org=192.0.2.10:8443"]\n')
+            # the dev profile carries the declared rule, so net.allow can declare
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n'
+                    'allow = ["api.example.org"]\ndeny = ["bad.example.org"]\ndeclared_max = 3\n'
+                    'declared_ttl = 600\npins = ["api.example.org=192.0.2.10:8443"]\n')
         rd_sn, _parent_sn, _ = _world(home, "w-net", {"src/a.py": "v=1\n"})
         adir_sn = build_attempt(rd_sn, "w", ["src/**"], "integration/R", "sn-1", "r1", prog_sn, ["w"])
+        old_sn_log = os.environ.get("CALL_LOG_FILE")
+        os.environ["CALL_LOG_FILE"] = os.path.join(prog_sn, "runs", "call-log.tsv")
         try:
             check(meta_load(adir_sn).get("network") == ["api.example.org"],
                   "S-net the seat's network grant rides the attempt's meta")
@@ -3288,14 +3292,10 @@ def selftest():
             # a live declaration rides its own seat's policy, with its expiry,
             # and no other seat's (docs/charter.md, the declared rule)
             import reach as reach_mod
-            until_d = reach_mod.stamp(time.time() + 600)
-            dec_p = os.path.join(prog_sn, reach_mod.DECLARED_FILE)
-            os.makedirs(os.path.dirname(dec_p), exist_ok=True)
-            with open(dec_p, "w") as f:
-                json.dump([{"host": "declared.example.net", "seat": "w", "until": until_d,
-                            "by": "op", "at": reach_mod.stamp(time.time())},
-                           {"host": "other.example.net", "seat": "x", "until": until_d,
-                            "by": "op", "at": reach_mod.stamp(time.time())}], f)
+            # declared through the verb, so each is a row in the call log: the
+            # record the policy reads back (review F14)
+            until_d = reach_mod.allow(prog_sn, "w", "declared.example.net", by="op")["until"]
+            reach_mod.allow(prog_sn, "x", "other.example.net", by="op")
             pol_d, _ = egress_plan(adir_sn, meta_load(adir_sn))
             with open(pol_d, encoding="ascii") as f:
                 pol_d_t = f.read().splitlines()
@@ -3338,6 +3338,10 @@ def selftest():
             egress_stop(proc_n, room_n)
             check(not os.path.exists(room_n), "S-net the proxy's room goes with the turn")
         finally:
+            if old_sn_log is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = old_sn_log
             shutil.rmtree(adir_sn, ignore_errors=True)
         prog_s0 = _program(home, "p-plain")
         adir_s0 = build_attempt(rd_se, "w", ["src/**"], "integration/R", "s0-1", "r1", prog_s0, ["w"])
