@@ -5140,6 +5140,81 @@ def first_level():
               "S-env the turn's end took the socket away")
         _mutant_leftovers(a_se)
         shutil.rmtree(a_se, ignore_errors=True)
+        # S-env (budget, first level) the seat's env_minutes reaches the door: a
+        # run is cut to it and the next ask is refused by name, from a real jail.
+        # The program is signed for this arm and the runtime is the shipped
+        # fixture, which isolates nothing (the live daemon is environment.py's
+        # own first-level suite): enough to watch the cut happen. The jailed
+        # client is read-only here, where a jail can try to write it
+        old_sb = {k: os.environ.get(k) for k in ("OPERATOR_SIGNERS", "RULING_CORE_GIT",
+                                                 "CALL_LOG_FILE", "FAKE_CONTAINER_DIR",
+                                                 "OPERATOR_CONTAINER_CLI", "CONTRACT_REPO",
+                                                 "CONTRACT_PIN")}
+        a_sb = None
+        try:
+            k_sb = os.path.join(base, "k-budget")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k_sb, "-C", "t"],
+                           capture_output=True)
+            signers_sb = os.path.join(base, "signers-budget", "allowed_signers")
+            os.makedirs(os.path.dirname(signers_sb))
+            with open(signers_sb, "w") as f:
+                f.write(f'owner@fixture namespaces="operator-ruling" '
+                        f'{open(k_sb + ".pub").read().strip()}\n')
+            os.chmod(signers_sb, 0o600)
+            core_sb = os.path.join(base, "core-budget")
+            os.makedirs(core_sb)
+            with open(os.path.join(core_sb, "V"), "w") as f:
+                f.write("0.1\n")
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
+                subprocess.run(["git", "-C", core_sb, *args], capture_output=True,
+                               env=engine_env(commit=True))
+            rec_sb = os.path.join(base, "records-budget")
+            os.makedirs(rec_sb)
+            os.environ.update({"OPERATOR_SIGNERS": signers_sb, "RULING_CORE_GIT": core_sb,
+                               "CALL_LOG_FILE": os.path.join(home, "call-log.tsv"),
+                               "FAKE_CONTAINER_DIR": rec_sb,
+                               "OPERATOR_CONTAINER_CLI": os.path.join(ROOT, "test", "lib", "fake-container.py")})
+            for key in ("CONTRACT_REPO", "CONTRACT_PIN"):
+                os.environ.pop(key, None)
+            prog_sb = _program(base, "fl-env-budget",
+                               team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                               '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                               'env = ["tests"]\n[seat.w.budget]\nenv_minutes = 0.01\n')
+            with open(os.path.join(prog_sb, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "b" * 64
+                        + f'"\nruntime = "docker"\nuser = "{os.getuid()}:{os.getgid()}"\n\n'
+                        '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                        '  wall = 300\n')
+            r_sb = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                                   "sign", prog_sb, "--kind", "arm", "--key", k_sb],
+                                  capture_output=True, text=True, env=dict(os.environ))
+            check(r_sb.returncode == 0, f"S-env (budget) the program signs: {r_sb.stderr[:120]}")
+            rd_sb, _p_sb, _ = _world(base, "fl-env-budget-run", {"src/a.py": "v=1\n"})
+            a_sb = build_attempt(rd_sb, "w", ["src/**"], "integration/R", "fl-sb-1", "t1", prog_sb, ["w"])
+            with contextlib_redirect():
+                cmd_worker(a_sb, 120, ["/bin/sh", "-c",
+                                       'test -f /engine/op-env.py && ! test -w /engine/op-env.py '
+                                       '&& echo CLIENT-RO; '
+                                       'python3 -I /engine/op-env.py --env tests -- sh -c "sleep 20"; '
+                                       'echo cut=$?; '
+                                       'python3 -I /engine/op-env.py --env tests -- true; echo spent=$?'])
+            t_sb = " ".join(out(a_sb).split())
+            e_sb = " ".join(open(os.path.join(a_sb, "transcript.err"), encoding="utf-8",
+                                 errors="replace").read().split())
+            check("CLIENT-RO" in t_sb and "cut=124" in t_sb and "spent=1" in t_sb
+                  and "environment budget is spent" in e_sb,
+                  f"S-env (budget) env_minutes reaches the door: a run is cut and the next ask "
+                  f"refused: out={t_sb[-160:]!r} err={e_sb[-200:]!r}")
+        finally:
+            for key, val in old_sb.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+            if a_sb:
+                _mutant_leftovers(a_sb)
+            if a_sb:
+                shutil.rmtree(a_sb, ignore_errors=True)
         # S-env (adapter) an adapter turn on a seat with grants gets the same
         # door: the client in the adapter's jail reaches the engine, and the
         # turn's end closes it

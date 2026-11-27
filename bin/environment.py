@@ -543,7 +543,7 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
         raise Refused("the turn that asked for this run is over")
     if check:
         require_signed(prog, run_dir=run_dir)
-    if not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
         raise Refused("a command is required: -- <cmd...>")
     if not isinstance(work, str) or not os.path.isabs(work) or not os.path.isdir(work):
         raise Refused(f"the work directory must be an existing absolute path, not {work!r}")
@@ -1094,6 +1094,17 @@ def selftest():
         # V the charter's laws (the program starts without one)
         check(charter(prog) is None and specs(prog) == {}, "V0 no charter is the degenerate charter")
         clean(charter_text(), "V1 a digest-pinned environment validates")
+        # V0b the charter is a regular file: a link in its place is never read
+        os.rename(cpath, cpath + ".real")
+        os.symlink(cpath + ".real", cpath)
+        try:
+            specs(prog)
+            check(False, "V0b a linked charter was read")
+        except Finding as e:
+            check("regular file" in str(e), f"V0b a linked charter refuses: {e}")
+        finally:
+            os.unlink(cpath)
+            os.rename(cpath + ".real", cpath)
         validates("pinned by digest", "V2 a tag is refused", charter_text(image='"tests:latest"'))
         validates("never the host", "V3 the host root is refused", charter_text(mounts='["/:ro"]'))
         validates("container socket", "V4 a container socket is refused",
@@ -1124,6 +1135,16 @@ def selftest():
                 os.environ.pop("XDG_STATE_HOME", None)
             else:
                 os.environ["XDG_STATE_HOME"] = old_xdg
+        # V20 a mount is one clean absolute path: no `..`, no doubled slash (the
+        # runtime binds the literal, so the validate-time literal is what counts)
+        validates("one clean absolute path", "V20 a mount path with `..` is refused",
+                  charter_text(mounts='["/data/../x:rw"]'))
+        validates("one clean absolute path", "V20b a mount path with a doubled slash is refused",
+                  charter_text(mounts='["//data/x:ro"]'))
+        # V21 nothing the door uses inside the environment is a mount target
+        for m in ("/w/export:ro", "/prog:ro", "/engine:rw"):
+            validates("path the door uses", f"V21 a mount onto the door's own {m} is refused",
+                      charter_text(mounts=f'["{m}"]'))
         validates("never root", "V8 root is refused", charter_text(user='"0:0"'))
         validates("limits names memory", "V9 a missing memory limit is refused",
                   charter_text(limits="cpus = 1\n  pids = 16\n  wall = 30"))
@@ -1220,6 +1241,21 @@ def selftest():
         rc, out, meta, cid = run(["sh", "-c", "echo hello; pwd; echo $HOME $PATH"])
         check(rc == 0 and out.startswith(b"hello\n") and out.rstrip().endswith(b"/tmp /usr/bin:/bin"),
               f"D1 a signed environment runs: rc={rc} out={out!r}")
+        # D1b the front door's own laws, each before anything is launched: a
+        # command is a non-empty list of NUL-free strings, the work directory's
+        # path carries no ':' or ',' (the runtime's mount syntax), and every
+        # bind the door adds is absolute, free of both, ro or rw
+        for bad_cmd in ([], "true", ["true", 7], ["true\x00x"]):
+            refused(lambda c=bad_cmd: run_env(prog, "t", work, c, check=False), "a command is required",
+                    f"D1b a command that isn't a non-empty list of NUL-free strings refuses: {bad_cmd!r}")
+        os.makedirs(os.path.join(base, "wo:rk"))
+        refused(lambda: run_env(prog, "t", os.path.join(base, "wo:rk"), ["true"], check=False),
+                "':' or a ','", "D1c a work directory whose path has a ':' refuses")
+        for bad_bind in (("rel", "/w/a", "ro"), (work, "w/a", "ro"),
+                         (work, "/w/a", "rw,ro"), (work, "/w/a:b", "ro"), (work + ",", "/w/a", "ro")):
+            refused(lambda b=bad_bind: run_env(prog, "t", work, ["true"], mounts=[b], check=False),
+                    "malformed", f"D1d a bind of the door that isn't absolute, ':'- and ','-free, "
+                    f"ro or rw VOIDs: {bad_bind}", void=True)
         (rc, out, meta, cid), d = recorded(["sh", "-c", "exit 0"])
         for k, v in (("--network", "none"), ("--read-only", True), ("--cap-drop", "ALL"),
                      ("--security-opt", "no-new-privileges"), ("--user", f"{os.getuid()}:{os.getgid()}"),
@@ -1241,9 +1277,19 @@ def selftest():
         (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
         check(rc == 137 and meta["oom"] is True, f"D3b a run killed by its memory limit says so: {meta}")
         t0 = time.monotonic()
-        (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=1)
+        (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
               f"D4 the wall clock kills a runaway: rc={rc} meta={meta}")
+        # D4b the disk floor: a run is killed the moment the work directory's
+        # filesystem has less than OPERATOR_DISK_FLOOR free (the seam stands in
+        # for a full disk here), and its receipt says the run was cut
+        os.environ["OPERATOR_DISK_FLOOR"] = str(2 ** 62)
+        try:
+            rc4b, _o4b, meta4b, _c4b = run(["sh", "-c", "sleep 20"], timeout=60)
+        finally:
+            os.environ["OPERATOR_DISK_FLOOR"] = "0"
+        check(rc4b == 124 and meta4b["timed_out"] is True,
+              f"D4b a run is killed when the disk floor is crossed: rc={rc4b} meta={meta4b}")
         rc5, out5, _meta5 = run_env(prog, "t", work, ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' x"], cap=100)
         check(rc5 == 0 and len(out5) == 100, f"D5 the output keeps its first bytes only: {len(out5)}")
         log = os.environ["CALL_LOG_FILE"]
@@ -1408,6 +1454,9 @@ def selftest():
         door = Door(adir_f, prog, ["t"]).start()
         check(os.path.exists(door.sock) and os.path.isdir(door.work),
               "F0 the door starts with its socket and the seat's staged directory")
+        flat_c = door_binds(adir_f)
+        check(flat_c.count(ENV_CLIENT) == 1 and flat_c[flat_c.index(ENV_CLIENT) - 2] == "--ro-bind",
+              f"F0b the jailed client is bound read-only: {flat_c[-3:]}")
         a = ask(door.sock, "--env", "t", "--", "sh", "-c", "echo from-door; pwd")
         check(a.returncode == 0 and a.stdout.startswith("from-door\n")
               and a.stdout.strip().endswith("/work") and "receipt=" in a.stderr,
@@ -1462,6 +1511,33 @@ def selftest():
         r3 = raw(door.sock, {"env": "t", "argv": ["true"] * (MAX_ARGS + 1)})
         check(all("refused" in r and "argv must be" in r["refused"] for r in (r1, r2, r3)),
               f"F3e the door refuses an empty, mixed or overlong argv by name: {[r.get('refused', r)[:40] if isinstance(r.get('refused', r), str) else r for r in (r1, r2, r3)]}")
+        # F3f the door's own timeout law, asked without the client: seconds, above
+        # zero, at most a day. A bad one reaches no run and kills no thread
+        for t_bad in ("x", True, 0, -1, 86401, float("nan")):
+            r = raw(door.sock, {"env": "t", "argv": ["true"], "timeout": t_bad})
+            check("timeout is a number of seconds" in r.get("refused", ""),
+                  f"F3f the door refuses a timeout that isn't seconds up to a day ({t_bad!r}): {r}")
+        # F3g the door reads a bounded request: past DOOR_IN it stops reading and
+        # refuses, without waiting for the client's end of stream
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.settimeout(20)   # a bound on failure only: the answer comes at once
+        held.connect(door.sock)
+        try:
+            held.sendall(b"{" + b" " * (DOOR_IN + 100))
+            reply_g = b""
+            try:
+                while True:
+                    chunk = held.recv(65536)
+                    if not chunk:
+                        break
+                    reply_g += chunk
+            except OSError:
+                reply_g = b""
+        finally:
+            held.close()
+        check(b"a request is one JSON object" in reply_g,
+              f"F3g a request past the door's cap is cut off and refused: {reply_g[:80]!r}")
+        check(door._thread.is_alive(), "F3g the door's thread survived both")
         a = ask(os.path.join(adir_f, "no.sock"), "--env", "t", "--", "true")
         check(a.returncode == 2 and "no environment socket" in a.stderr,
               "F3d a jail without the socket says so")
@@ -1479,25 +1555,39 @@ def selftest():
         door_b.close()
         check(time.monotonic() - t0b < 10 and not door_b._thread.is_alive(),
               f"F5c the turn's end is prompt and its thread is gone: {time.monotonic() - t0b:.1f}s")
-        # F6 the turn's end is a run's end: an in-flight run is killed
+        # F6 the turn's end is a run's end: an in-flight run is killed. The
+        # thread that ends the turn is woken by the event, not by a clock: the
+        # runtime has just launched the run when its `run` call returns
         door_c = Door(adir_f, prog, ["t"]).start()
         box = {}
+        launched = threading.Event()
+        real_sh = sh
+
+        def watch_sh(argv, **kw):
+            r = real_sh(argv, **kw)
+            if argv[1:2] == ["run"]:
+                launched.set()
+            return r
 
         def slow():
             box["r"] = ask(door_c.sock, "--env", "t", "--", "sh", "-c", "sleep 40; echo late")
 
-        th = threading.Thread(target=slow)
-        th.start()
-        time.sleep(1.5)
-        t0c = time.monotonic()
-        door_c.abort.set()
-        th.join(timeout=40)
-        a = box.get("r")
-        check(a is not None and a.returncode == 125 and "aborted" in a.stderr
-              and time.monotonic() - t0c < 25,
-              f"F6 a run in flight dies with the turn: rc={getattr(a, 'returncode', None)} "
-              f"err={getattr(a, 'stderr', '')[-120:]!r}")
-        door_c.close()
+        globals()["sh"] = watch_sh
+        try:
+            th = threading.Thread(target=slow)
+            th.start()
+            launched.wait(20)   # a bound on failure only
+            t0c = time.monotonic()
+            door_c.abort.set()
+            th.join(timeout=40)
+            a = box.get("r")
+            check(launched.is_set() and a is not None and a.returncode == 125 and "aborted" in a.stderr
+                  and time.monotonic() - t0c < 25,
+                  f"F6 a run in flight dies with the turn: rc={getattr(a, 'returncode', None)} "
+                  f"err={getattr(a, 'stderr', '')[-120:]!r}")
+        finally:
+            globals()["sh"] = real_sh
+            door_c.close()
         # F7 the door verifies the ruling on every run: an edited environment is
         # an unsigned program, whichever way it is asked for
         write(cpath, charter_text(limits=LIMITS.replace('"64m"', '"32m"')))

@@ -480,6 +480,9 @@ def selftest():
                 "H a denied host is never declared")
         refused(lambda: allow(prog, "w", "pypi.org"), "already inside",
                 "H a host the charter already covers is not declared again")
+        for bad_by in ("not a name!", "", "Ops", "x" * 33, "op\nwho", None):
+            refused(lambda b=bad_by: allow(prog, "w", "docs.example.net", by=b), "who declares must be",
+                    f"H who declares is a short lower-case name, not {bad_by!r}")
         check(not logged() and not os.path.exists(os.path.join(prog, DECLARED_FILE)),
               "H nothing refused left a row or a file")
         t0 = time.time()
@@ -513,6 +516,23 @@ def selftest():
         allow(prog, "w", "fresh.example.net")
         check([d["host"] for d in declared_of(prog)] == ["fresh.example.net"],
               "H the next declaration writes the live ones only")
+        # H the declaration and its row land together or not at all: a call log
+        # that refuses the row leaves no declaration and the store as it was
+        store_path = os.path.join(prog, DECLARED_FILE)
+        store_before = open(store_path, encoding="utf-8").read()
+        rows_before = logged()
+        good_log = os.environ["CALL_LOG_FILE"]
+        os.environ["CALL_LOG_FILE"] = os.path.join(prog, "contract.toml", "call-log.tsv")   # under a file
+        try:
+            allow(prog, "w", "unlogged.example.net")
+            check(False, "H a declaration whose row the call log refused was made")
+        except Void as e:
+            check("nothing was declared" in str(e),
+                  f"H a call log that refuses the row declares nothing: {e}")
+        finally:
+            os.environ["CALL_LOG_FILE"] = good_log
+        check(open(store_path, encoding="utf-8").read() == store_before and logged() == rows_before,
+              "H and the store and the log are as they were")
         me = os.path.abspath(__file__)
 
         def at_the_door(*args):
