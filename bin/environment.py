@@ -1922,6 +1922,14 @@ def first_level():
             bad[0] += 1
             print(f"FAIL {label}", file=sys.stderr)
 
+    # L10 the device fence on this host's own block device, where it has one
+    # (a disk is the reviewer's example): refused; a character device binds
+    blocks = [n for n in sorted(os.listdir("/dev"))
+              if stat.S_ISBLK(os.lstat(os.path.join("/dev", n)).st_mode)]
+    if blocks:
+        check("not a character device" in (device_refusal(os.path.join("/dev", blocks[0])) or ""),
+              f"L10 the host's block device /dev/{blocks[0]} is refused")
+    check(device_refusal("/dev/null") is None, "L10b a character device binds")
     cli = shutil.which("docker")
     if not cli:
         return live_skip("no container runtime on this host")
