@@ -123,7 +123,14 @@ Rules (`bin/environment.py`, built):
   a container socket.
 - The caller supplies only an environment name, an argv and a work directory.
   Everything else comes from the signed spec, and the arm ruling is verified
-  before every run: an edited environment is an unsigned program.
+  before every run: an edited environment is an unsigned program. It is
+  verified over the base it closed over: a ruling signed the documented way
+  (`CONTRACT_REPO` exported, no pin; `docs/quickstart.md`) holds at the
+  worker's door and at the front door with `--run <name>` though the engine's
+  environment carries neither value, because both come from the run
+  (`bin/environment.py --selftest`, arms F1, F1b to F1d; `--first-level`,
+  arm L9; `bin/spawn.py --selftest`, arm H1b; rows `EN-ruled-base`,
+  `EN-door-run-dir`, `EN-front-run`, `SP-verify-base`).
 - No network, a read-only rootfs, every capability dropped, no new privileges,
   a size-capped log, and memory, CPU, process and wall limits. A runaway is
   killed by its memory limit. The room suite proves the argv against the
@@ -149,7 +156,8 @@ Rules (`bin/environment.py`, built):
   built: the whole work directory is hashed.
 - Signing a new environment spec is reserved to the owner. Once per environment.
 - `operator environment validate <dir>` checks the charter;
-  `operator environment run <dir> --env NAME -- <cmd...>` is the door.
+  `operator environment run <dir> --env NAME [--run NAME] -- <cmd...>` is the
+  door.
 
 Rows gain `env = "<name>"`. A `run` row with an environment executes its check
 there, with the candidate export and the pinned oracle mounted.

@@ -1607,8 +1607,24 @@ NEUTERS = [
      '        if not os.path.exists(real):',
      '        if False:'),
     ('EN-signed', 'bin/environment.py',
-     '    if check:\n        require_signed(prog)',
+     '    if check:\n        require_signed(prog, run_dir=run_dir)',
      '    if check:\n        pass'),
+    # the ruling is verified over the base it closed over (review F3): the
+    # documented signing flow exports CONTRACT_REPO and no pin, and a tick's
+    # environment holds neither; one law (ruled_base) re-supplies both from the
+    # run for the worker's door, the front door's --run and spawn.verify
+    ('EN-ruled-base', 'bin/environment.py',
+     '    if not saved_cr and ((doc.get("closure") or {}).get("base")):',
+     '    if False:'),
+    ('EN-door-run-dir', 'bin/environment.py',
+     '                                              cap=DOOR_OUT, abort=self.abort, run_dir=self.run_dir)',
+     '                                              cap=DOOR_OUT, abort=self.abort, run_dir=None)'),
+    ('EN-front-run', 'bin/environment.py',
+     '        import spawn as spawn_mod\n        try:\n            run_dir = spawn_mod.run_dir_of(run_name)',
+     '        import spawn as spawn_mod\n        try:\n            run_dir = None'),
+    ('SP-verify-base', 'bin/spawn.py',
+     '        with env_mod.ruled_base(newest[1], run_name=run_name):',
+     '        with env_mod.ruled_base(newest[1]):'),
     ('EN-nopull', 'bin/environment.py',
      '    r = sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if r.returncode != 0:',
      '    r = sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if False:'),

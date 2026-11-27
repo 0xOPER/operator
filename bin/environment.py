@@ -25,10 +25,12 @@ A seat with env = ["<name>"] gets the door inside its jail as a socket
 time, grants and budget checked on this side. The turn's end is the run's end.
 
 usage: environment.py validate <program-dir> [--json]
-       environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] [--json] -- <cmd...>
+       environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] [--run NAME]
+                          [--json] -- <cmd...>
        environment.py --selftest | --first-level
 env: OPERATOR_HOME, CALL_LOG_FILE, CONTRACT_REPO and CONTRACT_PIN when the arm
-     ruling closes over a base commit, OPERATOR_CONTAINER_CLI (test seam: a
+     ruling closes over a base commit (or the run that holds them: --run, and
+     the worker's own run at the door), OPERATOR_CONTAINER_CLI (test seam: a
      fixture under test/ in the runtime's shape), OPERATOR_REQUIRE_LIVE=1
      (the first-level suite's live container arms may not skip: exit 2)
 exit: 0 the command's own code, 1 refused or a finding, 2 usage or VOID,
@@ -381,20 +383,66 @@ def environment(prog, name):
     return envs[name]
 
 
-def require_signed(prog):
+def _ruled_base(doc, run_name=None, run_dir=None):
+    """For the duration of a verification, the base the ruling closed over. The
+    owner signs with CONTRACT_REPO exported (docs/quickstart.md), so the closure
+    names a base; the engine's own environment holds neither value, and without
+    them the recomputed closure has no base and no longer equals the signed
+    bytes. When neither is set, both come from the run: its parent clone and
+    run.json's base_commit. What was there before is restored after. One law
+    for every verifier: the worker's door, the front door and spawn.verify."""
+    saved_cr, saved_cp = os.environ.get("CONTRACT_REPO"), os.environ.get("CONTRACT_PIN")
+    if not saved_cr and ((doc.get("closure") or {}).get("base")):
+        if run_dir is None and run_name:
+            import spawn as spawn_mod
+            run_dir = spawn_mod.run_dir_of(run_name)
+        parent = os.path.join(run_dir, "parent") if run_dir else None
+        if parent and os.path.isdir(os.path.join(parent, ".git")):
+            os.environ["CONTRACT_REPO"] = parent
+            runfile = os.path.join(run_dir, "run.json")
+            if not saved_cp and os.path.isfile(runfile):
+                try:
+                    base = json.load(open(runfile, encoding="utf-8")).get("base_commit")
+                    if base:
+                        os.environ["CONTRACT_PIN"] = str(base)
+                except (OSError, ValueError):
+                    pass
+    try:
+        yield
+    finally:
+        for k, v in (("CONTRACT_REPO", saved_cr), ("CONTRACT_PIN", saved_cp)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# the assignment, not the decorator: a line reading "@" + "contextlib." is an
+# e-mail shape to the release lint's history step (bin/run.py does the same)
+ruled_base = contextlib.contextmanager(_ruled_base)
+
+
+def require_signed(prog, run_name=None, run_dir=None):
     """The arm ruling covers the program as it stands: an environment is signed
-    with everything else in it, never on its own. Every run re-verifies it."""
+    with everything else in it, never on its own. Every run re-verifies it,
+    over the base it closed over (ruled_base)."""
     import ruling as ruling_mod
     newest = ruling_mod.newest(prog, "arm")
     if newest is None:
         raise Refused(f"no arm ruling exists for {prog}: sign the program first "
                       "(operator ruling sign <dir> --kind arm)")
+    name, doc = newest
     try:
-        ruling_mod.verify_one(prog, newest[0], newest[1])
+        with ruled_base(doc, run_name, run_dir):
+            ruling_mod.verify_one(prog, name, doc)
     except ruling_mod.Refused as e:
-        raise Refused(f"the environment is not signed: {e}. Re-sign the program "
-                      "(operator ruling sign <dir> --kind arm), with CONTRACT_REPO and "
-                      "CONTRACT_PIN at the run's values when the ruling closes over a base")
+        base = ((doc.get("closure") or {}).get("base") or "")[:12]
+        how = (f"The ruling closes over base {base} of the work repository: pass the "
+               "CONTRACT_REPO and CONTRACT_PIN it was signed with, or name the run "
+               "(--run) to take them from it; or " if base else "")
+        raise Refused(f"the environment is not signed: {e}. {how}re-sign the program "
+                      "(operator ruling sign <dir> --kind arm) with the values it "
+                      "will run with")
     except ruling_mod.Void as e:
         raise Void(str(e))
 
@@ -483,17 +531,18 @@ def _binds_ok(src, dst, mode):
 
 
 def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
-            cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None):
+            cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None, run_dir=None):
     """One run in a signed environment. `work` is the caller's directory, writable
     at /work. `mounts` are (src, dst, mode) binds for a contract row's export and
     its read-only overlays. `abort` is an Event: set, it ends the run (rc 125).
     `work_caps` is the fingerprint's budget (files, bytes); None is the module's.
-    Returns (rc, out, meta)."""
+    `run_dir` is the run the ruling's base comes from (ruled_base), when the
+    caller belongs to one. Returns (rc, out, meta)."""
     spec = environment(prog, name)
     if abort is not None and abort.is_set():
         raise Refused("the turn that asked for this run is over")
     if check:
-        require_signed(prog)
+        require_signed(prog, run_dir=run_dir)
     if not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
         raise Refused("a command is required: -- <cmd...>")
     if not isinstance(work, str) or not os.path.isabs(work) or not os.path.isdir(work):
@@ -644,10 +693,10 @@ def receipt(name, meta, runfile):
 
 
 def run_recorded(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
-                 cap=LOG_CAP, abort=None, work_caps=None):
+                 cap=LOG_CAP, abort=None, work_caps=None, run_dir=None):
     """run_env plus its receipt. Returns (rc, out, meta, call_id)."""
     rc, out, meta = run_env(prog, name, work, cmd, envs, mounts, cwd, timeout, cap, True, True, abort,
-                            work_caps=work_caps)
+                            work_caps=work_caps, run_dir=run_dir)
     fd, runfile = tempfile.mkstemp(prefix="envrun.")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -696,6 +745,7 @@ class Door:
         self.dir = os.path.join(attempt, "envd")
         self.work = os.path.join(self.dir, "work")
         self.record = os.path.join(self.dir, "sock")   # where the socket is, for the jail's binds
+        self.run_dir = os.path.dirname(os.path.dirname(attempt))   # <run>/attempts/<id>
         self.sock = None
         self._room = None
         self.prog = prog
@@ -806,7 +856,7 @@ class Door:
             t = left if t is None else min(t, left)
         try:
             rc, out, meta, cid = run_recorded(self.prog, name, self.work, cmd, timeout=t,
-                                              cap=DOOR_OUT, abort=self.abort)
+                                              cap=DOOR_OUT, abort=self.abort, run_dir=self.run_dir)
         except Locked as e:
             return {"rc": None, "void": str(e)}
         except (Refused, Finding) as e:
@@ -864,10 +914,11 @@ def cmd_validate(prog, as_json=False):
 def cmd_run(argv):
     prog = argv[0]
     name = flag(argv, "--env")
+    run_name = flag(argv, "--run")
     as_json = "--json" in argv
     if not name or "--" not in argv:
         print("usage: environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] "
-              "[--json] -- <cmd...>", file=sys.stderr)
+              "[--run NAME] [--json] -- <cmd...>", file=sys.stderr)
         return 2
     cmd = argv[argv.index("--") + 1:]
     try:
@@ -879,7 +930,16 @@ def cmd_run(argv):
         print("environment: --timeout is a non-negative number of seconds", file=sys.stderr)
         return 2
     work = flag(argv, "--work") or os.getcwd()
-    rc, out, meta, cid = run_recorded(prog, name, work, cmd, timeout=timeout or None)
+    run_dir = None
+    if run_name:
+        # the run whose base the ruling closed over (docs/quickstart.md signs
+        # with CONTRACT_REPO exported): the parent clone and run.json hold it
+        import spawn as spawn_mod
+        try:
+            run_dir = spawn_mod.run_dir_of(run_name)
+        except spawn_mod.Void as e:
+            die(str(e), 2)
+    rc, out, meta, cid = run_recorded(prog, name, work, cmd, timeout=timeout or None, run_dir=run_dir)
     if as_json:
         print(json.dumps({**meta, "call_id": cid,
                           "out": out[:4096].decode("utf-8", "replace")}, sort_keys=True))
@@ -905,7 +965,7 @@ def main(argv):
         return cmd_run(argv[2:])
     print("usage: environment.py validate <program-dir> [--json]\n"
           "       environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] "
-          "[--json] -- <cmd...>\n"
+          "[--run NAME] [--json] -- <cmd...>\n"
           "       environment.py --selftest | --first-level", file=sys.stderr)
     return 2
 
@@ -1337,14 +1397,39 @@ def selftest():
                                   text=True, stdin=subprocess.DEVNULL, timeout=240,
                                   env={**os.environ, "OPERATOR_ENV_SOCKET": sock_path})
 
+        # the documented signing flow (docs/quickstart.md; review F3): CONTRACT_REPO
+        # exported and no pin, so the ruling closes over a base. The engine's own
+        # environment holds neither, as in a tick; the door takes both from the
+        # run (its parent clone and run.json's base_commit) to verify it
+        write(os.path.join(e_rd, "run.json"), json.dumps({"base_commit": e_sha}))
+        os.environ["CONTRACT_REPO"] = e_parent
+        sign()
+        os.environ.pop("CONTRACT_REPO", None)
         door = Door(adir_f, prog, ["t"]).start()
         check(os.path.exists(door.sock) and os.path.isdir(door.work),
               "F0 the door starts with its socket and the seat's staged directory")
         a = ask(door.sock, "--env", "t", "--", "sh", "-c", "echo from-door; pwd")
         check(a.returncode == 0 and a.stdout.startswith("from-door\n")
               and a.stdout.strip().endswith("/work") and "receipt=" in a.stderr,
-              f"F1 a jailed client runs a command through the door: rc={a.returncode} out={a.stdout!r} "
-              f"err={a.stderr[-160:]!r}")
+              f"F1 a jailed client runs a command through the door, under a ruling signed "
+              f"over a base: rc={a.returncode} out={a.stdout!r} err={a.stderr[-160:]!r}")
+        check(os.environ.get("CONTRACT_REPO") is None and os.environ.get("CONTRACT_PIN") is None,
+              "F1b the engine's environment holds neither value after the door verified it")
+        # the front door: the same base from the same run when the run is named
+        # (--run); the ruling passes and the ask stops at the work directory,
+        # which isn't there. Without the run, the refusal names the base and the fix
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                fr_rc = cmd_run([prog, "--env", "t", "--run", "w1", "--work",
+                                 os.path.join(base, "no-such-work"), "--", "true"])
+            fr_err = ""
+        except Refused as e:
+            fr_rc, fr_err = 1, str(e)
+        check(fr_rc == 1 and "work directory must be an existing absolute path" in fr_err,
+              f"F1c the front door verifies a ruling over a base when the run is named: "
+              f"rc={fr_rc} {fr_err[-160:]!r}")
+        refused(lambda: run_recorded(prog, "t", work, ["true"]), f"closes over base {e_sha[:12]}",
+                "F1d with neither the values nor the run, the refusal names the ruled base and the fix")
         write(os.path.join(door.work, "note.txt"), "staged\n")
         a = ask(door.sock, "--env", "t", "--", "sh", "-c", "cat note.txt")
         check(a.returncode == 0 and a.stdout == "staged\n",
@@ -1650,11 +1735,17 @@ def first_level():
                             capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
         check(r8.returncode == 0,
               f"L8 a worker-shaped jail sees no container socket: rc={r8.returncode} {r8.stderr[-200:]!r}")
-        # L9 the whole way: a jailed seat's client -> the door -> the real daemon
+        # L9 the whole way: a jailed seat's client -> the door -> the real daemon.
+        # Signed the documented way (docs/quickstart.md): CONTRACT_REPO exported
+        # and no pin, so the ruling closes over a base the engine's environment
+        # does not hold, and the door takes it from the run (review F3)
         write(os.path.join(prog, "team.toml"),
               TEAM.replace('write = ["src/**"]\n', 'write = ["src/**"]\nenv = ["t"]\n', 1))
+        rd9, _p9, _sha9 = spawn_mod._world(home, "w9", {"src/a.py": "v=1\n"})
+        write(os.path.join(rd9, "run.json"), json.dumps({"base_commit": _sha9}))
+        os.environ["CONTRACT_REPO"] = _p9
         sign()
-        rd9, _p9, _ = spawn_mod._world(home, "w9", {"src/a.py": "v=1\n"})
+        os.environ.pop("CONTRACT_REPO", None)
         adir9 = spawn_mod.build_attempt(rd9, "w", ["src/**"], "integration/R", "a9", "t1", prog, ["w"])
         write(os.path.join(adir9, "repo", "ask.py"),
               "import subprocess, sys\n"
@@ -1673,7 +1764,8 @@ def first_level():
             spawn_mod.cmd_worker(adir9, 240, ["python3", "-I", "/w/repo/ask.py"])
         t9 = open(os.path.join(adir9, "transcript.out"), encoding="utf-8", errors="replace").read()
         check("from-a-jailed-seat" in t9 and "staged by the worker" in t9 and "GRANT-REFUSED" in t9,
-              f"L9 a jailed seat reached its environment through the door: {t9[-300:]!r}")
+              f"L9 a jailed seat reached its environment through the door, under a ruling signed "
+              f"over a base: {t9[-300:]!r}")
         check(not os.path.exists(open(os.path.join(adir9, "envd", "sock")).read().strip()),
               "L9b the turn's end closed the door")
     finally:

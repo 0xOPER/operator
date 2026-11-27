@@ -273,36 +273,16 @@ def verify(prog, seat, run_name):
     newest = ruling_mod.newest(prog, "arm")
     if newest is None:
         raise Void("no arm ruling exists; nothing arms a run")
-    saved_cr = os.environ.get("CONTRACT_REPO")
-    saved_cp = os.environ.get("CONTRACT_PIN")
-    if not saved_cr and ((newest[1].get("closure") or {}).get("base")):
-        rd_v = run_dir_of(run_name)
-        par_v = os.path.join(rd_v, "parent")
-        rj_v = os.path.join(rd_v, "run.json")
-        if os.path.isdir(os.path.join(par_v, ".git")):
-            os.environ["CONTRACT_REPO"] = par_v
-            if not saved_cp and os.path.isfile(rj_v):
-                try:
-                    bc_v = json.load(open(rj_v, encoding="utf-8")).get("base_commit")
-                    if bc_v:
-                        os.environ["CONTRACT_PIN"] = str(bc_v)
-                except (OSError, ValueError):
-                    pass
+    # the base the ruling closed over comes from the run when the environment
+    # holds neither value: one law with the environment door (environment.ruled_base)
+    import environment as env_mod
     try:
-        ruling_mod.verify_one(prog, newest[0], newest[1])
+        with env_mod.ruled_base(newest[1], run_name=run_name):
+            ruling_mod.verify_one(prog, newest[0], newest[1])
     except ruling_mod.Void as e:
         raise Void(str(e))
     except ruling_mod.Refused as e:
         raise Refused(str(e))
-    finally:
-        if saved_cr is None:
-            os.environ.pop("CONTRACT_REPO", None)
-        else:
-            os.environ["CONTRACT_REPO"] = saved_cr
-        if saved_cp is None:
-            os.environ.pop("CONTRACT_PIN", None)
-        else:
-            os.environ["CONTRACT_PIN"] = saved_cp
     doc = newest[1]
     if doc.get("run") and doc["run"] != run_name:
         raise Refused(f"the arm ruling binds run {doc['run']!r}, not {run_name!r}; "
@@ -3724,6 +3704,25 @@ def selftest():
         check(r.returncode == 0, f"H sign: {r.stderr[:120]}")
         verify(prog, "w", "w7")
         check(True, "H verify passes")
+        # H1b the documented signing flow (docs/quickstart.md; review F3): signed
+        # with CONTRACT_REPO exported and no pin, the closure names a base. A
+        # tick's environment holds neither; verify takes both from the run (its
+        # parent clone and run.json's base_commit) for its own duration and
+        # leaves the environment as it was. One law with the environment door
+        with open(os.path.join(rd, "run.json"), "w") as f:
+            json.dump({"base_commit": base_sha}, f)
+        os.environ["CONTRACT_REPO"] = parent
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                            "sign", prog, "--kind", "arm", "--key", k],
+                           capture_output=True, text=True, env=dict(os.environ))
+        os.environ.pop("CONTRACT_REPO", None)
+        check(r.returncode == 0, f"H an arm ruling signs over a base: {r.stderr[:120]}")
+        try:
+            verify(prog, "w", "w7")
+            check(os.environ.get("CONTRACT_REPO") is None and os.environ.get("CONTRACT_PIN") is None,
+                  "H1b verify takes the ruled base from the run, and the environment is as it was")
+        except (Refused, Void) as e:
+            check(False, f"H1b a ruling signed over a base verifies in a tick's environment: {e}")
         with open(os.path.join(prog, "contract.toml"), "rb") as f:
             original = f.read()
         with open(os.path.join(prog, "contract.toml"), "a") as f:
