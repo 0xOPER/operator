@@ -3436,17 +3436,15 @@ def first_level():
     _ghost_host = "never-fetched-9x" + ".example"
     rt_commit("U\n\n> quoted text here [1]\n\n1. https://" + _ghost_host + "/x\n",
               "unfetched")
+    _unf = subprocess.run(["git", "-C", rt_repo, "rev-parse", "HEAD"],
+                         capture_output=True, text=True).stdout.strip()
     rt_run("report.write")
     r4 = rt_run("citations.check")
-    _rf9 = os.path.join(prog8, "runs")
-    _f9 = ""
-    if os.path.isdir(_rf9):
-        _cands = [f for f in os.listdir(_rf9)
-                  if f.startswith("citations.check.")]
-        _f9 = max(_cands, key=lambda f: os.path.getmtime(
-            os.path.join(_rf9, f))) if _cands else ""
-    _rf9_txt = open(os.path.join(_rf9, _f9), errors="replace").read()[:200] \
-        if _f9 else ""
+    # the runfile is named by its commit, never picked as "the newest by mtime":
+    # on a host whose wall clock steps back between two writes the older file
+    # carries the later time, and the arm would read the previous run's output
+    _rf9 = os.path.join(prog8, "runs", f"citations.check.{_unf[:12]}.out")
+    _rf9_txt = open(_rf9, errors="replace").read()[:200] if os.path.isfile(_rf9) else ""
     check(r4.returncode == 1 and "no saved source" in _rf9_txt,
           f"D8 an unfetched URL stays red with the reason: {_rf9_txt[:80]!r} "
           f"report={open(os.path.join(rt_repo, 'reports', 'report.md'), errors='replace').read()[:80]!r}")
@@ -3537,11 +3535,11 @@ def first_level():
         f.write("# Plan\n\n## g.one\n\ndesc: first\ncheck: `test -f src/a.py`\n")
     subprocess.run(["git", "-C", p_repo, "add", "-A"], capture_output=True, env=e9v)
     subprocess.run(["git", "-C", p_repo, "commit", "-qm", "existence"], capture_output=True, env=e9v)
+    _ex_sha = subprocess.run(["git", "-C", p_repo, "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
     r = plan_run("goals.lint")
-    lint_outs = sorted((fn for fn in os.listdir(os.path.join(prog9, "runs"))
-                        if fn.startswith("goals.lint.")), key=lambda fn: os.path.getmtime(
-                            os.path.join(prog9, "runs", fn)))
-    with open(os.path.join(prog9, "runs", lint_outs[-1]), encoding="utf-8", errors="replace") as f:
+    with open(os.path.join(prog9, "runs", f"goals.lint.{_ex_sha[:12]}.out"),
+              encoding="utf-8", errors="replace") as f:
         lint_tail = f.read()
     check(r.returncode == 1 and "only asks that a path exists" in lint_tail,
           f"D9 an existence-class goal reds the lint row: {lint_tail[-160:]}")
@@ -3609,13 +3607,11 @@ def first_level():
     ft_put("src/calc.py", "def add(a, b):\n    return a + b\n")
     ft_put("tests/test_calc.py", REAL10)
     ft_put("docs/feature.md", "# ab")
-    ft_commit("four bytes")
+    ft_four = ft_commit("four bytes")
     ft_run("impl", "ft3")
     r = ft_run("docs", "ft3")
-    docs_out = sorted((fn for fn in os.listdir(os.path.join(ft_prog, "runs"))
-                        if fn.startswith("docs.")), key=lambda fn: os.path.getmtime(
-                            os.path.join(ft_prog, "runs", fn)))[-1]
-    with open(os.path.join(ft_prog, "runs", docs_out), encoding="utf-8", errors="replace") as f:
+    with open(os.path.join(ft_prog, "runs", f"docs.{ft_four[:12]}.out"),
+              encoding="utf-8", errors="replace") as f:
         docs_tail = f.read()
     check(r.returncode == 1 and "red    docs rc=1" in r.stdout and "no section" in docs_tail,
           f"D10 four bytes with a heading red the docs row: {r.stdout.strip()[:110]} {docs_tail[-160:]}")
