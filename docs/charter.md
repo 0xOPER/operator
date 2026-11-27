@@ -95,7 +95,7 @@ devices = ["gpu"]                  # "gpu" or a /dev path
 mounts = ["/opt/datasets/oracle:ro"]
 network = "none"                   # none, or a reach profile
 rootfs = "ro"
-writable = ["/tmp:256m"]           # size-capped tmpfs mounts inside the image
+writable = ["/scratch:256m"]       # size-capped tmpfs mounts inside the image
 user = "1000:1000"                 # never root
 
   [environment.tests.limits]
@@ -426,7 +426,7 @@ image = "registry.example.org/example/tests@sha256:<64 hex digits>"
 runtime = "docker"
 network = "none"
 user = "1000:1000"
-writable = ["/tmp:256m"]
+writable = ["/scratch:256m"]
 
   [environment.tests.limits]
   memory = "4g"
