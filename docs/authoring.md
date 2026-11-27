@@ -90,7 +90,9 @@ cache of the live ones and grants nothing of its own (`bin/reach.py
 the only door: the standard proxy variables are set for every CLI and tool,
 each connection is one log row under the attempt's `egress/`, and a host
 outside the policy is refused. The broker is never proxied. Port 443 is
-served; another port is a `[reach].pins` entry. `bin/reach.py policy <dir>
+served; another port is a `[reach].pins` entry, which is the owner's signed
+exception to the public-address law: it can name an address the host itself
+holds, so a pin can reach the host's own services. `bin/reach.py policy <dir>
 --seat <seat>` prints the policy a seat's jail runs.
 
 The `stub` adapter is the fixture worker: its steps come from

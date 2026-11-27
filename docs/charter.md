@@ -206,6 +206,12 @@ dot the subdomains alone. One function decides it (`denied()` in
 `bin/reach.py`) for validate, for the policy writer and for `net.allow`
 (`bin/reach.py --selftest`, arms C1, C2, D1, D2; rows `RC-deny-subdomain`,
 `RC-deny-lines`).
+A pin (`[reach].pins`, `host=IPv4:port`) is the owner's signed exception to
+the public-address law: the proxy connects to the address it names without
+resolving, and that address may be one the host itself holds, so a pin can
+reach the engine host's own services, and only the owner's signature stands
+there (`bin/reach.py --selftest`, arm E: a pin rides for an allowed host
+only).
 
 "Fetch only" holds by construction: no worker or manager holds a credential,
 and the broker stays the only door that has one.
