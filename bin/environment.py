@@ -92,6 +92,9 @@ SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker
 SOCKETS = ("docker.sock", "podman.sock", "containerd.sock", "crio.sock",
            "containers.sock")
 RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine")  # the door's own container paths
+# /dev paths that are the host itself, not a device for a program
+HOST_DEVICES = ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/port", "/dev/cpu",
+                "/dev/vmci", "/dev/memproxy")
 LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps them
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
@@ -295,6 +298,26 @@ def mount_refusal(host, roots=()):
     return None
 
 
+def device_refusal(path):
+    """Why an environment may not bind this /dev path, or None when it may.
+    The host's own memory, log and console and the network stack's control
+    nodes are refused by name, on every host; anything else that exists must
+    be a character device (a block device is the host's disk, a directory or a
+    file under /dev is not a device). One that doesn't exist here is the run's
+    Void, since it may exist on the host that runs the environment."""
+    if path == "/dev/net" or path.startswith("/dev/net/"):
+        return f"{path!r} is the network stack's own control node: a program gets its network from [reach], never from a device"
+    if path in HOST_DEVICES:
+        return f"{path!r} is the host itself, not a device for a program"
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISCHR(st.st_mode):
+        return f"{path!r} is not a character device: a block device is the host's disk"
+    return None
+
+
 def environment_findings(doc):
     # TOML reads [[environment.<name>]] as environment = {name: [block, ...]}: one
     # block per environment, and a repeated header appends to the same name
@@ -333,6 +356,11 @@ def environment_findings(doc):
                     isinstance(d, str) and (d == "gpu" or (d.startswith("/dev/") and ".." not in d
                                                            and _intext(d))) for d in devs):
                 out.append(f"{w}: devices are 'gpu' or /dev paths, not {devs!r}")
+            else:
+                for d in devs:
+                    why = device_refusal(d) if d != "gpu" else None
+                    if why:
+                        out.append(f"{w}: device {why}")
         if "mounts" in spec:
             mounts = spec["mounts"]
             if not isinstance(mounts, list) or not all(isinstance(m, str) for m in mounts):
@@ -1213,6 +1241,24 @@ def selftest():
         validates("runtime is docker", "V14 an unbuilt runtime is refused", charter_text(runtime='"podman"'))
         validates("devices are", "V15 a path that isn't a /dev device is refused",
                   charter_text(devices='["/etc/passwd"]'))
+        # V15b a device that is the host itself is refused by name, on every
+        # host (the review's open question 1): memory, the kernel's log and
+        # console, the network stack's nodes; and whatever exists must be a
+        # character device. `gpu` stays: it is the owner's signed trust in the
+        # device, the NVIDIA runtime being no security boundary
+        for dev in ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/net", "/dev/net/tun"):
+            validates("is the host itself" if not dev.startswith("/dev/net") else "network stack",
+                      f"V15b {dev} is refused", charter_text(devices=f'["{dev}"]'))
+        validates("not a character device", "V15c a directory under /dev is refused",
+                  charter_text(devices='["/dev/shm"]'))
+        notdev = os.path.join(base, "not-a-device")
+        write(notdev, "")
+        check("not a character device" in (device_refusal(notdev) or ""),
+              f"V15d whatever exists and isn't a character device is refused: {device_refusal(notdev)}")
+        check(device_refusal("/dev/null") is None and device_refusal("/dev/no-such-node-here") is None,
+              "V15e a character device binds, and one this host lacks is the run's Void, not a finding")
+        if os.path.exists("/dev/sda"):   # the host's disk, where there is one
+            check("not a character device" in (device_refusal("/dev/sda") or ""), "V15f a block device is refused")
         validates("declared twice", "V16 an environment declared twice is refused",
                   charter_text() + "[[environment.t]]\nimage = \"" + IMAGE + "\"\nruntime = \"docker\"\n"
                   "user = \"1000:1000\"\n[environment.t.limits]\n" + LIMITS + "\n")

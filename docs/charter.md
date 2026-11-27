@@ -109,7 +109,7 @@ user = "1000:1000"                 # never root
 |---|---|
 | `image` | pinned by digest: `name@sha256:<64 hex>` or a local image id `sha256:<64 hex>`. A tag is refused, and the engine never pulls: the image must be present locally under that digest |
 | `runtime` | `docker` is built. `podman` and `none` are specified and refuse until they are proven |
-| `devices` | `gpu` binds the host's compute devices; a `/dev` path binds that device |
+| `devices` | `gpu` binds the host's compute devices; a `/dev` path binds that device. Refused: the host's own memory, kernel log and console, anything under `/dev/net`, and whatever exists and is not a character device (a block device is the host's disk). A GPU is the owner's signed trust in the device: the NVIDIA runtime (`--gpus all`) is not a security boundary (`bin/environment.py --selftest`, arms V15b to V15f; rows `EN-device-net`, `EN-device-host`, `EN-device-kind`) |
 | `mounts` | host paths the environment may see, each `ro` or `rw`, at the same path inside |
 | `network` | `none`, or a reach profile (section 5) |
 | `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit (arm L4 of `bin/environment.py --first-level`, against a real daemon) |
