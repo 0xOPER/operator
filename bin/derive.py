@@ -36,6 +36,10 @@ MAKE_TARGETS = ("test", "check", "lint")
 NPM_SCRIPTS = ("test", "lint", "typecheck")
 STAGE = "verify"
 TIMEOUT = 600
+# every id detect() can name. run.py reads it to know which contract rows are derived
+DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",
+                         "make.lint", "npm.test", "npm.lint", "npm.typecheck",
+                         "cargo.test", "go.test"))
 
 
 class Void(Exception):
@@ -326,6 +330,16 @@ def selftest():
         # nothing
         r = repo_of({"README.md": "hi\n"})
         check(ids(r) == [], "F a tree with no runner derives no row")
+        # every id a tree can derive is in DERIVED_IDS, and nothing else is
+        r = repo_of({"pytest.ini": "[pytest]\n", "tests/test_a.py": "x = 1\n",
+                     "Makefile": ".PHONY: test check lint\nall: build\n\ntest:\n\ttrue\n\n"
+                                 "check:\n\ttrue\n\nlint:\n\ttrue\n",
+                     "package.json": json.dumps({"scripts": {"test": "jest", "lint": "eslint .",
+                                                             "typecheck": "tsc"}}),
+                     "Cargo.toml": "[package]\nname = 'x'\n", "go.mod": "module x\n"})
+        check(set(ids(r)) | set(ids(repo_of({"tests/test_a.py": "x = 1\n"}))) == set(DERIVED_IDS)
+              and len(ids(r)) == 9,
+              f"I every id a tree can derive is in DERIVED_IDS: {ids(r)}")
         # --at reads that commit, not the working tree
         r = repo_of({"pytest.ini": "[pytest]\n", "tests/test_a.py": "x = 1\n"})
         write(r, "pytest.ini", "[pytest]\naddopts = -x\n")

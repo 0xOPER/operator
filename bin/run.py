@@ -23,7 +23,9 @@ usage: run.py start   <program-dir> [--run R] [--autonomy attended|unattended]
        run.py resume  <run> [--json]
        run.py cancel  <run> <attempt> [--json]       release a dead worker's slot
        run.py tail    <attempt-dir> [-n LINES]       control characters stripped
-       run.py report  <program-dir> --run R [--json] the claims view, uncontained excluded
+       run.py report  <program-dir> --run R [--json] the claims view, uncontained excluded;
+                     the digest: the evidence mix of the done tasks and of each task,
+                     and the known red of the derived baseline
        run.py --selftest
        run.py --first-level
 env: OPERATOR_HOME (runs live under it), OPERATOR_ADAPTERS, SPAWN_BIN (test seam)
@@ -567,7 +569,37 @@ def cmd_start(prog, run_name, autonomy, source=None):
     os.replace(tmp, os.path.join(rd, "run.json"))
     log_event(rd, "start", run=run_name, autonomy=autonomy,
               seats=sorted(seats), program=os.path.abspath(prog))
+    # the derived baseline (docs/charter.md section 8): rows `derive` would find in
+    # the tree, each run once at the base commit, so the digest can say which were
+    # red before the work began. Done then means no new red.
+    baseline = _known_red(prog, os.path.join(rd, "parent"), base_commit, contract[0])
+    if baseline is not None:
+        _save_run(rd, {**load_run(rd), **baseline})
+        if baseline.get("known_red"):
+            log_event(rd, "baseline", known_red=baseline["known_red"])
     print(f"started {run_name} autonomy={autonomy} seats={len(seats)}")
+    if baseline is not None and baseline.get("known_red"):
+        print(f"baseline: {' '.join(baseline['known_red'])} already red at the base "
+              "(the known-red baseline; done means no new red)")
+
+
+def _known_red(prog, parent, base_commit, rows):
+    """The derived baseline at the base commit: the contract's rows that `derive`
+    finds in the tree, each run once through the check jail by derive.pin (which
+    files nothing). Returns what run.json holds for it, or None when there is no
+    such row or the host has no jail: then nothing runs and nothing is paid."""
+    import derive as _dv_mod
+    if not ({r["id"] for r in rows} & _dv_mod.DERIVED_IDS) or shutil.which("bwrap") is None:
+        return None
+    try:
+        out = _dv_mod.pin(prog, parent, at=base_commit)
+    except (_dv_mod.Void, OSError) as e:
+        return {"known_red_error": str(e)[:200]}
+    doc = {"known_red": [r["id"] for r in out if r.get("known_red")]}
+    quiet = {r["id"]: r.get("why") for r in out if r.get("known_red") is None}
+    if quiet:
+        doc["known_red_unmeasured"] = quiet
+    return doc
 
 
 OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop", "net.allow")
@@ -2088,10 +2120,68 @@ def cmd_status(run_name, as_json):
         print(f"  work lands by: {doc['fetch']}")
 
 
+def _receipts_of(rd, t):
+    """The engine's receipts for a task's latest attempt (its contract.json), or []."""
+    aid = latest_attempt(rd, t["seat"], t["task"])
+    cpath = os.path.join(rd, "attempts", aid, "contract.json") if aid else ""
+    if not (cpath and os.path.isfile(cpath) and not os.path.islink(cpath)):
+        return []
+    try:
+        cdoc = json.load(open(cpath, encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(cdoc, dict) and isinstance(cdoc.get("receipts"), list):
+        return cdoc["receipts"]
+    return []
+
+
+def _task_mix(ct, t, receipts=()):
+    """One task's evidence mix, computed by the engine (contract.task_mix) from the
+    rows and the receipts their results filed."""
+    import contract as _ct_mod
+    return _ct_mod.task_mix(_ct_mod.task_rows_for(ct, t["task"]), receipts)
+
+
+def _mix_line(mix):
+    """A mix for a task's line: the counts that are not zero, and the one sentence a
+    task closing on reviewed-only evidence only must carry."""
+    import contract as _ct_mod
+    line = _ct_mod.format_mix(mix)
+    if mix.get("reviewed_only_only"):
+        line += "; closes on reviewed-only evidence only"
+    return line
+
+
+def _signed_rows(prog):
+    """The contract rows a person has signed: the `row` rulings on disk (their
+    envelope is verified where it is spent; the digest only counts them)."""
+    out = set()
+    rdir = os.path.join(prog, "rulings")
+    if not os.path.isdir(rdir):
+        return out
+    for fn in sorted(os.listdir(rdir)):
+        fp = os.path.join(rdir, fn)
+        if not fn.endswith(".json") or os.path.islink(fp):
+            continue
+        try:
+            rec = json.load(open(fp, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("kind") == "row" and isinstance(rec.get("row"), str):
+            out.add(rec["row"])
+    return out
+
+
 def cmd_next(prog, run_name, as_json):
+    import contract as _ct_mod
     rd = run_dir_of(run_name or _run_of_program(prog))
     load_run(rd)
     tasks = task_states(prog, rd)
+    ct = _ct_mod.load(prog)
+    for t in tasks:
+        # each task's line reports the evidence it closes on: by its receipts when
+        # it ran, by its rows' shape until then
+        t["evidence"] = _task_mix(ct, t, _receipts_of(rd, t))
     if all(t["state"] == "passed" for t in tasks) and tasks:
         action, reason = "done", "every task passed"
     elif any(t["state"] == "escalated" for t in tasks):
@@ -2110,7 +2200,8 @@ def cmd_next(prog, run_name, as_json):
         print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
     else:
         for t in tasks:
-            print(f"{t['state']:9} {t['task']} seat={t['seat']} {t['detail']}")
+            print(f"{t['state']:9} {t['task']} seat={t['seat']} {t['detail']}"
+                  f" -- evidence: {_mix_line(t['evidence'])}")
         print(f"next: {action} ({reason})")
 
 
@@ -2637,15 +2728,39 @@ def cmd_report(prog, run_name, as_json):
             ct = _ct_mod.load(prog)
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
+            # the evidence mix (docs/charter.md section 8): the label each row's
+            # result earned when it ran, read from the engine's own receipts, and
+            # each task's mix; a row not run yet keeps its shape's label
+            labels, task_mixes = {}, {}
+            for t in ts:
+                receipts = _receipts_of(rd, t)
+                by = {r.get("id"): r for r in receipts if isinstance(r, dict)}
+                trows = _ct_mod.task_rows_for(ct, t["task"])
+                for crow in trows:
+                    if isinstance(by.get(crow["id"]), dict):
+                        labels[crow["id"]] = _ct_mod.result_evidence(
+                            crow, by[crow["id"]].get("rc", 1), by[crow["id"]])
+                task_mixes[t["task"]] = _ct_mod.task_mix(trows, receipts)
+            done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
+            for t in ts:
+                if t["state"] == "passed":
+                    for k in _ct_mod.LABEL_ORDER:
+                        done_mix[k] += task_mixes[t["task"]][k]
+            done_mix["environment_receipts"] = sum(
+                task_mixes[t["task"]]["environment_receipts"] for t in ts if t["state"] == "passed")
+            signed = _signed_rows(prog)
+            done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)
+            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)
+            known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
                          "expect_base_fail": 0, "control": 0}
-            eff_ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0}
+            eff_ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0, _ct_mod.REVIEWED_ONLY: 0}
             cross_family_reviews = 0
             same_family_reviews = 0
             for crow in ct["rows"]:
                 ev = _ct_mod.label_of(crow)
                 ev_counts[ev] = ev_counts.get(ev, 0) + 1
-                eff_ev = _ct_mod.effective_label_of(ct, crow["id"])
+                eff_ev = _ct_mod.effective_label_of(ct, crow["id"], labels)
                 eff_ev_counts[eff_ev] = eff_ev_counts.get(eff_ev, 0) + 1
                 if crow.get("expect_base_fail"):
                     ev_counts["expect_base_fail"] += 1
@@ -2671,18 +2786,39 @@ def cmd_report(prog, run_name, as_json):
             doc["reviews"] = {"verdicts": verdicts,
                               "cross_family_rows": cross_family_reviews,
                               "same_family_rows": same_family_reviews}
+            doc["done"] = done_mix
+            doc["task_evidence"] = task_mixes
+            doc["reviewed_only_rows"] = reviewed_only
+            doc["known_red"] = known_red
+            if run.get("known_red_unmeasured"):
+                doc["known_red_unmeasured"] = run["known_red_unmeasured"]
+            if run.get("known_red_error"):
+                doc["known_red_error"] = run["known_red_error"]
             doc["autonomy_metrics"] = _compute_autonomy_metrics(prog, rd, run, rows, ct, ts)
             doc["claims"] = (
                 f"tasks_done={n_done}/{len(ts)} sealed_rows={ev_counts['sealed']} "
                 f"differential_rows={ev_counts['expect_base_fail']} "
-                f"usd={usd_total:.4f} context_tokens={int(ctx_total)}")
+                f"usd={usd_total:.4f} context_tokens={int(ctx_total)} "
+                f"reviewed_only_rows={len(reviewed_only)} "
+                f"env_receipts={sum(m['environment_receipts'] for m in task_mixes.values())} "
+                f"known_red={len(known_red)}")
         except Exception:
             doc["claims"] = "none yet; claims ride the contract's rows on the candidate"
     if as_json:
         print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
     else:
+        import contract as _ct_mod
         print(f"run {run_name}: {run.get('state')}")
         print(f"  {doc['claims']}")
+        if "done" in doc:
+            # the digest: what the passed tasks close on, each task's mix, the known red
+            print(f"  done: {_ct_mod.format_mix(doc['done'])}")
+            for t in doc["tasks"]["states"]:
+                print(f"  {t['state']:9} {t['task']} -- evidence: "
+                      f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
+            if doc["known_red"]:
+                print(f"  known red at the base (the derived baseline; done means no new red): "
+                      f"{' '.join(doc['known_red'])}")
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -2857,7 +2993,8 @@ def selftest():
         cmd_start(prog, "r1", "attended")
         rd = run_dir_of("r1")
         check(os.path.isfile(os.path.join(rd, "run.json")) and
-              os.path.isdir(os.path.join(rd, "parent")), "A the run starts")
+              os.path.isdir(os.path.join(rd, "parent")) and "known_red" not in load_run(rd),
+              "A the run starts, and measures no baseline for a program with no derived row")
         ev = read_events(rd)
         check(ev and ev[0]["kind"] == "start" and ev[0]["schema"] == 1 and
               ev[0]["domain"] is None and ev[0]["generation"] is None and
@@ -3930,6 +4067,90 @@ def selftest():
               and rep_doc.get("autonomy_metrics", {}).get("dag_depth_total") == 2
               and rep_doc.get("autonomy_metrics", {}).get("dag_depth_passed") == 0,
               f"OP4 cmd_report structured summary + autonomy_metrics: {rep_doc}")
+        # OP4c the digest reports the evidence mix (docs/charter.md section 8): a run
+        # with one of each reports each count, a task closing on reviewed-only
+        # evidence only says so in its line, and the known red is in the digest
+        import io as _io
+        mix_body = ('schema = 2\n'
+                    '[[row]]\nid = "suite"\nstage = "s"\ndesc = "sealed"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ncmd = "pytest -q"\noracle = ["tests"]\n'
+                    '[[row]]\nid = "lint"\nstage = "s"\ndesc = "an environment"\nkind = "run"\n'
+                    'seat = "w"\nreviewer = "r"\ncmd = "make lint"\noracle = ["Makefile"]\nenv = "tests"\n'
+                    '[[row]]\nid = "docs"\nstage = "s"\ndesc = "reviewed-only"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ndeps = ["suite"]\ncmd = "grep -q x a.md"\n'
+                    '[[row]]\nid = "sign"\nstage = "t"\ndesc = "a person signs"\nkind = "ruling"\n'
+                    'seat = "owner"\nreviewer = "r"\ndeps = ["docs"]\n')
+        mix_team = ('schema = 1\nname = "t"\nmax_parallel = 1\n'
+                    '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                    '[seat.w.budget]\nusd = 12.0\n[seat.owner]\nhuman = true\n')
+        prog_mix = spawn_mod._program(home, "pmix", team_body=mix_team, contract_body=mix_body)
+        with open(os.path.join(prog_mix, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "mix"\n\n[[environment.tests]]\n'
+                    'image = "registry.example.org/example/tests@sha256:' + "ab" * 32 + '"\n'
+                    'runtime = "docker"\nnetwork = "none"\nuser = "1000:1000"\n'
+                    'writable = ["/scratch:256m"]\n\n  [environment.tests.limits]\n  memory = "4g"\n'
+                    '  cpus = 2\n  pids = 256\n  wall = 600\n')
+        rd_mix = run_dir_of("mixr")
+        os.makedirs(os.path.join(rd_mix, "attempts"), exist_ok=True)
+        _save_run(rd_mix, {"state": "done", "autonomy": "attended", "program": prog_mix,
+                           "run": "mixr", "started_at": time.time(), "known_red": ["tests.pytest"]})
+        with open(os.path.join(rd_mix, "ledger.tsv"), "w") as f:
+            f.write("mix-001\tw\tsuite\t1.0000\tsettled\t2026-01-01T00:00:00Z\n"
+                    "mix-002\tw\tdocs\t1.0000\tsettled\t2026-01-01T00:01:00Z\n")
+
+        def mix_attempt(aid, receipts):
+            adir = os.path.join(rd_mix, "attempts", aid)
+            os.makedirs(adir)
+            with open(os.path.join(adir, "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.1}, f)
+            with open(os.path.join(adir, "collected.json"), "w") as f:
+                json.dump([{"file": "report.json", "body": json.dumps({"summary": "ok"})}], f)
+            with open(os.path.join(adir, "contract.json"), "w") as f:
+                json.dump({"ok": True, "receipts": receipts}, f)
+            with open(os.path.join(adir, "promoted"), "w") as f:
+                f.write("ok\n")
+
+        mix_attempt("mix-001", [
+            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
+            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+             "env": "tests"}])
+        mix_attempt("mix-002", [
+            {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
+        os.makedirs(os.path.join(prog_mix, "rulings"))
+        with open(os.path.join(prog_mix, "rulings", "sign-001.json"), "w") as f:
+            json.dump({"kind": "row", "row": "sign", "signer": "owner",
+                       "signed_at": "2026-01-01T00:02:00Z"}, f)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_report(prog_mix, "mixr", True)
+        rep_mix = json.loads(buf.getvalue())
+        check(rep_mix.get("done") == {"reviewed-only": 1, "sealed": 2, "author-reachable": 0,
+                                      "human": 1, "environment_receipts": 1}
+              and rep_mix.get("reviewed_only_rows") == ["docs"]
+              and rep_mix.get("known_red") == ["tests.pytest"]
+              and "reviewed_only_rows=1 env_receipts=1 known_red=1" in rep_mix["claims"]
+              and rep_mix["task_evidence"]["docs"]["reviewed_only_only"] is True
+              and rep_mix["task_evidence"]["suite"]["reviewed_only_only"] is False
+              and rep_mix["effective_evidence"].get("reviewed-only") == 2,
+              f"OP4c the digest counts one of each: {rep_mix.get('done')} {rep_mix.get('task_evidence')}")
+        txt = _io.StringIO()
+        with contextlib.redirect_stdout(txt):
+            cmd_report(prog_mix, "mixr", False)
+        out_mix = txt.getvalue()
+        nxt = _io.StringIO()
+        with contextlib.redirect_stdout(nxt):
+            cmd_next(prog_mix, "mixr", False)
+        out_nxt = nxt.getvalue()
+        check("done: 1 reviewed-only, 2 sealed, 1 human, 1 environment receipt" in out_mix
+              and "docs -- evidence: 1 reviewed-only; closes on reviewed-only evidence only" in out_mix
+              and "known red at the base" in out_mix and "tests.pytest" in out_mix
+              and "suite -- evidence: 2 sealed, 1 environment receipt" in out_mix
+              and "sign -- evidence: 1 human" in out_mix
+              and "passed    docs seat=w attempt mix-002 promoted -- evidence: "
+              "1 reviewed-only; closes on reviewed-only evidence only" in out_nxt
+              and "promoted -- evidence: 2 sealed, 1 environment receipt" in out_nxt
+              and "ready     sign seat=owner  -- evidence: 1 human" in out_nxt,
+              f"OP4c the digest and each task's line carry the mix: {out_mix} {out_nxt}")
         # OP4b _auto_resolve_on_promote archives matching resolvable escalations (leaving protected ones)
         # and cmd_loop does not trip circuit breaker on notified=True when no unresolvable escalation exists
         ar_rd = os.path.join(home, "runs", "ar-test")
@@ -4184,6 +4405,53 @@ def first_level():
         check(out_l2["dispatched"] == [] and
               all(t["state"] == "passed" for t in out_l2["tasks"]),
               f"FL2 the passed task drives nothing more: {out_l2['tasks']}")
+        # FL2b the derived baseline at start (docs/charter.md section 8): the rows
+        # `derive` finds in the tree run once at the base commit through the check
+        # jail. A suite already red there is the known-red baseline, held in run.json
+        # and carried by the digest; a green one is reported green; nothing is filed
+        import io as _io
+        kr_body = ('schema = 2\n[[row]]\nid = "tests.unittest"\nstage = "s"\ndesc = "derived"\n'
+                   'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                   'cmd = "python3 -m unittest discover -s tests -p \'test_*.py\'"\noracle = ["tests"]\n')
+        for kr_run, kr_test in (("rkr", "self.fail('red before the work')"), ("rkrg", "self.assertTrue(True)")):
+            kr_src = os.path.join(base, kr_run + "-src")
+            os.makedirs(os.path.join(kr_src, "tests"))
+            with open(os.path.join(kr_src, "tests", "test_a.py"), "w") as f:
+                f.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                        f"    def test_base(self):\n        {kr_test}\n")
+            # the work repo is a git tree: a signed program's start verifies its
+            # closure against it
+            for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "base")):
+                subprocess.run(["git", "-C", kr_src, *a], capture_output=True, check=True,
+                               env=spawn_mod.engine_env(commit=True))
+            # a program closes over its work repo's base commit, so it is signed
+            # with that repo named, as a real start names it
+            prog_kr = spawn_mod._program(home, "p" + kr_run, team_body=team_l, contract_body=kr_body)
+            for role in ("w", "r"):
+                with open(os.path.join(prog_kr, "roles", f"{role}.md"), "w") as f:
+                    f.write(f"You are the {role} seat.\n")
+            r_kr = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                                   "sign", prog_kr, "--kind", "arm", "--key", k],
+                                  capture_output=True, text=True,
+                                  env=dict(os.environ, CONTRACT_REPO=kr_src))
+            check(r_kr.returncode == 0, f"FL2b the derived program signs: {r_kr.stderr[:100]}")
+            buf_kr = _io.StringIO()
+            with contextlib.redirect_stdout(buf_kr):
+                cmd_start(prog_kr, kr_run, "attended", source=kr_src)
+            run_kr = load_run(run_dir_of(kr_run))
+            buf_rep = _io.StringIO()
+            with contextlib.redirect_stdout(buf_rep):
+                cmd_report(prog_kr, kr_run, True)
+            rep_kr = _json.loads(buf_rep.getvalue())
+            want = ["tests.unittest"] if kr_run == "rkr" else []
+            check(run_kr.get("known_red") == want and rep_kr.get("known_red") == want
+                  and ("already red at the base" in buf_kr.getvalue()) == (kr_run == "rkr"),
+                  f"FL2b start measures the derived baseline and the digest carries it: "
+                  f"{run_kr.get('known_red')} {rep_kr.get('known_red')} {buf_kr.getvalue()[-90:]!r}")
+        kr_log = os.path.join(home, "call-log.tsv")
+        with open(kr_log, encoding="utf-8") if os.path.isfile(kr_log) else open(os.devnull) as f:
+            check("check:tests.unittest" not in f.read(),
+                  "FL2b the baseline files no check result")
         # FL3 the report law, both sides of it: a turn that leaves NO report
         # escalates and stops (nothing promotes), and a RED reviewer verdict
         # escalates the task with the verdict's own words (no eternal park)

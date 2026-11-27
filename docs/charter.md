@@ -323,8 +323,11 @@ More power to act needs stronger evidence law, not weaker.
   the pin become the known-red baseline, shown in the digest; done means no
   new red. Built (first slice): pytest, unittest, Makefile targets,
   package.json scripts, cargo and go are found and their rows sealed; the pin
-  reports the red ones and files nothing. Open: linters and type checks as
-  their own rows, and the baseline in the run's digest.
+  reports the red ones and files nothing. `run.py start` measures the baseline
+  once at the base commit for the rows a contract shares with `derive`, holds
+  it in `run.json`, and the digest names the known red. Not built: the gate's
+  reading of it (a row red at the base and still red at the candidate blocks
+  its task like any red row). Open: linters and type checks as their own rows.
 - **Labels, not refusals, for weakness.** Every row the manager adds runs once
   against a hollow twin of the candidate (same paths, emptied bodies). A row
   that stays green is labelled `reviewed-only`. Built: the twin is the row's own
@@ -372,7 +375,13 @@ More power to act needs stronger evidence law, not weaker.
   engine-written receipt. Anything attached by hand is shown to the reviewer as
   an unverified claim, never as a result.
 - **The run reports its evidence mix.** "Done: 3 sealed, 1 reviewed-only,
-  1 human."
+  1 human." Built: `run.py report` counts, for the tasks that passed, how many
+  rows are sealed, author-reachable, reviewed-only and human, and how many
+  receipts came out of an environment, each by what its result earned; it
+  names the reviewed-only rows and the known red, and `run.py next` prints
+  each task's mix on its line. A task whose machine rows are all
+  `reviewed-only` says on its line that it closes on reviewed-only evidence
+  only. A human row counts when its row ruling is signed.
 - **Templates ship checks that can fail.** The starter's `docs` row goes green
   on a four-byte file; it is replaced.
 
@@ -486,7 +495,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused. Open: `read` (no text says what it reaches), and the writable clone |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor. Open: the evidence mix, the templates |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive` (first slice), the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest. Open: the templates, linters and type checks as their own rows, the gate's reading of the known red |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

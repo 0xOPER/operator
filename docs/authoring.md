@@ -337,6 +337,25 @@ files nothing.
 A derived row is a starting point. One that needs what the jail does not have
 (an installed tree, a toolchain) is red at the pin and says so.
 
+`run.py start` measures the baseline once for the rows a contract shares with
+`derive`: each runs at the base commit through the check jail, nothing is filed
+as a check, and `run.json` holds the result (`known_red`). `run.py report`
+names the rows already red at the base. A program with no such row pays
+nothing. The gate does not yet read the baseline: a row red at the base and
+still red at the candidate blocks its task like any red row.
+
+### The evidence mix
+
+`run.py next` prints each task's evidence mix on its line, and `run.py report`
+(the digest) counts, for the tasks that passed, how many rows are sealed,
+author-reachable, reviewed-only and human, and how many receipts came out of an
+environment: `done: 2 sealed, 1 reviewed-only, 1 human, 1 environment receipt`.
+A row counts by what its result earned, read from the engine's own receipts; a
+row not run yet counts by its shape, and a human row counts once its row ruling
+is signed. The JSON report carries the same under `done`, `task_evidence`,
+`reviewed_only_rows` and `known_red`. A task whose machine rows are all
+`reviewed-only` says on its line that it closes on reviewed-only evidence only.
+
 ### The seat's shell (`shell`)
 
 `shell = ["*"]` lets a seat run shell commands. On every shipped adapter the

@@ -1950,9 +1950,12 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
             key = (rid, commit, arm or "-")
             if key in done and kept_result(row, done[key][0], facts.get(key, {})):
                 rc, cid = done[key]
-                receipts.append({"id": rid, "kind": row["kind"],
-                                 "evidence": result_evidence(row, rc, facts.get(key)),
-                                 "rc": rc, "call_id": cid, "kept": True, "tail": ""})
+                kept_rec = {"id": rid, "kind": row["kind"],
+                            "evidence": result_evidence(row, rc, facts.get(key)),
+                            "rc": rc, "call_id": cid, "kept": True, "tail": ""}
+                if "twin" in facts.get(key, {}):
+                    kept_rec["twin"] = facts[key]["twin"]
+                receipts.append(kept_rec)
                 if rc != 0:
                     all_ok = False
                 continue
@@ -2026,6 +2029,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                    "call_id": cid, "tail": tail}
             if rfacts.get("env"):
                 rec["env"] = rfacts["env"]
+            if "twin" in rfacts:
+                rec["twin"] = rfacts["twin"]
             if "killed" in rfacts:
                 rec["mutation"] = (f"{rfacts['killed']} of {rfacts['mutants']} mutants killed"
                                    + (f" (sampled {rfacts['sampled'].replace('of', ' of ')})"
@@ -2558,6 +2563,38 @@ def label_line(labels):
     for lab in labels:
         counts[lab] = counts.get(lab, 0) + 1
     return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"
+
+
+def task_mix(rows, receipts=()):
+    """The evidence mix of one task's rows (docs/charter.md section 8): how many are
+    sealed, author-reachable, reviewed-only and human, how many receipts came out of
+    an environment, and whether the task closes on reviewed-only evidence only (it
+    has machine rows, and every one of them is reviewed-only). A row with a receipt
+    wears the label its result earned, computed again here from the row's shape and
+    the verdict the receipt was filed with; a row not run yet counts by its shape."""
+    got = {r.get("id"): r for r in receipts if isinstance(r, dict)}
+    counts = {k: 0 for k in LABEL_ORDER}
+    machine = weak = envs = 0
+    for row in rows:
+        rec = got.get(row["id"])
+        ev = result_evidence(row, rec.get("rc", 1), rec) if rec is not None else label_of(row)
+        counts[ev] = counts.get(ev, 0) + 1
+        if row["kind"] != "ruling" and row.get("driver") != "external":
+            machine += 1
+            weak += ev == REVIEWED_ONLY
+        envs += bool(rec and rec.get("env"))
+    return {**counts, "environment_receipts": envs,
+            "reviewed_only_only": machine > 0 and weak == machine}
+
+
+def format_mix(mix):
+    """"3 sealed, 1 reviewed-only, 1 human, 2 environment receipts": a mix's counts
+    that are not zero, labels first, in a fixed order."""
+    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]
+    if mix.get("environment_receipts"):
+        parts.append(f"{mix['environment_receipts']} environment receipt"
+                     + ("" if mix["environment_receipts"] == 1 else "s"))
+    return ", ".join(parts) or "no rows"
 
 
 def cmd_advance(prog):
@@ -3405,6 +3442,7 @@ deps = ["tests.frozen"]
                                   {("docs", "d" * 40, "t6"): (0, "old")},
                                   facts={("docs", "d" * 40, "t6"): {"twin": TWIN_GREEN}})
         check(ok6 and [r["evidence"] for r in recs6] == [REVIEWED_ONLY, "sealed"]
+              and recs6[0].get("twin") == TWIN_GREEN and recs6[1].get("twin") == TWIN_RED
               and "docs=green[reviewed-only]" in sum6 and "suite=green[sealed]" in sum6
               and seen6 == [("docs", True), ("suite", True)],
               f"T6 each run row runs its twin and wears its verdict: {sum6} {seen6}")
@@ -3564,6 +3602,33 @@ deps = ["tests.frozen"]
           and kept_result(frow, 0, {"twin": TWIN_RED, "killed": "4"}) is True
           and kept_result(frow, 1, {}) is True and kept_result(sealed, 0, {"twin": TWIN_RED}) is True,
           "F6 a kept green with a floor is kept only when its mutants were counted")
+
+    # --- the evidence mix (M3): one task's rows, counted by what their results earned
+    g_rows = [
+        {"id": "suite", "kind": "run", "evidence": "sealed", "oracle": ["tests"]},
+        {"id": "lint", "kind": "run", "evidence": "sealed", "oracle": ["Makefile"], "env": "tests"},
+        {"id": "docs", "kind": "run", "evidence": "author-reachable"},
+        {"id": "notes", "kind": "run", "evidence": "author-reachable"},
+        {"id": "paths", "kind": "git", "evidence": "author-reachable", "require": ["docs/**"]},
+        {"id": "sign", "kind": "ruling", "evidence": "human"},
+    ]
+    g_rec = [{"id": "suite", "rc": 0, "twin": TWIN_RED},
+             {"id": "lint", "rc": 0, "twin": TWIN_RED, "env": "tests"},
+             {"id": "docs", "rc": 0, "twin": TWIN_GREEN}, {"id": "paths", "rc": 0}]
+    g_mix = task_mix(g_rows, g_rec)
+    check(g_mix == {REVIEWED_ONLY: 2, "sealed": 2, "author-reachable": 1, "human": 1,
+                    "environment_receipts": 1, "reviewed_only_only": False}
+          and format_mix(g_mix) == "2 reviewed-only, 2 sealed, 1 author-reachable, "
+          "1 human, 1 environment receipt",
+          f"G1 a task's mix counts each label, the environment receipts and the git row: {g_mix}")
+    g_weak = task_mix([g_rows[2]], g_rec[2:])
+    check(g_weak[REVIEWED_ONLY] == 1 and g_weak["reviewed_only_only"] is True
+          and format_mix(g_weak) == "1 reviewed-only"
+          and task_mix([g_rows[0]], g_rec[:1])["reviewed_only_only"] is False
+          and task_mix([g_rows[5]])["reviewed_only_only"] is False
+          and task_mix([g_rows[2]])["reviewed_only_only"] is False
+          and format_mix(task_mix([])) == "no rows",
+          "G1b only a task whose every machine row is reviewed-only closes on it alone")
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
