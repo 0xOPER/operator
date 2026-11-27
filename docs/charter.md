@@ -187,7 +187,12 @@ connection. What is missing is a policy source and the grant classes.
 | `web` | any global address on 80 and 443, rate and size capped | `research` only |
 
 Always denied: private, local and link-local ranges; cloud metadata endpoints;
-the charter's signed deny list of credential, payment and mail endpoints.
+the charter's signed deny list of credential, payment and mail endpoints. A
+plain name on that list denies the host and every subdomain of it; a leading
+dot the subdomains alone. One function decides it (`denied()` in
+`bin/reach.py`) for validate, for the policy writer and for `net.allow`
+(`bin/reach.py --selftest`, arms C1, C2, D1, D2; rows `RC-deny-subdomain`,
+`RC-deny-lines`).
 
 "Fetch only" holds by construction: no worker or manager holds a credential,
 and the broker stays the only door that has one.

@@ -3281,7 +3281,7 @@ def selftest():
             pol_p, log_p = egress_plan(adir_sn, meta_load(adir_sn))
             pol_t = open(pol_p, encoding="ascii").read()
             check(pol_t.splitlines() == ["# the boundary: the charter's reach, narrowed to this seat",
-                                         "!bad.example.org", "api.example.org",
+                                         "!bad.example.org", "!.bad.example.org", "api.example.org",
                                          "pin api.example.org 192.0.2.10 8443"]
                   and log_p == os.path.join(adir_sn, "egress", "egress.log"),
                   f"S-net the policy under the attempt is the charter's reach, narrowed: {pol_t!r}")
@@ -3301,7 +3301,7 @@ def selftest():
                 pol_d_t = f.read().splitlines()
             check(f"declared.example.net until {until_d}" in pol_d_t
                   and not any("other.example.net" in ln for ln in pol_d_t)
-                  and pol_d_t.index(f"declared.example.net until {until_d}") == 3,
+                  and pol_d_t.index(f"declared.example.net until {until_d}") == 4,
                   f"S-net a live declaration rides its own seat's policy with its expiry: {pol_d_t}")
             proc_n, sock_n, room_n = egress_start(pol_p, log_p)
             check(sock_n is not None and os.path.exists(sock_n) and len(sock_n.encode()) < 100,

@@ -73,7 +73,8 @@ DIGEST_RE = re.compile(r"^(?:[a-z0-9][a-z0-9._/-]{0,255}@)?sha256:([0-9a-f]{64})
 SIZE_RE = re.compile(r"^[0-9]+[kmg]$")
 STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 USER_RE = re.compile(r"^([1-9][0-9]{0,9}):([1-9][0-9]{0,9})$")
-HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+# a host, or (for [reach].allow and .deny) a leading dot: the proxy's "every subdomain"
+HOST_RE = re.compile(r"^\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 MOUNT_RE = re.compile(r"^(/[A-Za-z0-9._+/-]*):(ro|rw)$")
 WRITABLE_RE = re.compile(r"^(/[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*):([0-9]+[kmg])$")
 # the operator's vouch for a reach host: host=address:port (bin/reach.py reads it)
@@ -1187,6 +1188,11 @@ def selftest():
                       charter_text() + f'\n[reach]\npins = ["{badpin}"]\n')
         clean(charter_text() + '\n[reach]\npins = ["a.example=192.0.2.1:8443"]\n',
               "V19 a well-formed reach pin validates")
+        # V19b a reach host may carry the proxy's leading dot (every subdomain)
+        clean(charter_text() + '\n[reach]\nallow = [".corp.example"]\ndeny = [".evil.example"]\n',
+              "V19b a leading-dot host validates on allow and on deny")
+        validates("must be a list of hosts", "V19c a dot alone, or a dot with no name after it, is refused",
+                  charter_text() + '\n[reach]\ndeny = [".", "."]\n')
 
         # C a contract row's laws
         import contract as contract_mod

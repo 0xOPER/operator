@@ -72,7 +72,13 @@ A seat asks for a network with `network = ["pypi.org"]`, or `["*"]` for the
 charter's whole reach. The charter bounds it (`docs/charter.md`): every host
 must be inside `[reach]` (its profile's categories or its `allow` list), a
 `[reach].deny` host beats every allow, and `bin/operator.sh team validate`
-refuses a grant outside it by name. In the seat's jail the egress proxy is then
+refuses a grant outside it by name. A plain name on `deny` denies that host
+and every subdomain of it; a leading dot (accepted on `allow` too) denies the
+subdomains alone, as the proxy reads it. `net.allow` never touches either.
+One function decides whether a host is denied, for validate, for the policy
+writer and for `net.allow` (`bin/reach.py --selftest`, arms C1, C2, D1, D2
+and H; `bin/environment.py --selftest`, arm V19b; rows `RC-deny-subdomain`,
+`RC-deny-lines`, `RC-netallow-deny`, `EN-reach-dot`). In the seat's jail the egress proxy is then
 the only door: the standard proxy variables are set for every CLI and tool,
 each connection is one log row under the attempt's `egress/`, and a host
 outside the policy is refused. The broker is never proxied. Port 443 is

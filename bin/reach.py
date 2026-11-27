@@ -7,8 +7,11 @@ and the declared rule: how many hosts may be declared for a while
 (declared_max) and for how long (declared_ttl). A seat asks for its share
 with `network = ["pypi.org", ...]` in team.toml, and the charter bounds it: a
 host the charter does not cover refuses where the team loads, `*` is the
-charter's whole reach and never more, and a deny beats every allow. Without a
-charter a program is closed: no seat has a network.
+charter's whole reach and never more, and a deny beats every allow: a plain
+name on the deny list denies that host and every subdomain of it, a leading
+dot the subdomains alone (denied(), the one law for validate, the policy
+writer and net.allow). Without a charter a program is closed: no seat has a
+network.
 
 `reach.py allow <program-dir> --seat <seat> --host <host>` is net.allow, the
 operator seat's verb (the manager inherits it): one host on 443 for one seat
@@ -85,6 +88,30 @@ def rule_matches(host, rule):
     return rule == "*" or host == rule or (rule.startswith(".") and host.endswith(rule))
 
 
+def denied(reach, host):
+    """Whether the charter's deny list covers this host. A plain name denies
+    that host and every subdomain of it; a leading dot (the proxy's own form)
+    denies the subdomains alone. The one law for validate, the policy writer
+    and net.allow: the engine's halves don't get to disagree about it."""
+    for d in reach["deny"]:
+        d = d.lstrip("!")
+        if rule_matches(host, d) or (not d.startswith(".") and rule_matches(host, "." + d)):
+            return True
+    return False
+
+
+def deny_lines(reach):
+    """The proxy's deny rules for the charter's list, in its own language: a
+    plain name is two rules, the host and its subdomains; a dot is one."""
+    lines = []
+    for d in reach["deny"]:
+        d = d.lstrip("!")
+        lines.append(f"!{d}")
+        if not d.startswith("."):
+            lines.append(f"!.{d}")
+    return lines
+
+
 def reach_of(prog):
     """The charter's [reach] with its defaults. A program without a charter is closed."""
     doc = env_mod.charter(prog)
@@ -110,7 +137,7 @@ def profile_hosts(reach):
 
 def covers(reach, host):
     """(covered, why): whether the charter's reach covers this host."""
-    if any(rule_matches(host, d.lstrip("!")) for d in reach["deny"]):
+    if denied(reach, host):
         return False, f"{host} is on the charter's deny list"
     if "web" in PROFILES.get(reach["profile"], ()):
         return True, ""
@@ -160,7 +187,7 @@ def policy(prog, hosts, seat=None):
     bare = seat_hosts(hosts)
     check_grant(prog, hosts)
     lines = ["# the boundary: the charter's reach, narrowed to this seat"]
-    lines += [f"!{d}" for d in reach["deny"]]
+    lines += deny_lines(reach)
     allowed = bare
     if "*" in bare:
         # the charter's whole reach: its categories and allow list, plus the
@@ -169,8 +196,7 @@ def policy(prog, hosts, seat=None):
         if "web" in PROFILES.get(reach["profile"], ()):
             allowed.append("*")
     # the text says what the proxy does: a denied host is never also an allow line
-    allowed = [h for h in allowed
-               if h == "*" or not any(rule_matches(h, d.lstrip("!")) for d in reach["deny"])]
+    allowed = [h for h in allowed if h == "*" or not denied(reach, h)]
     lines += allowed
     for d in (declared_of(prog) if seat else []):
         if d["seat"] == seat:
@@ -245,10 +271,9 @@ def allow(prog, seat, host, by="cli"):
                       "in [reach].pins, which the owner signs)")
     if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):
         raise Refused("who declares must be a short lower-case name (--by)")
-    ok, why = covers(reach, host)
-    if "deny list" in why:
+    if denied(reach, host):
         raise Refused(f"{host} is on the charter's deny list: net.allow never touches it")
-    if ok:
+    if covers(reach, host)[0]:
         raise Refused(f"{host} is already inside the charter's reach: nothing to declare")
     live = declared_of(prog)
     for d in live:
@@ -409,16 +434,47 @@ def selftest():
               "C an allow list covers its hosts and subdomains")
         refused(lambda: check_grant(prog, ["bad.example.org"]), "deny list",
                 "C a denied host is not covered")
+        # C1 a deny name denies the host and every subdomain of it; a host that
+        # merely ends the same way is not denied (review F5: the deny list held
+        # for exact names only, so www.bad.example.org was reachable)
+        refused(lambda: check_grant(prog, ["www.bad.example.org"]), "deny list",
+                "C1 a subdomain of a denied host is not covered either")
+        check("outside the charter's reach" in covers(reach_of(prog), "notbad.example.org")[1]
+              and "outside the charter's reach" in covers(reach_of(prog), "bad.example.org.evil.test")[1],
+              "C1 a host that merely contains a denied name is not denied")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org"]\n'
+                'deny = [".blocked.example"]\n')
+        check("deny list" in covers(reach_of(prog), "a.b.blocked.example")[1]
+              and "outside the charter's reach" in covers(reach_of(prog), "blocked.example")[1],
+              "C2 a leading dot on the deny list denies the subdomains alone, as the proxy reads it")
         # D `*` is the charter's reach and never more
         charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
                 'deny = ["github.com"]\n')
         lines = policy(prog, ["*"])
-        check("!github.com" in lines and "api.example.org" in lines and "pypi.org" in lines
-              and "*" not in lines and "github.com" not in lines,
-              f"D `*` becomes the charter's reach, deny first, never a star, a denied host dropped: {lines}")
+        check("!github.com" in lines and "!.github.com" in lines and "api.example.org" in lines
+              and "pypi.org" in lines and "*" not in lines and "github.com" not in lines,
+              f"D `*` becomes the charter's reach, deny first (the host and its subdomains), never a star, "
+              f"a denied host dropped: {lines}")
         check(policy(prog, ["api.example.org"]) == ["# the boundary: the charter's reach, narrowed to this seat",
-                                                    "!github.com", "api.example.org"],
+                                                    "!github.com", "!.github.com", "api.example.org"],
               "D a narrowed seat keeps the charter's deny lines")
+        # D1 the two halves agree (review F5: they didn't): what the engine
+        # writes as deny lines, the proxy's own law refuses, for the host and
+        # for every subdomain of it. A leading dot is one rule, subdomains alone
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("egress_proxy", os.path.join(ROOT, "bin", "egress-proxy.py"))
+        proxy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(proxy)
+        rules = [(ln, None) for ln in lines if ln.startswith("!")]
+        check(all(proxy.allowed(h, rules) == (False, "deny") for h in ("github.com", "git.github.com", "a.b.github.com")),
+              "D1 the proxy's own law refuses the denied host and its subdomains")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org"]\n'
+                'deny = [".blocked.example"]\n')
+        dotted = [(ln, None) for ln in policy(prog, ["api.example.org"]) if ln.startswith("!")]
+        check(dotted == [("!.blocked.example", None)]
+              and proxy.allowed("a.b.blocked.example", dotted) == (False, "deny")
+              and proxy.allowed("blocked.example", dotted) == (False, "not on the boundary"),
+              f"D2 a leading dot is written as one rule the proxy reads as subdomains alone: {dotted}")
         # E pins ride for allowed hosts only
         charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org", "other.example"]\n'
                 'pins = ["api.example.org=192.0.2.10:8443", "other.example=192.0.2.11:8443"]\n')
@@ -478,6 +534,10 @@ def selftest():
                     f"H {shape} isn't a bare host name")
         refused(lambda: allow(prog, "w", "bad.example.org"), "deny list",
                 "H a denied host is never declared")
+        # H a subdomain of a denied host is a denied host (review F5: this one
+        # was declared, and a row was in the call log for it)
+        refused(lambda: allow(prog, "w", "www.bad.example.org"), "deny list",
+                "H a subdomain of a denied host is never declared")
         refused(lambda: allow(prog, "w", "pypi.org"), "already inside",
                 "H a host the charter already covers is not declared again")
         for bad_by in ("not a name!", "", "Ops", "x" * 33, "op\nwho", None):
@@ -493,7 +553,7 @@ def selftest():
         check(logged() == [f"host=docs.example.net,seat=w,until={e1['until'].replace(':', '')},by=op"],
               f"H every declaration is a row in the call log: {logged()}")
         head = ["# the boundary: the charter's reach, narrowed to this seat", "!bad.example.org",
-                "api.example.org"]
+                "!.bad.example.org", "api.example.org"]
         check(policy(prog, ["api.example.org"], seat="w") == head + [f"docs.example.net until {e1['until']}"],
               f"H a live declaration rides its seat's policy, with its expiry: "
               f"{policy(prog, ['api.example.org'], seat='w')}")
