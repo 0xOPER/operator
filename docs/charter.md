@@ -610,8 +610,15 @@ More power to act needs stronger evidence law, not weaker.
   without a charter. Caps: at most 40 mutants per row and a 600-second wall.
   The sample is sized from the candidate's own measured run time, taken
   before any twin runs, and taken evenly by position, so it is the same
-  sample every time; the row's line in `advance` and `done` says `sampled=`
-  when it sampled. A sample the wall sizes under five is red (`the wall
+  sample every time: the wall over one mutant's deadline (four times the
+  candidate's rung, at least ten seconds, at most the row's timeout), the
+  same number the run gives each mutant, so a sample in which every mutant
+  hangs to its deadline still fits the wall. A mutant starts only with room
+  to be stopped inside the wall, its deadline is cut to that room, and the
+  wall is read again after the last mutant. A mutant is killed by a test
+  that fails on it, never by the clock: a run that timed out, or found no
+  runner, kills nothing, survives nothing and is reported. The row's line in
+  `advance` and `done` says `sampled=` when it sampled. A sample the wall sizes under five is red (`the wall
   cannot measure this floor`): one known mutant is no measurement, and a
   suite slow enough let its author pick the mutant. A floor the wall cannot measure is red, never
   silently met, and so is a floor above zero on a source the generator makes no

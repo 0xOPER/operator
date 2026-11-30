@@ -3004,6 +3004,28 @@ NEUTERS = [
      '        elif hit[0] != 0:\n            failed.append(f"{row[\'id\']}(rc={hit[0]})")',
      '        elif hit[0] != 0 and row["id"] not in (rdoc.get("known_red") or []):\n'
      '            failed.append(f"{row[\'id\']}(rc={hit[0]})")', 'test/evidence-check.py'),
+    # the clock, the sample and the wall (the M3 review's N6): a timed-out mutant is no kill, the
+    # sample is the wall over one mutant's deadline, a mutant is cut to the wall's room, and the
+    # wall is read after the loop
+    ('CT-mut-clock', CT,
+     '        elif rc_m in (124, 125):',
+     '        elif False:', 'test/evidence-check.py'),
+    ('CT-mut-no-runner', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif False:', 'test/evidence-check.py'),
+    ('CT-guard-keeps-clock', CT,
+     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok:', 'test/evidence-check.py'),
+    ('CT-mut-budget-deadline', CT,
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung)))',
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))',
+     'test/evidence-check.py'),
+    ('CT-mut-wall-clamp', CT,
+     '        budget = int(max(1, min(deadline, left - WALL_GRACE)))',
+     '        budget = deadline', 'test/evidence-check.py'),
+    ('CT-mut-wall-after', CT,
+     '    if spent > MUTATION_WALL + WALL_GRACE:',
+     '    if False:', 'test/evidence-check.py'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

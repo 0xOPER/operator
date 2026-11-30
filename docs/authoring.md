@@ -385,14 +385,20 @@ checked the file's bytes.
 
 Two caps keep the cost bounded: at most 40 mutants run for one row, and their
 runs share a 600-second wall. The sample is sized from the candidate's own
-measured run time, taken before any hollow twin runs (the wall over twice
-that time, rounded up to a coarse rung), and taken evenly by position, so the
-same diff gives the same sample every time; the row's line says `sampled=`
-when it sampled. A sample under five is red, `the wall cannot measure this
-floor`: make the suite faster or split the change. A mutant left running to
-its own deadline (four times the candidate's run, at least 10 seconds) counts as
-killed and is reported as killed by timeout. A floor the wall cannot measure is
-red and says so: an unmeasured floor never reads as met.
+measured run time, taken before any hollow twin runs: the wall over one
+mutant's deadline, which is four times the candidate's rung, at least 10
+seconds and at most the row's timeout, the same number the run gives each
+mutant, so a sample in which every mutant hangs to its deadline fits the
+wall. The sample is taken evenly by position, so the same diff gives the same
+sample every time; the row's line says `sampled=` when it sampled. A sample
+under five is red, `the wall cannot measure this floor`: make the suite
+faster or split the change. A mutant starts only with room to be stopped
+inside the wall, its deadline cut to that room, and the wall is read again
+after the last mutant. A mutant is killed by a test that fails on it, never
+by the clock: a mutant whose run timed out, or found no runner (rc 124, 125,
+126, 127), kills nothing and is no survivor either; it is reported
+(`timeouts=`, `not_run=`) and stays in the total. A floor the wall cannot
+measure is red and says so: an unmeasured floor never reads as met.
 
 ### Kinds
 

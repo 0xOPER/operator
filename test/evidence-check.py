@@ -819,14 +819,21 @@ def main():
           and floor_of({"contract": TP_ROW.replace('expect_base_fail = true\ntest_paths = ["tests"]\n', ""),
                         "charter": CHARTER}) is None,
           "F1 the charter's floor is the default for a row with its own tests; a row may raise it")
-    # F2 the wall cap over twice the candidate's run (on a coarse rung, so timing noise
-    # moves the count rarely) sizes the sample; the cap and the diff bound it
-    check(mutant_budget(0.05) == (0.25, MUTANT_CAP) and mutant_budget(3) == (4, MUTANT_CAP)
-          and mutant_budget(16) == (16, 18) and mutant_budget(16.2) == (32, 9)
-          and mutant_budget(64) == (64, 4) and mutant_budget(900) == (512, 1)
+    # F2 the wall cap sizes the sample (on a coarse rung, so timing noise moves the count
+    # rarely); the cap and the diff bound it. N6b (the third review): over one mutant's
+    # deadline, the same number the run gives it, so a sample in which every mutant hangs to
+    # its deadline fits the wall: before, over twice the rung while a mutant could run four
+    # times it (37 mutants of 32 s against 600 s)
+    check(mutant_budget(0.05) == (0.25, MUTANT_CAP) and mutant_budget(3) == (4, 37)
+          and mutant_budget(16) == (16, 9) and mutant_budget(16.2) == (32, 4)
+          and mutant_budget(64) == (64, 2) and mutant_budget(900) == (512, 1)
+          and mutant_budget(17, 30) == (32, 20) and mutant_budget(17, 110) == (32, 5)
+          and mutant_budget(0.3, 10) == (0.5, MUTANT_CAP)
+          and all(n6 * mutant_deadline(600, g6) <= ct.MUTATION_WALL
+                  for g6 in ct.RUNGS for n6 in [mutant_budget(g6, 600)[1]])
           and mutant_deadline(600, 0.25) == 10 and mutant_deadline(600, 16) == 64
           and mutant_deadline(60, 16) == 60,
-          f"F2 the sample is the wall cap over twice the candidate's rung: "
+          f"F2 the sample is the wall cap over one mutant's deadline: "
           f"{[mutant_budget(t) for t in (0.05, 3, 16, 16.2, 64, 900)]}")
     # F3 a row past the cap is sampled deterministically and evenly, ends included
     many = [{"id": f"AM-x-{i:04d}"} for i in range(1000)]
@@ -876,7 +883,7 @@ def main():
     rc_f, note_f, facts_f = judge_mutants(0.5, 1, 4, surv, 1, "4of40")
     check(rc_f == 1 and b"mutation floor 0.5 not met" in note_f
           and b"killed 1 of 4 mutants (0.25)" in note_f and b"AM-calc-0001 (src/calc.py:2)" in note_f
-          and b"1 killed by timeout" in note_f
+          and b"1 timed out and 0 found no runner" in note_f
           and b"sampled 4 of 40, evenly spaced by position" in note_f
           and facts_f == {"mutants": "4", "killed": "1", "timeouts": "1", "sampled": "4of40"}
           and judge_mutants(0.25, 1, 4, surv) == (0, b"", {"mutants": "4", "killed": "1"})
@@ -898,8 +905,90 @@ def main():
     check(rc8 == 1 and b"the wall cannot measure this floor" in note8
           and b"took 130 s, so the 600 s wall allows 1 mutant(s) of 400" in note8
           and facts8 == {"unmeasured": "sample-too-small"} and rc8b == 1
-          and ct.mutant_budget(130) == (256, 1) and ct.mutant_budget(64) == (64, 4),
+          and ct.mutant_budget(130) == (256, 1) and ct.mutant_budget(16.2) == (32, 4),
           f"F8 a sample under five is red, and says what the wall allows: {note8!r}")
+    # N6a (the third review) a mutant is killed by a test that fails on it, never by the
+    # clock: three mutants answered 124 (timed out), 0 (survived) and 1 (killed) are one kill,
+    # one survivor and one reported timeout, and a floor of 0.5 is not met. Before: two kills,
+    # green
+    def floor_of(codes, floor=0.5):
+        ct.changed_source = lambda *_a, **_k: []
+        ct.mutants_of = lambda _files: [{"id": f"AM-{i}", "file": "src/a.py", "line": 1,
+                                         "start_byte": 0, "end_byte": 1, "repl": "x"}
+                                        for i in range(len(codes))]
+        answers = iter(codes)
+
+        def answer(row_, *_a, **_k):
+            if _k.get("mutate"):
+                return next(answers), None, "m", {}
+            return 0, None, "c", {}
+        ct.run_check = answer
+        return ct._mutation_floor(dict(sealed, mutation_floor=floor, timeout=600), "/nope", "/nope",
+                                  "d" * 40, "-", {}, "p", "b" * 40, ([], []), 1.0)
+
+    real_mut6 = ct.mutants_of
+    try:
+        rcA, noteA, factsA = floor_of([124, 0, 1])
+        rcB, _noteB, factsB = floor_of([127, 1, 1])
+        rcC, _noteC, factsC = floor_of([124, 1, 1], floor=0.9)
+    finally:
+        ct.changed_source, ct.mutants_of, ct.run_check = real_source8, real_mut6, real_check8
+    check(rcA == 1 and factsA == {"mutants": "3", "killed": "1", "timeouts": "1"}
+          and b"survived: AM-1 (src/a.py:1)" in noteA
+          and b"1 timed out and 0 found no runner: the clock and a missing runner kill nothing" in noteA,
+          f"N6a a timed-out mutant kills nothing and survives nothing: {factsA} {noteA!r}")
+    check(rcB == 0 and factsB == {"mutants": "3", "killed": "2", "not_run": "1"}
+          and rcC == 1 and factsC == {"mutants": "3", "killed": "2", "timeouts": "1"},
+          f"N6a a mutant with no runner is reported, never a kill: {factsB} {factsC}")
+    # N6c the wall: a mutant starts only with room to be stopped inside the wall, its deadline
+    # cut to that room (a row timeout of 119 s on a 32 s rung: five mutants of 119 s, and the
+    # fifth, launched at 476 s, gets the 118 s that fit); and the wall is read after the loop
+    # too (a last mutant that outlives it is red). Scripted clock
+    real_mono6 = ct.time.monotonic
+    clock6, seen6 = [1000.0], []
+
+    launches = {}
+
+    def hanging6(row_, *_a, **_k):
+        if _k.get("mutate"):
+            launches.setdefault("hang", []).append((round(clock6[0] - 1000.0), row_["timeout"]))
+            clock6[0] += row_["timeout"]     # the mutant hangs until its deadline, then is stopped
+            return 124, None, "m", {}
+        return 0, None, "c", {}
+
+    def late6(row_, *_a, **_k):
+        got = launches.setdefault("late", [])
+        if _k.get("mutate"):
+            clock6[0] += 700.0 if len(got) == 4 else 1.0
+            got.append((round(clock6[0] - 1000.0), row_["timeout"]))
+            return (124 if len(got) == 5 else 1), None, "m", {}
+        return 0, None, "c", {}
+
+    ct.time.monotonic = lambda: clock6[0]
+    ct.changed_source = lambda *_a, **_k: []
+    ct.mutants_of = lambda _f: [{"id": f"AM-{i}", "file": "src/a.py", "line": 1, "start_byte": 0,
+                                 "end_byte": 1, "repl": "x"} for i in range(20)]
+    ct.run_check = hanging6
+    try:
+        rc6c, note6c, facts6c = ct._mutation_floor(dict(sealed, mutation_floor=0.5, timeout=119),
+                                                   "/nope", "/nope", "d" * 40, "-", {}, "p",
+                                                   "b" * 40, ([], []), 17.0)
+        ct.run_check = late6
+        rc6d, note6d, facts6d = ct._mutation_floor(dict(sealed, mutation_floor=0.5, timeout=110),
+                                                   "/nope", "/nope", "d" * 40, "-", {}, "p",
+                                                   "b" * 40, ([], []), 17.0)
+    finally:
+        ct.time.monotonic, ct.changed_source, ct.run_check = real_mono6, real_source8, real_check8
+        ct.mutants_of = real_mut6
+    hung = launches.get("hang", [])
+    check(rc6c == 1 and facts6c == {"mutants": "5", "killed": "0", "timeouts": "5", "sampled": "5of20"}
+          and hung == [(0, 119), (119, 119), (238, 119), (357, 119), (476, 118)]
+          and all(d6 <= 600 - t6 - ct.WALL_GRACE for t6, d6 in hung)
+          and sum(hung[-1]) <= 600,
+          f"N6c a mutant starts only with room to be stopped inside the wall, its deadline cut "
+          f"to that room: {hung} {facts6c}")
+    check(rc6d == 1 and b"ran past its wall budget (600 s)" in note6d and b"over 5 mutants (4 killed)" in note6d,
+          f"N6c the wall is read after the loop: a last mutant that outlives it is red: {note6d!r}")
     # F9 the wall itself: a floor whose mutant runs outlast the wall is red and says so
     # (the clock is scripted: every reading 100,000 s later than the last)
     real_mono = ct.time.monotonic
@@ -964,7 +1053,9 @@ def main():
                 'reviewer = "r"\ncmd = "cat src/a.py"\nexpect_base_fail = true\ntest_paths = ["tests"]\n'
                 '[[row]]\nid = "feat"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
                 'reviewer = "y"\ncmd = "python3 -m unittest discover -s tests"\n'
-                'expect_base_fail = true\ntest_paths = ["tests"]\n')
+                'expect_base_fail = true\ntest_paths = ["tests"]\n'
+                '[[row]]\nid = "sealed.pytest"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                'reviewer = "r"\ncmd = "python3 -m pytest -q tests"\noracle = ["tests"]\n')
     rc_keys = ("CONTRACT_REPO", "CONTRACT_TIP", "CONTRACT_PIN", "CONTRACT_ARM", "CALL_LOG_FILE")
     rc_old = {k: os.environ.get(k) for k in rc_keys}
     os.environ.update(CONTRACT_REPO=rc_repo, CONTRACT_TIP=rc_sha, CONTRACT_PIN=rc_sha,
@@ -1013,6 +1104,13 @@ def main():
         check(rc_seen[1][2] == body5 and rc_tc == [1.0],
               f"F8b the floor is handed the candidate's own run time, before any twin, and the "
               f"row's own tests stay on the twin: {rc_tc} {rc_seen[1]}")
+        # N6a (the guard) on a sealed pytest row the clock's code stays: a run that timed out
+        # is 124 for the floor and on the receipt, not the guard's 1. Before: 1
+        ct.run_capped = lambda _argv, _timeout, _cap: (124, b"")
+        rcG = ct.run_check(rc_rows["by_id"]["sealed.pytest"], rc_prog, rc_repo, rc_sha, "rc", {}, "k")[0]
+        ct.run_capped = rc_jail
+        check(rcG == 124, f"N6a the guard does not overwrite the clock: a timed-out sealed pytest "
+              f"row is rc 124, not 1: {rcG}")
     finally:
         ct.run_capped, ct._mutation_floor, ct.time, ct.run_check, ct._verify_expect_base_fail = rc_real
         for k, v in rc_old.items():

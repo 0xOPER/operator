@@ -153,6 +153,11 @@ MUTANT_TIMEOUT_MIN = 10  # ... and never fewer seconds
 MUTANT_SAMPLE_MIN = 5    # the fewest mutants the wall may size a sample to: under five
                          # measures nothing (the author of a slow suite picks the mutant)
 RUNGS = (0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)   # coarse run times, in seconds
+NOT_A_KILL = (124, 125, 126, 127)   # a run's rc that kills no mutant: the clock's (124, 125)
+                         # and a runner that is not there (126, 127); reported, never a kill
+WALL_GRACE = 6           # seconds: run_capped's TERM-to-KILL grace and one more. A mutant is
+                         # started only with this much room left in the wall, and its deadline
+                         # is cut to fit; the wall is read again after the last mutant
 TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|conftest\.py)$")
 
 
@@ -388,13 +393,16 @@ def mutants_of(sources):
     return out
 
 
-def mutant_budget(t_c):
+def mutant_budget(t_c, row_timeout=None):
     """(rung, how many mutants the wall cap allows), from the candidate's own
     measured run time: the run time taken up to a coarse rung, so timing noise
-    moves the count rarely; then the wall cap over twice that, since a mutant may
-    run slower than the candidate; and never past the cap. Never fewer than one."""
+    moves the count rarely; then the wall cap over one mutant's deadline, the same
+    number the run gives each mutant (mutant_deadline), so a sample in which every
+    mutant hangs to its deadline still fits the wall (the M3 review's N6: sized
+    over twice the rung, it promised what the wall could not give); and never past
+    the cap. Never fewer than one."""
     rung = next((r for r in RUNGS if r >= t_c), RUNGS[-1])
-    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))
+    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung)))
 
 
 def mutant_deadline(row_timeout, rung):
@@ -415,13 +423,17 @@ def sample_mutants(mutants, n):
     return [mutants[i] for i in sorted({round(i * last / (n - 1)) for i in range(n)})]
 
 
-def judge_mutants(floor, killed, total, survived, timeouts=0, sampled=""):
+def judge_mutants(floor, killed, total, survived, timeouts=0, sampled="", not_run=0):
     """(rc, note, facts). Below the floor is red, and the note names the floor, the
     share and the surviving mutants' ids; at or above it is green with the count
-    filed. A mutant the row's check left running to its deadline counts as killed."""
+    filed. A mutant is killed by a test that fails on it, never by the clock: a run
+    that timed out (`timeouts`) or found no runner (`not_run`) kills nothing and is
+    no survivor either; it is reported, and it stays in the total."""
     facts = {"mutants": str(total), "killed": str(killed)}
     if timeouts:
         facts["timeouts"] = str(timeouts)
+    if not_run:
+        facts["not_run"] = str(not_run)
     if sampled:
         facts["sampled"] = sampled
     share = killed / total
@@ -429,9 +441,11 @@ def judge_mutants(floor, killed, total, survived, timeouts=0, sampled=""):
         return 0, b"", facts
     ids = [f"{m['id']} ({m['file']}:{m['line']})" for m in survived]
     note = (f"\n[contract] mutation floor {floor:g} not met: the row's own tests killed "
-            f"{killed} of {total} mutants ({share:.2f}); survived: " + ", ".join(ids[:12])
-            + (f" (+{len(ids) - 12} more)" if len(ids) > 12 else "")
-            + (f"; {timeouts} killed by timeout" if timeouts else "")
+            f"{killed} of {total} mutants ({share:.2f})"
+            + ("; survived: " + ", ".join(ids[:12]) + (f" (+{len(ids) - 12} more)" if len(ids) > 12 else "")
+               if ids else "")
+            + (f"; {timeouts} timed out and {not_run} found no runner: the clock and a "
+               "missing runner kill nothing, and survive nothing" if (timeouts or not_run) else "")
             + (f"; sampled {sampled.replace('of', ' of ')}, evenly spaced by position"
                if sampled else "") + "\n")
     return 1, note.encode("utf-8"), facts
@@ -469,7 +483,7 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
                     "change some, or drop the floor from this row\n")
             return 1, note.encode("utf-8"), {"mutants": "0", "unmeasured": "no-mutant"}
         return 0, b"", {"mutants": "0"}
-    rung, n = mutant_budget(t_c)
+    rung, n = mutant_budget(t_c, row["timeout"])
     if n < MUTANT_SAMPLE_MIN:
         # the wall cannot measure this floor (the M3 review's F8): a sample this small is
         # the first mutants by position, known to whoever slows the suite
@@ -480,11 +494,12 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
         return 1, note.encode("utf-8"), {"unmeasured": "sample-too-small"}
     picked = sample_mutants(muts, n)
     sampled = f"{len(picked)}of{len(muts)}" if len(picked) < len(muts) else ""
-    budget = mutant_deadline(row["timeout"], rung)
+    deadline = mutant_deadline(row["timeout"], rung)
     t0 = time.monotonic()
-    killed, timeouts, survived = 0, 0, []
+    killed, timeouts, not_run, survived = 0, 0, 0, []
     for i, m in enumerate(picked, 1):
-        if time.monotonic() - t0 > MUTATION_WALL:
+        left = MUTATION_WALL - (time.monotonic() - t0)
+        if left <= WALL_GRACE:
             note = (f"\n[contract] the mutation floor ran out of its wall budget "
                     f"({MUTATION_WALL} s) after {i - 1} of {len(picked)} mutants "
                     f"({killed} killed): split the change or make the suite faster; "
@@ -493,15 +508,29 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
             if sampled:
                 facts["sampled"] = sampled
             return 1, note.encode("utf-8"), facts
+        # a mutant never outlives the wall: its deadline is its own, cut to the room left
+        budget = int(max(1, min(deadline, left - WALL_GRACE)))
         rc_m = run_check(dict(row, timeout=budget), prog, repo, commit, arm, results,
                          prog_key, record_log=False,
                          mutate=(m["file"], m["start_byte"], m["end_byte"], m["repl"]))[0]
         if rc_m == 0:
             survived.append(m)
+        elif rc_m in (124, 125):
+            timeouts += 1          # the clock is no test: a timeout kills nothing
+        elif rc_m in (126, 127) or rc_m < 0:
+            not_run += 1            # no runner, or a death by signal: nothing was tested
         else:
             killed += 1
-            timeouts += rc_m == 124
-    return judge_mutants(floor, killed, len(picked), survived, timeouts, sampled)
+    spent = time.monotonic() - t0
+    if spent > MUTATION_WALL + WALL_GRACE:
+        # read after the loop too: the last mutant's own time is inside the wall or the
+        # floor is red, never green past the wall
+        note = (f"\n[contract] the mutation floor ran past its wall budget ({MUTATION_WALL} s): "
+                f"{spent:.0f} s over {len(picked)} mutants ({killed} killed); split the change "
+                f"or make the suite faster; the floor is {floor:g}\n")
+        return 1, note.encode("utf-8"), judge_mutants(floor, killed, len(picked), survived,
+                                                     timeouts, sampled, not_run)[2]
+    return judge_mutants(floor, killed, len(picked), survived, timeouts, sampled, not_run)
 
 
 def load(prog, hollow=None):
@@ -1918,7 +1947,9 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             rc, kept = run_capped(argv, row["timeout"], OUT_CAP)
         if guard_key is not None:
             g_ok, g_why = _verify_pytest_receipt(rec_host, guard_key, row.get("min_tests", 1), pin_unskipped)
-            if not g_ok:
+            if not g_ok and rc not in NOT_A_KILL and rc >= 0:
+                # the guard's refusal is rc 1, but the clock's and the runner's own codes
+                # stay what they were: a timeout is no kill (the M3 review's N6)
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
         t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)
@@ -2330,7 +2361,9 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
             if "killed" in rfacts:
                 rec["mutation"] = (f"{rfacts['killed']} of {rfacts['mutants']} mutants killed"
                                    + (f" (sampled {rfacts['sampled'].replace('of', ' of ')})"
-                                      if rfacts.get("sampled") else ""))
+                                      if rfacts.get("sampled") else "")
+                                   + (f"; {rfacts['timeouts']} timed out" if rfacts.get("timeouts") else "")
+                                   + (f"; {rfacts['not_run']} found no runner" if rfacts.get("not_run") else ""))
             elif rfacts.get("unmeasured") == "no-mutant":
                 rec["mutation"] = "unmeasured: the generator makes no mutant of this source"
             elif rfacts.get("unmeasured") == "sample-too-small":
