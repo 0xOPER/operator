@@ -3037,6 +3037,21 @@ NEUTERS = [
     ('RN-receipts-why', RN,
      '    if not os.path.isfile(cpath):\n        return [], f"attempts/{aid} holds no contract.json"',
      '    if not os.path.isfile(cpath):\n        return [], ""'),
+    # the signed closure, verified as start verifies it (the review's F3): a program that
+    # no longer closes as armed counts nothing in the digest, which exits 1; the gate of
+    # an attempt and the promote gate refuse before a row runs
+    ('CT-closure-verify', CT,
+     '            ruling_mod.verify_one(prog, name, doc)',
+     '            pass', 'test/evidence-check.py'),
+    ('CT-promote-closure', CT,
+     '    why = closure_why(prog, rd)\n    if why:',
+     '    why = closure_why(prog, rd)\n    if False:', 'test/evidence-check.py'),
+    ('RN-report-closure', RN,
+     '            closure = _ct_mod.closure_why(prog, rd)',
+     '            closure = None'),
+    ('RN-gate-closure', RN,
+     '    closure = contract_mod.closure_why(prog, rd)\n    if closure:',
+     '    closure = contract_mod.closure_why(prog, rd)\n    if False:'),
     ('RN-digest-known-red', RN,
      '            known_red = run.get("known_red") or []',
      '            known_red = []'),

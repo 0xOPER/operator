@@ -619,7 +619,11 @@ More power to act needs stronger evidence law, not weaker.
   only. A human row counts when its row ruling verifies (`ruling.verify_one`:
   the closure and the signature, over the base the ruling closed over), and it
   counts once; a ruling that does not verify is dropped and named (`rulings
-  not verified`), an unsigned file among them.
+  not verified`), an unsigned file among them. The digest and both gates (the
+  gate of an attempt and the promote gate) verify the signed closure as
+  `run.py start` does, once each: a program that no longer closes as its arm
+  ruling signed it counts nothing under a label, the digest says why and
+  exits 1, and the gates refuse before a row runs.
 - **Templates ship checks that can fail.** The starter's `docs` row went green
   on a four-byte file. Built: it now reads the document
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
@@ -711,6 +715,7 @@ control is removed.
 | a human row counts when its ruling verifies, once | any file that said `kind: row` counted as a signed ruling, and one signed row counted twice | rows `RN-digest-human`, `RN-human-verify`, `-shape`, `CT-mix-human-once` (`bin/run.py --selftest`, arm OP4c; `test/evidence-check.py`) |
 | every config a linter reads is sealed, and a linter is judged by its one-line twin | a config the candidate plants (a nested `ruff.toml`, an ignore file) silenced a sealed lint row; an honest one read `reviewed-only` on its empty twin | rows `CT-config-linters`, `CT-lint-twin`, `CT-lint-twin-run`, `DV-lint-twin`, `DV-hollow-body` (`test/evidence-check.py`; the first levels of `contract.py`, arm N4f, and `derive.py`, arm L5) |
 | the runner configs stay on every row's twin | a row with no oracle emptied them on its twin, the runner died there, and a hollow check kept `author-reachable` and slipped past the existence-class refusal | rows `CT-twin-configs`, `CT-config-names`, `CT-config-go` (`bin/contract.py --first-level`, arm N4h; `test/evidence-check.py`) |
+| the signed closure, verified at the digest and at both gates as at start | a program edited after the start, its rows swapped, still reported its labels and promoted | rows `CT-closure-verify`, `CT-promote-closure`, `RN-report-closure`, `RN-gate-closure` (`test/evidence-check.py`, arm N1f; `bin/run.py --selftest`, arms OP4f to OP4i) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

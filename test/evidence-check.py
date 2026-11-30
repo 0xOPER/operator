@@ -385,7 +385,7 @@ def main():
     # --- the runner configs stay on every row's twin (the M3 review's N4): what the
     # twin keeps is what the seal names, go's module and sums among them, and a row
     # with no oracle keeps them too (the live arm is the first level's N4h) ---
-    n4_files = ["package.json", "src/a.py", "web/app/tsconfig.json", "Makefile", "x/go.mod", "go.sum",
+    n4_files = ["package.json", "src/a.py", "web/app/tsconfig.json", "Makefile", "go.mod", "go.sum",
                 "src/latest.py", "pkg/pyproject.toml", "lib/x.pth", "a/b/.ignore"]
     check(ct.runner_configs_present(n4_files) == sorted(p for p in n4_files if p != "src/a.py"
                                                         and p != "src/latest.py")
@@ -494,9 +494,39 @@ def main():
               f"N1d the gate's receipt carries the control's refusal: {recs4} {n1_seen}")
         # N1e the promote gate reads measured results only: a green filed without its
         # twins' verdicts is no pass, the same green measured is
+        # the promote gate verifies the signed closure first, as start does (the review's
+        # F3): a key, a signers file and a clean core are what an arm ruling needs
+        sign_home = tempfile.mkdtemp(prefix="ev-sign.")
+        os.makedirs(os.path.join(sign_home, "signers"))
+        key4 = os.path.join(sign_home, "k")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key4, "-C", "t"],
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL)
+        sf4 = os.path.join(sign_home, "signers", "allowed_signers")
+        with open(sf4, "w") as f:
+            f.write(f'owner@fixture namespaces="operator-ruling" {open(key4 + ".pub").read().strip()}\n')
+        os.chmod(sf4, 0o600)
+        core4 = os.path.join(sign_home, "core")
+        os.makedirs(core4)
+        with open(os.path.join(core4, "V"), "w") as f:
+            f.write("0.1\n")
+        genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "c")):
+            subprocess.run(["git", "-C", core4, *a], check=True, capture_output=True, env=genv,
+                           stdin=subprocess.DEVNULL)
+        old_home4, old_core4 = os.environ.get("OPERATOR_HOME"), os.environ.get("RULING_CORE_GIT")
+        os.environ["OPERATOR_HOME"], os.environ["RULING_CORE_GIT"] = sign_home, core4
+        # the gate runs with no pin in the environment: evaluate_task_machine_rows sets
+        # one for its rows and takes it back
+        old_pin4 = os.environ.pop("CONTRACT_PIN", None)
+        import ruling as rv4
+
+        def sign_armed(p):
+            rv4.sign(p, "arm", None, key4)   # no work repo named: the closure's base is empty
         gate_rd = tempfile.mkdtemp(prefix="gate.")
         g4p = prog(SOUND)
         g4 = load(g4p)
+        sign_armed(g4p)
         with open(os.path.join(gate_rd, "run.json"), "w") as f:
             json.dump({"state": "running", "program": g4p, "arm_hash": "-", "base_commit": "b" * 40}, f)
         os.environ["CALL_LOG_FILE"] = os.path.join(gate_rd, "call-log.tsv")
@@ -513,6 +543,7 @@ def main():
                    '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
                    'reviewer = "r"\ncmd = "pytest -q"\noracle = ["tests"]\ncontrol = "ctl"\n')
         g5 = load(g5p)
+        sign_armed(g5p)
         with open(os.path.join(gate_rd, "run.json"), "w") as f:
             json.dump({"state": "running", "program": g5p, "arm_hash": "-", "base_commit": "b" * 40}, f)
         measured = (("twin", TWIN_RED), ("line", LINE_RED))
@@ -532,6 +563,28 @@ def main():
               and g5_gate() is None,
               f"N1e the promote gate counts a measured result only, a control's too: "
               f"{why4} | {why5} | {w_ctl} | {w_row} | {g5_gate()}")
+        # N1f the same gate verifies the signed closure first: a program nobody armed, and
+        # one that moved after its arm ruling, refuse before a result is read
+        g6p = prog(SOUND)
+        g6 = load(g6p)
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g6p, "arm_hash": "-", "base_commit": "b" * 40}, f)
+        why6 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
+        sign_armed(g6p)
+        with open(os.path.join(g6p, "team.toml"), "a") as f:
+            f.write("\n# moved after the ruling was signed\n")
+        why7 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
+        record("tests.frozen", "d" * 40, "-", 0, rf4, g6["prog_key"], pin="b" * 40, marks=measured)
+        check(why6 is not None and "no arm ruling exists" in why6 and "re-sign the program" in why6
+              and why7 is not None and "no longer closes as its arm ruling" in why7
+              and "re-sign the program" in why7,
+              f"N1f the promote gate verifies the signed closure before it reads a result: {why6} | {why7}")
+        for k, v in (("OPERATOR_HOME", old_home4), ("RULING_CORE_GIT", old_core4), ("CONTRACT_PIN", old_pin4)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(sign_home, ignore_errors=True)
         shutil.rmtree(gate_rd, ignore_errors=True)
     finally:
         ct.run_check = real_check1

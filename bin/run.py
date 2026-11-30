@@ -2133,8 +2133,15 @@ def cmd_status(run_name, as_json):
 def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
     """The contract's machine rows on a candidate, with the run's record of the derived
     rows' hollow twins (run.json's derived_hollow, held at start): a receipt then carries
-    the pin's verdict beside the label its result earned (docs/charter.md section 8)."""
+    the pin's verdict beside the label its result earned (docs/charter.md section 8).
+    The signed closure is verified first, once per gate, as run.py start verifies it:
+    a program that no longer closes as armed gates nothing (the M3 review's F3)."""
     import contract as contract_mod
+    closure = contract_mod.closure_why(prog, rd)
+    if closure:
+        return False, [{"id": task, "kind": "closure", "rc": 1, "call_id": "-",
+                        "tail": f"the signed closure does not verify: {closure}"[:400]}], \
+            "closure=red(the program no longer closes as its arm ruling signed it)"
     return contract_mod.evaluate_task_machine_rows(
         prog, parent, cand_sha, pin_sha, arm_h, task,
         call_log_path=os.path.join(rd, "call-log.tsv"), hollow=run.get("derived_hollow"))
@@ -2765,6 +2772,9 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
 
 
 def cmd_report(prog, run_name, as_json):
+    """The run's digest. Returns the exit code: 0, or 1 when the digest counts
+    nothing under a label (the program no longer closes as armed) or cannot be
+    built (the contract no longer loads)."""
     rd = run_dir_of(run_name)
     run = load_run(rd)
     rows = read_ledger(rd)
@@ -2793,6 +2803,7 @@ def cmd_report(prog, run_name, as_json):
             labels, task_mixes = {}, {}
             # a human row counts when its ruling verifies: every `row` ruling on disk
             # is verified here, once per report, and what does not verify is dropped
+            closure = _ct_mod.closure_why(prog, rd)
             signed, unverified = _signed_rows(prog, run_name, rd)
             for t in ts:
                 # what the results earned, read from the engine's own receipts; a task
@@ -2826,6 +2837,17 @@ def cmd_report(prog, run_name, as_json):
                 crow["id"] for crow in ct["rows"] if "pin_twin" in crow
                 and crow["id"] not in labels
                 and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})
+            if closure:
+                # a program that no longer closes as its arm ruling signed it: its rows
+                # are not the signed ones, so nothing is counted under a label
+                doc["closure"] = closure
+                labels, sealed_ran, reviewed_only = {}, 0, []
+                task_mixes = {t: {**{k: 0 for k in _ct_mod.LABEL_ORDER}, "environment_receipts": 0,
+                                  "reviewed_only_only": False, "not_counted": closure}
+                              for t in task_mixes}
+                done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
+                done_mix["environment_receipts"] = 0
+                done_mix["not_counted"] = closure
             known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
                          "expect_base_fail": 0, "control": 0}
@@ -2878,7 +2900,8 @@ def cmd_report(prog, run_name, as_json):
                 f"usd={usd_total:.4f} context_tokens={int(ctx_total)} "
                 f"reviewed_only_rows={len(reviewed_only)} "
                 f"env_receipts={sum(m['environment_receipts'] for m in task_mixes.values())} "
-                f"known_red={len(known_red)}")
+                f"known_red={len(known_red)}"
+                + (f"; not counted: {closure}" if closure else ""))
         except Exception:
             doc["claims"] = "none yet; claims ride the contract's rows on the candidate"
     if as_json:
@@ -2895,9 +2918,12 @@ def cmd_report(prog, run_name, as_json):
                       f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
+            if doc.get("closure"):
+                print(f"  not counted: {doc['closure']}")
             if doc["known_red"]:
                 print(f"  known red at the base (the derived baseline; done means no new red): "
                       f"{' '.join(doc['known_red'])}")
+    return 1 if doc.get("closure") else 0
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -3004,7 +3030,7 @@ def main(argv):
         elif verb == "report":
             if len(argv) < 3:
                 die("report needs the program dir", "run.py report <program-dir> --run R", 2)
-            cmd_report(argv[2], flag(argv, "--run") or _run_of_program(argv[2]), "--json" in argv)
+            return cmd_report(argv[2], flag(argv, "--run") or _run_of_program(argv[2]), "--json" in argv)
         else:
             die(USAGE, "", 2)
     except Refused as e:
@@ -4258,22 +4284,28 @@ def selftest():
              "env": "tests"}])
         mix_attempt("mix-002", [
             {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
+        # the digest verifies the signed closure as run.py start does (the review's F3):
+        # this program is armed with the fixture key, as a started run's is
+        import ruling as _rm4
+        _rm4.sign(prog_mix, "arm", None, k)
         # the human task passed: its attempt has no contract.json, a ruling row runs nothing
         sign_dir = os.path.join(rd_mix, "attempts", "mix-003")
         os.makedirs(sign_dir)
         with open(os.path.join(sign_dir, "supervisor.json"), "w") as f:
             json.dump({"rc": 0, "cost": 0.1}, f)
         open(os.path.join(sign_dir, "promoted"), "w").close()
-        os.makedirs(os.path.join(prog_mix, "rulings"))
+        os.makedirs(os.path.join(prog_mix, "rulings"), exist_ok=True)   # the arm ruling made it
         with open(os.path.join(prog_mix, "rulings", "sign-001.json"), "w") as f:
             json.dump({"kind": "row", "row": "sign", "signer": "owner",
                        "signed_at": "2026-01-01T00:02:00Z"}, f)
 
         def mix_report(as_json):
-            buf_r = _io.StringIO()
+            buf_r, rc_r = _io.StringIO(), []
             with contextlib.redirect_stdout(buf_r):
-                cmd_report(prog_mix, "mixr", as_json)
-            return json.loads(buf_r.getvalue()) if as_json else buf_r.getvalue()
+                rc_r.append(cmd_report(prog_mix, "mixr", as_json))
+            if as_json:
+                return json.loads(buf_r.getvalue())
+            return buf_r.getvalue() + f"[rc={rc_r[0]}]"
 
         # with the unsigned file alone the row is not human evidence: nothing is counted
         # for it, and the digest names the file and why
@@ -4289,7 +4321,6 @@ def selftest():
               f"OP4c an unsigned file is no human evidence: {rep_unsigned.get('done')} "
               f"{rep_unsigned.get('rulings_unverified')} {out_unsigned[-300:]}")
         # signed with the fixture key (ruling.py sign --kind row): it verifies, and counts once
-        import ruling as _rm4
         _rm4.sign(prog_mix, "row", "sign", k)
         rep_mix = mix_report(True)
         check(rep_mix.get("done") == {"reviewed-only": 1, "sealed": 2, "author-reachable": 0,
@@ -4328,16 +4359,57 @@ def selftest():
                                            "known_red": ["tests.pytest"]})
         shutil.copyfile(os.path.join(rd_mix, "ledger.tsv"), os.path.join(run_dir_of("mixmoved"), "ledger.tsv"))
         shutil.copytree(os.path.join(rd_mix, "attempts"), os.path.join(run_dir_of("mixmoved"), "attempts"))
-        buf_m = _io.StringIO()
+        buf_m, rc_m = _io.StringIO(), []
         with contextlib.redirect_stdout(buf_m):
-            cmd_report(prog_moved, "mixmoved", True)
+            rc_m.append(cmd_report(prog_moved, "mixmoved", True))
         rep_moved = json.loads(buf_m.getvalue())
+        buf_mt = _io.StringIO()
+        with contextlib.redirect_stdout(buf_mt):
+            rc_mt = cmd_report(prog_moved, "mixmoved", False)
         check(rep_moved.get("done", {}).get("human") == 0
-              and rep_moved.get("task_evidence", {}).get("sign", {}).get("unsigned") == ["sign"]
               and any("no longer closes as it did when signed" in ru["why"] and ru["ruling"].endswith("row.sign.json")
                       for ru in rep_moved.get("rulings_unverified") or []),
               f"OP4c a ruling over a program that moved does not count: "
               f"{rep_moved.get('done')} {rep_moved.get('rulings_unverified')}")
+        # OP4f (the review's F3) the signed closure, verified as start verifies it: a program
+        # that moved after its arm ruling counts nothing anywhere, the digest says why and
+        # exits 1; the gate of an attempt refuses before a row runs; so does the promote gate
+        check(rc_m == [1] and rc_mt == 1
+              and (rep_moved.get("closure") or "").startswith("the program no longer closes as its arm ruling")
+              and rep_moved.get("done") == {"reviewed-only": 0, "sealed": 0, "author-reachable": 0,
+                                            "human": 0, "environment_receipts": 0,
+                                            "not_counted": rep_moved.get("closure")}
+              and all(m.get("not_counted") for m in rep_moved.get("task_evidence", {}).values())
+              and "sealed_rows=0" in rep_moved["claims"]
+              and "; not counted: the program no longer closes" in rep_moved["claims"]
+              and "  done: not counted (the program no longer closes as its arm ruling" in buf_mt.getvalue()
+              and "passed    sign -- evidence: not counted (" in buf_mt.getvalue(),
+              f"OP4f a program that moved after its arm ruling counts nothing, and the digest says so: "
+              f"{rep_moved.get('done')} {rep_moved['claims']} | {buf_mt.getvalue()[-300:]!r}")
+        g_moved = _gate(prog_moved, os.path.join(home, "no-parent"), "d" * 40, "b" * 40, "-", "sign",
+                        run_dir_of("mixmoved"), {"program": prog_moved, "run": "mixmoved"})
+        check(g_moved[0] is False and g_moved[1][0].get("kind") == "closure" and g_moved[1][0].get("rc") == 1
+              and "the signed closure does not verify: the program no longer closes" in g_moved[1][0].get("tail", "")
+              and g_moved[2].startswith("closure=red"),
+              f"OP4g the gate of an attempt refuses a program that no longer closes as armed: {g_moved}")
+        # ... and a program nobody armed (no arm ruling at all) is the same case, by name
+        prog_unarmed = spawn_mod._program(home, "punarmed", team_body=mix_team, contract_body=mix_body)
+        shutil.copyfile(os.path.join(prog_mix, "charter.toml"), os.path.join(prog_unarmed, "charter.toml"))
+        os.makedirs(run_dir_of("unarmed"))
+        _save_run(run_dir_of("unarmed"), {"state": "done", "autonomy": "attended", "program": prog_unarmed,
+                                           "run": "unarmed", "started_at": time.time()})
+        buf_u = _io.StringIO()
+        with contextlib.redirect_stdout(buf_u):
+            rc_u = cmd_report(prog_unarmed, "unarmed", True)
+        rep_u = json.loads(buf_u.getvalue())
+        check(rc_u == 1 and (rep_u.get("closure") or "").startswith("no arm ruling exists")
+              and "tasks_done=0/3 sealed_rows=0" in rep_u["claims"] and rep_u.get("done", {}).get("sealed") == 0,
+              f"OP4h a program with no arm ruling counts nothing and says so: {rep_u.get('closure')} "
+              f"{rep_u.get('claims')}")
+        g_unarmed = _gate(prog_unarmed, os.path.join(home, "no-parent"), "d" * 40, "b" * 40, "-", "suite",
+                          run_dir_of("unarmed"), {"program": prog_unarmed, "run": "unarmed"})
+        check(g_unarmed[0] is False and "no arm ruling exists" in g_unarmed[1][0].get("tail", ""),
+              f"OP4i the gate of an attempt refuses a program nobody armed: {g_unarmed}")
 
         # a finished run of `body` (the mix program's team and charter) whose tasks passed
         # with the given attempts: [(attempt id, task, receipts or None)], and no
@@ -4345,6 +4417,7 @@ def selftest():
         def digest_run(name, body, attempts):
             p = spawn_mod._program(home, "pd" + name, team_body=mix_team, contract_body=body)
             shutil.copyfile(os.path.join(prog_mix, "charter.toml"), os.path.join(p, "charter.toml"))
+            _rm4.sign(p, "arm", None, k)      # armed, as a started run's program is
             rdig = run_dir_of("dg" + name)
             os.makedirs(os.path.join(rdig, "attempts"), exist_ok=True)
             _save_run(rdig, {"state": "done", "autonomy": "attended", "program": p,
@@ -4765,17 +4838,17 @@ def first_level():
         real_gate_kr = _ct_kr.evaluate_task_machine_rows
         seen_kr = []
         _ct_kr.evaluate_task_machine_rows = (lambda *_a, **_k: (seen_kr.append(dict(_k)) or (True, [], "")))
+        rd_kr = run_dir_of(kr_run)   # the run's own dir: its closure verifies over its base
         try:
             for run_kr_g in ({"derived_hollow": {"tests.unittest": {"hollow_green": True}}},
                              {"state": "running"}):
                 _gate(prog_kr, os.path.join(base, "no-parent"), "c" * 40, "b" * 40, "-",
-                      "tests.unittest", os.path.join(base, "no-run"), run_kr_g)
+                      "tests.unittest", rd_kr, run_kr_g)
         finally:
             _ct_kr.evaluate_task_machine_rows = real_gate_kr
         check([k.get("hollow") for k in seen_kr]
               == [{"tests.unittest": {"hollow_green": True}}, None]
-              and all(k.get("call_log_path") == os.path.join(base, "no-run", "call-log.tsv")
-                      for k in seen_kr),
+              and all(k.get("call_log_path") == os.path.join(rd_kr, "call-log.tsv") for k in seen_kr),
               f"FL2b4 the gate hands the contract the run's record, or none for a run without: "
               f"{seen_kr}")
         kr_log = os.path.join(home, "call-log.tsv")

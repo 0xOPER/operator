@@ -2294,11 +2294,37 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                 os.environ[k] = v
 
 
+def closure_why(prog, run_dir=None):
+    """Why the program no longer closes as its arm ruling signed it, or None when
+    it does: the newest arm ruling verified with ruling.verify_one, the closure and
+    the signature, over the base the ruling closed over (environment.ruled_base,
+    which takes it from the run when the environment holds neither value): the
+    verification spawn.verify gives the arm ruling when a run starts. The digest and
+    the gates ask this too (the M3 review's F3: verified at start only, a program
+    edited after it still reported and promoted), once each."""
+    import environment as env_mod
+    import ruling as ruling_mod
+    try:
+        newest = ruling_mod.newest(prog, "arm")
+    except ruling_mod.Void as e:
+        return f"no arm ruling reads for {prog}: {e}"
+    if newest is None:
+        return f"no arm ruling exists for {prog}: nothing arms its rows"
+    name, doc = newest
+    try:
+        with env_mod.ruled_base(doc, None, run_dir):
+            ruling_mod.verify_one(prog, name, doc)
+    except (ruling_mod.Refused, ruling_mod.Void) as e:
+        return f"the program no longer closes as its arm ruling {name} signed it: {e}"
+    return None
+
+
 def gate_task_green(rd, parent, task_id, cand_sha):
     """Hard promote gate: for any engine-driven run (run.json present), verify
     that every machine-checkable row for task_id passed at cand_sha in the run's
     verified call-log.tsv, each by a measured result (the twins' verdicts and the
-    mutant count on its row, as evaluate reads it: the review's N1). Returns None
+    mutant count on its row, as evaluate reads it: the review's N1), and that the
+    program still closes as its arm ruling signed it (closure_why). Returns None
     on pass, or a refusal string."""
     rj = os.path.join(rd, "run.json")
     if not os.path.isfile(rj):
@@ -2310,6 +2336,10 @@ def gate_task_green(rd, parent, task_id, cand_sha):
     prog = rdoc.get("program")
     if not prog or not os.path.isfile(os.path.join(prog, "contract.toml")):
         return None
+    why = closure_why(prog, rd)
+    if why:
+        return (f"task {task_id!r}: {why}; re-sign the program (operator ruling sign "
+                f"{prog} --kind arm) before anything promotes")
     contract = load(prog)
     mrows = machine_rows_for(contract, task_id)
     if not mrows:
@@ -2873,7 +2903,10 @@ def format_mix(mix):
     """"3 sealed, 1 reviewed-only, 1 human, 2 environment receipts": a mix's counts
     that are not zero, labels first, in a fixed order; then what it names: a row of a
     passed task with no receipt, a derived row whose twin did not run, a passed task
-    whose receipts are missing (then nothing is counted)."""
+    whose receipts are missing (then nothing is counted), a program that no longer
+    closes as armed (then nothing is counted anywhere)."""
+    if mix.get("not_counted"):
+        return f"not counted ({mix['not_counted']})"
     if mix.get("receipts_missing"):
         return f"receipts missing ({mix['receipts_missing']})"
     parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]
