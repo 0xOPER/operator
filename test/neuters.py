@@ -499,7 +499,7 @@ NEUTERS = [
      '    task_ev = str(meta.get("task") or "")',
      '    task_ev = ""  # evidence never rides'),
     ("RV-evidence-pack", RV,
-     '            if not (name.startswith(str(task) + ".") and name.endswith(".md")):\n'
+     '            if name != f"{task}.md":\n'
      '                continue',
      '            if True:\n'
      '                continue  # evidence never rides the pack'),
@@ -929,7 +929,7 @@ NEUTERS = [
     # the verdict's signature VERIFIES at the gate (the fired proof: a
     # hand-written signed:true record delivered work)
     ("RV-sig-verify", RV,
-     "    why_not = verify_record(doc, rd)",
+     "    why_not = verify_record(doc, rd, task=task)",
      "    why_not = None  # the boolean is trusted"),
     # a reply's task name is ID_RE-checked (traversal closed)
     ("RN-reply-idre", RN,
