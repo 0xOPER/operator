@@ -2971,6 +2971,14 @@ NEUTERS = [
     ('CT-mut-sampled-line', CT,
      '                     + (f" sampled={rfacts[\'sampled\']}" if rfacts.get("sampled") else "")',
      '                     + ""', 'bin/contract.py --first-level'),
+    # the plan template runs on any repository (the M3 review's F9): its rows carry no
+    # oracle and read author-reachable; one named a checks/ of the work repository that
+    # the rows never read, so on a repository without one every row was VOID
+    ('FT-plan-oracle', 'profiles/templates/plan/contract.toml',
+     'goals_lint.py plan.md"\nevidence = "author-reachable"\n',
+     'goals_lint.py plan.md"\noracle = ["checks"]\n', 'bin/contract.py --first-level'),
+    ('FT-plan-control-anchor', 'profiles/templates/plan/contract.toml',
+     'expect_base_fail = true', 'expect_base_fail = false', 'bin/init.py --selftest'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

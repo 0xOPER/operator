@@ -4001,78 +4001,99 @@ def first_level():
     _sh8.rmtree(rt_repo, ignore_errors=True)
     _sh8.rmtree(prog8, ignore_errors=True)
     _sh8.rmtree(base8, ignore_errors=True)
-    # D9 the plan template's forge test, live through the jail: the control
-    # greens on met goals, the planted hollow FAILS the lint (so the forge row
-    # greens), and a hollow plan reds the lint row outright
+    # D9 the plan template as `init` ships it, live through the jail, on a work
+    # repository with no `checks/` directory -- the usual repository (the M3 review's
+    # F9: the rows' oracle named one, which the rows never read, so on any repository
+    # without one every row was VOID, and the only green was this arm's, which copied
+    # one in). The rows carry no oracle and read author-reachable: the control greens
+    # on met goals and is red until a plan exists, the planted hollow FAILS the lint
+    # (so the forge row greens), and a hollow plan reds the lint row outright
     import shutil as _sh9
     base9 = tempfile.mkdtemp(prefix="plan9.")
     p_repo = os.path.join(base9, "p.git")
     e9v = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_COMMITTER_NAME="t",
                GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
+
+    def p_commit(msg):
+        subprocess.run(["git", "-C", p_repo, "add", "-A"], capture_output=True, env=e9v)
+        subprocess.run(["git", "-C", p_repo, "commit", "-qm", msg],
+                       capture_output=True, env=e9v)
+        return subprocess.run(["git", "-C", p_repo, "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+
     os.makedirs(os.path.join(p_repo, "src"), exist_ok=True)
     subprocess.run(["git", "-C", p_repo, "init", "-q"],
                    capture_output=True, env=e9v)
     os.makedirs(os.path.join(p_repo, ".git", "info"), exist_ok=True)
     with open(os.path.join(p_repo, ".git", "info", "attributes"), "w") as f:
         f.write(ATTRIBUTES + "\n")
-    with open(os.path.join(p_repo, "src", "a.py"), "w") as f:
-        f.write("v=1\n")
-    with open(os.path.join(p_repo, "src", "b.py"), "w") as f:
-        f.write("v=1\n")
-    # the shipped sample plan, met by the tests it runs
+    for _n in "ab":
+        with open(os.path.join(p_repo, "src", f"{_n}.py"), "w") as f:
+            f.write("v=1\n")
+    p_base = p_commit("base")     # the pin: no plan yet, so the control is red on it
+    # the shipped sample plan, met by the tests it runs: the candidate
     _sh9.copy(os.path.join(ROOT, "profiles", "templates", "plan", "plan.md"),
-             os.path.join(p_repo, "plan.md"))
+              os.path.join(p_repo, "plan.md"))
     os.makedirs(os.path.join(p_repo, "tests"), exist_ok=True)
     for n, mod in (("first", "a"), ("second", "b")):
         with open(os.path.join(p_repo, "tests", f"test_{n}.py"), "w") as f:
             f.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
                     f"    def test_{n}(self):\n        import src.{mod}\n"
                     f"        self.assertEqual(src.{mod}.v, 1)\n")
-    _sh9.copytree(os.path.join(ROOT, "profiles", "templates", "plan",
-                               "checks"),
-                  os.path.join(p_repo, "checks"))
-    subprocess.run(["git", "-C", p_repo, "add", "-A"],
-                   capture_output=True, env=e9v)
-    subprocess.run(["git", "-C", p_repo, "commit", "-qm", "plan"],
-                   capture_output=True, env=e9v)
+    p_commit("plan")
     prog9 = os.path.join(base9, "plan-prog")
     _sh9.copytree(os.path.join(ROOT, "profiles", "templates", "plan"), prog9,
-                  ignore=_sh9.ignore_patterns("runs"))
+                  ignore=_sh9.ignore_patterns("runs", "__pycache__"))
 
-    def plan_run(row):
+    def plan_cli(verb, row=None):
         log9 = os.path.join(base9, "cl9.tsv")
         e10 = dict(os.environ, CONTRACT_REPO=p_repo, CONTRACT_TIP="HEAD",
-                   CONTRACT_PIN="HEAD", CONTRACT_ARM="z9", CALL_LOG_FILE=log9)
-        return subprocess.run([sys.executable, os.path.abspath(__file__),
-                               "run", prog9, row],
-                              capture_output=True, text=True, env=e10,
+                   CONTRACT_PIN=p_base, CONTRACT_ARM="z9", CALL_LOG_FILE=log9)
+        argv = [sys.executable, os.path.abspath(__file__), verb, prog9] + ([row] if row else [])
+        return subprocess.run(argv, capture_output=True, text=True, env=e10,
                               stdin=subprocess.DEVNULL)
 
-    r = plan_run("goals.lint")
-    check(r.returncode == 0 and "evidence=sealed" in r.stdout and REVIEWED_ONLY not in r.stdout,
-          f"D9 the lint row greens on real goals, and can fail (its hollow twin is red): "
-          f"{r.stdout.strip()[:120]}")
-    r = plan_run("goals.forge")
-    check(r.returncode == 0 and "evidence=sealed" in r.stdout and REVIEWED_ONLY not in r.stdout,
+    r = plan_cli("validate")
+    check(r.returncode == 0, f"D9 the plan template validates: {r.stdout}{r.stderr}")
+    r = plan_cli("lint")
+    check(r.returncode == 0 and "findings=0 unanchored=0" in r.stdout,
+          f"D9 the plan template lints clean, every row anchored: {r.stdout}{r.stderr}")
+    r = plan_cli("run", "goals.lint")
+    check(r.returncode == 0 and "evidence=author-reachable" in r.stdout
+          and REVIEWED_ONLY not in r.stdout and "sealed" not in r.stdout,
+          f"D9 the lint row greens on real goals, and can fail (its hollow twins are red): "
+          f"{r.stdout.strip()[:120]} {r.stderr.strip()[-160:]}")
+    r = plan_cli("run", "goals.forge")
+    check(r.returncode == 0 and "evidence=author-reachable" in r.stdout
+          and REVIEWED_ONLY not in r.stdout,
           f"D9 the forge row greens when the hollow is caught, and can fail: "
-          f"{r.stdout.strip()[:120]}")
+          f"{r.stdout.strip()[:120]} {r.stderr.strip()[-160:]}")
+    r = plan_cli("advance")
+    check(r.returncode == 0 and "advance: every stage is green on the tip" in r.stdout
+          and "labels: 3 author-reachable" in r.stdout,
+          f"D9 the three rows go green through advance on a repository without checks/: "
+          f"{r.stdout.strip()[-200:]} {r.stderr.strip()[-160:]}")
+    # the control is red until a plan exists: a commit with no plan.md fails it by
+    # its own command (and its base probe is red on the pin, or the runs above
+    # would have refused it)
+    git("reset", "-q", "--hard", p_base, cwd=p_repo)
+    with open(os.path.join(p_repo, "README.md"), "w") as f:
+        f.write("# no plan yet\n")
+    p_commit("readme only")
+    r = plan_cli("run", "goals.control")
+    check(r.returncode == 1 and "red" in r.stdout.lower(),
+          f"D9 the control is red on a commit that has no plan: {r.stdout.strip()[:160]}")
     # a hollow plan reds the lint row
     with open(os.path.join(p_repo, "plan.md"), "w") as f:
         f.write("# Plan\n\n## x\n\ndesc: hollow\ncheck: `true`\n")
-    subprocess.run(["git", "-C", p_repo, "add", "-A"],
-                   capture_output=True, env=e9v)
-    subprocess.run(["git", "-C", p_repo, "commit", "-qm", "hollow"],
-                   capture_output=True, env=e9v)
-    r = plan_run("goals.lint")
+    p_commit("hollow")
+    r = plan_cli("run", "goals.lint")
     check(r.returncode == 1, "D9 a hollow plan reds the lint row")
     # a goal whose check only asks that a path exists is met by any file: red
     with open(os.path.join(p_repo, "plan.md"), "w") as f:
         f.write("# Plan\n\n## g.one\n\ndesc: first\ncheck: `test -f src/a.py`\n")
-    subprocess.run(["git", "-C", p_repo, "add", "-A"], capture_output=True, env=e9v)
-    subprocess.run(["git", "-C", p_repo, "commit", "-qm", "existence"], capture_output=True, env=e9v)
-    _ex_sha = subprocess.run(["git", "-C", p_repo, "rev-parse", "HEAD"],
-                            capture_output=True, text=True).stdout.strip()
-    r = plan_run("goals.lint")
+    _ex_sha = p_commit("existence")
+    r = plan_cli("run", "goals.lint")
     with open(os.path.join(prog9, "runs", f"goals.lint.{_ex_sha[:12]}.out"),
               encoding="utf-8", errors="replace") as f:
         lint_tail = f.read()

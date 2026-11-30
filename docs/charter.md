@@ -643,9 +643,16 @@ More power to act needs stronger evidence law, not weaker.
   least 40 words of prose, no placeholder), so four bytes with a heading are
   red. The plan template's lint refuses a goal check that only asks that a
   path exists or holds a byte, its forge plants those hollows beside the
-  always-true one, and its sample goals run tests. The research template's citation row is red on
+  always-true one, and its sample goals run tests. The plan template's rows
+  carry no oracle and read `author-reachable`: what they read of the work is
+  the author's own plan, and the lint and the forge are the program's. Their
+  oracle used to name a `checks/` directory of the work repository that the
+  rows never read, so on any repository without one every row was VOID (the
+  M3 review's F9); the control is anchored by `expect_base_fail` instead, red
+  until a plan exists. The research template's citation row is red on
   a report with nothing to verify. Every shipped template's rows go red on
-  the hollow twin of an honest candidate (the first-level arms D8, D9, D10 of
+  the hollow twin of an honest candidate, the plan template's on a repository
+  with no `checks/` directory (the first-level arms D8, D9, D10 of
   `bin/contract.py`).
 
 What remains of this section: a receipt beats a note, which is the manager's
@@ -733,6 +740,7 @@ control is removed.
 | a refused contract is not `none yet` | a digest that could not load the contract answered `none yet` and exit 0: no mix, no known red, no refusal | row `RN-report-refused` (`bin/run.py --selftest`, arm OP4k) |
 | `test_paths` is tests | a `test_paths` entry naming source was kept whole on the hollow twin and shielded from mutation, so a row whose tests never called the code passed the floor | rows `CT-test-paths-named`, `CT-twin-tests-named`, `CT-test-named-any` (`test/evidence-check.py`, arms F7, F7b) |
 | the sample is sized from the candidate's own run | the twins' time was counted with the candidate's, a slow suite's sample was one known mutant, and it read as a measured floor | rows `CT-mut-sample-min`, `CT-mut-own-time`, `CT-mut-sampled-line` (`test/evidence-check.py`, arm F8; `bin/contract.py --first-level`, arms N7d, N7f, N7g) |
+| the plan template runs on any repository | its rows' oracle named a `checks/` directory of the work repository that the rows never read, so on any repository without one every row was VOID, and the template ran nowhere but in its own arm | rows `FT-plan-oracle`, `FT-plan-control-anchor` (`bin/contract.py --first-level`, arm D9; `bin/init.py --selftest`, arm E2) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

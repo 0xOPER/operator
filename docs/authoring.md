@@ -310,7 +310,11 @@ The default derives from the shape, and an explicit label that lies refuses:
   refuses anything else: a path named there is kept whole on the hollow twin
   and never mutated, so it cannot be the work under check. A row with
   neither is not a finding: `bin/operator.sh contract lint` names it, and it
-  carries `reviewed-only` unless its hollow twins stay red.
+  carries `reviewed-only` unless its hollow twins stay red. An `oracle` names
+  paths of the pinned tree that the row's check reads, and nothing else: a
+  check the program holds (`$PROG/checks/...`) reading the author's own work
+  has none and is `author-reachable`. The plan template's rows are that shape,
+  which is why the template runs on any repository (the M3 review's F9).
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
 - **reviewed-only** -- no row writes this one; the engine sets it on a result.
   Every green `run` row runs once more against two hollow twins of the

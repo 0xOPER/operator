@@ -7,7 +7,9 @@ always-true word, an existence check that any file at the path passes, and a
 one-byte check that any file with a body passes -- and re-lints each: every
 planted goal must FAIL the lint. If a hollowed check
 still passes, the plan's checks prove nothing and this row goes red. The
-oracle pins this script, so the author can't swap the forge.
+program holds this script, outside what the planner seat may write
+(team.toml), so the author can't swap the forge; no oracle pins it, and the
+rows read author-reachable.
 """
 import re
 import subprocess
