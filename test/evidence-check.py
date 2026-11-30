@@ -653,6 +653,29 @@ def main():
     finally:
         rv_x.gate_for_row, rv_x.human_verdict = real_gate, real_human
 
+    # --- test_paths is tests (the M3 review's F7). Before, an entry naming source was
+    # kept whole on the hollow twin and shielded from mutation, and a row whose tests
+    # never called the code passed every guard: load refuses what is not test-named,
+    # and the twin keeps only what is ---
+    TP_ROW7 = ('schema = 2\n[[row]]\nid = "feat"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+               'reviewer = "y"\ncmd = "python3 -m unittest discover -s tests"\nexpect_base_fail = true\n'
+               'test_paths = {tp}\n')
+    for tp7, loads7 in (('["tests"]', True), ('["tests/unit"]', True), ('["tests/test_calc.py"]', True),
+                        ('["tests/x_test.go"]', True), ('["tests", "src/calc.py"]', False),
+                        ('["src"]', False), ('["**"]', False), ('["src/works"]', False),
+                        ('["tests", "data.json"]', False)):
+        try:
+            load(prog(TP_ROW7.format(tp=tp7)))
+            check(loads7, f"F7 test_paths = {tp7} loads")
+        except Finding as e:
+            check(not loads7 and "test_paths names tests, not source" in str(e),
+                  f"F7 test_paths = {tp7} refuses, the law named: {e}")
+    check(ct.tests_kept(["tests", "src/calc.py", "src", "src/works", "tests/test_x.py", "spec/unit",
+                        "src/x_test.go", "**"])
+          == ["tests", "tests/test_x.py", "spec/unit", "src/x_test.go"],
+          f"F7b the twin keeps a test directory, a test file, and nothing else: "
+          f"{ct.tests_kept(['tests', 'src/calc.py', 'src', 'src/works', '**'])}")
+
     # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
     # F0 a program without a charter is answered without importing environment.py:
     # every contract load asks (each child the selftest starts, run.py, team.py),

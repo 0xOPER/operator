@@ -303,7 +303,12 @@ The default derives from the shape, and an explicit label that lies refuses:
   `control` twin (itself anchored by `oracle` or `expect_base_fail`) or
   `expect_base_fail = true` (optionally with `test_paths = ["tests"]` to
   transplant newly authored candidate tests onto `CONTRACT_PIN` and verify
-  they fail on the unpatched base) is how such a row anchors. A row with
+  they fail on the unpatched base) is how such a row anchors. `test_paths`
+  names tests: a test file (`test_*.py`, `*_test.py`, `conftest.py`, and the
+  test files of the languages `derive` knows), or a directory under a test
+  directory (`test`, `tests`, `__tests__`, `spec`, `specs`, `e2e`). Validate
+  refuses anything else: a path named there is kept whole on the hollow twin
+  and never mutated, so it cannot be the work under check. A row with
   neither is not a finding: `bin/operator.sh contract lint` names it, and it
   carries `reviewed-only` unless its hollow twins stay red.
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.

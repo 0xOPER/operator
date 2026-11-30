@@ -591,7 +591,10 @@ More power to act needs stronger evidence law, not weaker.
   engine mutates the candidate's changed source and the row's own tests must
   kill a share of the mutants. Built: `scripts/ast-mutants.py`'s generator
   makes the mutants of the changed Python source (outside the oracle, the
-  row's `test_paths` and test files); the row's check runs once per mutant
+  row's `test_paths` and test files); `test_paths` names tests, a test file
+  or a directory under a test directory, and validate refuses anything else,
+  since a path named there is kept whole on the hollow twin and never mutated
+  (source named there used to pass every guard); the row's check runs once per mutant
   through the same jail, and a kill below the floor is a red row naming the
   floor, the share and the surviving mutants' ids. The floor is the row's own
   ask or the charter's `[evidence].min_mutation_kill`, which reaches every row
@@ -725,6 +728,7 @@ control is removed.
 | the signed closure, verified at the digest and at both gates as at start | a program edited after the start, its rows swapped, still reported its labels and promoted | rows `CT-closure-verify`, `CT-promote-closure`, `RN-report-closure`, `RN-gate-closure` (`test/evidence-check.py`, arm N1f; `bin/run.py --selftest`, arms OP4f to OP4i) |
 | unknown is the weakest label | a derived row whose twin did not run kept `sealed` in the mix, a pin that failed left no record, and a task closed on rows nobody had measured | rows `CT-pin-twin-unrun-label`, `CT-gate-all-unknown`, `CT-promote-all-unknown`, `CT-held-record`, `RN-pin-twin-gate`, `RN-pin-error-record`, `RN-digest-unmeasured` (`test/evidence-check.py`, arms P2 to P6; the first levels of `run.py`, arms FL2b3c and FL2b4) |
 | a refused contract is not `none yet` | a digest that could not load the contract answered `none yet` and exit 0: no mix, no known red, no refusal | row `RN-report-refused` (`bin/run.py --selftest`, arm OP4k) |
+| `test_paths` is tests | a `test_paths` entry naming source was kept whole on the hollow twin and shielded from mutation, so a row whose tests never called the code passed the floor | rows `CT-test-paths-named`, `CT-twin-tests-named`, `CT-test-named-any` (`test/evidence-check.py`, arms F7, F7b) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

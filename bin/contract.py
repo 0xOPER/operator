@@ -314,6 +314,29 @@ def _kept(rel, files_k, paths_k):
 _MUTAGEN = None
 
 
+def test_named_entry(entry):
+    """Whether a `test_paths` entry is test-named (the M3 review's F7): a test file by
+    the tree's own names (TEST_FILE_RE here; derive's TEST_NAMED_RE for the other
+    languages it derives from), or a path with one of derive's test directories in it.
+    Source never is: `src/calc.py` is a file and no test file, and `src` holds no test
+    directory. An entry named here is kept whole on the hollow twin and never mutated,
+    so it cannot be the work under check."""
+    if TEST_FILE_RE.search(entry):
+        return True
+    import derive
+    name = entry.rsplit("/", 1)[-1]
+    if "." in name:
+        return bool(derive.TEST_NAMED_RE.fullmatch(name))
+    return any(part in derive.TEST_DIRS for part in entry.split("/"))
+
+
+def tests_kept(test_paths):
+    """The row's own tests among its `test_paths`: what the twin keeps and the floor
+    leaves unmutated. Only what is test-named (load refuses the rest by name; a row
+    that reached the twin some other way keeps nothing else)."""
+    return [p for p in test_paths or () if test_named_entry(p)]
+
+
 def _mutagen():
     """scripts/ast-mutants.py's generator, loaded once: the deterministic generator
     the project already scores itself with."""
@@ -630,6 +653,13 @@ def load(prog, hollow=None):
             if not isinstance(tp, list) or not tp or not all(isinstance(x, str) for x in tp):
                 raise Finding(f"row {rid}: test_paths must be a non-empty list of paths")
             check_oracle_list(rid, tp)
+            for p in tp:
+                if not test_named_entry(p):
+                    import derive
+                    raise Finding(f"row {rid}: test_paths names tests, not source: {p!r} is neither "
+                                  f"a test file nor under a test directory ({' '.join(derive.TEST_DIRS)}); "
+                                  "a path named here is kept whole on the hollow twin and never "
+                                  "mutated, so it cannot be the work under check")
         if "min_mutation_kill" in row:
             mk = row["min_mutation_kill"]
             if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:
@@ -1775,7 +1805,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         # floor leaves it unmutated
         keep = ([p for p, t in resolved_oracles if t == "blob"] + runner_configs_present(exp_files),
                 [p for p, t in resolved_oracles if t == "tree"]
-                + list(row.get("test_paths") or ()))
+                + tests_kept(row.get("test_paths")))
         if hollow:
             hollow_export(export, keep,
                          body=HOLLOW_LINE if hollow == "line" else b"")
@@ -4666,11 +4696,11 @@ def first_level():
             f.write(
                 'schema = 2\n'
                 '[[row]]\nid = "feat"\nstage = "s"\ndesc = "feature"\nkind = "run"\n'
-                'seat = "w"\nreviewer = "r"\ncmd = "env PYTHONPATH=. python3 -B -m unittest discover -s newtests"\n'
-                'expect_base_fail = true\ntest_paths = ["newtests"]\n'
+                'seat = "w"\nreviewer = "r"\ncmd = "env PYTHONPATH=. python3 -B -m unittest discover -s specs"\n'
+                'expect_base_fail = true\ntest_paths = ["specs"]\n'
             )
-        os.makedirs(os.path.join(pg_repo, "newtests"), exist_ok=True)
-        with open(os.path.join(pg_repo, "newtests", "test_vac.py"), "w") as f:
+        os.makedirs(os.path.join(pg_repo, "specs"), exist_ok=True)
+        with open(os.path.join(pg_repo, "specs", "test_vac.py"), "w") as f:
             f.write("import unittest\nclass T(unittest.TestCase):\n    def test_vac(self): self.assertTrue(True)\n")
         git("add", "-A", cwd=pg_repo)
         git("commit", "-qm", "vac-tp", cwd=pg_repo)
@@ -4679,10 +4709,10 @@ def first_level():
             tp_prog, pg_repo, tp_vac_cand, pg_pin, "tp1", "feat", call_log_path=pg_log)
         check(not ok_tv and recs_tv[0]["rc"] == 1 and "vacuous" in recs_tv[0]["tail"],
               f"N5g vacuous transplanted test rejected: {recs_tv}")
-        os.unlink(os.path.join(pg_repo, "newtests", "test_vac.py"))
+        os.unlink(os.path.join(pg_repo, "specs", "test_vac.py"))
         with open(os.path.join(pg_repo, "src", "feat_mod.py"), "w") as f:
             f.write("def mul(a, b):\n    return a * b\n")
-        with open(os.path.join(pg_repo, "newtests", "test_real.py"), "w") as f:
+        with open(os.path.join(pg_repo, "specs", "test_real.py"), "w") as f:
             f.write("import unittest\nfrom src.feat_mod import mul\n"
                     "class T(unittest.TestCase):\n    def test_mul(self): self.assertEqual(mul(3, 4), 12)\n")
         git("add", "-A", cwd=pg_repo)

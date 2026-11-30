@@ -3177,6 +3177,18 @@ NEUTERS = [
     ('RN-report-refused', RN,
      '            doc["claims"] = f"the contract no longer loads: {e}"',
      '            raise'),
+    # test_paths is tests (the M3 review's F7): load refuses an entry that is not
+    # test-named, and the twin keeps only what is
+    ('CT-test-paths-named', CT,
+     '                if not test_named_entry(p):',
+     '                if False:', 'test/evidence-check.py'),
+    ('CT-twin-tests-named', CT,
+     '    return [p for p in test_paths or () if test_named_entry(p)]',
+     '    return list(test_paths or ())', 'test/evidence-check.py'),
+    ('CT-test-named-any', CT,
+     '    if TEST_FILE_RE.search(entry):\n        return True\n    import derive\n    name = entry.rsplit("/", 1)[-1]',
+     '    if True:\n        return True\n    import derive\n    name = entry.rsplit("/", 1)[-1]',
+     'test/evidence-check.py'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),
