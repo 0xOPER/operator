@@ -2184,6 +2184,11 @@ def _receipts_of(rd, t):
     except (OSError, ValueError):
         return [], f"attempts/{aid}/contract.json does not read as JSON"
     if isinstance(cdoc, dict) and isinstance(cdoc.get("receipts"), list):
+        if not all(isinstance(r, dict) for r in cdoc["receipts"]):
+            # a receipt that is not a record is not a task without receipts: the digest
+            # cannot be built from it, and says so (the M3 review's N12); next reads it as
+            # receipts missing, and counts nothing for the task
+            return [], f"attempts/{aid}/contract.json holds receipts that are not records"
         return cdoc["receipts"], ""
     return [], f"attempts/{aid}/contract.json holds no list of receipts"
 
@@ -2828,6 +2833,8 @@ def cmd_report(prog, run_name, as_json):
                 # what the results earned, read from the engine's own receipts; a task
                 # that passed counts by its receipts alone (contract.task_mix)
                 receipts, why = _receipts_of(rd, t)
+                if why.endswith("holds receipts that are not records"):
+                    raise ValueError(why)
                 by = {r.get("id"): r for r in receipts if isinstance(r, dict)}
                 trows = _ct_mod.task_rows_for(ct, t["task"])
                 for crow in trows:
@@ -2927,8 +2934,14 @@ def cmd_report(prog, run_name, as_json):
             # cannot be built, the refusal is named, and the verb exits 1
             doc["claims"] = f"the contract no longer loads: {e}"
             doc["contract"] = "refused"
-        except Exception:
-            doc["claims"] = "none yet; claims ride the contract's rows on the candidate"
+        except Exception as e:   # noqa: BLE001
+            # the digest fails closed (the M3 review's N12): what cannot be built is refused
+            # by name, in the text and in the JSON, and the verb exits 1. Nothing here is
+            # "none yet": a run's digest is built from its team, its contract and its
+            # receipts, and each is either read or named (a program with no contract is
+            # the refusal above; a run that does not exist is refused before the try)
+            doc["claims"] = f"the digest could not be built: {type(e).__name__}: {str(e)[:200]}"
+            doc["digest"] = "refused"
     if as_json:
         print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
     else:
@@ -2954,7 +2967,8 @@ def cmd_report(prog, run_name, as_json):
                 print(f"  reviewed-only rows: {' '.join(doc['reviewed_only_rows'])}")
             for ln_u in _unmeasured_lines(doc):
                 print("  " + ln_u)
-    return 1 if doc.get("closure") or doc.get("contract") == "refused" else 0
+    return 1 if (doc.get("closure") or doc.get("contract") == "refused"
+                 or doc.get("digest") == "refused") else 0
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -4476,6 +4490,36 @@ def selftest():
               and "sign -- evidence: 1 human" in out_bind,
               f"OP4l a row ruling signed for another run is dropped and named, one signed for this "
               f"run counts: {rep_bind.get('rulings_unverified')} {out_bind[-300:]}")
+        # OP4p (the M3 review's N12) the digest fails closed: any other failure while it is
+        # built is refused by name, in the text and in the JSON, and the verb exits 1. A
+        # team file broken after the pass; receipts that are not records
+        team_whole = open(os.path.join(prog_mix, "team.toml"), encoding="utf-8").read()
+        with open(os.path.join(prog_mix, "team.toml"), "w") as f:
+            f.write("this is not a team file = [\n")
+        rep_team = mix_report(True)
+        out_team = mix_report(False)
+        with open(os.path.join(prog_mix, "team.toml"), "w") as f:
+            f.write(team_whole)
+        rec_path = os.path.join(rd_mix, "attempts", "mix-001", "contract.json")
+        rec_whole = open(rec_path, encoding="utf-8").read()
+        with open(rec_path, "w") as f:
+            json.dump({"ok": True, "receipts": ["hollow", 42]}, f)
+        rep_bad = mix_report(True)
+        out_bad = mix_report(False)
+        with open(rec_path, "w") as f:
+            f.write(rec_whole)
+        for label, rep_x, out_x, needle in (("team", rep_team, out_team, "Refused: team.toml doesn't parse"),
+                                            ("receipts", rep_bad, out_bad,
+                                             "attempts/mix-001/contract.json holds receipts that are not records")):
+            check(rep_x.get("digest") == "refused" and "done" not in rep_x
+                  and str(rep_x.get("claims", "")).startswith("the digest could not be built: ")
+                  and needle in rep_x.get("claims", "")
+                  and "  the digest could not be built: " in out_x and "done:" not in out_x
+                  and out_x.endswith("[rc=1]"),
+                  f"OP4p a {label} file the digest cannot read is refused by name, rc 1: "
+                  f"{rep_x.get('claims')} | {out_x[-200:]!r}")
+        check(mix_report(True).get("digest") is None and "done:" in mix_report(False),
+              "OP4p with both files whole again the digest builds")
 
         # a finished run of `body` (the mix program's team and charter) whose tasks passed
         # with the given attempts: [(attempt id, task, receipts or None)], and no

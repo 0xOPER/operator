@@ -664,7 +664,10 @@ More power to act needs stronger evidence law, not weaker.
   ruling signed it counts nothing under a label, the digest says why and
   exits 1, and the gates refuse before a row runs. A contract that no longer
   loads is named (`the contract no longer loads: ...`) and the digest exits 1;
-  it is never `none yet`.
+  it is never `none yet`. Nor is any other failure while the digest is built:
+  a team file that no longer loads, receipts that are not records, a bug in the
+  digest itself: each is named (`the digest could not be built: <type>:
+  <message>`), the JSON carries `digest: refused`, and the verb exits 1.
 - **Templates ship checks that can fail.** The starter's `docs` row went green
   on a four-byte file. Built: it now reads the document
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at

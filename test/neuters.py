@@ -3286,6 +3286,17 @@ NEUTERS = [
     ('RN-start-unmeasured', RN,
      '        for ln_u in _unmeasured_lines(baseline):\n            print(ln_u)',
      '        for ln_u in ():\n            print(ln_u)'),
+    # the digest fails closed (the M3 review's N12): any other failure while it is built is
+    # refused by name, and the verb exits 1; receipts that are not records are that failure
+    ('RN-report-error', RN,
+     '            doc["claims"] = f"the digest could not be built: {type(e).__name__}: {str(e)[:200]}"',
+     '            doc["claims"] = "none yet; claims ride the contract\'s rows on the candidate"'),
+    ('RN-report-error-rc', RN,
+     '                 or doc.get("digest") == "refused") else 0',
+     '                 or False) else 0'),
+    ('RN-receipts-records', RN,
+     '            return [], f"attempts/{aid}/contract.json holds receipts that are not records"',
+     '            return cdoc["receipts"], ""'),
     # a refused contract is not "none yet" (the M3 review's F6): named, and the digest exits 1
     ('RN-report-refused', RN,
      '            doc["claims"] = f"the contract no longer loads: {e}"',
