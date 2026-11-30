@@ -145,7 +145,7 @@ Rules (`bin/environment.py`, built):
   `OPERATOR_REQUIRE_LIVE=1`, where a skip is exit 2 and never a green suite
   (arms S1 to S1c, rows `EN-require-live`, `EN-scratch-build-fails`). Those
   arms have run green on one host, the Linux VM the review-fixes work used
-  (`first-level: OK (23 checks, live container arms)`, and under the
+  (`first-level: OK (26 checks, live container arms)`, and under the
   runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
   CI's first run with the switch has not happened as this is written.
 - A spec that mounts the host root, a container socket, a system directory, the
@@ -648,7 +648,7 @@ each row by delegation.
 | # | Milestone | Un-rails | Status |
 |---|---|---|---|
 | M0 | Charter law | the signed plan | this document |
-| M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
+| M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | first slice built: `operator derive`; its pin runs each derived row on a hollow twin and prints which stay green (the fact, no label). Open: the `reviewed-only` label that reads it and the twin for every row the manager adds, the lint against existence-class anchors, `min_mutation_kill`, the evidence mix, the templates |
 | M4 | The manager | triage seat becomes executive | open |
