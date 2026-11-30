@@ -524,17 +524,22 @@ More power to act needs stronger evidence law, not weaker.
   it in `run.json`, and the digest names the known red. Not built: the gate's
   reading of the known red (a row red at the base and still red at the
   candidate blocks its task like any red row).
-- **Labels, not refusals, for weakness.** Every row the manager adds runs once
-  against a hollow twin of the candidate (same paths, emptied bodies). A row
-  that stays green is labelled `reviewed-only`. Built: the twin is the row's own
-  sealed export, built by the one function that builds the candidate's
-  (`run_check` in `bin/contract.py`: pin first, the diff outside the oracle,
-  runner configs pinned), with every body the seal does not pin emptied. The
-  oracle, the runner configs and the row's own `test_paths` stay. A green run row
-  runs once more against it. A green that stays green wears `reviewed-only` on
-  its filed result (`twin=hollow-green` in the call log), in the task's receipts,
-  beside the row in the reviewer's pack, and as the weakest link of every task
-  that rests on the row. A git row that only requires paths is its own hollow
+- **Labels, not refusals, for weakness.** Every row the manager adds runs
+  against two hollow twins of the candidate (same paths: every body emptied, and
+  every body replaced by one line of text). A row that stays green on either is
+  labelled `reviewed-only`. Built: each twin is the row's own sealed export,
+  built by the one function that builds the candidate's (`run_check` in
+  `bin/contract.py`: pin first, the diff outside the oracle, runner configs
+  pinned), with every body the seal does not pin emptied, or replaced by one
+  line. The oracle, the runner configs and the row's own `test_paths` stay. A
+  green run row runs once more against each. A green that stays green on either
+  wears `reviewed-only` on its filed result (`twin=hollow-green` or
+  `line=line-green` in the call log), in the task's receipts, beside the row in
+  the reviewer's pack, and as the weakest link of every task that rests on the
+  row. So `sealed` promises this much: the check went red on both hollow twins
+  before it was green on the candidate. A check that needs one byte, one line,
+  or any letter or digit of a file the seal does not pin is caught; one that
+  needs a specific word of a file is not, and that weakness rides the review. A git row that only requires paths is its own hollow
   twin. No row writes the label: a `reviewed*` key is an unknown key, and
   `evidence = "reviewed-only"` refuses at validate. The label refuses nothing: a
   green stays green and promotes as the law already allows. A result filed
@@ -558,9 +563,11 @@ More power to act needs stronger evidence law, not weaker.
   the refusal is filed with the twin's verdict beside it. The measurement
   catches every check that is green once every body the seal does not pin is
   empty (`test`, `[`, `ls`, `find`, `stat`, a one-liner that stats a path, and
-  any chain or wrapper around them), whatever it names. It does not catch a
-  check that needs one line of a new file: that is weakness, and it rides the
-  review. Load refuses as well the one shape it can name exactly, a bare
+  any chain or wrapper around them), and every check that is green once each is
+  one line of text (`test -s`, `[ -n "$(cat f)" ]`, `grep -q .`, `wc -c`, a
+  one-liner that counts a file's bytes), whatever it names. It does not catch a
+  check that needs a specific word of a new file: that is weakness, and it
+  rides the review. Load refuses as well the one shape it can name exactly, a bare
   `test` or `[` over literals. Lint no longer refuses a `run` row with no
   `oracle`, `control` or `expect_base_fail`: it names the row, which carries
   `reviewed-only` unless its hollow twin stays red.
@@ -594,8 +601,8 @@ More power to act needs stronger evidence law, not weaker.
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
   least 40 words of prose, no placeholder), so four bytes with a heading are
   red. The plan template's lint refuses a goal check that only asks that a
-  path exists, its forge plants that hollow beside the always-true one, and
-  its sample goals run tests. The research template's citation row is red on
+  path exists or holds a byte, its forge plants those hollows beside the
+  always-true one, and its sample goals run tests. The research template's citation row is red on
   a report with nothing to verify. Every shipped template's rows go red on
   the hollow twin of an honest candidate (the first-level arms D8, D9, D10 of
   `bin/contract.py`).
@@ -672,6 +679,7 @@ control is removed.
 | Control | Threat | The test that breaks without it |
 |---|---|---|
 | credential broker | a prompt-injected worker exfiltrates the key | the canary walk, the topology drill, the broker selftest |
+| the one-line twin | a check that needs one byte, one line or any letter of a file the seal does not pin (`test -s`, `grep -q .`, `wc -c`, a one-liner counting bytes) went red on the empty twin and read `sealed` on any file with a body; the plan template's lint blessed it | rows `CT-line-body`, `CT-line-build`, `CT-line-run`, `CT-line-verdict`, `CT-line-label`, `CT-line-refuse`, `CT-line-kept`, `CT-line-receipt`, `CT-line-receipt-kept`, `PL-one-byte-shapes`, `PL-one-byte-measure`, `PL-forge-onebyte` (`test/evidence-check.py`, `test/plan-template-check.sh`, the first levels of `contract.py`, `run.py` and `derive.py`) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
@@ -687,7 +695,7 @@ control is removed.
 
 | What | Why it is theatre | Re-homed in | Status |
 |---|---|---|---|
-| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; an existence-class anchor refuses; the shipped templates' rows go red on a hollow twin |
+| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; an existence-class anchor and a one-byte anchor refuse; the shipped templates' rows go red on the hollow twins |
 | refusing all network to a worker that holds no secret and delivers through the write gate | blocks work, not the threat | M2 | open |
 | human-only `review_red` after three tries | a person rubber-stamping an LLM's opinion at 2 AM | M4 | open |
 | re-arming to raise a budget | the owner as a budget clerk | M4 | open |
@@ -715,7 +723,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the two hollow twins (every body emptied, and every body one line of text) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

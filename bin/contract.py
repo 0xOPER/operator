@@ -25,14 +25,16 @@ lonely loopback is bridged exclusively through bin/egress-proxy.py enforcing the
 declared host allowlist. On exit 0, the staged /env directory swaps into <prog>/env
 and binds read-only at /env for every subsequent contract row.
 
-Evidence (docs/charter.md section 8): a green run row runs once more against a hollow
-twin of the candidate, the same export with every body the seal does not pin emptied.
-A row that stays green cannot fail on wrong work: its result carries the
+Evidence (docs/charter.md section 8): a green run row runs once more against each of
+two hollow twins of the candidate, the same export with every body the seal does not
+pin emptied, and again with every body replaced by one line of text (a check that
+needs one byte of a file is red on the first and green on the second). A row that
+stays green on either cannot fail on wrong work: its result carries the
 reviewed-only label, which no row writes and nothing clears. The label rides the
 row's result, the receipts the reviewer reads and the weakest link of every task
 that rests on the row; it refuses nothing and blocks no promotion. An
-expect_base_fail row that stays green on its twin fails on the base only because a
-path is new: it refuses, naming the two honest ways out. A row with a mutation
+expect_base_fail row that stays green on a twin fails on the base only because a
+path is new, or a file has no body: it refuses, naming the two honest ways out. A row with a mutation
 floor (its own min_mutation_kill, or the charter's [evidence]) must then kill that
 share of the mutants of its changed source with its own tests. A derived row (one
 derive names) brings a twin measured earlier: derive's pin runs it on a hollow twin
@@ -108,6 +110,13 @@ TRIVIAL_CMDS = {"true", "false", ":", "pass", "exit 0", "exit 1", "echo ok"}
 # --- evidence (docs/charter.md section 8) ---
 REVIEWED_ONLY = "reviewed-only"                 # no row writes it: the engine sets it on a result
 TWIN_GREEN, TWIN_RED = "hollow-green", "hollow-red"   # what the hollow twin did; rides the row
+# the one-line twin (the review's F1): the same twin with every body one line of text, so a
+# check that needs one byte of a file, and not its empty absence, is caught too
+LINE_GREEN, LINE_RED = "line-green", "line-red"       # what the one-line twin did; rides the row
+# one line of prose with every lower-case letter and digit in it, and no parser's code: a
+# check that needs a byte, a line, a letter or a digit of an unpinned file is green on it
+HOLLOW_LINE = b"hollow twin 0123456789 the quick brown fox jumps over the lazy dog\n"
+TWIN_MARKS = ("twin", "line")    # the verdicts a twinned green is filed with, one per twin
 BARE_PREDICATES = ("test", "[")   # the one existence-class shape load can name exactly
 SHELL_META = (";", "|", "&", "(", ")", "<", ">", "$", "`", "\n", "\r")
 TWO_WAYS_OUT = ("Two honest ways out: anchor the row with a `control` twin, or drop "
@@ -116,6 +125,10 @@ EXIST_CLASS = ("expect_base_fail is an existence-class anchor here: the check st
                "on a hollow twin of the candidate (the same paths, every body the seal does "
                "not pin emptied), so on the base it fails only because a path is new. "
                + TWO_WAYS_OUT)
+ONE_BYTE_CLASS = ("expect_base_fail is a one-byte anchor here: the check stayed green on the "
+                  "one-line twin of the candidate (the same paths, every body the seal does "
+                  "not pin replaced by one line of text), so on the base it fails only because "
+                  "a file has no body. " + TWO_WAYS_OUT)
 # --- the mutation floor (docs/charter.md section 8) ---
 MUTANT_CAP = 40          # mutants one row runs, at most
 MUTATION_WALL = 600      # seconds of mutant runs one row spends, at most
@@ -236,12 +249,14 @@ def _bare_predicate(cmd):
     return bool(toks) and os.path.basename(toks[0]) in BARE_PREDICATES
 
 
-def hollow_export(export, keep):
+def hollow_export(export, keep, body=b""):
     """The hollow twin of a built export: every regular file loses its body and
     keeps its path and mode, except what `keep` names -- (files, paths), the paths
     the seal pins (the oracle, the row's own tests). A kept path is a file, a
-    directory or a glob. Links are left alone and never followed. Returns how many
-    bodies were emptied."""
+    directory or a glob. Links are left alone and never followed. With `body`
+    (the one-line twin) every body becomes that text instead of nothing: a check
+    that needs one byte of a file is red on an empty tree and green here. Returns
+    how many bodies were replaced."""
     files_k, paths_k = keep
     n = 0
     for root_d, dirs, files in os.walk(export):
@@ -253,9 +268,11 @@ def hollow_export(export, keep):
             rel = os.path.relpath(fp, export).replace(os.sep, "/")
             if _kept(rel, *keep):
                 continue
-            if os.path.getsize(fp) == 0:
+            if not body and os.path.getsize(fp) == 0:
                 continue
             fd = os.open(fp, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+            if body:
+                os.write(fd, body)
             os.close(fd)
             n += 1
     return n
@@ -869,16 +886,20 @@ _RANK_PROV = {v: k for k, v in _PROV_RANK.items()}
 
 def result_evidence(row, rc, facts=None):
     """The label a row's result carries: its own, or reviewed-only when a green result
-    cannot fail on wrong work. A run row earns it when its check stayed green on the
+    cannot fail on wrong work. A run row earns it when its check stayed green on either
     hollow twin of the candidate (`facts` are the keys its result row carries;
-    results_for fills them). A git row that only requires paths to have changed is
-    its own hollow twin: the diff is the diff, whatever the bodies hold. A tsv row
-    never earns it: an emptied file is red by its own floor."""
+    results_for fills them): the empty one, or the one-line one (a check that needs one
+    byte of an unpinned file is red on the first and green on the second). A git row that
+    only requires paths to have changed is its own hollow twin: the diff is the diff,
+    whatever the bodies hold. A tsv row never earns it: an emptied file is red by its own
+    floor."""
     if rc != 0:
         return label_of(row)
     if row["kind"] == "git":
         return label_of(row) if row.get("forbid") else REVIEWED_ONLY
     if (facts or {}).get("twin") == TWIN_GREEN:
+        return REVIEWED_ONLY
+    if (facts or {}).get("line") == LINE_GREEN:
         return REVIEWED_ONLY
     return label_of(row)
 
@@ -889,19 +910,30 @@ def twinnable(row):
     return row["kind"] == "run" and row.get("driver") != "external"
 
 
-def judge_twin(row, rc, trc):
-    """What a check's exit and its hollow twin's exit mean for the row: (rc, facts, note).
+def twin_marks(row):
+    """The marks a green of this row is filed with: the verdict of each twin it runs."""
+    return TWIN_MARKS
+
+
+def judge_twin(row, rc, trc, lrc=None):
+    """What a check's exit and its hollow twins' exits mean for the row: (rc, facts, note).
     A red candidate is never twinned and keeps its own rc. A green whose twin stayed
-    green wears twin=hollow-green; when the row claims expect_base_fail that is the
-    lie the claim would tell (it fails on the base only because a path is new), so
-    the row refuses, and the note names the two honest ways out. Any other such row
-    carries the reviewed-only label and stays green."""
+    green wears that twin's verdict (twin= for the empty twin, line= for the one-line
+    one); when the row claims expect_base_fail that is the lie the claim would tell (it
+    fails on the base only because a path is new, or a file has no body), so the row
+    refuses, and the note names the two honest ways out. Any other such row carries the
+    reviewed-only label and stays green."""
     facts, note = {}, b""
-    if rc != 0 or trc is None:
+    if rc != 0 or (trc is None and lrc is None):
         return rc, facts, note
-    facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED
+    if trc is not None:
+        facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED
+    if lrc is not None:
+        facts["line"] = LINE_GREEN if lrc == 0 else LINE_RED
     if trc == 0 and row.get("expect_base_fail"):
         rc, note = 1, f"\n[contract] {EXIST_CLASS}\n".encode("utf-8")
+    elif lrc == 0 and row.get("expect_base_fail"):
+        rc, note = 1, f"\n[contract] {ONE_BYTE_CLASS}\n".encode("utf-8")
     return rc, facts, note
 
 
@@ -1516,11 +1548,13 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
     hollow=True runs the hollow twin instead of the candidate: the export is built
     the same way (pin first, the diff outside the oracle, runner configs pinned) and
     then every body the seal does not pin is emptied, so the twin cannot read an
-    oracle the candidate could not. mutate is one mutant of the candidate's source,
-    (path, start, end, replacement), laid over the export instead. twin=True runs a
-    green row once against that twin (a row that stays green carries the
-    reviewed-only label, an expect_base_fail one refuses) and then, for a row with a
-    mutation floor, its own tests against the mutants of its changed source."""
+    oracle the candidate could not; hollow="line" is the one-line twin, every body
+    replaced by one line of text instead. mutate is one mutant of the candidate's
+    source, (path, start, end, replacement), laid over the export instead. twin=True
+    runs a green row once against each twin (a row that stays green on either
+    carries the reviewed-only label, an expect_base_fail one refuses) and then, for
+    a row with a mutation floor, its own tests against the mutants of its changed
+    source."""
     raw_pin = os.environ.get("CONTRACT_PIN")
     if row["oracle"] and not raw_pin:
         raise Void(f"row {row['id']}: sealed row requires CONTRACT_PIN; refusing to pin candidate tip")
@@ -1670,7 +1704,8 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                 [p for p, t in resolved_oracles if t == "tree"]
                 + list(row.get("test_paths") or ()))
         if hollow:
-            hollow_export(export, keep)
+            hollow_export(export, keep,
+                         body=HOLLOW_LINE if hollow == "line" else b"")
         if mutate is not None:
             _apply_mutant(export, mutate, row["id"])
         prog_real = os.path.realpath(prog)
@@ -1767,13 +1802,17 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             if not g_ok:
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
-        trc = None
+        trc = lrc = None
         if twin and record_log and rc == 0 and twinnable(row):
             # a green row proves nothing until it has failed once: the same check
             # against the hollow twin, built by this same function one call deeper
             trc = run_check(row, prog, repo, commit, arm, results, prog_key,
                             record_log=False, hollow=True)[0]
-        rc, facts, note = judge_twin(row, rc, trc)
+            # ... and against the one-line twin: a check that needs one byte of a file
+            # the seal does not pin is red on the empty twin and green on this one
+            lrc = run_check(row, prog, repo, commit, arm, results, prog_key,
+                            record_log=False, hollow="line")[0]
+        rc, facts, note = judge_twin(row, rc, trc, lrc)
         if note:
             kept = (kept + note)[-OUT_CAP:]
         if twin and record_log and rc == 0 and row.get("mutation_floor") is not None:
@@ -1847,10 +1886,10 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
 
 def kept_result(row, rc, keys):
     """A kept green counts only when it was filed measured: a run row's result must
-    carry its hollow twin's verdict, and its mutant count when it has a floor, or
-    the engine files it again. A red is kept as it is (nothing to label), and so is
-    a row the twin never runs."""
-    return (rc != 0 or not twinnable(row) or "twin" in keys) and (
+    carry the verdict of each hollow twin it runs, and its mutant count when it has a
+    floor, or the engine files it again. A red is kept as it is (nothing to label), and
+    so is a row the twin never runs."""
+    return (rc != 0 or not twinnable(row) or all(m in keys for m in twin_marks(row))) and (
         rc != 0 or row.get("mutation_floor") is None or "killed" in keys)
 
 
@@ -2051,8 +2090,9 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                 kept_rec = {"id": rid, "kind": row["kind"],
                             "evidence": result_evidence(row, rc, facts.get(key)),
                             "rc": rc, "call_id": cid, "kept": True, "tail": ""}
-                if "twin" in facts.get(key, {}):
-                    kept_rec["twin"] = facts[key]["twin"]
+                for mark in twin_marks(row):
+                    if mark in facts.get(key, {}):
+                        kept_rec[mark] = facts[key][mark]
                 receipts.append(kept_rec)
                 if rc != 0:
                     all_ok = False
@@ -2127,8 +2167,9 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                    "call_id": cid, "tail": tail}
             if rfacts.get("env"):
                 rec["env"] = rfacts["env"]
-            if "twin" in rfacts:
-                rec["twin"] = rfacts["twin"]
+            for mark in twin_marks(row):
+                if mark in rfacts:
+                    rec[mark] = rfacts[mark]
             if "killed" in rfacts:
                 rec["mutation"] = (f"{rfacts['killed']} of {rfacts['mutants']} mutants killed"
                                    + (f" (sampled {rfacts['sampled'].replace('of', ' of ')})"
@@ -2377,7 +2418,7 @@ def cmd_lint(prog):
                 bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail")
         if not row["oracle"] and not ctl and not row.get("expect_base_fail"):
             # no anchor claimed is no lie: the row carries the reviewed-only label
-            # unless its hollow twin stays red when the engine runs it
+            # unless its hollow twins stay red when the engine runs it
             unanchored.append(row["id"])
     tasks = tasks_of(contract)
     print(f"lint: rows={len(rows)} stages={len(stages_of(contract))} tasks={len(tasks)} "
@@ -2386,7 +2427,7 @@ def cmd_lint(prog):
         print(f"  {b}")
     for rid in unanchored:
         print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "
-              "reviewed-only unless its hollow twin stays red")
+              "reviewed-only unless its hollow twins stay red")
     if bad:
         sys.exit(1)
 
@@ -3877,6 +3918,27 @@ def first_level():
         logtext = f.read()
     check("twin=hollow-green" in logtext and "twin=hollow-red" in logtext,
           f"TWIN the twin's verdict is in the chain: {logtext[-300:]}")
+    # TWIN-L (the review's F1) each twin decides alone, live through the jail. A check that
+    # passes files that are empty, as a linter does, is green on the empty twin and red on
+    # the one-line one; a check that needs a byte of a file is red on the empty twin and
+    # green on the one-line one. Each is reviewed-only: it cannot fail on wrong work
+    prog_with("python3 -m compileall -q src")
+    r = run_row(arm="tw3")
+    check(r.returncode == 0 and "evidence=reviewed-only" in r.stdout,
+          f"TWIN-L a row green on the empty twin and red on the one-line twin is reviewed-only: "
+          f"{r.stdout}{r.stderr}")
+    prog_with("grep -q . src/a.py")
+    r = run_row(arm="tw4")
+    check(r.returncode == 0 and "evidence=reviewed-only" in r.stdout,
+          f"TWIN-O a row red on the empty twin and green on the one-line twin is reviewed-only: "
+          f"{r.stdout}{r.stderr}")
+    r = run_row(arm="tw4")
+    check(r.returncode == 0 and "(kept: result key matches) evidence=reviewed-only" in r.stdout,
+          f"TWIN-O a green measured on both twins is kept with its label: {r.stdout}{r.stderr}")
+    with open(os.path.join(base, "cl.tsv")) as f:
+        logtext = f.read()
+    check("line=line-red,twin=hollow-green" in logtext and "line=line-green,twin=hollow-red" in logtext,
+          f"TWIN-L both twins' verdicts are in the chain: {logtext[-300:]}")
     # G the gpu row: on a GPU host the nodes land inside the check jail (their
     # own dev mounts past the fresh /dev); on a gpu-less host the row Voids
     # with the fix named -- never a mysterious CUDA init failure
@@ -4195,6 +4257,29 @@ def first_level():
         ex_rows = [ln for ln in f.read().splitlines() if "row=exist.check" in ln]
     check(len(ex_rows) == 1 and "twin=hollow-green" in ex_rows[0] and "rc=1" in ex_rows[0],
           f"N4c the refusal is filed once, with the twin's verdict beside it: {ex_rows}")
+    # N4d (the review's F1) the one-byte anchor, live: a check that is red on the base only
+    # because a new file has no body there is red on the empty twin and green on the
+    # one-line one, and refuses under expect_base_fail, both honest ways out named
+    with open(os.path.join(prog, "contract.toml"), "w") as f:
+        f.write(
+            'schema = 2\n'
+            '[[row]]\nid = "byte.check"\nstage = "s"\ndesc = "one-byte-class"\nkind = "run"\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "test -s src/diff_feature.py && echo have"\n'
+            'expect_base_fail = true\n'
+        )
+    ok_by, recs_by, sum_by = evaluate_task_machine_rows(
+        prog, repo, ebf_cand, ebf_base, "ebf3", "byte.check", call_log_path=logf)
+    by_tail = recs_by[0]["tail"] if recs_by else ""
+    check(not ok_by and recs_by[0]["rc"] == 1 and "one-byte anchor" in by_tail
+          and "`control` twin" in by_tail and "reviewed-only label" in by_tail
+          and "red(rc=1)" in sum_by,
+          f"N4d a one-byte anchor under expect_base_fail refuses by its one-line twin: "
+          f"{sum_by} {by_tail[-360:]}")
+    with open(logf, encoding="utf-8") as f:
+        by_rows = [ln for ln in f.read().splitlines() if "row=byte.check" in ln]
+    check(len(by_rows) == 1 and "line=line-green" in by_rows[0] and "twin=hollow-red" in by_rows[0]
+          and "rc=1" in by_rows[0],
+          f"N4e the refusal is filed once, with both twins' verdicts beside it: {by_rows}")
 
     # N5 pytest-guard in-process sabotage rejection (os._exit(0), atexit, monkeypatch, runtime skip,
     # sys._getframe / oracle-read audit hook), nested/file/glob oracle, & test_paths transplantation

@@ -301,15 +301,17 @@ The default derives from the shape, and an explicit label that lies refuses:
   transplant newly authored candidate tests onto `CONTRACT_PIN` and verify
   they fail on the unpatched base) is how such a row anchors. A row with
   neither is not a finding: `bin/operator.sh contract lint` names it, and it
-  carries `reviewed-only` unless its hollow twin stays red.
+  carries `reviewed-only` unless its hollow twins stay red.
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
 - **reviewed-only** -- no row writes this one; the engine sets it on a result.
-  Every green `run` row runs once more against a hollow twin of the candidate:
-  the same export with every body the seal does not pin emptied (the oracle, the
-  runner configs and the row's own `test_paths` stay). A row that stays green
-  cannot fail on wrong work, so its result carries `reviewed-only` (`twin=hollow-green`
-  in the call log), its receipts say so, the reviewer's pack says so beside the
-  row, and every task that rests on the row is only as strong as it. A `git` row
+  Every green `run` row runs once more against two hollow twins of the
+  candidate: the same export with every body the seal does not pin emptied, and
+  again with every body replaced by one line of text (the oracle, the runner
+  configs and the row's own `test_paths` stay). A row that stays green on either
+  cannot fail on wrong work, so its result carries `reviewed-only`
+  (`twin=hollow-green` or `line=line-green` in the call log), its receipts say
+  so, the reviewer's pack says so beside the row, and every task that rests on
+  the row is only as strong as it. A `git` row
   that only `require`s paths is its own hollow twin. The label changes no exit
   code and blocks no promotion; `evidence = "reviewed-only"` in a row refuses.
 
@@ -324,9 +326,10 @@ it exits 0 on the unmodified base commit before requiring exit 0 on the
 candidate.
 
 `expect_base_fail` is a claim about *why* the check fails on the base, and the
-engine measures it: a green row also runs against its hollow twin, and a row
-that stays green there fails on the base only because a path is new. Such a
-row refuses with the verdict filed beside it (`twin=hollow-green`, rc 1),
+engine measures it: a green row also runs against each hollow twin, and a row
+that stays green there fails on the base only because a path is new, or a file
+has no body. Such a row refuses with the verdicts filed beside it
+(`twin=hollow-green`, or `twin=hollow-red` with `line=line-green`; rc 1),
 naming the two honest ways out: anchor the row with a `control` twin, or drop
 `expect_base_fail` and let the row carry the `reviewed-only` label. Validate
 refuses the one shape that is existence-class by construction, a bare `test`
@@ -370,7 +373,7 @@ red and says so: an unmeasured floor never reads as met.
   refuses exact trivial commands (`true`, `:`, `pass`...) as well as `|| true`
   / `true ||` shell short-circuits, and names every `run` row that carries
   none of `oracle`, `control` or `expect_base_fail`: such a row is
-  `reviewed-only` unless its hollow twin stays red.
+  `reviewed-only` unless its hollow twins stay red.
 - **ruling** -- a signed ruling of the named kind IS the row's green.
 - **tsv** -- the ENGINE generates the check: `file` must exist, parse, hold
   `columns` columns and at least `rows_min` rows (an EMPTY tsv is never

@@ -2699,6 +2699,53 @@ NEUTERS = [
      '                            record_log=False, hollow=True)[0]',
      '            trc = 1',
      'bin/contract.py --first-level'),
+    # the one-line twin (the review's F1): a check that needs one byte of a file is red
+    # on the empty twin and green on the one-line one, so it is reviewed-only, never
+    # sealed, and an expect_base_fail one refuses; a green measured on one twin alone
+    # is not kept, and a receipt carries both verdicts
+    ('CT-line-body', CT,
+     '            if body:\n                os.write(fd, body)',
+     '            if False:\n                os.write(fd, body)', 'test/evidence-check.py'),
+    ('CT-line-build', CT,
+     '                         body=HOLLOW_LINE if hollow == "line" else b"")',
+     '                         body=b"")',
+     'bin/contract.py --first-level'),
+    ('CT-line-run', CT,
+     '            lrc = run_check(row, prog, repo, commit, arm, results, prog_key,\n'
+     '                            record_log=False, hollow="line")[0]',
+     '            lrc = None',
+     'bin/contract.py --first-level'),
+    ('CT-line-verdict', CT,
+     '        facts["line"] = LINE_GREEN if lrc == 0 else LINE_RED',
+     '        facts["line"] = LINE_RED', 'test/evidence-check.py'),
+    ('CT-line-label', CT,
+     '    if (facts or {}).get("line") == LINE_GREEN:\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    ('CT-line-refuse', CT,
+     '    elif lrc == 0 and row.get("expect_base_fail"):',
+     '    elif False:', 'test/evidence-check.py'),
+    ('CT-line-kept', CT,
+     'all(m in keys for m in twin_marks(row))',
+     '"twin" in keys', 'test/evidence-check.py'),
+    ('CT-line-receipt', CT,
+     '            for mark in twin_marks(row):\n                if mark in rfacts:\n                    rec[mark] = rfacts[mark]',
+     '            for mark in twin_marks(row):\n                if mark == "twin" and mark in rfacts:\n'
+     '                    rec[mark] = rfacts[mark]', 'test/evidence-check.py'),
+    ('CT-line-receipt-kept', CT,
+     '                for mark in twin_marks(row):\n                    if mark in facts.get(key, {}):\n'
+     '                        kept_rec[mark] = facts[key][mark]',
+     '                if False:\n                    pass', 'test/evidence-check.py'),
+    # the plan template's lint names the one-byte shapes and measures the rest in a tree
+    # where every path holds one line (the engine's one-line twin, ahead of a candidate)
+    ('PL-one-byte-shapes', PL2,
+     '    return why\n',
+     '    return None\n', "test/plan-template-check.sh"),
+    ('PL-one-byte-measure', PL2,
+     '    return r.returncode == 0\n',
+     '    return False\n', "test/plan-template-check.sh"),
+    ('PL-forge-onebyte', PL,
+     '    for hollow in ONE_BYTE:',
+     '    for hollow in ():', "test/plan-template-check.sh"),
     ('RV-reviewed-only-note', RV,
      '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
      '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',

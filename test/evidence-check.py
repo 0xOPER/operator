@@ -17,6 +17,7 @@ exit: 0 every arm holds, 1 one failed
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,12 +29,12 @@ sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
 import contract as ct  # noqa: E402
 # the engine's names as the module holds them: a neutered contract.py is the one imported
-from contract import (Finding, MUTANT_CAP, REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN,  # noqa: E402
-                      TWIN_RED, cmd_lint, effective_label_of, evaluate,
-                      evaluate_task_machine_rows, format_mix, hollow_export, judge_mutants,
-                      judge_twin, kept_result, label_line, load, mutant_budget,
-                      mutant_deadline, mutants_of, record, result_evidence, result_labels,
-                      results_for, sample_mutants, task_mix, twinnable)
+from contract import (Finding, HOLLOW_LINE, LINE_GREEN, LINE_RED, MUTANT_CAP,  # noqa: E402
+                      REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN, TWIN_RED, cmd_lint,
+                      effective_label_of, evaluate, evaluate_task_machine_rows, format_mix,
+                      hollow_export, judge_mutants, judge_twin, kept_result, label_line, load,
+                      mutant_budget, mutant_deadline, mutants_of, record, result_evidence,
+                      result_labels, results_for, sample_mutants, task_mix, twinnable)
 
 # the fixture contract the arms load: a sealed row and a ruling row that rests on it
 SOUND = """schema = 2
@@ -115,6 +116,28 @@ def main():
         check(n2 == 4 and body("tests/t.py") == b"" and body("pytest.ini") == b""
               and body("src/pkg/a/tests/v.txt") == b"" and body("src/link.py") == b"",
               f"T1b nothing kept empties the tests too, a link is left alone: {n2}")
+        # the one-line twin (the review's F1): every body outside the seal is one line of
+        # text, an empty body included (the tree here is T1b's, all empty), so a check that
+        # needs one byte of a file is green; what the seal keeps is not replaced
+        n3 = hollow_export(os.path.join(tw, "x"), (["pytest.ini"], ["tests", "src/pkg/**/tests"]),
+                           body=HOLLOW_LINE)
+        check(n3 == 4 and body("src/a.py") == HOLLOW_LINE and body("README.md") == HOLLOW_LINE
+              and body("src/run.sh") == HOLLOW_LINE and body("empty.txt") == HOLLOW_LINE
+              and body("tests/t.py") == b"" and body("pytest.ini") == b""
+              and body("src/pkg/a/tests/v.txt") == b""
+              and os.path.islink(os.path.join(tw, "x", "src", "link.py"))
+              and os.stat(os.path.join(tw, "x", "src", "run.sh")).st_mode & 0o111
+              and HOLLOW_LINE.count(b"\n") == 1 and HOLLOW_LINE.endswith(b"\n")
+              and all(c in HOLLOW_LINE for c in b"0123456789abcdefghijklmnopqrstuvwxyz"),
+              f"T1c the one-line twin gives every body outside the seal one line of text: {n3}")
+        # the plan template's lint plants the same line ahead of a candidate: one line, or
+        # the lint and the engine would judge a check by two different trees
+        with open(os.path.join(ROOT, "profiles", "templates", "plan", "checks", "goals_lint.py"),
+                  encoding="utf-8") as f:
+            lint_line = re.search(r'^HOLLOW_LINE = "(.*)"$', f.read(), re.M)
+        check(lint_line is not None and lint_line.group(1).encode("utf-8").decode("unicode_escape").encode("utf-8")
+              == HOLLOW_LINE,
+              f"T1d the plan lint's one-line tree is the engine's one-line twin: {lint_line and lint_line.group(1)!r}")
     finally:
         shutil.rmtree(tw, ignore_errors=True)
     # T2 no row writes the label: neither a key nor an evidence value
@@ -141,6 +164,13 @@ def main():
           and result_evidence(sealed, 0, {}) == "sealed"
           and result_evidence(sealed, 1, {"twin": TWIN_GREEN}) == "sealed",
           "T3 a green is reviewed-only exactly when its hollow twin stayed green")
+    check(result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_GREEN}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_GREEN, "line": LINE_RED}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_RED}) == "sealed"
+          and result_evidence(sealed, 0, {"line": LINE_GREEN}) == REVIEWED_ONLY
+          and result_evidence(sealed, 1, {"twin": TWIN_RED, "line": LINE_GREEN}) == "sealed"
+          and ct.twin_marks(sealed) == ("twin", "line"),
+          "T3b a green is reviewed-only when either twin stayed green, and sealed when both went red")
     check(result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
                            "require": ["docs/**"]}, 0) == REVIEWED_ONLY
           and result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
@@ -171,11 +201,12 @@ def main():
     old_clf = os.environ.get("CALL_LOG_FILE")
     os.environ["CALL_LOG_FILE"] = os.path.join(t5_base, "cl.tsv")
     try:
-        t5 = load(prog(SOUND))
+        t5p = prog(SOUND)
+        t5 = load(t5p)
         rf = os.path.join(t5_base, "rf.out")
         open(rf, "w").write("ok\n")
         cid = record("tests.frozen", "c" * 40, "-", 0, rf, t5["prog_key"], pin="b" * 40,
-                     marks=(("twin", TWIN_GREEN),))
+                     marks=(("twin", TWIN_GREEN), ("line", LINE_RED)))
         facts = {}
         got = results_for(t5, "c" * 40, "-", pin="b" * 40, facts=facts)
         fkey = ("tests.frozen", "c" * 40, "-")
@@ -183,9 +214,19 @@ def main():
               and facts.get(fkey, {}).get("rc") == "0"
               and result_evidence(t5["by_id"]["tests.frozen"], 0, facts.get(fkey)) == REVIEWED_ONLY
               and not kept_result(t5["by_id"]["tests.frozen"], 0, {"rc": "0"})
-              and kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED})
+              and not kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED})
+              and not kept_result(t5["by_id"]["tests.frozen"], 0, {"line": LINE_RED})
+              and kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED, "line": LINE_RED})
               and kept_result(t5["by_id"]["tests.frozen"], 1, {}),
               f"T5 the twin's verdict rides the filed row: {facts}")
+        # T5b a receipt read back from the log keeps both verdicts and the label they earned
+        ok5b, recs5b, _ = evaluate_task_machine_rows(
+            t5p, os.path.join(t5_base, "norepo"), "c" * 40, "b" * 40, "-", "tests.frozen",
+            call_log_path=os.path.join(t5_base, "cl.tsv"))
+        check(ok5b and len(recs5b) == 1 and recs5b[0].get("kept") is True
+              and recs5b[0].get("twin") == TWIN_GREEN and recs5b[0].get("line") == LINE_RED
+              and recs5b[0]["evidence"] == REVIEWED_ONLY,
+              f"T5b a receipt read back from the log carries both twins' verdicts: {recs5b}")
     finally:
         if old_clf is None:
             os.environ.pop("CALL_LOG_FILE", None)
@@ -206,7 +247,8 @@ def main():
         # as run_check: a verdict exists only when the caller asked for the twin
         seen.append((row["id"], kw.get("twin", False)))
         green = row["id"] == "docs"  # the docs row cannot fail on wrong work
-        facts = {"twin": TWIN_GREEN if green else TWIN_RED} if kw.get("twin") else {}
+        facts = ({"twin": TWIN_GREEN if green else TWIN_RED, "line": LINE_GREEN if green else LINE_RED}
+                 if kw.get("twin") else {})
         return 0, "stub.out", "c-" + row["id"], facts
 
     ct.run_check = scripted_check
@@ -223,12 +265,13 @@ def main():
         n_unmeasured = len(seen) - n_seen
         meas6, mlines6 = evaluate(t6c, t6p, norepo, "d" * 40, "t6", [t6c["by_id"]["docs"]],
                                   {("docs", "d" * 40, "t6"): (0, "old")},
-                                  facts={("docs", "d" * 40, "t6"): {"twin": TWIN_GREEN}})
+                                  facts={("docs", "d" * 40, "t6"): {"twin": TWIN_GREEN, "line": LINE_RED}})
         check(ok6 and [r["evidence"] for r in recs6] == [REVIEWED_ONLY, "sealed"]
               and recs6[0].get("twin") == TWIN_GREEN and recs6[1].get("twin") == TWIN_RED
+              and recs6[0].get("line") == LINE_GREEN and recs6[1].get("line") == LINE_RED
               and "docs=green[reviewed-only]" in sum6 and "suite=green[sealed]" in sum6
               and seen6 == [("docs", True), ("suite", True)],
-              f"T6 each run row runs its twin and wears its verdict: {sum6} {seen6}")
+              f"T6 each run row runs its twin and wears its verdict: {sum6} {seen6} {recs6}")
         check(red6 == 0 and "evidence=reviewed-only" in lines6[0]
               and n_unmeasured == 1 and "(kept:" not in klines6[0]
               and kept6 == 0 and "(kept: result key matches) evidence=reviewed-only" in mlines6[0],
@@ -277,6 +320,21 @@ def main():
           and judge_twin(e_row, 3, None) == (3, {}, b"")
           and result_evidence(plain, rc_p, facts_p) == REVIEWED_ONLY,
           "E3 the twin refuses an expect_base_fail row that cannot fail, and labels the rest")
+    # E3b the one-line twin refuses too (the review's F1): green on it and red on the empty
+    # twin is the one-byte anchor, refused with both honest ways out and the verdicts filed;
+    # the same green without the claim is only labelled
+    rc_b, facts_b, note_b = judge_twin(e_row, 0, 1, 0)
+    rc_b2, facts_b2, note_b2 = judge_twin(plain, 0, 1, 0)
+    rc_b3, facts_b3, note_b3 = judge_twin(e_row, 0, 1, 1)
+    check(rc_b == 1 and facts_b == {"twin": TWIN_RED, "line": LINE_GREEN}
+          and b"one-byte anchor" in note_b and b"`control` twin" in note_b
+          and b"reviewed-only label" in note_b
+          and rc_b2 == 0 and facts_b2 == {"twin": TWIN_RED, "line": LINE_GREEN} and not note_b2
+          and result_evidence(plain, rc_b2, facts_b2) == REVIEWED_ONLY
+          and rc_b3 == 0 and facts_b3 == {"twin": TWIN_RED, "line": LINE_RED} and not note_b3
+          and judge_twin(e_row, 0, None, None) == (0, {}, b"")
+          and judge_twin(e_row, 2, None, None) == (2, {}, b""),
+          "E3b the one-line twin refuses a one-byte anchor under expect_base_fail, and labels the rest")
     # E4 lint: a row with no anchor is no finding. It is named, so the author sees
     # which rows will be reviewed-only unless they can fail
     import contextlib
@@ -291,7 +349,7 @@ def main():
         lint_rc = e.code or 0
     check(lint_rc == 0 and "findings=0" in lint_out.getvalue()
           and "unanchored=1" in lint_out.getvalue() and "unanchored a:" in lint_out.getvalue()
-          and "reviewed-only unless its hollow twin stays red" in lint_out.getvalue(),
+          and "reviewed-only unless its hollow twins stay red" in lint_out.getvalue(),
           f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
 
     # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
@@ -394,9 +452,12 @@ def main():
           "F5 a kill below the floor is red, naming the floor, the share and the survivors")
     # F6 a kept green with a floor is kept only when its mutants were counted
     frow = dict(sealed, mutation_floor=0.5)
-    check(kept_result(frow, 0, {"twin": TWIN_RED}) is False
-          and kept_result(frow, 0, {"twin": TWIN_RED, "killed": "4"}) is True
-          and kept_result(frow, 1, {}) is True and kept_result(sealed, 0, {"twin": TWIN_RED}) is True,
+    check(kept_result(frow, 0, {"twin": TWIN_RED, "line": LINE_RED}) is False
+          and kept_result(frow, 0, {"twin": TWIN_RED, "killed": "4"}) is False
+          and kept_result(frow, 0, {"twin": TWIN_RED, "line": LINE_RED, "killed": "4"}) is True
+          and kept_result(frow, 1, {}) is True
+          and kept_result(sealed, 0, {"twin": TWIN_RED, "line": LINE_RED}) is True
+          and kept_result(sealed, 0, {"twin": TWIN_RED}) is False,
           "F6 a kept green with a floor is kept only when its mutants were counted")
 
     # --- the evidence mix (M3): one task's rows, counted by what their results earned
@@ -408,14 +469,16 @@ def main():
         {"id": "paths", "kind": "git", "evidence": "author-reachable", "require": ["docs/**"]},
         {"id": "sign", "kind": "ruling", "evidence": "human"},
     ]
-    g_rec = [{"id": "suite", "rc": 0, "twin": TWIN_RED},
-             {"id": "lint", "rc": 0, "twin": TWIN_RED, "env": "tests"},
+    g_rec = [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED},
+             {"id": "lint", "rc": 0, "twin": TWIN_RED, "line": LINE_RED, "env": "tests"},
              {"id": "docs", "rc": 0, "twin": TWIN_GREEN}, {"id": "paths", "rc": 0}]
     g_mix = task_mix(g_rows, g_rec)
     check(g_mix == {REVIEWED_ONLY: 2, "sealed": 2, "author-reachable": 1, "human": 1,
                     "environment_receipts": 1, "reviewed_only_only": False}
           and format_mix(g_mix) == "2 reviewed-only, 2 sealed, 1 author-reachable, "
-          "1 human, 1 environment receipt",
+          "1 human, 1 environment receipt"
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED}])["sealed"] == 1
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_GREEN}])[REVIEWED_ONLY] == 1,
           f"G1 a task's mix counts each label, the environment receipts and the git row: {g_mix}")
     g_weak = task_mix([g_rows[2]], g_rec[2:])
     check(g_weak[REVIEWED_ONLY] == 1 and g_weak["reviewed_only_only"] is True
@@ -515,7 +578,8 @@ def main():
     # P5 the gate: a derived row's receipt carries the pin's verdict beside the label its
     # result earned (run_check is scripted here, as in T6)
     real_check5 = ct.run_check
-    ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"], {"twin": TWIN_RED})
+    ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"],
+                                           {"twin": TWIN_RED, "line": LINE_RED})
     try:
         ok5, recs5, sum5 = evaluate_task_machine_rows(
             p5p := prog(p_body), os.path.join(tempfile.gettempdir(), "norepo-p5"), "d" * 40,

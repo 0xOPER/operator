@@ -346,9 +346,9 @@ def pack(attempt):
             if weak:
                 clines.append(f"{weak} row(s) below are reviewed-only: each stayed green on a "
                               "hollow twin (of the candidate: the same paths, every body "
-                              "emptied; or of the base commit, where derive's pin ran the "
-                              "row before a run began), so it proves nothing by itself and "
-                              "this review is its evidence")
+                              "emptied, or every body one line of text; or of the base "
+                              "commit, where derive's pin ran the row before a run began), "
+                              "so it proves nothing by itself and this review is its evidence")
             for r in cdoc["receipts"][:32]:
                 if not isinstance(r, dict):
                     continue
