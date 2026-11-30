@@ -366,7 +366,9 @@ line of a new file passes it and is weakness for the review to read.
 
 A row with `test_paths` may set `min_mutation_kill = 0.5`: the engine makes the
 mutants of the candidate's changed Python source with `scripts/ast-mutants.py`'s
-generator (outside the oracle, the row's `test_paths` and test files), runs the
+generator (outside the oracle, the row's `test_paths` and test files; for a row
+with `deps` the change is the step's own, from the step's parent to the
+candidate, as it is for a sealed row; for a row without, from the pin), runs the
 row's own check once per mutant through the same jail, and the row is red when
 the tests kill less than that share. The red names the floor, the share and the
 surviving mutants' ids. A program's `charter.toml` may set

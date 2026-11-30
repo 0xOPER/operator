@@ -3027,6 +3027,10 @@ NEUTERS = [
     ('CT-mut-wall-after', CT,
      '    if spent > MUTATION_WALL + WALL_GRACE:',
      '    if False:', 'test/evidence-check.py'),
+    # a row with deps mutates its step's own diff (the M3 review's N7)
+    ('CT-floor-step-diff', CT,
+     '            base = _step_parent_of(repo, pin, commit)\n',
+     '            base = pin\n', 'test/evidence-check.py'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

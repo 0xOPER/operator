@@ -1055,7 +1055,10 @@ def main():
                 'reviewer = "y"\ncmd = "python3 -m unittest discover -s tests"\n'
                 'expect_base_fail = true\ntest_paths = ["tests"]\n'
                 '[[row]]\nid = "sealed.pytest"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
-                'reviewer = "r"\ncmd = "python3 -m pytest -q tests"\noracle = ["tests"]\n')
+                'reviewer = "r"\ncmd = "python3 -m pytest -q tests"\noracle = ["tests"]\n'
+                '[[row]]\nid = "step2"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                'reviewer = "r"\ncmd = "cat src/a.py"\nexpect_base_fail = true\ntest_paths = ["tests"]\n'
+                'deps = ["floor.check"]\n')
     rc_keys = ("CONTRACT_REPO", "CONTRACT_TIP", "CONTRACT_PIN", "CONTRACT_ARM", "CALL_LOG_FILE")
     rc_old = {k: os.environ.get(k) for k in rc_keys}
     os.environ.update(CONTRACT_REPO=rc_repo, CONTRACT_TIP=rc_sha, CONTRACT_PIN=rc_sha,
@@ -1074,8 +1077,11 @@ def main():
         rc_clock[0] += 1.0 if len(rc_seen) == 1 else 2.5
         return (0 if len(rc_seen) == 1 else 1), b""
 
-    def rc_floor(_row, _prog, _repo, _commit, _arm, _results, _key, _base, _keep, t_c):
+    rc_bases = []
+
+    def rc_floor(_row, _prog, _repo, _commit, _arm, _results, _key, base, _keep, t_c):
         rc_tc.append(t_c)
+        rc_bases.append((_row["id"], base))
         return 0, b"", {"mutants": "5", "killed": "5"}
 
     rc_real = ct.run_capped, ct._mutation_floor, ct.time, ct.run_check, ct._verify_expect_base_fail
@@ -1111,6 +1117,28 @@ def main():
         ct.run_capped = rc_jail
         check(rcG == 124, f"N6a the guard does not overwrite the clock: a timed-out sealed pytest "
               f"row is rc 124, not 1: {rcG}")
+        # N7 (the third review) a row with deps measures its step's own diff: in a chain
+        # T0 -> C1 -> C2 the second step's floor is diffed from C1, the step's parent, as a
+        # sealed row's is; a row without deps keeps the pin. Before: diffed from the pin
+        with open(os.path.join(rc_repo, "src", "a.py"), "w") as f:
+            f.write("v = 2\n")
+        rc_git("commit", "-qam", "C1")
+        rc_c1 = subprocess.run(["git", "-C", rc_repo, "rev-parse", "HEAD"], capture_output=True,
+                               text=True, check=True).stdout.strip()
+        with open(os.path.join(rc_repo, "src", "b.py"), "w") as f:
+            f.write("v = 3\n")
+        rc_git("add", "-A")
+        rc_git("commit", "-qm", "C2")
+        rc_c2 = subprocess.run(["git", "-C", rc_repo, "rev-parse", "HEAD"], capture_output=True,
+                               text=True, check=True).stdout.strip()
+        os.environ["CONTRACT_TIP"] = rc_c2
+        rc_seen.clear()
+        ct.run_check(rc_rows["by_id"]["step2"], rc_prog, rc_repo, rc_c2, "rc", {}, "k", twin=True)
+        rc_seen.clear()
+        ct.run_check(rc_rows["by_id"]["floor.check"], rc_prog, rc_repo, rc_c2, "rc", {}, "k", twin=True)
+        check(dict(rc_bases[-2:]).get("step2") == rc_c1 and dict(rc_bases[-2:]).get("floor.check") == rc_sha,
+              f"N7 a row with deps mutates its step's own diff, a row without deps the pin's: "
+              f"{[(i, b[:12]) for i, b in rc_bases[-2:]]} C1={rc_c1[:12]} T0={rc_sha[:12]}")
     finally:
         ct.run_capped, ct._mutation_floor, ct.time, ct.run_check, ct._verify_expect_base_fail = rc_real
         for k, v in rc_old.items():

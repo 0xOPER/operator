@@ -1741,6 +1741,12 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             _apply_candidate_diff(repo, step_base, commit, export, allowed_writes, resolved_oracles, row["id"])
         else:
             export_commit(repo, commit, export)
+            if row.get("deps") and check_seat_writes:
+                # a row with deps measures its step's own diff, the step's parent to the
+                # candidate, as a sealed row does (the M3 review's N7: diffed from the pin,
+                # the second task's floor was measured against the first task's source too);
+                # a row without deps keeps the pin
+                base = _step_parent_of(repo, pin, commit)
         if transplant is not None:
             cand_sha, test_patterns = transplant
             try:

@@ -599,7 +599,9 @@ More power to act needs stronger evidence law, not weaker.
   engine mutates the candidate's changed source and the row's own tests must
   kill a share of the mutants. Built: `scripts/ast-mutants.py`'s generator
   makes the mutants of the changed Python source (outside the oracle, the
-  row's `test_paths` and test files); `test_paths` names tests, a test file
+  row's `test_paths` and test files; for a row with `deps` the change is the
+  step's own, from the step's parent, as it is for a sealed row, and for a
+  row without it is from the pin); `test_paths` names tests, a test file
   or a directory under a test directory, and validate refuses anything else,
   since a path named there is kept whole on the hollow twin and never mutated
   (source named there used to pass every guard); the row's check runs once per mutant
