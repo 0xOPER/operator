@@ -50,7 +50,7 @@ that.
 | Branch | Today | Charter model | Status |
 |---|---|---|---|
 | Legislature | signs `team.toml` and `contract.toml` per program | signs a **charter**: powers, purse, rules of evidence, reserved questions. Once, standing | `[[environment.<name>]]` blocks are signed and enforced; the rest is specified here |
-| Executive | `[seat.op]`: five triage verbs, no plan | the **manager**: every power to act inside the charter, through one door | M4 |
+| Executive | `[seat.op]`: six triage verbs, no plan | the **manager**: every power to act inside the charter, through one door | in progress (M4, first stage): the door is built and six verbs go through it (section 6); the rest is specified |
 | Judiciary | engine, zero LLM | unchanged, plus the environment runner, reach policy and plan audit | environment runner built; reach policy M2 |
 
 The signed object moves up one level: from the plan to the rules for making
@@ -355,22 +355,36 @@ hides), written before any worker exists.
 
 The manager is any orchestrator: OPERATOR's own seat, or an external tool. It
 reaches the engine through exactly one door, `operator ctl`, a small CLI on its
-PATH, also exposed as an MCP server.
+PATH, also exposed as an MCP server (the exposure is M5).
 
-| Verb | What it does | Bound | Never |
-|---|---|---|---|
-| `plan.set` | replaces the run's task graph | every row passes lint; each version hash-chained | remove a check from a task that already has a green review without the owner's signature |
-| `task.add` | adds a task | same | |
-| `task.skip`, `task.defer` | closes or postpones a task with a reason | not on a task the charter marks `must` | erase a red verdict or a non-goal |
-| `spawn`, `reassign` | dispatches, or moves a task to another worker, adapter or model | concurrency ceiling | choose the reviewer |
-| `reply` | advisory guidance to a worker | as today | instruct as an authority |
-| `rebudget` | moves allocation between seats and tasks | charter ceilings | raise a ceiling |
-| `env.run` | runs a command in a signed environment | signed specs only | see a container socket |
-| `net.allow` | allows a host for a while | the `declared` rule | touch the deny classes |
-| `review.request` | asks for a verdict | review law | pick a friendlier reviewer |
-| `evidence.attach` | attaches operator-supplied evidence | labelled as such | label it sealed |
-| `escalate.owner` | asks a reserved question with the exact ask | reserved classes only | resolve it |
-| `retry`, `resolve`, `cancel`, `stop` | as today | as today | resolve a protected escalation, resume after a stop |
+| Verb | What it does | Bound | Never | Status |
+|---|---|---|---|---|
+| `plan.set` | replaces the run's task graph | every row passes lint; each version hash-chained | remove a check from a task that already has a green review without the owner's signature | specified; refused as unknown through the door |
+| `task.add` | adds a task | same | | specified |
+| `task.skip`, `task.defer` | closes or postpones a task with a reason | not on a task the charter marks `must` | erase a red verdict or a non-goal | specified |
+| `spawn`, `reassign` | dispatches, or moves a task to another worker, adapter or model | concurrency ceiling | choose the reviewer | specified |
+| `reply` | advisory guidance to a worker | as today: 2000 characters, riding the task's next attempt as mail tagged advisory | instruct as an authority | through the door |
+| `rebudget` | moves allocation between seats and tasks | charter ceilings | raise a ceiling | specified (the purse is the stage after) |
+| `env.run` | runs a command in a signed environment | signed specs only | see a container socket | specified; the worker's door (section 4) is built, this verb is not |
+| `net.allow` | allows a host for a while | the `declared` rule | touch the deny classes | through the door |
+| `review.request` | asks for a verdict | review law | pick a friendlier reviewer | specified |
+| `evidence.attach` | attaches operator-supplied evidence | labelled as such | label it sealed | specified |
+| `escalate.owner` | asks a reserved question with the exact ask | reserved classes only | resolve it | specified |
+| `retry`, `resolve`, `cancel`, `stop` | as today | as today | resolve a protected escalation, resume after a stop | through the door |
+
+**Status of the door (M4, first stage).** It is built. The seat that holds the
+operator role (today `[seat.op]` with an adapter) gets a socket in its jail,
+`/op-ctld.sock`, served by the engine from outside it (`bin/ctl.py`), and
+`operator ctl <verb> key=value ...` first on that jail's PATH. The six verbs
+marked *through the door* call the same engine functions the seat's report
+directive calls, so each keeps its guards and has one implementation behind two
+transports; the other eleven verbs, in nine rows of the table, are refused as
+unknown, each with the arm that will demand its never the day it lands. Every
+request is validated against one table of verbs, bounded, answered in JSON,
+and is one row of the call log. The six reserved questions of section 7 are no
+verb's to reach: a request that names a run, a reviewer, a verdict, a label,
+a grant, a ceiling or a test is refused by name. `docs/authoring.md` has the
+grammar, the verbs and the refusal codes.
 
 The manager may also hold a worker seat if it wants to write code. That seat
 passes the same gates as any worker.
@@ -665,7 +679,7 @@ each row by delegation.
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
-| M4 | The manager | triage seat becomes executive | open |
+| M4 | The manager | triage seat becomes executive | in progress, first stage: the door is built. The seat that holds the operator role has `operator ctl` in its jail, six verbs go through it with their guards and one row of the call log per request, every refusal carries a stable code and its fix, and the plan's abuse table is written as arms (section 6). Open: the other eleven verbs, the stop law, the purse, the cell, the goal, the exit programs |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |
 
