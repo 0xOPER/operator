@@ -3276,8 +3276,16 @@ NEUTERS = [
      '        return {"known_red_error": str(e)[:200], "derived_hollow": {}}',
      '        return {"known_red_error": str(e)[:200]}', 'bin/run.py --first-level'),
     ('RN-digest-unmeasured', RN,
-     '            for rid_u, why_u in sorted((doc.get("known_red_unmeasured") or {}).items()):',
-     '            for rid_u, why_u in ():'),
+     '           for rid_u, why_u in sorted((baseline.get("known_red_unmeasured") or {}).items())]',
+     '           for rid_u, why_u in ()]'),
+    # the digest names what the JSON names, and start says what it could not measure (the M3
+    # review's N11)
+    ('RN-digest-reviewed-rows', RN,
+     '                print(f"  reviewed-only rows: {\' \'.join(doc[\'reviewed_only_rows\'])}")',
+     '                pass'),
+    ('RN-start-unmeasured', RN,
+     '        for ln_u in _unmeasured_lines(baseline):\n            print(ln_u)',
+     '        for ln_u in ():\n            print(ln_u)'),
     # a refused contract is not "none yet" (the M3 review's F6): named, and the digest exits 1
     ('RN-report-refused', RN,
      '            doc["claims"] = f"the contract no longer loads: {e}"',

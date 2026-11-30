@@ -583,6 +583,21 @@ def cmd_start(prog, run_name, autonomy, source=None):
         print(f"baseline: {' '.join(baseline['known_red'])} already red at the base "
               "(the known-red baseline: still a red at the gate until it is fixed, or the "
               "owner takes the row out of the contract)")
+    if baseline is not None:
+        # said where it was found, in the digest's words (the M3 review's N11)
+        for ln_u in _unmeasured_lines(baseline):
+            print(ln_u)
+
+
+def _unmeasured_lines(baseline):
+    """The sentences for a baseline that could not be measured, row by row and as a
+    whole: the digest prints them indented (it holds the baseline) and start prints
+    them as it measures it (the M3 review's N11: start used to say nothing)."""
+    out = [f"baseline not measured: {rid_u} ({why_u})"
+           for rid_u, why_u in sorted((baseline.get("known_red_unmeasured") or {}).items())]
+    if baseline.get("known_red_error"):
+        out.append(f"the baseline could not be measured: {baseline['known_red_error']}")
+    return out
 
 
 def _known_red(prog, parent, base_commit, rows):
@@ -2934,10 +2949,11 @@ def cmd_report(prog, run_name, as_json):
                 print("  known red at the base (the derived baseline; each is still a red at "
                       "the gate: fix it, or the owner takes the row out of the contract): "
                       f"{' '.join(doc['known_red'])}")
-            for rid_u, why_u in sorted((doc.get("known_red_unmeasured") or {}).items()):
-                print(f"  baseline not measured: {rid_u} ({why_u})")
-            if doc.get("known_red_error"):
-                print(f"  the baseline could not be measured: {doc['known_red_error']}")
+            if doc.get("reviewed_only_rows"):
+                # what the JSON names under reviewed_only_rows, named (the M3 review's N11)
+                print(f"  reviewed-only rows: {' '.join(doc['reviewed_only_rows'])}")
+            for ln_u in _unmeasured_lines(doc):
+                print("  " + ln_u)
     return 1 if doc.get("closure") or doc.get("contract") == "refused" else 0
 
 
@@ -4362,6 +4378,26 @@ def selftest():
               and "promoted -- evidence: 2 sealed, 1 environment receipt" in out_nxt
               and "passed    sign seat=owner attempt mix-003 promoted -- evidence: 1 human" in out_nxt,
               f"OP4c the digest and each task's line carry the mix: {out_mix} {out_nxt}")
+        # OP4n (the M3 review's N11) the digest names what the JSON names: the reviewed-only
+        # rows by id, and at start the two sentences for a baseline that could not be
+        # measured (a scripted baseline: one reviewed-only row, one unmeasured one)
+        check("  reviewed-only rows: docs" in out_mix,
+              f"OP4n the digest names its reviewed-only rows: {out_mix[-300:]!r}")
+        # ... and start says them as it measures: a real start, the baseline scripted (one
+        # row the pin could not speak for)
+        real_kr11 = globals()["_known_red"]
+        globals()["_known_red"] = lambda *_a, **_k: {
+            "known_red": [], "known_red_unmeasured": {"tests.pytest": "ro path 'x' doesn't exist"},
+            "derived_hollow": {}}
+        buf_say = _io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_say):
+                cmd_start(prog, "unm1", "attended")
+        finally:
+            globals()["_known_red"] = real_kr11
+        check("baseline not measured: tests.pytest (ro path 'x' doesn't exist)" in buf_say.getvalue()
+              and "baseline not measured" in buf_say.getvalue().split("started")[1],
+              f"OP4n start says what it could not measure, in the digest's words: {buf_say.getvalue()!r}")
         # a signed ruling over a program that has since moved does not verify: dropped and
         # named with the reason (the copy keeps this program whole for the arms below)
         prog_moved = os.path.join(base, "pmix-moved")
