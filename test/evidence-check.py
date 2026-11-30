@@ -819,6 +819,94 @@ def main():
           and floor_of({"contract": TP_ROW.replace('expect_base_fail = true\ntest_paths = ["tests"]\n', ""),
                         "charter": CHARTER}) is None,
           "F1 the charter's floor is the default for a row with its own tests; a row may raise it")
+    # N8a (the third review) the charter's floor reaches a row through its tests: under a
+    # charter floor an expect_base_fail row that names no tests is refused at load, the fix
+    # named. Before: it loaded with no floor and passed lint
+    floor_refused({"contract": TP_ROW.replace('test_paths = ["tests"]\n', ""), "charter": CHARTER},
+                  "name the row's tests", "N8a an expect_base_fail row with no test_paths has no floor under a charter floor")
+    check(floor_of({"contract": TP_ROW.replace('test_paths = ["tests"]\n', "").replace(
+        'expect_base_fail = true\n', '')}) is None,
+        "N8a a row with neither tests nor expect_base_fail still has no floor, as before")
+    # N8b only "tests ran and failed" is a base-fail: with test_paths transplanted, a base
+    # run's rc 4 (a usage error: the path the cmd names is not there) and 2 (no such script)
+    # refuse as 5, 126 and 127 do. Before: the proof passed on them
+    import types as _types8
+    real_check_n8, real_sh_n8, real_pin_n8 = ct.run_check, ct.sh, os.environ.get("CONTRACT_PIN")
+    os.environ["CONTRACT_PIN"] = "b" * 40
+    ct.sh = lambda _argv, **_k: _types8.SimpleNamespace(returncode=0, stdout="b" * 40 + "\n", stderr="")
+    try:
+        answers8 = {}
+        for code8 in (2, 4, 5, 126, 127, 1):
+            ct._BASE_FAIL_CACHE.clear()
+            ct.run_check = lambda *_a, _c=code8, **_k: (_c, None, "base", {})
+            answers8[code8] = ct._verify_expect_base_fail(
+                {"id": "impl", "cmd": f"python3 -m pytest real_tests  # {code8}", "test_paths": ["README.md"],
+                 "timeout": 600}, "/nope", "/nope", "d" * 40, "-", {}, "p")
+    finally:
+        ct.run_check, ct.sh = real_check_n8, real_sh_n8
+        ct._BASE_FAIL_CACHE.clear()
+        if real_pin_n8 is None:
+            os.environ.pop("CONTRACT_PIN", None)
+        else:
+            os.environ["CONTRACT_PIN"] = real_pin_n8
+    check(all(answers8[c8][0] is False and f"exited rc={c8}" in answers8[c8][1] and "usage error" in answers8[c8][1]
+              for c8 in (2, 4, 5, 126, 127)) and answers8[1][0] is True,
+          f"N8b a base run that did not run the tests is no base-fail: {answers8}")
+    # N8c a guard that is already false at runtime is no mutant: TYPE_CHECKING
+    muts_tc = mutants_of([("src/calc.py", b"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    raise ImportError\n"
+                                     b"\n\ndef f(a):\n    if a > 1:\n        return 1\n    return a\n")])
+    check(not [m for m in muts_tc if m["kind"] == "guard_off" and m["orig"] == "TYPE_CHECKING"]
+          and [m["orig"] for m in muts_tc if m["kind"] == "guard_off"] == ["a > 1"],
+          f"N8c the generator makes no mutant of a TYPE_CHECKING guard, and still mutates a real one: "
+          f"{[(m['kind'], m['orig']) for m in muts_tc]}")
+    # F2b (the third review's three roads to zero mutants, each under the floor's own refusal):
+    # product code in a file that reads as a test, and a module wrapped in a __main__ guard,
+    # yield no mutant and end red, unmeasured; arithmetic-only code, the third road, yields
+    # mutants since F2 and is measured
+    real_source_r, real_check_r = ct.changed_source, ct.run_check
+    # road A through the real changed_source: the product code in a file that reads as a test
+    roadA = tempfile.mkdtemp(prefix="roadA.")
+    repoA = os.path.join(roadA, "repo")
+    os.makedirs(os.path.join(repoA, "src"))
+
+    def gitA(*a):
+        subprocess.run(["git", "-C", repoA, *a], check=True, capture_output=True, env=genv5,
+                       stdin=subprocess.DEVNULL)
+    gitA("init", "-q")
+    with open(os.path.join(repoA, "src", "calc.py"), "w") as f:
+        f.write("v = 1\n")
+    gitA("add", "-A")
+    gitA("commit", "-qm", "T0")
+    t0A = subprocess.run(["git", "-C", repoA, "rev-parse", "HEAD"], capture_output=True, text=True,
+                         check=True).stdout.strip()
+    with open(os.path.join(repoA, "src", "calc_test.py"), "w") as f:
+        f.write("def f(x):\n    if x > 1:\n        return 1\n    return 0\n")
+    gitA("add", "-A")
+    gitA("commit", "-qm", "C1: the work in a file that reads as a test")
+    c1A = subprocess.run(["git", "-C", repoA, "rev-parse", "HEAD"], capture_output=True, text=True,
+                         check=True).stdout.strip()
+
+    def road(source):
+        ct.changed_source = lambda *_a, _s=source, **_k: [("src/calc.py", _s)]
+        return ct._mutation_floor(dict(sealed, mutation_floor=1.0, timeout=600), "/nope", "/nope",
+                                  "d" * 40, "-", {}, "p", "b" * 40, ([], []), 1.0)
+
+    ct.run_check = lambda *_a, **_k: (1, None, "m", {})
+    try:
+        named = ct.changed_source(repoA, t0A, c1A, ([], []))
+        rcA, noteA, factsA = ct._mutation_floor(dict(sealed, mutation_floor=1.0, timeout=600), "/p", repoA,
+                                                c1A, "-", {}, "p", t0A, ([], []), 1.0)
+        rcB, noteB, factsB = road(b'if __name__ == "__main__":\n    def f(x):\n        if x > 1:\n'
+                                  b'            return 1\n        return 0\n')
+        rcC, _noteC, factsC = road(b"def add(a, b):\n    return a + b\n")
+    finally:
+        ct.changed_source, ct.run_check = real_source_r, real_check_r
+    shutil.rmtree(roadA, ignore_errors=True)
+    check(named == [] and rcA == 1 and factsA.get("unmeasured") == "no-mutant" and b"unmeasured" in noteA
+          and rcB == 1 and factsB.get("unmeasured") == "no-mutant" and b"unmeasured" in noteB
+          and rcC == 0 and factsC == {"mutants": "2", "killed": "2"},
+          f"F2b the roads to zero mutants end red and unmeasured, and arithmetic-only code is "
+          f"measured since F2: A={factsA} B={factsB} C={factsC}")
     # F2 the wall cap sizes the sample (on a coarse rung, so timing noise moves the count
     # rarely); the cap and the diff bound it. N6b (the third review): over one mutant's
     # deadline, the same number the run gives it, so a sample in which every mutant hangs to

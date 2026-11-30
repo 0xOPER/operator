@@ -3031,6 +3031,18 @@ NEUTERS = [
     ('CT-floor-step-diff', CT,
      '            base = _step_parent_of(repo, pin, commit)\n',
      '            base = pin\n', 'test/evidence-check.py'),
+    # three ways around the charter's floor (the M3 review's N8): an expect_base_fail row that
+    # names no tests, a decoy test_paths on a code that means the runner did not run, and a
+    # guard already false at runtime
+    ('CT-floor-needs-tests', CT,
+     '        elif charter_floor is not None and row.get("expect_base_fail"):',
+     '        elif False:', 'test/evidence-check.py'),
+    ('CT-basefail-codes', CT,
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):',
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (5, 126, 127):', 'test/evidence-check.py'),
+    ('AM-type-checking', AM,
+     '            if not (isinstance(t, ast.Constant) and t.value is False) and not _is_type_checking(t):',
+     '            if not (isinstance(t, ast.Constant) and t.value is False):', 'test/evidence-check.py'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

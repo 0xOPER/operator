@@ -133,6 +133,13 @@ def _in_excluded(lineno, ranges):
     return any(lo <= lineno <= hi for lo, hi in ranges)
 
 
+def _is_type_checking(test):
+    """`TYPE_CHECKING` or `typing.TYPE_CHECKING`: false at runtime, so a guard on it mutated to
+    `if False:` is the same code, a mutant no test can kill; the generator makes none of it."""
+    return ((isinstance(test, ast.Name) and test.id == "TYPE_CHECKING")
+            or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"))
+
+
 def _is_terminating_stmt(stmt):
     if isinstance(stmt, (ast.Raise, ast.Return)):
         return True
@@ -235,7 +242,7 @@ def generate_for_source(rel, src, limit=0, wide=False):
         elif isinstance(node, ast.If) and not node.orelse and node.body \
                 and _is_terminating_stmt(node.body[0]) and node.test.end_lineno is not None:
             t = node.test
-            if not (isinstance(t, ast.Constant) and t.value is False):
+            if not (isinstance(t, ast.Constant) and t.value is False) and not _is_type_checking(t):
                 s_b, e_b = _span_bytes(offs, t.lineno, t.col_offset, t.end_lineno, t.end_col_offset)
                 candidates.append((t.lineno, t.col_offset, "guard_off", s_b, e_b, "False"))
         # 6-10. the wide classes (the evidence law's floor): only when asked for

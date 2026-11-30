@@ -609,7 +609,12 @@ More power to act needs stronger evidence law, not weaker.
   floor, the share and the surviving mutants' ids. The floor is the row's own
   ask or the charter's `[evidence].min_mutation_kill`, which reaches every row
   with `test_paths`; a row may raise it, never lower it, and nothing runs
-  without a charter. Caps: at most 40 mutants per row and a 600-second wall.
+  without a charter. Under a charter floor an `expect_base_fail` row that names
+  no tests is refused at load (it had no floor and passed lint); a base run
+  that did not run the tests (rc 4, 2, 5, 126, 127 with `test_paths`
+  transplanted) is no base-fail; and a guard on `TYPE_CHECKING`, false at
+  runtime, is never mutated: its mutant would be the same code, and no test
+  could kill it. Caps: at most 40 mutants per row and a 600-second wall.
   The sample is sized from the candidate's own measured run time, taken
   before any twin runs, and taken evenly by position, so it is the same
   sample every time: the wall over one mutant's deadline (four times the

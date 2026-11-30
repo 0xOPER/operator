@@ -845,6 +845,13 @@ def load(prog, hollow=None):
                 row["mutation_floor"] = float(floor)
             elif charter_floor is not None:
                 row["mutation_floor"] = float(charter_floor)
+        elif charter_floor is not None and row.get("expect_base_fail"):
+            # the charter's floor reaches a row through its tests; an expect_base_fail row
+            # that names none had no floor at all, and passed lint (the M3 review's N8)
+            raise Finding(f"row {rid}: an expect_base_fail row with no test_paths has no "
+                          f"mutation floor, and the charter's min_mutation_kill = {charter_floor:g} "
+                          "reaches a row through its tests: name the row's tests "
+                          "(test_paths = [\"tests\"]), or drop expect_base_fail")
     for rid, row in by_id.items():
         for d in row["deps"]:
             if d not in by_id:
@@ -2023,8 +2030,11 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
         _BASE_FAIL_CACHE[ck] = brc
     if _BASE_FAIL_CACHE[ck] == 0:
         return False, f"expect_base_fail check exited 0 on base {pin_sha[:12]} (vacuous check)", pin_sha
-    if tpaths and _BASE_FAIL_CACHE[ck] in (5, 126, 127):
-        return False, f"transplanted test_paths exited rc={_BASE_FAIL_CACHE[ck]} on base {pin_sha[:12]} (no tests collected or missing runner)", pin_sha
+    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):
+        # only "tests ran and failed" is a base-fail: 5 (none collected), 126 and 127 (no
+        # runner), and 4 and 2 (a usage error: the path the cmd names is not there, no such
+        # script) mean the runner did not run (the M3 review's N8)
+        return False, f"transplanted test_paths exited rc={_BASE_FAIL_CACHE[ck]} on base {pin_sha[:12]} (no tests collected, a usage error, or missing runner)", pin_sha
     step_base = _step_parent_of(repo, pin_sha, commit)
     if row.get("deps") and step_base != pin_sha:
         sck = (prog_key, row["id"], row["cmd"], step_base, tpaths, commit if tpaths else "", "step")
@@ -2036,8 +2046,8 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
         sbc = _BASE_FAIL_CACHE[sck]
         if sbc == 0:
             return False, f"expect_base_fail check exited 0 on step parent {step_base[:12]} (vacuous chained check)", pin_sha
-        if tpaths and sbc in (5, 126, 127):
-            return False, f"transplanted test_paths exited rc={sbc} on step parent {step_base[:12]} (no tests collected or missing runner)", pin_sha
+        if tpaths and sbc in (2, 4, 5, 126, 127):
+            return False, f"transplanted test_paths exited rc={sbc} on step parent {step_base[:12]} (no tests collected, a usage error, or missing runner)", pin_sha
     return True, "", pin_sha
 
 

@@ -374,11 +374,17 @@ the tests kill less than that share. The red names the floor, the share and the
 surviving mutants' ids. A program's `charter.toml` may set
 `[evidence].min_mutation_kill` as the default for every row with `test_paths`; a
 row may raise its floor and never lower the charter's, and the floor never runs
-in a program without a charter. The mutants are the generator's comparisons and
+in a program without a charter. The charter's floor reaches a row through its
+tests: under a charter floor an `expect_base_fail` row that names no
+`test_paths` is refused at load (`name the row's tests`). With `test_paths`
+transplanted onto the base, only a base run that means the tests ran and failed
+is a base-fail: rc 4 and 2 (a usage error: the path the cmd names is not there,
+no such script) refuse as 5, 126 and 127 do. The mutants are the generator's comparisons and
 guards and, for the floor, its wide classes: arithmetic swaps (`+`/`-`, `*`/`/`,
 also augmented), numeric constants, a loop that iterates nothing and a return of
-`None`. Left out on purpose: string constants, `%`, `//`, `**`, lookups and
-statement deletion. No mutant is not a met floor: a row whose changed source
+`None`. Left out on purpose: string constants, `%`, `//`, `**`, lookups,
+statement deletion, and a guard on `TYPE_CHECKING`, which is false at runtime
+and whose mutant would be the same code. No mutant is not a met floor: a row whose changed source
 yields none is red when its floor is above zero, and the red says so
 (`unmeasured`); a floor of zero asks nothing and its result says `mutants=0`.
 The limit: a test that only hashes the source kills every mutant and meets the
