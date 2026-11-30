@@ -5127,6 +5127,21 @@ def selftest():
         r_jail = read_jail(ro=[rd_x], read=[rd_x], network=["pypi.org"])
         check(r_jail.count(rd_x) == 4 and "REFUSED" not in str(r_jail),
               f"R-ro ro and read beside network: the one waiver covers both: {str(r_jail)[:120]}")
+        # R-env (M2 beside the review's F15): a read seat beside network that
+        # also holds env is asked its waiver first, before the environment
+        # door's binds; the budget that door opens with is the turn's own
+        # (arm S-env)
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k)
+        r_jail = read_jail(read=[rd_x], network=["pypi.org"], env=["tests"])
+        check(isinstance(r_jail, str) and "a read grant" in r_jail and "rule-of-two" in r_jail,
+              f"R-env a read seat beside network is asked its waiver before any door: {str(r_jail)[:200]}")
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k, waivers=["rule-of-two"])
+        r_jail = read_jail(read=[rd_x], network=["pypi.org"], env=["tests"])
+        check(isinstance(r_jail, str) and "environment door isn't up" in r_jail,
+              f"R-env the waiver signed, the environment door is what the jail asks for next: "
+              f"{str(r_jail)[:200]}")
         shutil.rmtree(rd_ds, ignore_errors=True)
 
         # S-clone the writable clone (M2): asked for by the seat's shell grant and

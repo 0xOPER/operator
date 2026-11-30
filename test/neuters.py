@@ -2264,6 +2264,13 @@ NEUTERS = [
     ('TM-read-twice', 'bin/team.py',
      '            if len(set(reads)) != len(reads):\n',
      '            if False:\n'),
+    # the read class beside the review's open question 12: the load reads the
+    # charter through environment.specs() for the seat's environments, and that
+    # call is what makes a charter past its not_after refuse every door that
+    # loads the team, before the read list is honoured (arm R-standing)
+    ('TM-standing', 'bin/team.py',
+     '    declared = _charter_environments(prog)\n',
+     '    declared = {}\n'),
     ('SP-read-meta', 'bin/spawn.py',
      '        read = list(seat_doc.get("read") or [])\n',
      '        read = []\n'),
