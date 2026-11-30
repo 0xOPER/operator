@@ -2141,25 +2141,34 @@ def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
 
 
 def _receipts_of(rd, t):
-    """The engine's receipts for a task's latest attempt (its contract.json), or []."""
+    """The engine's receipts for a task's latest attempt (its contract.json), and why
+    there are none: (receipts, why). The why is what a passed task's line says when
+    it should hold receipts and does not (the review's F3: the mix used to fall back
+    to the rows' shape, and a task whose receipts were gone read sealed)."""
     aid = latest_attempt(rd, t["seat"], t["task"])
-    cpath = os.path.join(rd, "attempts", aid, "contract.json") if aid else ""
-    if not (cpath and os.path.isfile(cpath) and not os.path.islink(cpath)):
-        return []
+    if not aid:
+        return [], "no attempt of the task left a directory"
+    cpath = os.path.join(rd, "attempts", aid, "contract.json")
+    if os.path.islink(cpath):
+        return [], f"attempts/{aid}/contract.json is a link"
+    if not os.path.isfile(cpath):
+        return [], f"attempts/{aid} holds no contract.json"
     try:
         cdoc = json.load(open(cpath, encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], f"attempts/{aid}/contract.json does not read as JSON"
     if isinstance(cdoc, dict) and isinstance(cdoc.get("receipts"), list):
-        return cdoc["receipts"]
-    return []
+        return cdoc["receipts"], ""
+    return [], f"attempts/{aid}/contract.json holds no list of receipts"
 
 
-def _task_mix(ct, t, receipts=()):
+def _task_mix(ct, t, receipts=(), passed=False, signed=None, missing=""):
     """One task's evidence mix, computed by the engine (contract.task_mix) from the
-    rows and the receipts their results filed."""
+    rows, the receipts their results filed, and whether the task has passed (then only
+    what was earned counts)."""
     import contract as _ct_mod
-    return _ct_mod.task_mix(_ct_mod.task_rows_for(ct, t["task"]), receipts)
+    return _ct_mod.task_mix(_ct_mod.task_rows_for(ct, t["task"]), receipts,
+                            passed=passed, signed=signed, missing=missing)
 
 
 def _mix_line(mix):
@@ -2203,7 +2212,8 @@ def cmd_next(prog, run_name, as_json):
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
         # it ran, by its rows' shape until then
-        t["evidence"] = _task_mix(ct, t, _receipts_of(rd, t))
+        receipts, why = _receipts_of(rd, t)
+        t["evidence"] = _task_mix(ct, t, receipts, passed=t["state"] == "passed", missing=why)
     if all(t["state"] == "passed" for t in tasks) and tasks:
         action, reason = "done", "every task passed"
     elif any(t["state"] == "escalated" for t in tasks):
@@ -2756,14 +2766,17 @@ def cmd_report(prog, run_name, as_json):
             # each task's mix; a row not run yet keeps its shape's label
             labels, task_mixes = {}, {}
             for t in ts:
-                receipts = _receipts_of(rd, t)
+                # what the results earned, read from the engine's own receipts; a task
+                # that passed counts by its receipts alone (contract.task_mix)
+                receipts, why = _receipts_of(rd, t)
                 by = {r.get("id"): r for r in receipts if isinstance(r, dict)}
                 trows = _ct_mod.task_rows_for(ct, t["task"])
                 for crow in trows:
                     if isinstance(by.get(crow["id"]), dict):
                         labels[crow["id"]] = _ct_mod.result_evidence(
                             crow, by[crow["id"]].get("rc", 1), by[crow["id"]])
-                task_mixes[t["task"]] = _ct_mod.task_mix(trows, receipts)
+                task_mixes[t["task"]] = _ct_mod.task_mix(trows, receipts, passed=t["state"] == "passed",
+                                                         missing=why)
             done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
             for t in ts:
                 if t["state"] == "passed":
@@ -2773,10 +2786,14 @@ def cmd_report(prog, run_name, as_json):
                 task_mixes[t["task"]]["environment_receipts"] for t in ts if t["state"] == "passed")
             signed = _signed_rows(prog)
             done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)
-            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)
+            # the claims line reads what the results earned, row by row: a row that ran
+            # wears the label its receipt earned (never its shape), and a row that did
+            # not run counts nowhere but under the pin's verdict, below
+            sealed_ran = sum(1 for lab in labels.values() if lab == "sealed")
             # a derived row the pin's hollow twin made reviewed-only is one before it runs
             reviewed_only = sorted(set(reviewed_only) | {
-                crow["id"] for crow in ct["rows"] if crow["id"] not in labels
+                crow["id"] for crow in ct["rows"] if "pin_twin" in crow
+                and crow["id"] not in labels
                 and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})
             known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
@@ -2823,7 +2840,7 @@ def cmd_report(prog, run_name, as_json):
                 doc["known_red_error"] = run["known_red_error"]
             doc["autonomy_metrics"] = _compute_autonomy_metrics(prog, rd, run, rows, ct, ts)
             doc["claims"] = (
-                f"tasks_done={n_done}/{len(ts)} sealed_rows={ev_counts['sealed']} "
+                f"tasks_done={n_done}/{len(ts)} sealed_rows={sealed_ran} "
                 f"differential_rows={ev_counts['expect_base_fail']} "
                 f"usd={usd_total:.4f} context_tokens={int(ctx_total)} "
                 f"reviewed_only_rows={len(reviewed_only)} "
@@ -4233,6 +4250,75 @@ def selftest():
               and "promoted -- evidence: 2 sealed, 1 environment receipt" in out_nxt
               and "ready     sign seat=owner  -- evidence: 1 human" in out_nxt,
               f"OP4c the digest and each task's line carry the mix: {out_mix} {out_nxt}")
+
+        # a finished run of `body` (the mix program's team and charter) whose tasks passed
+        # with the given attempts: [(attempt id, task, receipts or None)], and no
+        # contract.json where the receipts are None
+        def digest_run(name, body, attempts):
+            p = spawn_mod._program(home, "pd" + name, team_body=mix_team, contract_body=body)
+            shutil.copyfile(os.path.join(prog_mix, "charter.toml"), os.path.join(p, "charter.toml"))
+            rdig = run_dir_of("dg" + name)
+            os.makedirs(os.path.join(rdig, "attempts"), exist_ok=True)
+            _save_run(rdig, {"state": "done", "autonomy": "attended", "program": p,
+                             "run": "dg" + name, "started_at": time.time()})
+            with open(os.path.join(rdig, "ledger.tsv"), "w") as f:
+                for i, (aid, task, _recs) in enumerate(attempts):
+                    f.write(f"{aid}\tw\t{task}\t1.0000\tsettled\t2026-01-01T00:{i:02d}:00Z\n")
+            for aid, _task, recs in attempts:
+                adir = os.path.join(rdig, "attempts", aid)
+                os.makedirs(adir)
+                with open(os.path.join(adir, "supervisor.json"), "w") as f:
+                    json.dump({"rc": 0, "cost": 0.1}, f)
+                with open(os.path.join(adir, "collected.json"), "w") as f:
+                    json.dump([{"file": "report.json", "body": json.dumps({"summary": "ok"})}], f)
+                if recs is not None:
+                    with open(os.path.join(adir, "contract.json"), "w") as f:
+                        json.dump({"ok": True, "receipts": recs}, f)
+                open(os.path.join(adir, "promoted"), "w").close()
+            return p, rdig
+
+        def digest_of(p, name, as_json):
+            buf_d = _io.StringIO()
+            with contextlib.redirect_stdout(buf_d):
+                cmd_report(p, "dg" + name, as_json)
+            return json.loads(buf_d.getvalue()) if as_json else buf_d.getvalue()
+
+        ADDED = ('[[row]]\nid = "added-later"\nstage = "s"\ndesc = "added after the pass"\nkind = "run"\n'
+                 'seat = "w"\nreviewer = "r"\ncmd = "true"\noracle = ["README.md"]\n')
+        WEAK = [{"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}]
+        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
+                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+                   "env": "tests"}]
+        # OP4d (the review's F3) the digest reads what the results earned, never the contract
+        # as it stands: a passed task whose receipts are gone counts nothing and its line
+        # says why; a row added after the pass is named and never counted by its shape;
+        # the claims line's counts are the earned ones
+        p_gone, _ = digest_run("gone", mix_body + ADDED, [("dg-gone-001", "suite", None),
+                                                          ("dg-gone-002", "docs", WEAK)])
+        rep_gone = digest_of(p_gone, "gone", True)
+        te_gone = rep_gone.get("task_evidence") or {}
+        check(rep_gone.get("done") == {"reviewed-only": 1, "sealed": 0, "author-reachable": 0,
+                                      "human": 0, "environment_receipts": 0}
+              and te_gone.get("suite", {}).get("receipts_missing") == "attempts/dg-gone-001 holds no contract.json"
+              and te_gone.get("suite", {}).get("sealed") == 0
+              and te_gone.get("docs", {}).get("reviewed_only_only") is True
+              and rep_gone.get("reviewed_only_rows") == ["docs"]
+              and "sealed_rows=0" in rep_gone["claims"] and "reviewed_only_rows=1" in rep_gone["claims"]
+              and "passed    suite -- evidence: receipts missing (attempts/dg-gone-001 holds no contract.json)"
+              in digest_of(p_gone, "gone", False),
+              f"OP4d a passed task with no readable receipts counts nothing and says so: "
+              f"{rep_gone.get('done')} {te_gone} {rep_gone.get('claims')}")
+        p_add, _ = digest_run("add", mix_body + ADDED, [("dg-add-001", "suite", SEALED),
+                                                        ("dg-add-002", "docs", WEAK)])
+        rep_add = digest_of(p_add, "add", True)
+        te_add = rep_add.get("task_evidence") or {}
+        out_add = digest_of(p_add, "add", False)
+        check(rep_add.get("done", {}).get("sealed") == 2 and te_add.get("suite", {}).get("sealed") == 2
+              and te_add.get("suite", {}).get("no_receipt") == ["added-later"]
+              and "sealed_rows=2" in rep_add["claims"]
+              and "passed    suite -- evidence: 2 sealed, 1 environment receipt; no receipt: added-later" in out_add,
+              f"OP4e a row of a passed task with no receipt is named, never counted by its shape: "
+              f"{rep_add.get('done')} {te_add.get('suite')} {out_add[-300:]}")
         # OP4b _auto_resolve_on_promote archives matching resolvable escalations (leaving protected ones)
         # and cmd_loop does not trip circuit breaker on notified=True when no unresolvable escalation exists
         ar_rd = os.path.join(home, "runs", "ar-test")

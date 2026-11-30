@@ -2964,6 +2964,28 @@ NEUTERS = [
     ('RN-digest-reviewed', RN,
      '            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)',
      '            reviewed_only = []'),
+    # the digest reads what the results earned (the review's F3): once a task has passed a
+    # row with no receipt is named and not counted by its shape, a passed task with no
+    # readable receipts counts nothing and says why, and the claims line counts the labels
+    # the receipts earned, never the contract's shape
+    ('CT-mix-passed', CT,
+     '        if rec is None and passed:',
+     '        if rec is None and passed and row["kind"] == "ruling":', 'test/evidence-check.py'),
+    ('CT-mix-missing', CT,
+     '    if passed and missing and any(r["kind"] != "ruling" and r.get("driver") != "external" for r in rows):',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-mix-named', CT,
+     '    if no_receipt:\n        mix["no_receipt"] = no_receipt',
+     '    if False:\n        mix["no_receipt"] = no_receipt', 'test/evidence-check.py'),
+    ('RN-report-passed', RN,
+     '                                                         missing=why)',
+     '                                                         passed=False, missing="")'),
+    ('RN-claims-earned', RN,
+     '                f"tasks_done={n_done}/{len(ts)} sealed_rows={sealed_ran} "',
+     '                f"tasks_done={n_done}/{len(ts)} sealed_rows={ev_counts[\'sealed\']} "'),
+    ('RN-receipts-why', RN,
+     '    if not os.path.isfile(cpath):\n        return [], f"attempts/{aid} holds no contract.json"',
+     '    if not os.path.isfile(cpath):\n        return [], ""'),
     ('RN-digest-known-red', RN,
      '            known_red = run.get("known_red") or []',
      '            known_red = []'),

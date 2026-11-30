@@ -2770,19 +2770,39 @@ def label_line(labels):
     return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"
 
 
-def task_mix(rows, receipts=()):
+def task_mix(rows, receipts=(), passed=False, signed=None, missing=""):
     """The evidence mix of one task's rows (docs/charter.md section 8): how many are
     sealed, author-reachable, reviewed-only and human, how many receipts came out of
     an environment, and whether the task closes on reviewed-only evidence only (it
     has machine rows, and every one of them is reviewed-only). A row with a receipt
     wears the label its result earned, computed again here from the row's shape and
     the verdict the receipt was filed with; a row not run yet counts by its shape.
-    A derived row whose hollow twin did not run at the pin is named under `twin_unrun`."""
+    Once the task has passed (`passed`) only what was earned counts (the review's
+    F3: the digest read the contract as it stood, not the results): a machine row
+    with no receipt is named under `no_receipt` and never counted by its shape, and
+    when `missing` says why a passed task that has machine rows holds no readable
+    receipts, nothing is counted and the mix says so. A ruling row in a passed task
+    counts as human only when `signed` names it. A derived row whose hollow twin
+    did not run at the pin is named under `twin_unrun`."""
+    if passed and missing and any(r["kind"] != "ruling" and r.get("driver") != "external" for r in rows):
+        return {**{k: 0 for k in LABEL_ORDER}, "environment_receipts": 0,
+                "reviewed_only_only": False, "receipts_missing": missing}
     got = {r.get("id"): r for r in receipts if isinstance(r, dict)}
     counts = {k: 0 for k in LABEL_ORDER}
     machine = weak = envs = 0
+    no_receipt, unsigned = [], []
     for row in rows:
         rec = got.get(row["id"])
+        if rec is None and passed:
+            if row["kind"] == "ruling":
+                if signed is None or row["id"] in signed:
+                    counts["human"] += 1
+                else:
+                    unsigned.append(row["id"])
+                continue
+            if row.get("driver") != "external":
+                no_receipt.append(row["id"])
+                continue
         ev = result_evidence(row, rec.get("rc", 1), rec) if rec is not None else label_of(row)
         counts[ev] = counts.get(ev, 0) + 1
         if row["kind"] != "ruling" and row.get("driver") != "external":
@@ -2791,6 +2811,10 @@ def task_mix(rows, receipts=()):
         envs += bool(rec and rec.get("env"))
     mix = {**counts, "environment_receipts": envs,
            "reviewed_only_only": machine > 0 and weak == machine}
+    if no_receipt:
+        mix["no_receipt"] = no_receipt
+    if unsigned:
+        mix["unsigned"] = unsigned
     unrun = unrun_rows(rows)
     if unrun:
         # a derived row whose hollow twin did not run at the pin: unknown, never clean,
@@ -2801,12 +2825,20 @@ def task_mix(rows, receipts=()):
 
 def format_mix(mix):
     """"3 sealed, 1 reviewed-only, 1 human, 2 environment receipts": a mix's counts
-    that are not zero, labels first, in a fixed order."""
+    that are not zero, labels first, in a fixed order; then what it names: a row of a
+    passed task with no receipt, a derived row whose twin did not run, a passed task
+    whose receipts are missing (then nothing is counted)."""
+    if mix.get("receipts_missing"):
+        return f"receipts missing ({mix['receipts_missing']})"
     parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]
     if mix.get("environment_receipts"):
         parts.append(f"{mix['environment_receipts']} environment receipt"
                      + ("" if mix["environment_receipts"] == 1 else "s"))
     line = ", ".join(parts) or "no rows"
+    if mix.get("no_receipt"):
+        line += "; no receipt: " + " ".join(mix["no_receipt"])
+    if mix.get("unsigned"):
+        line += "; ruling not verified: " + " ".join(mix["unsigned"])
     if mix.get("twin_unrun"):
         line += "; " + twin_unrun_line(mix["twin_unrun"])
     return line

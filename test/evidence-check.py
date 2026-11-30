@@ -676,6 +676,30 @@ def main():
           and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED}])["sealed"] == 1
           and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_GREEN}])[REVIEWED_ONLY] == 1,
           f"G1 a task's mix counts each label, the environment receipts and the git row: {g_mix}")
+    # G3 (the review's F3) once a task has passed only what was earned counts: a machine
+    # row with no receipt is named and not counted by its shape; a passed task with
+    # machine rows and no readable receipts counts nothing and says why; before the
+    # pass a row still counts by its shape
+    g_passed = task_mix(g_rows, g_rec[:1], passed=True)
+    g_missing = task_mix(g_rows, [], passed=True, missing="attempts/a holds no contract.json")
+    check(g_passed == {REVIEWED_ONLY: 0, "sealed": 1, "author-reachable": 0, "human": 1,
+                       "environment_receipts": 0, "reviewed_only_only": False,
+                       "no_receipt": ["lint", "docs", "notes", "paths"]}
+          and format_mix(g_passed) == "1 sealed, 1 human; no receipt: lint docs notes paths"
+          and g_missing == {REVIEWED_ONLY: 0, "sealed": 0, "author-reachable": 0, "human": 0,
+                            "environment_receipts": 0, "reviewed_only_only": False,
+                            "receipts_missing": "attempts/a holds no contract.json"}
+          and format_mix(g_missing) == "receipts missing (attempts/a holds no contract.json)"
+          and task_mix(g_rows, g_rec[:1]) == {REVIEWED_ONLY: 0, "sealed": 2, "author-reachable": 3,
+                                              "human": 1, "environment_receipts": 0,
+                                              "reviewed_only_only": False}
+          and "no_receipt" not in task_mix(g_rows, g_rec)
+          and task_mix(g_rows, g_rec[:1], passed=True, signed={"sign"})["human"] == 1
+          and task_mix(g_rows, g_rec[:1], passed=True, signed=set())["unsigned"] == ["sign"]
+          and format_mix(task_mix(g_rows, g_rec[:1], passed=True, signed=set()))
+          == "1 sealed; no receipt: lint docs notes paths; ruling not verified: sign",
+          f"G3 a passed task counts only what its receipts earned, and names the rest: "
+          f"{g_passed} {g_missing}")
     g_weak = task_mix([g_rows[2]], g_rec[2:])
     check(g_weak[REVIEWED_ONLY] == 1 and g_weak["reviewed_only_only"] is True
           and format_mix(g_weak) == "1 reviewed-only"
