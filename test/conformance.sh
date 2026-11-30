@@ -394,7 +394,10 @@ PY
       # the directory above, not a sibling, not through `..` or a link planted
       # in the directory that points out. The jail's read-only bind is the layer
       # proved on every adapter, so claude-code runs this cell with its CLI
-      # permissions bypassed. The seat reads alone: beside a network grant a
+      # permissions bypassed. opencode keeps its own layer and asks a person
+      # about a path outside its project; the config the engine plants for it
+      # answers that once (config/adapters/opencode.toml), since nobody sits
+      # inside the jail. The seat reads alone: beside a network grant a
       # read grant owes the signed rule-of-two waiver, which a cell cannot sign
       RD_DATASET="$D/read-ds"; mkdir -p "$RD_DATASET/x" "$RD_DATASET/x2"
       printf 'READ-BODY-4b7a\n' > "$RD_DATASET/x/data.txt"

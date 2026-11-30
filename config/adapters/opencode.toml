@@ -17,9 +17,18 @@ argv = [
 # the engine plants this config in the repo root before the run (P1/P3):
 # provider options carry the broker URL; the key rides env into the broker.
 # {MODEL} resolves from [seat.<name>].model in team.toml (or default_model).
+# A path outside the project is a question opencode puts to a person, and a
+# headless run has none: `opencode run` answers it itself with a rejection
+# (measured at the 1.19.5 pin: "permission requested: external_directory
+# (...); auto-rejecting"), so the read class could not pass through it. Nobody
+# sits inside the jail and the engine's binds are the law, so the question is
+# answered once here. What a seat reaches outside its tree is still what the
+# charter lists and the jail binds: test/conformance.sh read-allowed proves
+# the twins outside a read root stay unreachable through this allowance.
 repo_config = "opencode.json"
 repo_config_body = '''
 { "model": "operator/{MODEL}",
+  "permission": { "external_directory": "allow" },
   "provider": { "operator": {
       "npm": "@ai-sdk/anthropic",
       "options": { "baseURL": "{BROKER_V1}" },

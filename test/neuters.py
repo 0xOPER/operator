@@ -2050,6 +2050,13 @@ NEUTERS = [
     ('SP-read-ruling', 'bin/spawn.py',
      '    arm = ruling_mod.newest(meta["prog"], "arm")\n',
      '    arm = None\n'),
+    # ...and the CLI's own question is answered in the config the engine plants: a
+    # headless opencode rejects a path outside its project, and the jail, not the
+    # CLI, bounds what a seat reaches (the read cell at the 1.19.5 pin)
+    ('SP-oc-external', 'config/adapters/opencode.toml',
+     '  "permission": { "external_directory": "allow" },\n',
+     '',
+     'bin/spawn.py --selftest'),
 
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing

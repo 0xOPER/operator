@@ -4043,6 +4043,15 @@ def selftest():
             check(planted == ["opencode.json"] and
                   f"{BROKER}/v1" in open(os.path.join(aw8, "repo", "opencode.json")).read(),
                   "H3 opencode's repo config lands with the broker baked in")
+            # a path outside the project is opencode's own question to a person,
+            # and a headless run rejects it (measured at the 1.19.5 pin: the
+            # read cell, "permission requested: external_directory (...);
+            # auto-rejecting"). Nobody sits inside the jail: the engine's binds
+            # are the law, so the config answers the question once
+            oc_doc = json.load(open(os.path.join(aw8, "repo", "opencode.json")))
+            check(oc_doc.get("permission", {}).get("external_directory") == "allow",
+                  "H3 opencode's config answers its external-directory question "
+                  "(the jail bounds a seat's reach; an unanswered ask parks the run)")
             # claude's per-attempt settings: the audit hook, the sandbox
             # floor, and the seat's grants compiled to permission rules
             planted_cc = adapter_prepare(aw8, m_cc, BROKER)
