@@ -2746,6 +2746,31 @@ NEUTERS = [
     ('PL-forge-onebyte', PL,
      '    for hollow in ONE_BYTE:',
      '    for hollow in ():', "test/plan-template-check.sh"),
+    # a control is measured as the row it is (the review's N1): both twins, its base
+    # probe, filed under its own key and used again; a measured result is never
+    # re-run bare, and the promote gate reads measured results only
+    ('CT-control-measured', CT,
+     '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
+     '                                          prog_key, twin=True)',
+     '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
+     '                                          prog_key)', 'test/evidence-check.py'),
+    ('CT-control-reuse', CT,
+     '    if key in done and kept_result(crow, done[key][0], facts.get(key, {})):',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-control-probe', CT,
+     '    if crow.get("expect_base_fail"):\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(',
+     '    if False:\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(', 'test/evidence-check.py'),
+    ('CT-control-refused', CT,
+     '        if not bf_ok:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     '        if False:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     'test/evidence-check.py'),
+    ('CT-gate-measured', CT,
+     '        if hit is None or not kept_result(row, hit[0], facts.get((row["id"], cand_sha, arm), {})):',
+     '        if hit is None:', 'test/evidence-check.py'),
+    ('CT-gate-control-measured', CT,
+     '            if chit is None or crow is None or not kept_result(',
+     '            if chit is None or crow is None or kept_result(',
+     'test/evidence-check.py'),
     ('RV-reviewed-only-note', RV,
      '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
      '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',

@@ -319,7 +319,12 @@ The default derives from the shape, and an explicit label that lies refuses:
 
 A `control` row runs the CHECKER'S own inputs through the same check. A control
 that can't fail proves nothing, so a row whose control is red or hollow fails
-its own row -- the twin must be alive, not present. Alternatively, setting
+its own row -- the twin must be alive, not present. The engine measures a
+control as the row it is: its base probe when it claims `expect_base_fail`,
+then its check with both hollow twins, filed in the call log under the
+control's own id with the verdicts it earned; a result already measured is
+used again and never re-run bare, and the promote gate (`gate_task_green`)
+counts a measured result only, a control's as a row's. Alternatively, setting
 `expect_base_fail = true` on a `run` row enforces a two-point differential
 gate: the engine runs `cmd` on `CONTRACT_PIN` first and refuses as vacuous if
 it exits 0 on the unmodified base commit before requiring exit 0 on the

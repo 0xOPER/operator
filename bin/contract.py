@@ -1884,6 +1884,34 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
     return True, "", pin_sha
 
 
+def _control_result(crow, ctl, prog, repo, commit, arm, done, prog_key, facts):
+    """A row's control, measured as the row it is: its base probe when it claims
+    expect_base_fail, then its check with both hollow twins, filed under its own
+    key with the verdicts it earned. A result already measured is used again and
+    never re-run bare (the review's N1: a control re-run unmeasured overwrote the
+    control's own verdict in the call log, a reviewed-only or a refused one, with
+    a green that had no twin, and the promote gate read that). Returns
+    (rc, runfile, why): why is the base probe's refusal, or empty."""
+    key = (ctl, commit, arm)
+    if key in done and kept_result(crow, done[key][0], facts.get(key, {})):
+        return done[key][0], None, ""
+    if crow.get("expect_base_fail"):
+        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(
+            crow, prog, repo, commit, arm, done, prog_key)
+        if not bf_ok:
+            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")
+            os.makedirs(os.path.dirname(runfile), exist_ok=True)
+            with open(runfile, "w", encoding="utf-8") as f:
+                f.write(f"expect_base_fail row {ctl}: {bf_why}\n")
+            done[key] = (1, record(ctl, commit, arm, 1, runfile, prog_key, pin=bf_pin))
+            return 1, runfile, bf_why
+    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,
+                                          prog_key, twin=True)
+    done[key] = (crc, cid)
+    facts[key] = cfacts
+    return crc, runfile, ""
+
+
 def kept_result(row, rc, keys):
     """A kept green counts only when it was filed measured: a run row's result must
     carry the verdict of each hollow twin it runs, and its mutant count when it has a
@@ -1999,12 +2027,12 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
                 lines.append(f"RED    {rid}: control {ctl!r} doesn't exist")
                 red += 1
                 continue
-            crc, _, _, _ = run_check(crow, prog, repo, commit, arm, done,
-                                  contract["prog_key"])
-            done[(ctl, commit, arm)] = (crc, "control")
+            crc, _, cwhy = _control_result(crow, ctl, prog, repo, commit, arm, done,
+                                          contract["prog_key"], facts)
             if crc != 0:
                 lines.append(f"RED    {rid}: its control {ctl} failed -- a pass "
-                             "with a dead control proves nothing")
+                             "with a dead control proves nothing"
+                             + (f" ({cwhy})" if cwhy else ""))
                 red += 1
                 continue
         if row.get("expect_base_fail"):
@@ -2132,10 +2160,11 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                                      "call_id": "-", "tail": f"control {ctl!r} missing"})
                     all_ok = False
                     continue
-                crc, crf, _, _ = run_check(crow, prog, repo, commit, arm or "-", done,
-                                           contract["prog_key"])
+                crc, crf, cwhy = _control_result(crow, ctl, prog, repo, commit, arm or "-",
+                                                 done, contract["prog_key"], facts)
                 if crc != 0:
-                    ctail = open(crf, encoding="utf-8", errors="replace").read()[-400:] if crf and os.path.isfile(crf) else ""
+                    ctail = cwhy or (open(crf, encoding="utf-8", errors="replace").read()[-400:]
+                                     if crf and os.path.isfile(crf) else "")
                     receipts.append({"id": rid, "kind": "run", "evidence": ev, "rc": crc,
                                      "call_id": "control",
                                      "tail": f"control {ctl} failed (rc={crc}): {ctail}"[:400]})
@@ -2195,7 +2224,9 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
 def gate_task_green(rd, parent, task_id, cand_sha):
     """Hard promote gate: for any engine-driven run (run.json present), verify
     that every machine-checkable row for task_id passed at cand_sha in the run's
-    verified call-log.tsv. Returns None on pass, or a refusal string."""
+    verified call-log.tsv, each by a measured result (the twins' verdicts and the
+    mutant count on its row, as evaluate reads it: the review's N1). Returns None
+    on pass, or a refusal string."""
     rj = os.path.join(rd, "run.json")
     if not os.path.isfile(rj):
         return None  # standalone unit/fixture promote outside run.py
@@ -2219,7 +2250,8 @@ def gate_task_green(rd, parent, task_id, cand_sha):
     old_cl = os.environ.get("CALL_LOG_FILE")
     try:
         os.environ["CALL_LOG_FILE"] = clog
-        done = results_for(contract, cand_sha, arm, pin=pin)
+        facts = {}
+        done = results_for(contract, cand_sha, arm, pin=pin, facts=facts)
     except Void as e:
         return f"task {task_id!r}: contract call-log void ({e}); refusing promotion"
     finally:
@@ -2230,14 +2262,18 @@ def gate_task_green(rd, parent, task_id, cand_sha):
     missing, failed = [], []
     for row in mrows:
         hit = done.get((row["id"], cand_sha, arm))
-        if hit is None:
+        # a result counts only as evaluate counts it: measured (kept_result), so a
+        # green filed without its twins' verdicts, or without its mutants, is no pass
+        if hit is None or not kept_result(row, hit[0], facts.get((row["id"], cand_sha, arm), {})):
             missing.append(row["id"])
         elif hit[0] != 0:
             failed.append(f"{row['id']}(rc={hit[0]})")
         ctl = row.get("control")
         if ctl:
             chit = done.get((ctl, cand_sha, arm))
-            if chit is None:
+            crow = contract["by_id"].get(ctl)
+            if chit is None or crow is None or not kept_result(
+                    crow, chit[0], facts.get((ctl, cand_sha, arm), {})):
                 missing.append(f"{row['id']}:control({ctl})")
             elif chit[0] != 0:
                 failed.append(f"{row['id']}:control({ctl},rc={chit[0]})")

@@ -32,7 +32,8 @@ import contract as ct  # noqa: E402
 from contract import (Finding, HOLLOW_LINE, LINE_GREEN, LINE_RED, MUTANT_CAP,  # noqa: E402
                       REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN, TWIN_RED, cmd_lint,
                       effective_label_of, evaluate, evaluate_task_machine_rows, format_mix,
-                      hollow_export, judge_mutants, judge_twin, kept_result, label_line, load,
+                      gate_task_green, hollow_export, judge_mutants, judge_twin, kept_result,
+                      label_line, load,
                       mutant_budget, mutant_deadline, mutants_of, record, result_evidence,
                       result_labels, results_for, sample_mutants, task_mix, twinnable)
 
@@ -351,6 +352,137 @@ def main():
           and "unanchored=1" in lint_out.getvalue() and "unanchored a:" in lint_out.getvalue()
           and "reviewed-only unless its hollow twins stay red" in lint_out.getvalue(),
           f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
+
+    # --- a control is measured as the row it is (the review's N1). Before: a control
+    # ran bare (no base probe, no twin) and filed a green that overwrote the control's
+    # own measured result in the call log, and the promote gate read any green ---
+    N1 = ('schema = 2\n'
+          '[[row]]\nid = "ctl"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\nreviewer = "r"\n'
+          'cmd = "test -f a"\n'
+          '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\nreviewer = "r"\n'
+          'cmd = "pytest -q"\noracle = ["tests"]\ncontrol = "ctl"\n'
+          '[[row]]\nid = "anchor"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\nreviewer = "r"\n'
+          'cmd = "[ -f new ] && echo have"\nexpect_base_fail = true\n'
+          '[[row]]\nid = "suite2"\nstage = "t"\ndesc = "d"\nkind = "run"\nseat = "w"\nreviewer = "r"\n'
+          'cmd = "pytest -q"\noracle = ["tests"]\ncontrol = "anchor"\n')
+    n1p, n1_base = prog(N1), tempfile.mkdtemp(prefix="n1.")
+    n1c = load(n1p)
+    # a one-commit repo: the base probe of an expect_base_fail control resolves the pin in it
+    n1_norepo = os.path.join(n1_base, "repo")
+    os.makedirs(n1_norepo)
+    genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    with open(os.path.join(n1_norepo, "base"), "w") as f:
+        f.write("base\n")
+    for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "base")):
+        subprocess.run(["git", "-C", n1_norepo, *a], check=True, capture_output=True, env=genv,
+                       stdin=subprocess.DEVNULL)
+    n1_pin = subprocess.run(["git", "-C", n1_norepo, "rev-parse", "HEAD"], capture_output=True,
+                            text=True, check=True).stdout.strip()
+    old_pin, old_clf1 = os.environ.get("CONTRACT_PIN"), os.environ.get("CALL_LOG_FILE")
+    os.environ["CONTRACT_PIN"] = n1_pin
+    os.environ["CALL_LOG_FILE"] = os.path.join(n1_base, "cl.tsv")
+    n1_seen = []
+
+    def n1_check(row, _prog, _repo, _commit, arm, *_rest, record_log=True, **kw):
+        # as run_check: a verdict exists only when the caller asked for the twin; the
+        # base probe (no twin, nothing filed) is the one that is neither. Under the
+        # arm "vac" the anchor's base probe exits 0 (the vacuous check)
+        base_probe = not kw.get("twin") and not record_log
+        n1_seen.append((row["id"], bool(kw.get("twin")), record_log))
+        if row["id"] == "anchor" and base_probe:
+            return (0 if arm == "vac" else 1), None, "base-probe", {}
+        if row["id"] == "anchor":
+            return 1, "stub.out", "c-anchor", {"twin": TWIN_GREEN, "line": LINE_RED}
+        facts = {"twin": TWIN_GREEN, "line": LINE_RED} if kw.get("twin") else {}
+        return 0, "stub.out", "c-" + row["id"], facts
+
+    real_check1 = ct.run_check
+    ct.run_check = n1_check
+    try:
+        # N1a the control runs through both twins, under its own key, and never bare
+        red1, lines1 = evaluate(n1c, n1p, n1_norepo, "d" * 40, "n1a", [n1c["by_id"]["suite"]], {}, facts={})
+        check(red1 == 0 and ("ctl", True, True) in n1_seen and ("ctl", False, True) not in n1_seen,
+              f"N1a a control runs measured, with its twins: {lines1} {n1_seen}")
+        # N1b a measured control is used again, not re-run; a refused one fails its row
+        n1_seen.clear()
+        ckey = ("ctl", "d" * 40, "n1b")
+        red2, lines2 = evaluate(n1c, n1p, n1_norepo, "d" * 40, "n1b", [n1c["by_id"]["suite"]],
+                                {ckey: (0, "c0")}, facts={ckey: {"twin": TWIN_GREEN, "line": LINE_RED}})
+        red3, lines3 = evaluate(n1c, n1p, n1_norepo, "d" * 40, "n1b", [n1c["by_id"]["suite"]],
+                                {ckey: (1, "c1")}, facts={ckey: {"twin": TWIN_GREEN, "line": LINE_RED}})
+        check(red2 == 0 and not [x for x in n1_seen if x[0] == "ctl"]
+              and red3 == 1 and "its control ctl failed" in lines3[-1],
+              f"N1b a measured control is used again, and a refused one fails its row: "
+              f"{lines2} {lines3} {n1_seen}")
+        # N1c an expect_base_fail control gets its base probe; its refusal is filed under
+        # its own key and fails its row, and nothing of it runs afterwards
+        n1_seen.clear()
+        red4, lines4 = evaluate(n1c, n1p, n1_norepo, "d" * 40, "vac", [n1c["by_id"]["suite2"]], {}, facts={})
+        check(red4 == 1 and "its control anchor failed" in lines4[-1] and "vacuous check" in lines4[-1]
+              and n1_seen == [("anchor", False, False)],
+              f"N1c an expect_base_fail control is probed on the base before it is trusted: "
+              f"{lines4} {n1_seen}")
+        # N1d a control refused by its twin (an existence-class anchor) fails its row in
+        # the gate too, and the refusal is on the receipt (the base probe's cache is
+        # this process's: emptied, so the probe runs again under this arm)
+        n1_seen.clear()
+        ct._BASE_FAIL_CACHE.clear()
+        ok4, recs4, sum4 = evaluate_task_machine_rows(
+            n1p, n1_norepo, "d" * 40, n1_pin, "n1d", "suite2", call_log_path=os.path.join(n1_base, "cl.tsv"))
+        check(not ok4 and len(recs4) == 1 and recs4[0]["id"] == "suite2" and recs4[0]["rc"] == 1
+              and "control anchor failed" in recs4[0]["tail"]
+              and n1_seen == [("anchor", False, False), ("anchor", True, True)],
+              f"N1d the gate's receipt carries the control's refusal: {recs4} {n1_seen}")
+        # N1e the promote gate reads measured results only: a green filed without its
+        # twins' verdicts is no pass, the same green measured is
+        gate_rd = tempfile.mkdtemp(prefix="gate.")
+        g4p = prog(SOUND)
+        g4 = load(g4p)
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g4p, "arm_hash": "-", "base_commit": "b" * 40}, f)
+        os.environ["CALL_LOG_FILE"] = os.path.join(gate_rd, "call-log.tsv")
+        rf4 = os.path.join(gate_rd, "rf.out")
+        open(rf4, "w").write("ok\n")
+        record("tests.frozen", "d" * 40, "-", 0, rf4, g4["prog_key"], pin="b" * 40)
+        why4 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
+        record("tests.frozen", "d" * 40, "-", 0, rf4, g4["prog_key"], pin="b" * 40,
+               marks=(("twin", TWIN_RED), ("line", LINE_RED)))
+        why5 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
+        # ... its control too: a row is unverified while its control's green is unmeasured
+        g5p = prog('schema = 2\n[[row]]\nid = "ctl"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                   'reviewer = "r"\ncmd = "test -f a"\n'
+                   '[[row]]\nid = "suite"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                   'reviewer = "r"\ncmd = "pytest -q"\noracle = ["tests"]\ncontrol = "ctl"\n')
+        g5 = load(g5p)
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g5p, "arm_hash": "-", "base_commit": "b" * 40}, f)
+        measured = (("twin", TWIN_RED), ("line", LINE_RED))
+
+        def g5_gate():
+            return gate_task_green(gate_rd, gate_rd, "suite", "d" * 40)
+
+        record("ctl", "d" * 40, "-", 0, rf4, g5["prog_key"])
+        w_ctl = g5_gate()
+        record("ctl", "d" * 40, "-", 0, rf4, g5["prog_key"], pin="b" * 40, marks=measured)
+        record("suite", "d" * 40, "-", 0, rf4, g5["prog_key"])
+        w_row = g5_gate()
+        record("suite", "d" * 40, "-", 0, rf4, g5["prog_key"], pin="b" * 40, marks=measured)
+        check(why4 is not None and "unverified contract row(s) tests.frozen" in why4 and why5 is None
+              and w_ctl is not None and "suite:control(ctl)" in w_ctl
+              and w_row is not None and "unverified contract row(s) suite " in w_row + " "
+              and g5_gate() is None,
+              f"N1e the promote gate counts a measured result only, a control's too: "
+              f"{why4} | {why5} | {w_ctl} | {w_row} | {g5_gate()}")
+        shutil.rmtree(gate_rd, ignore_errors=True)
+    finally:
+        ct.run_check = real_check1
+        for k, v in (("CONTRACT_PIN", old_pin), ("CALL_LOG_FILE", old_clf1)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(n1_base, ignore_errors=True)
 
     # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
     # F0 a program without a charter is answered without importing environment.py:
