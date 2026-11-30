@@ -13,7 +13,9 @@ that a container held. bin/environment.py --first-level proves the real daemon.
 records: $FAKE_CONTAINER_DIR (the caller names it; without it nothing runs)
 special command text: __fake_oom__ marks the run as killed by its memory limit
 special env: FAKE_RUN_REFUSAL, when set, is printed by `run` as a daemon's refusal (rc 125);
-  FAKE_OOM_LATE, when set, is the daemon that publishes the exit before it sets OOMKilled
+  FAKE_OOM_LATE, when set, is the daemon that publishes the exit before it sets OOMKilled;
+  FAKE_FAST, when set, is a daemon whose `run` answers at once (an arm that launches many
+  runs pays no start-up time for them)
 """
 import json
 import os
@@ -148,7 +150,7 @@ def main(argv):
             f.write(str(p.pid))
         if any("__fake_oom__" in c for c in d["cmd"]):
             open(oom, "w").close()
-        time.sleep(0.3)
+        time.sleep(0.01 if os.environ.get("FAKE_FAST") else 0.3)
         out("fake-" + name)
         return 0
     name = argv[-1]   # inspect, logs, kill and rm all end with the container's name

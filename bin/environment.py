@@ -1955,7 +1955,7 @@ def selftest():
         # the daemon's event stream, read once after the exit. Here the flag is late and the
         # stream says oom: a memory kill. D3d a 137 with no witness (the run exits 137
         # itself) is killed with its cause unknown, and the front door's note says so
-        os.environ["FAKE_OOM_LATE"] = "1"
+        os.environ.update({"FAKE_OOM_LATE": "1", "FAKE_FAST": "1"})   # the fixture answers at once
         try:
             (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
         finally:
@@ -1965,6 +1965,7 @@ def selftest():
         with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
                 contextlib.redirect_stderr(io.StringIO()) as said:
             fr = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c", "exit 137"])
+        os.environ.pop("FAKE_FAST", None)
         check(fr == 137 and "killed, cause unknown" in said.getvalue()
               and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
               f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
@@ -2357,6 +2358,7 @@ def selftest():
               f"{[stale(l, mine, boot=boot, start_of=how) for l, how, _ in table]}")
         for n in os.listdir(rec):
             os.unlink(os.path.join(rec, n))
+        os.environ["FAKE_FAST"] = "1"   # the twin and the other program's run pay no start-up time
         helper = subprocess.Popen([sys.executable, "-I", "-c", DEAD_ENGINE, prog, "t", work, ROOT],
                                   env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), cwd=ROOT,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -2405,6 +2407,7 @@ def selftest():
             if helper.poll() is None:
                 helper.kill()
                 helper.wait()
+            os.environ.pop("FAKE_FAST", None)
             sh([FAKE, "rm", "-f", foreign])
             if stale_name:
                 sh([FAKE, "rm", "-f", stale_name])
@@ -2558,8 +2561,9 @@ def selftest():
         # staged directory on the host; the seat's answer is the fixed reason, and the
         # daemon's text is in the engine's own log. The call log's refusal is the same
         # channel: its stderr can name the log's path
-        os.environ["FAKE_RUN_REFUSAL"] = ("Error response from daemon: error while creating mount source "
-                                          f"path '{door.work}': mkdir /tmp: read-only file system")
+        os.environ.update({"FAKE_RUN_REFUSAL": "Error response from daemon: error while creating mount "
+                                               f"source path '{door.work}': mkdir /tmp: read-only file system",
+                          "FAKE_FAST": "1"})
         try:
             with contextlib.redirect_stderr(io.StringIO()) as said:
                 r = raw(door.sock, {"env": "t", "argv": ["true"]})
@@ -2571,6 +2575,7 @@ def selftest():
                     fr = str(e)
         finally:
             os.environ.pop("FAKE_RUN_REFUSAL", None)
+            os.environ.pop("FAKE_FAST", None)
         check("void" in r and r["void"] == RUN_REFUSED and door.work not in r["void"]
               and a.returncode == 2 and "op-env: VOID: the runtime refused to start the run" in a.stderr
               and door.work not in a.stderr and f"path '{door.work}'" in said.getvalue(),
@@ -2578,11 +2583,13 @@ def selftest():
               f"{r} err={a.stderr[-120:]!r} log={said.getvalue()[-160:]!r}")
         check(fr == RUN_REFUSED, f"F3m the front door answers the same fixed reason: {fr}")
         os.environ["CALL_LOG_FILE"] = os.path.join(write(os.path.join(base, "blocked-log"), ""), "call-log.tsv")
+        os.environ["FAKE_FAST"] = "1"
         try:
             with contextlib.redirect_stderr(io.StringIO()) as said:
                 r = raw(door.sock, {"env": "t", "argv": ["true"]})
         finally:
             os.environ["CALL_LOG_FILE"] = log
+            os.environ.pop("FAKE_FAST", None)
         check("void" in r and r["void"] == LOG_REFUSED and "blocked-log" not in r["void"]
               and "blocked-log" in said.getvalue(),
               f"F3l the call log's own refusal reaches the seat without the log's path: {r} "
