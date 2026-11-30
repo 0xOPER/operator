@@ -2979,6 +2979,25 @@ NEUTERS = [
      'goals_lint.py plan.md"\noracle = ["checks"]\n', 'bin/contract.py --first-level'),
     ('FT-plan-control-anchor', 'profiles/templates/plan/contract.toml',
      'expect_base_fail = true', 'expect_base_fail = false', 'bin/init.py --selftest'),
+    # a git row is reviewed-only, forbid or not (the M3 review's N5): a dummy forbid used to
+    # read author-reachable, evaluate printed the shape's label for a require-only row, and
+    # `done`'s effective count counted distinct labels, not rows
+    ('CT-git-reviewed', CT,
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    if (facts or {}).get("twin")',
+     '    if row["kind"] == "git":\n'
+     '        return row.get("evidence")\n'
+     '    if (facts or {}).get("twin")', 'test/evidence-check.py'),
+    ('CT-git-shape', CT,
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
+     '    if False:\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
+     'test/evidence-check.py'),
+    ('CT-git-line', CT,
+     '            lines.append(f"{\'green\' if rc == 0 else \'red\':6} {rid} git evidence={result_evidence(row, rc)} "',
+     '            lines.append(f"{\'green\' if rc == 0 else \'red\':6} {rid} git evidence={ev} "',
+     'test/evidence-check.py'),
+    ('CT-done-effective', CT,
+     '          f"(effective: {label_line(effs)})")',
+     '          f"(effective: {label_line(set(effs))})")', 'test/evidence-check.py'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

@@ -905,6 +905,10 @@ def tasks_of(contract):
 
 
 def label_of(row):
+    # a git row is reviewed-only by its shape, forbid or not (the M3 review's N5): its
+    # check is the diff's paths, the same on a hollow candidate
+    if row["kind"] == "git":
+        return REVIEWED_ONLY
     # a derived row whose hollow twin stayed green at the pin is reviewed-only at most:
     # it cannot fail on wrong work by itself, whatever this result did (pin_twin)
     if row.get("pin_twin") == TWIN_GREEN:
@@ -974,14 +978,14 @@ def result_evidence(row, rc, facts=None):
     cannot fail on wrong work. A run row earns it when its check stayed green on either
     hollow twin of the candidate (`facts` are the keys its result row carries;
     results_for fills them): the empty one, or the one-line one (a check that needs one
-    byte of an unpinned file is red on the first and green on the second). A git row that
-    only requires paths to have changed is its own hollow twin: the diff is the diff,
-    whatever the bodies hold. A tsv row never earns it: an emptied file is red by its own
-    floor."""
+    byte of an unpinned file is red on the first and green on the second). A git row is
+    its own hollow twin, forbid or not: its check reads the diff's paths, the same
+    whatever the bodies hold (the M3 review's N5). A tsv row never earns it: an emptied
+    file is red by its own floor."""
     if rc != 0:
         return label_of(row)
     if row["kind"] == "git":
-        return label_of(row) if row.get("forbid") else REVIEWED_ONLY
+        return REVIEWED_ONLY
     if (facts or {}).get("twin") == TWIN_GREEN:
         return REVIEWED_ONLY
     if (facts or {}).get("line") == LINE_GREEN:
@@ -2121,7 +2125,8 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
             done[(rid, commit, arm)] = (rc, cid)
             short = next((ln for ln in why.splitlines() if "nothing changed"
                           in ln or "changed under it" in ln), why.splitlines()[0] if why else "")
-            lines.append(f"{'green' if rc == 0 else 'red':6} {rid} git evidence={ev} "
+            # the label a git row's result earned (reviewed-only), never the shape's
+            lines.append(f"{'green' if rc == 0 else 'red':6} {rid} git evidence={result_evidence(row, rc)} "
                          f"-- {short} -- {os.path.basename(runfile)} {cid}")
             red += rc != 0
             continue
@@ -3053,13 +3058,11 @@ def cmd_done(prog, run=None):
     counts = {}
     for lab in labels.values():
         counts[lab] = counts.get(lab, 0) + 1
-    eff_counts = {}
-    for row in contract["rows"]:
-        eff = effective_label_of(contract, row["id"], labels)
-        eff_counts[eff] = eff_counts.get(eff, 0) + 1
+    # the effective count is of rows: five sealed rows are five, not one label
+    effs = [effective_label_of(contract, row["id"], labels) for row in contract["rows"]]
     reviewed = sum(1 for row in contract["rows"] if row.get("reviewer"))
     print(f"done: {label_line(labels.values())} ({reviewed} reviewed) "
-          f"(effective: {label_line(eff_counts.keys())})")
+          f"(effective: {label_line(effs)})")
     _say_unrun(contract)
     sys.exit(1 if red else 0)
 

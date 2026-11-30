@@ -549,8 +549,11 @@ More power to act needs stronger evidence law, not weaker.
   needs a specific word of a file is not, and that weakness rides the review.
   One class runs the one-line twin alone: a linter or a type check (the derived
   `lint.*`, `type.*`, `vet.go`), because nothing is wrong with an empty file
-  and its empty twin stayed green whatever it measured. A `git` row that only
-  requires paths is its own hollow twin. No row writes the label: a `reviewed*`
+  and its empty twin stayed green whatever it measured. A `git` row is its
+  own hollow twin, `forbid` or not: its check reads the diff's paths, the same
+  whatever the bodies hold, so it is `reviewed-only` by its shape and on its
+  result (before, a dummy `forbid` read `author-reachable`, and `evaluate`
+  printed the shape's label for a row that had run). No row writes the label: a `reviewed*`
   key is an unknown key, and
   `evidence = "reviewed-only"` refuses at validate. The label refuses nothing: a
   green stays green and promotes as the law already allows. A result filed
@@ -741,6 +744,7 @@ control is removed.
 | `test_paths` is tests | a `test_paths` entry naming source was kept whole on the hollow twin and shielded from mutation, so a row whose tests never called the code passed the floor | rows `CT-test-paths-named`, `CT-twin-tests-named`, `CT-test-named-any` (`test/evidence-check.py`, arms F7, F7b) |
 | the sample is sized from the candidate's own run | the twins' time was counted with the candidate's, a slow suite's sample was one known mutant, and it read as a measured floor | rows `CT-mut-sample-min`, `CT-mut-own-time`, `CT-mut-sampled-line` (`test/evidence-check.py`, arm F8; `bin/contract.py --first-level`, arms N7d, N7f, N7g) |
 | the plan template runs on any repository | its rows' oracle named a `checks/` directory of the work repository that the rows never read, so on any repository without one every row was VOID, and the template ran nowhere but in its own arm | rows `FT-plan-oracle`, `FT-plan-control-anchor` (`bin/contract.py --first-level`, arm D9; `bin/init.py --selftest`, arm E2) |
+| a git row is `reviewed-only`, forbid or not | a dummy `forbid` let a git row read `author-reachable`, `evaluate` printed the shape's label for a row that had run, and `done`'s effective count counted labels, not rows | rows `CT-git-reviewed`, `CT-git-shape`, `CT-git-line`, `CT-done-effective` (`test/evidence-check.py`, arms T3b, N5) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

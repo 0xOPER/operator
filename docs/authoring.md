@@ -328,8 +328,9 @@ The default derives from the shape, and an explicit label that lies refuses:
   the row is only as strong as it. A linter or a type check among the derived
   rows (`lint.ruff`, `lint.flake8`, `type.mypy`, `type.tsc`, `lint.cargo`,
   `vet.go`) runs the one-line twin alone: nothing is wrong with an empty file,
-  and its empty twin said nothing. A `git` row that only `require`s paths is
-  its own hollow twin. The label changes no exit code and blocks no promotion;
+  and its empty twin said nothing. A `git` row is its own hollow twin,
+  `forbid` or not: its check reads the diff's paths, the same whatever the
+  bodies hold (the M3 review's N5). The label changes no exit code and blocks no promotion;
   `evidence = "reviewed-only"` in a row refuses.
 
 ### The twin law (`control`) and differential falsifiability (`expect_base_fail`)

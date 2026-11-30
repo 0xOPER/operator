@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
 import contract as ct  # noqa: E402
 # the engine's names as the module holds them: a neutered contract.py is the one imported
 from contract import (Finding, HOLLOW_LINE, LINE_GREEN, LINE_RED, MUTANT_CAP,  # noqa: E402
-                      REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN, TWIN_RED, cmd_lint,
+                      REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN, TWIN_RED, cmd_done, cmd_lint,
                       effective_label_of, evaluate, evaluate_task_machine_rows, format_mix,
                       gate_task_green, hollow_export, judge_mutants, judge_twin, kept_result,
                       label_line, load,
@@ -176,13 +176,85 @@ def main():
                            "require": ["docs/**"]}, 0) == REVIEWED_ONLY
           and result_evidence({"id": "g", "kind": "git", "evidence": "author-reachable",
                                "require": ["docs/**"], "forbid": ["secrets/**"]}, 0)
-          == "author-reachable"
+          == REVIEWED_ONLY
+          and ct.label_of({"id": "g", "kind": "git", "evidence": "author-reachable",
+                           "require": ["docs/**"], "forbid": ["secrets/**"]}) == REVIEWED_ONLY
           and result_evidence({"id": "t", "kind": "tsv", "evidence": "author-reachable"}, 0)
           == "author-reachable"
           and twinnable(sealed) and not twinnable({"kind": "run", "driver": "external"})
           and not twinnable({"kind": "git"}),
-          "T3b a git row that only requires paths is its own hollow twin; a forbid row, "
-          "a tsv row and a verdict row are not")
+          "T3b a git row is its own hollow twin, forbid or not; a tsv row and a verdict "
+          "row are not")
+    # N5 (the second review's M3-F4) end to end through `done`, on git rows alone (no
+    # shell runs): a git row with a dummy forbid reads reviewed-only on its line, as a
+    # require-only one does, and the effective count is of rows. Before:
+    # `g.forbid git evidence=author-reachable` and `(effective: 1 reviewed-only,
+    # 1 author-reachable)` beside 2 rows
+    n5_base = tempfile.mkdtemp(prefix="n5.")
+    n5_repo = os.path.join(n5_base, "repo")
+    os.makedirs(os.path.join(n5_repo, "src"))
+    genv5 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def n5_git(*a):
+        subprocess.run(["git", "-C", n5_repo, *a], check=True, capture_output=True, env=genv5,
+                       stdin=subprocess.DEVNULL)
+
+    def n5_put(rel, body):
+        fp5 = os.path.join(n5_repo, rel)
+        os.makedirs(os.path.dirname(fp5), exist_ok=True)
+        with open(fp5, "w") as f:
+            f.write(body)
+
+    def n5_sha():
+        return subprocess.run(["git", "-C", n5_repo, "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    n5_git("init", "-q")
+    os.makedirs(os.path.join(n5_repo, ".git", "info"), exist_ok=True)
+    with open(os.path.join(n5_repo, ".git", "info", "attributes"), "w") as f:
+        f.write(ct.ATTRIBUTES + "\n")
+    n5_put("README.md", "# d\n")
+    n5_put("src/a.py", "v = 1\n")
+    n5_git("add", "-A")
+    n5_git("commit", "-qm", "base")
+    n5_pin = n5_sha()
+    n5_put("src/a.py", "v = 2\n")
+    n5_put("docs/x.md", "x\n")
+    n5_git("add", "-A")
+    n5_git("commit", "-qm", "candidate")
+    n5_prog = prog('schema = 2\n'
+                   '[[row]]\nid = "g.forbid"\nstage = "verify"\ndesc = "require and a dummy forbid"\n'
+                   'kind = "git"\nseat = "w"\nreviewer = "r"\nrequire = ["src/**"]\n'
+                   'forbid = ["nonexistent/**"]\n'
+                   '[[row]]\nid = "g.require"\nstage = "verify"\ndesc = "require only"\n'
+                   'kind = "git"\nseat = "w"\nreviewer = "r"\nrequire = ["docs/**"]\n')
+    n5_keys = ("CONTRACT_REPO", "CONTRACT_TIP", "CONTRACT_PIN", "CONTRACT_ARM", "CALL_LOG_FILE")
+    n5_old = {k: os.environ.get(k) for k in n5_keys}
+    os.environ.update(CONTRACT_REPO=n5_repo, CONTRACT_TIP=n5_sha(), CONTRACT_PIN=n5_pin,
+                      CONTRACT_ARM="n5", CALL_LOG_FILE=os.path.join(n5_base, "cl.tsv"))
+    import contextlib
+    import io
+    buf5, rc5 = io.StringIO(), None
+    try:
+        with contextlib.redirect_stdout(buf5):
+            try:
+                cmd_done(n5_prog)
+                rc5 = 0
+            except SystemExit as e:
+                rc5 = e.code
+    finally:
+        for k, v in n5_old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    out5 = buf5.getvalue()
+    check(rc5 == 0 and out5.count("git evidence=" + REVIEWED_ONLY) == 2
+          and "author-reachable" not in out5
+          and f"done: 2 {REVIEWED_ONLY} (2 reviewed) (effective: 2 {REVIEWED_ONLY})" in out5,
+          f"N5 a git row is reviewed-only, forbid or not, and done counts rows: rc={rc5} {out5!r}")
+    shutil.rmtree(n5_base, ignore_errors=True)
     # T4 the label is the weakest link: a task resting on a reviewed-only row says so,
     # and one that does not rest on it is untouched
     t4 = load(prog('schema = 2\n'
@@ -876,7 +948,7 @@ def main():
                             "environment_receipts": 0, "reviewed_only_only": False,
                             "receipts_missing": "attempts/a holds no contract.json"}
           and format_mix(g_missing) == "receipts missing (attempts/a holds no contract.json)"
-          and task_mix(g_rows, g_rec[:1]) == {REVIEWED_ONLY: 0, "sealed": 2, "author-reachable": 3,
+          and task_mix(g_rows, g_rec[:1]) == {REVIEWED_ONLY: 1, "sealed": 2, "author-reachable": 2,
                                               "human": 1, "environment_receipts": 0,
                                               "reviewed_only_only": False}
           and "no_receipt" not in task_mix(g_rows, g_rec)
