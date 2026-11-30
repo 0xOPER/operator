@@ -609,6 +609,31 @@ def main():
           and TEST_FILE_RE.search("tests/test_a.py") and TEST_FILE_RE.search("pkg/conftest.py")
           and TEST_FILE_RE.search("src/x_test.py") and not TEST_FILE_RE.search("src/latest.py"),
           f"F4 the existing generator makes the mutants, in its order: {[m['id'] for m in muts]}")
+    # F4b (the review's F2) the floor's generator carries the wide classes too, so a
+    # source with no comparison or guard still has mutants; what the harness scores
+    # itself with is the base classes, unchanged
+    wide = mutants_of([("src/calc.py", b"def add(a, b):\n    return a + b\n\n\nRATE = 7\n")])
+    check([(m["kind"], m["orig"], m["repl"]) for m in wide] == [
+        ("arith", "+", "-"), ("ret", "a + b", "None"), ("const", "7", "8")]
+          and ct._mutagen().generate_for_source("src/calc.py", "def add(a, b):\n    return a + b\n") == [],
+          f"F4b the floor's generator mutates arithmetic, constants and returns: "
+          f"{[(m['kind'], m['orig']) for m in wide]}")
+    # F7 no mutant is not a met floor: a floor above zero on a source the generator
+    # makes no mutant of is red and says so; a floor of zero asks nothing
+    real_source7 = ct.changed_source
+    ct.changed_source = lambda *_a, **_k: []
+    try:
+        frow7 = dict(sealed, mutation_floor=1.0, timeout=600)
+        rc7, note7, facts7 = ct._mutation_floor(frow7, "/nope", "/nope", "d" * 40, "-", {}, "p", "b" * 40,
+                                                ([], []), 0.5)
+        rc7z, note7z, facts7z = ct._mutation_floor(dict(frow7, mutation_floor=0.0), "/nope", "/nope",
+                                                   "d" * 40, "-", {}, "p", "b" * 40, ([], []), 0.5)
+    finally:
+        ct.changed_source = real_source7
+    check(rc7 == 1 and b"the floor is 1 and the generator makes no mutant of this source; unmeasured" in note7
+          and facts7 == {"mutants": "0", "unmeasured": "no-mutant"}
+          and rc7z == 0 and note7z == b"" and facts7z == {"mutants": "0"},
+          f"F7 no mutant is not a met floor: {rc7} {note7!r} {facts7}")
     # F5 a kill below the floor is red, and the note names the floor, the share, the
     # surviving mutants' ids, the timeouts and the sample; at or above it is green
     surv = [{"id": "AM-calc-0001", "file": "src/calc.py", "line": 2}]

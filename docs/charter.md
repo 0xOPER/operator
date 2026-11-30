@@ -584,7 +584,13 @@ More power to act needs stronger evidence law, not weaker.
   The sample is sized from the candidate's own measured run time and taken
   evenly by position, so it is the same sample every time; the filed row says
   `sampled=` when it sampled. A floor the wall cannot measure is red, never
-  silently met.
+  silently met, and so is a floor above zero on a source the generator makes no
+  mutant of: no mutant is not a met floor, and the red says `unmeasured`. For
+  the floor the generator also carries wide classes, arithmetic swaps, numeric
+  constants, a loop that iterates nothing and a return of `None`; the classes
+  the harness scores itself with do not move. The limit: a test that only
+  hashes the source kills every mutant and meets the floor; the floor cannot
+  tell a kill that checked behaviour from one that checked the file's bytes.
 - **A receipt beats a note.** Evidence from an environment run is an
   engine-written receipt. Anything attached by hand is shown to the reviewer as
   an unverified claim, never as a result.
@@ -682,6 +688,7 @@ control is removed.
 | the one-line twin | a check that needs one byte, one line or any letter of a file the seal does not pin (`test -s`, `grep -q .`, `wc -c`, a one-liner counting bytes) went red on the empty twin and read `sealed` on any file with a body; the plan template's lint blessed it | rows `CT-line-body`, `CT-line-build`, `CT-line-run`, `CT-line-verdict`, `CT-line-label`, `CT-line-refuse`, `CT-line-kept`, `CT-line-receipt`, `CT-line-receipt-kept`, `PL-one-byte-shapes`, `PL-one-byte-measure`, `PL-forge-onebyte` (`test/evidence-check.py`, `test/plan-template-check.sh`, the first levels of `contract.py`, `run.py` and `derive.py`) |
 | the measured result: a control runs measured as the row it is, and the promote gate reads a measured result only | a control re-run bare files a green that overwrites the control's own verdict in the call log, a reviewed-only or a refused one, and the gate accepted it | rows `CT-control-measured`, `-reuse`, `-probe`, `-refused`, `CT-gate-measured`, `CT-gate-control-measured` (`test/evidence-check.py`) |
 | a row a verdict closes is never sealed: it pins nothing and writes no label | an external row claims an oracle it never runs and reads `sealed` | rows `CT-external-oracle`, `-label`, `-class`, `CT-label-reviewed`, `RV-human-verdict` |
+| no mutant is not a met floor | a floor above zero on a source the generator made no mutant of read green with nothing measured; the generator had no arithmetic, constant, loop or return to mutate | rows `CT-mut-no-mutant`, `CT-mut-wide`, `CT-mut-unmeasured-receipt`, `AM-wide-opt-in`, `AM-wide-arith`, `AM-wide-aug`, `AM-wide-const`, `AM-wide-loop`, `AM-wide-ret`, `AM-wide-kill` (`test/evidence-check.py`, `bin/contract.py --first-level`, `scripts/ast-mutants.py --selftest`) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

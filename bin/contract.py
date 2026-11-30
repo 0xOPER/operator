@@ -333,13 +333,15 @@ def changed_source(repo, base, commit, keep):
 
 
 def mutants_of(sources):
-    """The generator's mutants over each source, in its own order. A source that is
-    not utf-8 Python yields none."""
+    """The generator's mutants over each source, in its own order, with the wide
+    classes the evidence law measures by (arithmetic, constants, loops, returns,
+    beside the comparisons and guards it scores the harness with). A source that
+    is not utf-8 Python yields none."""
     gen = _mutagen()
     out = []
     for rel, raw in sources:
         try:
-            out.extend(gen.generate_for_source(rel, raw.decode("utf-8")))
+            out.extend(gen.generate_for_source(rel, raw.decode("utf-8"), wide=True))
         except (UnicodeDecodeError, SyntaxError, ValueError):
             continue
     return out
@@ -410,12 +412,20 @@ def _apply_mutant(export, mutate, row_id):
 def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep, t_c):
     """The row's own tests against the mutants of its changed source, each one a
     full run_check on the candidate's export with one span replaced and nothing
-    filed. Returns what judge_mutants returns. A floor the wall cap cannot measure
-    is red and says so: an unmeasured floor never reads as met."""
+    filed. Returns what judge_mutants returns. A floor the wall cap cannot measure,
+    or one on a source the generator makes no mutant of, is red and says so: an
+    unmeasured floor never reads as met."""
     muts = mutants_of(changed_source(repo, base, commit, keep))
-    if not muts:
-        return 0, b"", {"mutants": "0"}
     floor = row["mutation_floor"]
+    if not muts:
+        if floor > 0:
+            # no mutant is not a met floor (the review's F2): nothing was measured
+            note = (f"\n[contract] the floor is {floor:g} and the generator makes no mutant of "
+                    "this source; unmeasured. The floor is measured on the changed Python "
+                    "source (comparisons, guards, arithmetic, constants, loops, returns): "
+                    "change some, or drop the floor from this row\n")
+            return 1, note.encode("utf-8"), {"mutants": "0", "unmeasured": "no-mutant"}
+        return 0, b"", {"mutants": "0"}
     rung, n = mutant_budget(t_c)
     picked = sample_mutants(muts, n)
     sampled = f"{len(picked)}of{len(muts)}" if len(picked) < len(muts) else ""
@@ -2218,6 +2228,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                 rec["mutation"] = (f"{rfacts['killed']} of {rfacts['mutants']} mutants killed"
                                    + (f" (sampled {rfacts['sampled'].replace('of', ' of ')})"
                                       if rfacts.get("sampled") else ""))
+            elif rfacts.get("unmeasured") == "no-mutant":
+                rec["mutation"] = "unmeasured: the generator makes no mutant of this source"
             receipts.append(rec)
             if rc != 0:
                 all_ok = False
@@ -4534,11 +4546,12 @@ def first_level():
         shutil.rmtree(pg_base_dir, ignore_errors=True)
 
     # N7 the mutation floor, live through the jail: the row's own tests against the
-    # mutants of its changed source (scripts/ast-mutants.py's generator, one run_check
-    # per mutant with one span replaced). A real suite meets the floor; a seeded weak
-    # test -- one that passes on a mutant it should kill -- is refused, naming the
-    # floor, the share and the survivors; a large diff is sampled inside the cap, and
-    # the receipt says so; a floor the wall cannot measure is red, never silently met
+    # mutants of its changed source (scripts/ast-mutants.py's generator with its wide
+    # classes, one run_check per mutant with one span replaced). A real suite meets
+    # the floor; a seeded weak test -- one that passes on a mutant it should kill --
+    # is refused, naming the floor, the share and the survivors; a large diff is
+    # sampled inside the cap, and the receipt says so; a floor the wall cannot measure
+    # is red, never silently met; so is a floor on a source with no mutant to run
     mf_dir = os.path.join(base, "mf")
     mf_repo, mf_prog = os.path.join(mf_dir, "repo"), os.path.join(mf_dir, "prog")
     os.makedirs(os.path.join(mf_repo, "src"))
@@ -4601,13 +4614,13 @@ def first_level():
     mf_real = mf_commit(REAL)
     ok_mf, recs_mf, sum_mf = mf_run(mf_real, "mf1")
     check(ok_mf and recs_mf[0]["rc"] == 0 and recs_mf[0]["evidence"] == "author-reachable"
-          and "4 of 4 mutants killed" in recs_mf[0].get("mutation", ""),
+          and "9 of 9 mutants killed" in recs_mf[0].get("mutation", ""),
           f"N7 a real suite meets the floor through the jail: {recs_mf}")
     mf_weak = mf_commit(REAL.split("    def test_low")[0])  # the seeded weak test: add only
     ok_mw, recs_mw, sum_mw = mf_run(mf_weak, "mf2")
     tail_mw = recs_mw[0]["tail"] if recs_mw else ""
     check(not ok_mw and recs_mw[0]["rc"] == 1 and "mutation floor 0.5 not met" in tail_mw
-          and "killed 0 of 4 mutants (0.00)" in tail_mw and "AM-calc-" in tail_mw,
+          and "killed 2 of 9 mutants (0.22)" in tail_mw and "AM-calc-" in tail_mw,
           f"N7b a seeded weak test is refused by the floor: {sum_mw} {tail_mw[-300:]}")
     # a large diff (100 mutants): the cap binds, the sample is even, and the filed row says so
     mf_big = mf_commit(BIG, extra="large")
@@ -4618,8 +4631,8 @@ def first_level():
         globals()["MUTANT_CAP"] = cap_was
     with open(mf_log, encoding="utf-8") as f:
         big_rows = [ln for ln in f.read().splitlines() if "arm=mf3" in ln and "row=feat" in ln]
-    check(ok_mb and "5 of 5 mutants killed (sampled 5 of 100)" in recs_mb[0].get("mutation", "")
-          and len(big_rows) == 1 and "sampled=5of100" in big_rows[0] and "mutants=5" in big_rows[0],
+    check(ok_mb and "5 of 5 mutants killed (sampled 5 of 177)" in recs_mb[0].get("mutation", "")
+          and len(big_rows) == 1 and "sampled=5of177" in big_rows[0] and "mutants=5" in big_rows[0],
           f"N7c a row past the cap is sampled deterministically and the receipt says so: "
           f"{recs_mb[0].get('mutation')} {big_rows}")
     wall_was, globals()["MUTATION_WALL"] = MUTATION_WALL, 0
@@ -4630,6 +4643,27 @@ def first_level():
     tail_mw2 = recs_mw2[0]["tail"] if recs_mw2 else ""
     check(not ok_mw2 and recs_mw2[0]["rc"] == 1 and "ran out of its wall budget (0 s)" in tail_mw2,
           f"N7d a floor the wall cannot measure is red and says so: {sum_mw2} {tail_mw2[-200:]}")
+    # N7e (the review's F2) no mutant is not a met floor: a commit whose source the
+    # generator makes no mutant of (tests and a data file only) is red and says so
+    git("reset", "-q", "--hard", mf_pin, cwd=mf_repo)
+    os.makedirs(os.path.join(mf_repo, "tests"), exist_ok=True)   # the base commit has no tests
+    with open(os.path.join(mf_repo, "src", "util.py"), "w") as f:
+        f.write('"""Names the suite reads."""\n\nNAME = "calc"\n')   # no comparison, guard,
+    # arithmetic, number, loop or return: the generator makes no mutant of it
+    with open(os.path.join(mf_repo, "tests", "test_util.py"), "w") as f:
+        f.write("import os, sys, unittest\n"
+                "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+                "from src.util import NAME\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_name(self):\n        self.assertEqual(NAME, 'calc')\n")
+    git("add", "-A", cwd=mf_repo)
+    git("commit", "-qm", "a module of names, and its test", cwd=mf_repo)
+    mf_data = git("rev-parse", "HEAD", cwd=mf_repo)
+    ok_mn, recs_mn, sum_mn = mf_run(mf_data, "mf5")
+    tail_mn = recs_mn[0]["tail"] if recs_mn else ""
+    check(not ok_mn and recs_mn[0]["rc"] == 1
+          and "the floor is 0.5 and the generator makes no mutant of this source; unmeasured" in tail_mn
+          and recs_mn[0].get("mutation") == "unmeasured: the generator makes no mutant of this source",
+          f"N7e a floor on a source with no mutant is red and says so: {sum_mn} {tail_mn[-300:]}")
 
     # the hollow-suite battery rides the first-level suite (it jails)
     r9 = subprocess.run([sys.executable, "-I",

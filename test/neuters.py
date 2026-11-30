@@ -1427,6 +1427,29 @@ NEUTERS = [
     ("AM-skip-funcs", AM,
      'SKIP_FUNCS = frozenset({"selftest", "first_level", "_stop_namespace"})',
      'SKIP_FUNCS = frozenset()'),
+    # the wide classes (the evidence law's floor): each only when asked for, each a
+    # mutant whose kill needs a test of the result
+    ("AM-wide-opt-in", AM,
+     '        elif wide and isinstance(node, ast.BinOp) and type(node.op) in ARITH_FLIP:',
+     '        elif isinstance(node, ast.BinOp) and type(node.op) in ARITH_FLIP:'),
+    ("AM-wide-arith", AM,
+     '            span = _operator_span(offs, raw, node.left, node.right, {ARITH_SYMBOL[type(node.op)]})',
+     '            span = None'),
+    ("AM-wide-aug", AM,
+     '            span = _operator_span(offs, raw, node.target, node.value, {sym})',
+     '            span = None'),
+    ("AM-wide-const", AM,
+     '            candidates.append((node.lineno, node.col_offset, "const", s_b, e_b, _constant_repl(node)))',
+     '            pass'),
+    ("AM-wide-loop", AM,
+     '            candidates.append((it.lineno, it.col_offset, "loop", s_b, e_b, "[]"))',
+     '            pass'),
+    ("AM-wide-ret", AM,
+     '            candidates.append((v.lineno, v.col_offset, "ret", s_b, e_b, "None"))',
+     '            pass'),
+    ("AM-wide-kill", AM,
+     'ARITH_FLIP = {ast.Add: "-", ast.Sub: "+", ast.Mult: "/", ast.Div: "*"}',
+     'ARITH_FLIP = {ast.Add: "-", ast.Sub: "+", ast.Div: "*"}'),
     ("CE-zcode-review-door", CE,
      'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
      'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals")'),
@@ -2891,6 +2914,18 @@ NEUTERS = [
      '        if time.monotonic() - t0 > MUTATION_WALL:',
      '        if False:',
      'bin/contract.py --first-level'),
+    # no mutant is not a met floor (the review's F2): a floor above zero on a source the
+    # generator makes no mutant of is red and says so; the floor's generator carries the
+    # wide classes (arithmetic, constants, loops, returns) beside the comparisons and guards
+    ('CT-mut-no-mutant', CT,
+     '    if not muts:\n        if floor > 0:',
+     '    if not muts:\n        if False:', 'test/evidence-check.py'),
+    ('CT-mut-wide', CT,
+     'out.extend(gen.generate_for_source(rel, raw.decode("utf-8"), wide=True))',
+     'out.extend(gen.generate_for_source(rel, raw.decode("utf-8")))', 'test/evidence-check.py'),
+    ('CT-mut-unmeasured-receipt', CT,
+     '            elif rfacts.get("unmeasured") == "no-mutant":',
+     '            elif False:', 'bin/contract.py --first-level'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

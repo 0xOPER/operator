@@ -358,8 +358,16 @@ the tests kill less than that share. The red names the floor, the share and the
 surviving mutants' ids. A program's `charter.toml` may set
 `[evidence].min_mutation_kill` as the default for every row with `test_paths`; a
 row may raise its floor and never lower the charter's, and the floor never runs
-in a program without a charter. A row with no changed Python source to mutate
-meets it vacuously and its result says `mutants=0`.
+in a program without a charter. The mutants are the generator's comparisons and
+guards and, for the floor, its wide classes: arithmetic swaps (`+`/`-`, `*`/`/`,
+also augmented), numeric constants, a loop that iterates nothing and a return of
+`None`. Left out on purpose: string constants, `%`, `//`, `**`, lookups and
+statement deletion. No mutant is not a met floor: a row whose changed source
+yields none is red when its floor is above zero, and the red says so
+(`unmeasured`); a floor of zero asks nothing and its result says `mutants=0`.
+The limit: a test that only hashes the source kills every mutant and meets the
+floor; the floor cannot tell a kill that checked behaviour from one that
+checked the file's bytes.
 
 Two caps keep the cost bounded: at most 40 mutants run for one row, and their
 runs share a 600-second wall. The sample is sized from the candidate's own
