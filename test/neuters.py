@@ -2961,6 +2961,15 @@ NEUTERS = [
     ('CT-mut-unmeasured-receipt', CT,
      '            elif rfacts.get("unmeasured") == "no-mutant":',
      '            elif False:', 'test/evidence-check.py'),
+    # a kept result's receipt is the result it is (the M3 review's N9): one helper derives a
+    # receipt's measured keys from the facts, for the fresh path and the kept path
+    ('CT-receipt-env', CT,
+     '        rec["env"] = facts["env"]',
+     '        pass', 'test/evidence-check.py'),
+    ('CT-receipt-mutation', CT,
+     '    if "killed" in facts:\n        rec["mutation"] = (f"{facts[\'killed\']} of {facts[\'mutants\']} mutants killed"',
+     '    if False:\n        rec["mutation"] = (f"{facts[\'killed\']} of {facts[\'mutants\']} mutants killed"',
+     'test/evidence-check.py'),
     # the sample is sized from the candidate's own run, before any twin, and a sample
     # under five is red (the M3 review's F8); the line says sampled=
     ('CT-mut-sample-min', CT,

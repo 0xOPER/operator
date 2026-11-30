@@ -647,7 +647,12 @@ More power to act needs stronger evidence law, not weaker.
   `receipts missing`, and a row of a passed task that has no receipt is named
   (`no receipt:`) and never counted by its shape. It names the reviewed-only
   rows and the known red, and `run.py next` prints each task's mix on its
-  line. A task whose machine rows are all
+  line. A kept result's receipt is the result it is: the environment it ran
+  in, the verdicts of its hollow twins and its mutation line are read from
+  the call log's own row whenever a result is kept (the gate's evaluation,
+  `next`, a second `report`), through the one function that fills a fresh
+  receipt too; before, a kept receipt lost them, and the digest read
+  `environment_receipts=0` and no mutation line. A task whose machine rows are all
   `reviewed-only` says on its line that it closes on reviewed-only evidence
   only. A human row counts when its row ruling verifies (`ruling.verify_one`:
   the closure and the signature, over the base the ruling closed over), and it

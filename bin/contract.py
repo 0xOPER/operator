@@ -2290,12 +2290,12 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
             key = (rid, commit, arm or "-")
             if key in done and kept_result(row, done[key][0], facts.get(key, {})):
                 rc, cid = done[key]
-                kept_rec = {"id": rid, "kind": row["kind"],
-                            "evidence": result_evidence(row, rc, facts.get(key)),
-                            "rc": rc, "call_id": cid, "kept": True, "tail": ""}
-                for mark in twin_marks(row):
-                    if mark in facts.get(key, {}):
-                        kept_rec[mark] = facts[key][mark]
+                # a kept result's receipt is the result it is: the same measured keys the
+                # fresh path files, read from the call log's own row (the M3 review's N9)
+                kept_rec = measured_receipt({"id": rid, "kind": row["kind"],
+                                             "evidence": result_evidence(row, rc, facts.get(key)),
+                                             "rc": rc, "call_id": cid, "kept": True, "tail": ""},
+                                            facts.get(key, {}))
                 receipts.append(kept_rec)
                 if rc != 0:
                     all_ok = False
@@ -2367,24 +2367,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
             if rf and os.path.isfile(rf):
                 with open(rf, encoding="utf-8", errors="replace") as f:
                     tail = f.read()[-400:].strip()
-            rec = {"id": rid, "kind": "run", "evidence": ev, "rc": rc,
-                   "call_id": cid, "tail": tail}
-            if rfacts.get("env"):
-                rec["env"] = rfacts["env"]
-            for mark in twin_marks(row):
-                if mark in rfacts:
-                    rec[mark] = rfacts[mark]
-            if "killed" in rfacts:
-                rec["mutation"] = (f"{rfacts['killed']} of {rfacts['mutants']} mutants killed"
-                                   + (f" (sampled {rfacts['sampled'].replace('of', ' of ')})"
-                                      if rfacts.get("sampled") else "")
-                                   + (f"; {rfacts['timeouts']} timed out" if rfacts.get("timeouts") else "")
-                                   + (f"; {rfacts['not_run']} found no runner" if rfacts.get("not_run") else ""))
-            elif rfacts.get("unmeasured") == "no-mutant":
-                rec["mutation"] = "unmeasured: the generator makes no mutant of this source"
-            elif rfacts.get("unmeasured") == "sample-too-small":
-                rec["mutation"] = "unmeasured: the wall allows under five mutants"
-            receipts.append(rec)
+            receipts.append(measured_receipt({"id": rid, "kind": "run", "evidence": ev, "rc": rc,
+                                              "call_id": cid, "tail": tail}, rfacts))
             if rc != 0:
                 all_ok = False
         summary = "; ".join(
@@ -2440,6 +2424,32 @@ def closure_why(prog, run_dir=None):
     except (ruling_mod.Refused, ruling_mod.Void) as e:
         return f"the program no longer closes as its arm ruling {name} signed it: {e}"
     return None
+
+
+def measured_receipt(rec, facts):
+    """A run row's receipt carries what the engine measured for it (`facts`: as run_check
+    returns them, or as the call log's row holds them): the environment it ran in, the
+    verdict of each hollow twin it runs, and its mutation line, killed of sampled, or the
+    reason it was unmeasured. The fresh path and the kept path both fill a receipt through
+    this one function, so a kept result's receipt is the result it is (the M3 review's N9:
+    the kept path copied the twins' marks alone, and the digest read `environment_receipts=0`
+    and lost the mutation line whenever a result was kept)."""
+    if facts.get("env"):
+        rec["env"] = facts["env"]
+    for mark in TWIN_MARKS:
+        if mark in facts:
+            rec[mark] = facts[mark]
+    if "killed" in facts:
+        rec["mutation"] = (f"{facts['killed']} of {facts['mutants']} mutants killed"
+                           + (f" (sampled {facts['sampled'].replace('of', ' of ')})"
+                              if facts.get("sampled") else "")
+                           + (f"; {facts['timeouts']} timed out" if facts.get("timeouts") else "")
+                           + (f"; {facts['not_run']} found no runner" if facts.get("not_run") else ""))
+    elif facts.get("unmeasured") == "no-mutant":
+        rec["mutation"] = "unmeasured: the generator makes no mutant of this source"
+    elif facts.get("unmeasured") == "sample-too-small":
+        rec["mutation"] = "unmeasured: the wall allows under five mutants"
+    return rec
 
 
 def all_unknown(rows):

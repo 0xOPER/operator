@@ -697,6 +697,66 @@ def main():
                 os.environ[k] = v
         shutil.rmtree(n1_base, ignore_errors=True)
 
+    # --- a kept result's receipt is the result it is (the third review's N9). A row with an
+    # environment and a floor, evaluated twice through the engine's task evaluation: the
+    # check and the base probe are scripted, the call log is real. Before: the kept receipt
+    # had the twins' marks and neither `env` nor the mutation line, and the digest read
+    # `environment_receipts=0` and lost the mutation line whenever a result was kept
+    n9_base = tempfile.mkdtemp(prefix="n9.")
+    n9_prog = prog('schema = 2\n[[row]]\nid = "impl"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                   'reviewer = "r"\ncmd = "python3 -m unittest discover -s tests"\n'
+                   'expect_base_fail = true\ntest_paths = ["tests"]\nenv = "tests"\n')
+    with open(os.path.join(n9_prog, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "n9"\n[evidence]\nmin_mutation_kill = 0.5\n')
+    n9_real = ct._charter_environments, ct._verify_expect_base_fail, ct.run_check
+    n9_log = os.path.join(n9_base, "call-log.tsv")
+    n9_old_clf = os.environ.get("CALL_LOG_FILE")
+    os.environ["CALL_LOG_FILE"] = n9_log
+    ct._charter_environments = lambda _p: {"tests": {"limits": {"wall": 600}}}
+    ct._verify_expect_base_fail = lambda *_a, **_k: (True, "", "b" * 40)
+    n9_runs = []
+
+    def n9_check(row, p, _repo, commit, arm, _results, prog_key, record_log=True, **_kw):
+        # as run_check ends: the result is filed with what the engine measured
+        n9_runs.append(row["id"])
+        facts9 = {"twin": TWIN_RED, "line": LINE_RED, "killed": "3", "mutants": "3"}
+        runfile9 = os.path.join(p, row["id"] + ".out")
+        with open(runfile9, "w") as f:
+            f.write("ok\n")
+        cid9 = ct.record(row["id"], commit, arm, 0, runfile9, prog_key, pin="b" * 40,
+                         marks=tuple(sorted(facts9.items())), extra=(("env", row["env"]),))
+        facts9["env"] = row["env"]
+        return 0, runfile9, cid9, facts9
+    ct.run_check = n9_check
+    try:
+        fresh9 = evaluate_task_machine_rows(n9_prog, "/nope", "c" * 40, "b" * 40, "n9", "impl",
+                                            call_log_path=n9_log)[1][0]
+        n9_runs.clear()
+        kept9 = evaluate_task_machine_rows(n9_prog, "/nope", "c" * 40, "b" * 40, "n9", "impl",
+                                           call_log_path=n9_log)[1][0]
+        n9_row = load(n9_prog)["by_id"]["impl"]
+    finally:
+        ct._charter_environments, ct._verify_expect_base_fail, ct.run_check = n9_real
+        if n9_old_clf is None:
+            os.environ.pop("CALL_LOG_FILE", None)
+        else:
+            os.environ["CALL_LOG_FILE"] = n9_old_clf
+    shutil.rmtree(n9_prog, ignore_errors=True)
+    shutil.rmtree(n9_base, ignore_errors=True)
+    keys9 = ("env", "mutation", "twin", "line")
+    check(not n9_runs and kept9.get("kept") is True
+          and {k: fresh9.get(k) for k in keys9} == {k: kept9.get(k) for k in keys9}
+          and kept9.get("env") == "tests" and kept9.get("mutation") == "3 of 3 mutants killed"
+          and kept9.get("line") == LINE_RED
+          and task_mix([n9_row], [fresh9], passed=True)["environment_receipts"] == 1
+          and task_mix([n9_row], [kept9], passed=True)["environment_receipts"] == 1,
+          f"N9 a kept result's receipt is the result it is: fresh={fresh9} kept={kept9}")
+    check(ct.measured_receipt({}, {"unmeasured": "no-mutant"})["mutation"]
+          == "unmeasured: the generator makes no mutant of this source"
+          and ct.measured_receipt({}, {"unmeasured": "sample-too-small"})["mutation"]
+          == "unmeasured: the wall allows under five mutants"
+          and ct.measured_receipt({}, {"twin": TWIN_GREEN}) == {"twin": TWIN_GREEN},
+          "N9b the receipt's helper carries both unmeasured shapes and the twins' marks alone")
     # --- a verdict closes an external row (the review's N2): never sealed, never
     # author-reachable; it pins nothing and writes no label of its own ---
     X_ROW = ('schema = 2\n[[row]]\nid = "ext"\nstage = "s"\ndesc = "a verdict closes it"\nkind = "run"\n'
