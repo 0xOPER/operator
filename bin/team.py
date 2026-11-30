@@ -114,6 +114,27 @@ def sh(argv):
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
+def engine_roots():
+    """The engine's own tree and its state, resolved: what no seat's ro path and
+    no environment's mount (bin/environment.py) may touch, in either direction.
+    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset."""
+    default_oph = os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "operator")
+    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
+
+
+def crosses_engine(real, roots=None):
+    """Whether a resolved path touches the engine's own tree or state in EITHER
+    direction: inside it, or an ANCESTOR of it (/home would cross the engine,
+    its state and every key on the machine). One law for ro paths and mounts."""
+    for mine in (engine_roots() if roots is None else roots):
+        if real == mine or real.startswith(mine + os.sep) or \
+                mine.startswith(real + os.sep):
+            return True
+    return False
+
+
 def load(prog):
     """Parses and checks team.toml against contract.toml. Finding = refused (rc 1)."""
     path = os.path.join(prog, "team.toml")
@@ -213,11 +234,6 @@ def load(prog):
                     not all(isinstance(v, str) and v for v in ros):
                 raise Finding(f"seat {sname}: ro must be a non-empty list of "
                               f"absolute paths")
-            eng = os.path.realpath(ROOT)
-            default_oph = os.path.join(
-                os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-                "operator")
-            oph = os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
             resolved = [os.path.realpath(v) for v in ros]
             if len(set(resolved)) != len(resolved):
                 raise Finding(f"seat {sname}: ro names the same path twice "
@@ -234,12 +250,10 @@ def load(prog):
                                       f"own mounts; bind a data path instead")
                 if not os.path.exists(v):
                     raise Finding(f"seat {sname}: ro {v!r} doesn't exist on this host")
-                for mine in (eng, oph):
-                    if real == mine or real.startswith(mine + os.sep) or \
-                            mine.startswith(real + os.sep):
-                        raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
-                                      f"tree or state (or names an ancestor of it); "
-                                      f"bind a data path instead")
+                if crosses_engine(real):
+                    raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
+                                  f"tree or state (or names an ancestor of it); "
+                                  f"bind a data path instead")
         if "read" in seat:
             # host directories the seat may read, bound read-only at their own
             # paths (docs/charter.md, the read class). The ro fence above is the
@@ -376,6 +390,14 @@ def check_grant(sname, kind, value):
                               "(words, no shell syntax) or *")
 
 
+def _mounts_an_environment(prog, names):
+    """Whether any environment a seat names mounts a host path (the review's
+    open question 9): beside a network grant that is read-and-egress in one
+    seat, as a `read` grant beside `network` is."""
+    envs = _charter_environments(prog)
+    return any(envs.get(n, {}).get("mounts") for n in names or [])
+
+
 def load_contract(prog, name):
     """Loads contract.toml's rows for the cross-checks. Only what validate needs."""
     path = os.path.join(prog, name)
@@ -427,12 +449,23 @@ def manifest_classes(prog, adapter):
     return [c for c in tc if c in GRANT_KEYS]
 
 
-def rule_of_two_grants(seat):
+# what each grant that owes the rule-of-two waiver is called in its note
+RULE_OF_TWO_TERMS = {"read": "read grants", "ro": "ro grants",
+                     "env": "an environment with host mounts"}
+
+
+def rule_of_two_grants(seat, prog=None):
     """The grants of this seat that owe the rule-of-two waiver beside a network
-    grant: a read grant, and the older seat key ro. Either lets a worker read a
+    grant: a read grant, the older seat key ro, and -- with the program named,
+    whose charter declares the environments -- env for an environment that
+    mounts a host path (_mounts_an_environment). Either lets a worker read a
     host path, and a worker that can read a host path and talk to the network can
-    exfiltrate it; where the jail is built the waiver is asked for each
-    (bin/spawn.py, rule_of_two). Empty for a seat that holds no network grant."""
+    exfiltrate it; where the jail is built the waiver is asked for each read
+    and ro grant (bin/spawn.py, rule_of_two). Empty for a seat that holds no
+    network grant."""
+    if prog is not None and seat.get("env") and seat.get("network") \
+            and _mounts_an_environment(prog, seat["env"]):
+        return rule_of_two_grants(seat) + ["env"]
     return [g for g in ("read", "ro") if seat.get(g)] if seat.get("network") else []
 
 
@@ -532,11 +565,12 @@ def cmd_validate(prog, waivers):
         if "usd" in b and "budget=advisory" not in waivables:
             waivables.append("budget=advisory")
             notes.append(f"needs-waiver budget=advisory: seat {sname} has a usd cap nothing enforces before R4's broker")
-        owes_two = rule_of_two_grants(seat)
+        owes_two = rule_of_two_grants(seat, prog)
         if owes_two:
             waivables.append("rule-of-two")
             notes.append(f"needs-waiver rule-of-two: seat {sname} holds "
-                         f"{' and '.join(owes_two)} grants and network effects together")
+                         f"{' and '.join(RULE_OF_TWO_TERMS[g] for g in owes_two)} "
+                         f"and network effects together")
         if seat.get("write"):
             reviewed = [r for r in rows if r.get("seat") == sname and r.get("reviewer")]
             unreviewed = [r for r in rows if r.get("seat") == sname and not r.get("reviewer")]
@@ -836,6 +870,18 @@ human = true
                   f'profile = "dev"\nread = ["{ds_x}"]\n')
     rc, out, err = inproc(d, env=with_manifests(*ALL))
     check(rc == 0 and "needs-waiver rule-of-two" in out, f"R rule of two: {out}{err}")
+    # R-standing (M2 beside the review's open question 12): a charter past its
+    # not_after refuses the team at validate, naming the date, before its read
+    # list is honoured. load() reads the charter through environment.specs()
+    # for the seat's environments, and the date is a finding there
+    d = prog(read_team(f'["{ds_x}"]'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "st"\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+                f'[reach]\nread = ["{ds_x}"]\n')
+    rc, out, err = inproc(d, env=earned)
+    check(rc == 1 and "not_after has passed: the charter stood until 2000-01-01T00:00:00Z" in err,
+          f"R-standing a charter past its not_after refuses at validate before its read list is "
+          f"honoured: rc={rc} {out}{err[:200]}")
     # R-ro the older seat key ro beside a network grant owes the same waiver:
     # the same worker could exfiltrate what it reads. The law is a function of
     # the seat alone, so the room can hold it (the ro path law itself needs a
@@ -851,6 +897,65 @@ human = true
     ]:
         check(rule_of_two_grants(seat) == owes, f"{label}: {rule_of_two_grants(seat)}")
     shutil.rmtree(ds, ignore_errors=True)
+    # F rule of two with an environment (the review's open question 9): a seat
+    # that holds env for an environment with any mounts, together with
+    # network, needs the signed waiver as read and network do. An environment
+    # without mounts doesn't ask, and neither does env alone
+    def env_team(extra):
+        return BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                            'adapter = "claude-code"\n' + extra + '[seat.rev]', 1)
+    ENV_CHARTER = ('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n\n[[environment.tests]]\n'
+                   'image = "sha256:' + "c" * 64 + '"\nruntime = "docker"\nuser = "1000:1000"\n{mounts}'
+                   '\n  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 300\n')
+    d = prog(env_team('env = ["tests"]\nnetwork = ["pypi.org"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]'))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "needs-waiver rule-of-two: seat worker holds an environment "
+          "with host mounts and network effects together" in r.stdout,
+          f"F rule of two, an environment with mounts and network: {r.stdout}")
+    d = prog(env_team('env = ["tests"]\nnetwork = ["pypi.org"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts=""))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "rule-of-two" not in r.stdout,
+          f"F an environment without mounts beside network asks for no waiver: {r.stdout}")
+    d = prog(env_team('env = ["tests"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]'))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "rule-of-two" not in r.stdout,
+          f"F an environment with mounts and no network asks for no waiver: {r.stdout}")
+    # F-env the merge of ruling 9 with M2's one function: with the program named
+    # (d still declares `tests` with a mount), env for an environment that mounts
+    # is asked beside read and ro, and the note is one line naming each grant
+    # that owes it; without the program the environments are not read
+    for seat, owes, label in [
+        ({"ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}, ["ro", "env"],
+         "F-env ro and an environment that mounts beside network owe it, both named"),
+        ({"read": ["/d"], "ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}, ["read", "ro", "env"],
+         "F-env read, ro and the environment beside network: all three named"),
+        ({"env": ["tests"], "network": ["pypi.org"]}, ["env"],
+         "F-env the environment alone beside network owes it"),
+        ({"env": ["tests"]}, [], "F-env the environment without network owes nothing"),
+    ]:
+        check(rule_of_two_grants(seat, d) == owes, f"{label}: {rule_of_two_grants(seat, d)}")
+    check(rule_of_two_grants({"ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}) == ["ro"],
+          "F-env without the program the environments are not read: the seat alone owes nothing for env")
+    ds_e = tempfile.mkdtemp(prefix="tm-env.")        # a listed directory on this host
+    try:
+        d = prog(read_team(f'["{ds_e}"]', 'network = ["pypi.org"]\nenv = ["tests"]\n'),
+                 roles=("worker.md", "reviewer.md"))
+        with open(os.path.join(d, "charter.toml"), "w") as f:
+            f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]').replace(
+                'profile = "dev"\n', f'profile = "dev"\nread = ["{ds_e}"]\n'))
+        rc, out, err = inproc(d, env=with_manifests(*ALL))
+        check(rc == 0 and out.count("needs-waiver rule-of-two") == 1
+              and "holds read grants and an environment with host mounts and network effects together" in out,
+              f"F-env read and an environment that mounts beside network: asked once, both named: "
+              f"rc={rc} {out}{err}")
+    finally:
+        shutil.rmtree(ds_e, ignore_errors=True)
     # F-net the charter bounds a seat's reach: a host outside it refuses by name
     for hosts, why in ((['outside.test'], "outside the charter's reach"), (["*"], "closed")):
         netx = BASE.replace('adapter = "claude-code"\n[seat.rev]',
@@ -970,6 +1075,32 @@ human = true
         print("skipped: F1c crown leg (no legal writable dir on this host)")
     import shutil as _sh1c
     _sh1c.rmtree(_ro_dir, ignore_errors=True)
+    # F1e the engine's ONE fence, shared with an environment's mounts
+    # (bin/environment.py, mount_refusal): a path inside the engine's tree or
+    # its state, or an ANCESTOR of either, crosses it; and the state is
+    # OPERATOR_HOME, or where bin/lib/paths puts it when unset. Called directly,
+    # so it needs no writable path outside the jail's own mounts
+    _oh, _xdg = os.environ.get("OPERATOR_HOME"), os.environ.get("XDG_STATE_HOME")
+    os.environ.pop("OPERATOR_HOME", None)
+    os.environ["XDG_STATE_HOME"] = os.path.join(engine_adapters, "xdg")
+    _dflt = os.path.join(engine_adapters, "xdg", "operator")
+    try:
+        check(crosses_engine(os.path.join(os.path.realpath(ROOT), "bin", "x"))
+              and crosses_engine(os.path.dirname(os.path.realpath(ROOT)))
+              and crosses_engine(_dflt) and crosses_engine(_dflt + os.sep + "signers")
+              and crosses_engine(os.path.dirname(_dflt)),
+              "F1e inside the engine's tree or state, or an ancestor of either, crosses it")
+        check(not crosses_engine(os.path.join(engine_adapters, "elsewhere")),
+              "F1e a path that holds no part of the engine crosses nothing")
+    finally:
+        if _oh is None:
+            os.environ.pop("OPERATOR_HOME", None)
+        else:
+            os.environ["OPERATOR_HOME"] = _oh
+        if _xdg is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = _xdg
     # F1d a seat's environments: a list of names, each one declared in the
     # charter the owner signs; env_minutes is what the seat may spend inside them
     def env_team(extra, budget=""):

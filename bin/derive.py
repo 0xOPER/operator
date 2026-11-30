@@ -4,12 +4,30 @@
 `derive.py rows <work-repo>` reads the tree at a commit (no checkout) and names
 the runners it knows how to find: pytest and unittest, the test, check and
 lint targets of a Makefile, the test, lint and typecheck scripts of a
-package.json, cargo and go. For each it writes a contract row whose oracle
-pins what the runner reads, so a worker cannot weaken the check it is held to.
+package.json, cargo and go. For each it writes a contract row with an oracle.
+
+What the oracle pins, per runner, and no more:
+- pytest and unittest: the test directory and the config (the whole suite).
+- a Makefile target, a package.json script: the manifest (and the lockfile).
+  For the `test` ones, also the test paths the recipe or the script names,
+  when it names them: paths of the tree that are test-named. A check or lint
+  target names the code under check, and that is never pinned.
+- cargo: Cargo.toml, the lockfile, the path of every [[test]] and [[bench]]
+  target the manifest declares, and `tests` when the tree has it. The unit
+  tests inside `src` are the work itself and are not pinned.
+- go: go.mod, go.sum, and every `*_test.go` (the language's own test law).
+
+So for make, npm, cargo and go the oracle is not the tests: what it does not
+name, a worker can change. The pin says whether the row can still fail.
 
 `derive.py pin <program-dir> <run-parent> --at <commit>` runs every derived row
-once at the commit, through the same jail every check runs in, and says which
-are red there. Those are the known-red baseline: done then means no new red.
+twice at the commit, through the same jail every check runs in: once on the
+tree, which says which rows are red there (the known-red baseline: done then
+means no new red), and once on a hollow twin of it, the same paths with every
+file outside the row's oracle emptied. A row that stays green on the hollow
+twin cannot fail on wrong work by itself, and the pin prints that it does. The
+pin reports and files nothing; the `reviewed-only` label (docs/charter.md
+section 8) is not built here and would read `hollow_green`.
 
 A derived row is a starting point. One that needs what the jail does not have
 (an installed tree, a toolchain) is red at the pin and says so.
@@ -22,8 +40,11 @@ exit: 0 ok, 1 a finding, 2 usage or VOID
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,6 +55,11 @@ TEST_FILE_RE = re.compile(r"(?:^|/)test_[^/]*\.py$")
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*):")
 MAKE_TARGETS = ("test", "check", "lint")
 NPM_SCRIPTS = ("test", "lint", "typecheck")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")   # a seat's name, as bin/team.py spells it
+TEST_DIRS = ("test", "tests", "__tests__", "spec", "specs", "e2e")
+TEST_NAMED_RE = re.compile(r"^(?:test_[^/]*|[^/]*_test|[^/]*\.(?:test|spec))\.(?:py|go|rs|js|jsx|mjs|cjs"
+                           r"|ts|tsx|java|rb|php)$|^(?:[-_]?tests?(?:_[^/]*)?|[^/]*_tests?)\.(?:sh|py)$")
+TOKEN_RE = re.compile(r"[^\s;&|`$(){}<>\"']+")
 STAGE = "verify"
 TIMEOUT = 600
 
@@ -80,9 +106,87 @@ def _tests_dir(files):
     return None
 
 
+def _dirs_of(files):
+    """Every directory of the tree, by its files."""
+    out = set()
+    for f in files:
+        parts = f.split("/")
+        out.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    return out
+
+
+def named_test_paths(text, files, dirs):
+    """The test paths a recipe or a script names. A token is one when it is a
+    path of the tree (a glob counts as far as its first directory that exists)
+    and it is a test path by name: a test directory (everything under it
+    rides), or a test file by its shape -- on its own, or among the files
+    directly inside the directory the token names. Source is never taken: a
+    directory the command only changes into, or checks, would blind the row to
+    the work it is held to."""
+    out, ordered = [], sorted(files)
+    for token in TOKEN_RE.findall(text):
+        path = token.split("::", 1)[0].rstrip(":,/")
+        if not path or path[0] in "-/~=@+" or "=" in path:
+            continue
+        best = ""
+        for part in (p for p in path.split("/") if p not in ("", ".")):
+            if any(c in part for c in "*?["):
+                break
+            cand = f"{best}/{part}" if best else part
+            if cand not in dirs and cand not in files:
+                break
+            best = cand
+        if not best:
+            continue
+        parts = best.split("/")
+        # a directory counts its own name; a file its name or its directories
+        named_dir = any(p in TEST_DIRS for p in (parts if best in dirs else parts[:-1]))
+        if named_dir or TEST_NAMED_RE.fullmatch(parts[-1]):
+            hits = [best]
+        elif best in dirs:   # a directory that is not test-named: its test files, on their own
+            hits = [f for f in ordered if TEST_NAMED_RE.fullmatch(f.rsplit("/", 1)[-1])
+                    and f.startswith(best + "/") and "/" not in f[len(best) + 1:]]
+        else:
+            hits = []
+        out += [h for h in hits if h not in out]
+    return out
+
+
+def make_recipe(text, target):
+    """The recipe of a Makefile target: its tab-indented lines, as one text."""
+    out, on = [], False
+    for ln in text.splitlines():
+        m = MAKE_TARGET_RE.match(ln)
+        if m:
+            on = m.group(1) == target
+        elif on and ln.startswith("\t"):
+            out.append(ln[1:])
+    return "\n".join(out)
+
+
+def cargo_test_paths(manifest, files, dirs):
+    """The test targets Cargo.toml names by path: every [[test]] and [[bench]]."""
+    try:
+        doc = tomllib.loads(manifest)
+    except (TypeError, ValueError):
+        return []
+    out = []
+    for table in ("test", "bench"):
+        for target in (doc.get(table) or []):
+            path = target.get("path") if isinstance(target, dict) else None
+            if not isinstance(path, str):
+                continue
+            path = os.path.normpath(path)
+            if path.startswith(("..", "/")) or path in out or (path not in files and path not in dirs):
+                continue
+            out.append(path)
+    return out
+
+
 def detect(files, read):
     """The rows a tree carries. Each: id, cmd, oracle, what (a word for people)."""
     found = []
+    dirs = _dirs_of(files)
     tdir = _tests_dir(files)
     if tdir:
         cfg = [c for c in PYTEST_CONFIGS if c in files]
@@ -103,7 +207,11 @@ def detect(files, read):
                 targets.append(m.group(1))
         for t in MAKE_TARGETS:
             if t in targets:
-                found.append({"id": f"make.{t}", "cmd": f"make {t}", "oracle": ["Makefile"],
+                # the manifest is the oracle; a `test` target's recipe names
+                # the tests it runs, and those ride too when they are in the
+                # tree. A check or lint target names the code under check
+                named = named_test_paths(make_recipe(read("Makefile"), t), files, dirs) if t == "test" else []
+                found.append({"id": f"make.{t}", "cmd": f"make {t}", "oracle": _with(["Makefile"], named),
                               "what": f"the Makefile's {t} target"})
     if "package.json" in files:
         try:
@@ -115,17 +223,29 @@ def detect(files, read):
                                   "yarn.lock") if lk in files]
             for s in NPM_SCRIPTS:
                 if isinstance(scripts.get(s), str) and scripts[s].strip():
+                    named = named_test_paths(scripts[s], files, dirs) if s == "test" else []
                     found.append({"id": f"npm.{s}", "cmd": f"npm run {s}",
-                                  "oracle": ["package.json"] + lock, "what": f"the package's {s} script"})
+                                  "oracle": _with(["package.json"] + lock, named), "what": f"the package's {s} script"})
     if "Cargo.toml" in files:
-        found.append({"id": "cargo.test", "cmd": "cargo test",
-                      "oracle": ["Cargo.toml"] + (["Cargo.lock"] if "Cargo.lock" in files else []),
-                      "what": "the cargo suite"})
+        # the manifest and the lockfile; then the tests: the targets the
+        # manifest names by path, and cargo's own tests/ when the tree has it.
+        # The unit tests inside src are the work itself
+        oracle = ["Cargo.toml"] + (["Cargo.lock"] if "Cargo.lock" in files else [])
+        if "tests" in dirs:
+            oracle.append("tests")
+        oracle = _with(oracle, cargo_test_paths(read("Cargo.toml"), files, dirs))
+        found.append({"id": "cargo.test", "cmd": "cargo test", "oracle": oracle, "what": "the cargo suite"})
     if "go.mod" in files:
-        found.append({"id": "go.test", "cmd": "go test ./...",
-                      "oracle": ["go.mod"] + (["go.sum"] if "go.sum" in files else []),
-                      "what": "the go suite"})
+        oracle = ["go.mod"] + (["go.sum"] if "go.sum" in files else [])
+        if any(f.endswith("_test.go") for f in files):
+            oracle.append("**/*_test.go")   # the language's own law: a test is a _test.go file
+        found.append({"id": "go.test", "cmd": "go test ./...", "oracle": oracle, "what": "the go suite"})
     return found
+
+
+def _with(oracle, paths):
+    """`oracle` plus the paths it doesn't cover yet: a directory covers what's under it."""
+    return oracle + [p for p in paths if not any(p == k or p.startswith(k + "/") for k in oracle)]
 
 
 def rows_of(found, seat, reviewer):
@@ -143,8 +263,8 @@ def to_toml(rows):
         out.append(f'stage = "{r["stage"]}"')
         out.append(f'desc = "{r["desc"]}"')
         out.append('kind = "run"')
-        out.append(f'seat = "{r["seat"]}"')
-        out.append(f'reviewer = "{r["reviewer"]}"')
+        out.append(f'seat = {json.dumps(r["seat"])}')
+        out.append(f'reviewer = {json.dumps(r["reviewer"])}')
         out.append(f'cmd = {json.dumps(r["cmd"])}')
         out.append(f"timeout = {r['timeout']}")
         out.append("oracle = [" + ", ".join(json.dumps(o) for o in r["oracle"]) + "]")
@@ -152,9 +272,89 @@ def to_toml(rows):
     return "\n".join(out)
 
 
+def hollow_twin(repo, commit, keep, match_glob):
+    """A hollow twin of the tree at `commit` (docs/charter.md section 8): the
+    same paths, in a scratch clone, with every file outside `keep` emptied to
+    zero bytes. Links and submodules stay as they are (an emptied link exports
+    nothing). Returns (clone, commit, files emptied); the clone carries the
+    export line a check's export needs."""
+    import contract as contract_mod
+    clone = os.path.join(tempfile.mkdtemp(prefix="derive-hollow."), "r")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "d", "GIT_COMMITTER_NAME": "d",
+           "GIT_AUTHOR_EMAIL": "d@x", "GIT_COMMITTER_EMAIL": "d@x"}
+
+    def git(*args, stdin=None):
+        r = subprocess.run(["git", "-C", clone, *args], input=stdin, capture_output=True, env=env)
+        if r.returncode != 0:
+            raise Void(f"git {' '.join(args[:2])} failed on the hollow twin: "
+                       f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
+        return r.stdout
+
+    def kept(path):
+        text = path.decode("utf-8", "surrogateescape")
+        return any(text == k or text.startswith(k + "/")
+                   or (any(c in k for c in "*?[") and match_glob(text, k)) for k in keep or ())
+
+    r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--shared", repo, clone],
+                       capture_output=True, stdin=subprocess.DEVNULL, env=env)
+    if r.returncode != 0:
+        raise Void(f"the hollow twin's clone refused: {(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
+    empty = git("hash-object", "-w", "--stdin", stdin=b"").strip()
+    rows, hollowed = [], 0
+    for rec in git("ls-tree", "-r", "-z", commit).split(b"\0"):
+        if not rec:
+            continue
+        head, path = rec.split(b"\t", 1)
+        mode, _kind, oid = head.split()
+        if mode in (b"100644", b"100755") and not kept(path):
+            oid, hollowed = empty, hollowed + 1
+        rows.append(mode + b" " + oid + b"\t" + path + b"\n")
+    git("read-tree", commit)
+    git("update-index", "--index-info", stdin=b"".join(rows))
+    tree = git("write-tree").decode("ascii").strip()
+    twin = git("commit-tree", tree, "-p", commit, "-m",
+               "hollow twin: every file outside the oracle emptied").decode("ascii").strip()
+    info = os.path.join(clone, ".git", "info")
+    os.makedirs(info, exist_ok=True)
+    with open(os.path.join(info, "attributes"), "w", encoding="utf-8") as f:
+        f.write(contract_mod.ATTRIBUTES + "\n")
+    return clone, twin, hollowed
+
+
+def hollow_of(row, prog, repo, commit):
+    """What the row does on a hollow twin of the commit: the pin's oracle and
+    runner configs over a tree whose every other file is empty. A row that
+    stays green (`hollow_green`) cannot fail on wrong work by itself. The fact
+    only: the reviewed-only label (M3) reads it and is not built here. The
+    twin's clone is gone when this returns, and nothing is filed."""
+    import contract as contract_mod
+    room = None
+    try:
+        clone, twin, _hollowed = hollow_twin(repo, commit, row["oracle"], contract_mod._match_repo_glob)
+        room = os.path.dirname(clone)
+        saved = os.environ.get("CONTRACT_REPO")
+        os.environ["CONTRACT_REPO"] = clone
+        try:
+            rc, _runfile, _cid = contract_mod.run_check(row, prog, clone, twin, "derive-hollow", {},
+                                                       "derive-hollow", record_log=False,
+                                                       check_seat_writes=False)
+        finally:
+            if saved is None:
+                os.environ.pop("CONTRACT_REPO", None)
+            else:
+                os.environ["CONTRACT_REPO"] = saved
+        return {"hollow_rc": rc, "hollow_green": rc == 0}
+    except (contract_mod.Void, contract_mod.Finding, Void, OSError) as e:
+        return {"hollow_rc": None, "hollow_green": None, "hollow_why": str(e)[:200]}
+    finally:
+        if room:
+            shutil.rmtree(room, ignore_errors=True)
+
+
 def pin(prog, parent, at=None):
-    """Every derived row, run once at the commit through the check jail.
-    Returns [{id, rc, known_red}] and never files a result."""
+    """Every derived row, run at the commit through the check jail: once on the
+    tree, once on its hollow twin (hollow_of).
+    Returns [{id, rc, known_red, hollow_rc, hollow_green}] and never files a result."""
     import contract as contract_mod
     doc = contract_mod.load(prog)   # a broken table is a finding before any row runs
     commit, _files, _read = tree_of(parent, at)
@@ -172,7 +372,7 @@ def pin(prog, parent, at=None):
             try:
                 rc, _runfile, _cid = contract_mod.run_check(row, prog, parent, commit, "derive", {},
                                                            "derive", record_log=False)
-                out.append({"id": rid, "rc": rc, "known_red": rc != 0})
+                out.append({"id": rid, "rc": rc, "known_red": rc != 0, **hollow_of(row, prog, parent, commit)})
             except (contract_mod.Void, contract_mod.Finding) as e:
                 out.append({"id": rid, "rc": None, "known_red": None, "why": str(e)[:200]})
     finally:
@@ -201,6 +401,11 @@ def main(argv):
         if not seat or not reviewer:
             print("derive: --seat and --reviewer name who a derived row holds and who judges it",
                   file=sys.stderr)
+            return 2
+        # both land in TOML: a name is a name (bin/team.py's law), never markup
+        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):
+            print("derive: --seat and --reviewer are seat names, [a-z0-9][a-z0-9._-]{0,63} "
+                  "as team.toml spells them", file=sys.stderr)
             return 2
         try:
             _commit, files, read = tree_of(repo, at)
@@ -231,7 +436,11 @@ def main(argv):
             for r in out:
                 state = "red at the pin" if r.get("known_red") else (
                     "green at the pin" if r.get("known_red") is False else f"couldn't speak: {r.get('why')}")
-                print(f"  {r['id']}: {state}")
+                twin = ("; STAYS GREEN on a hollow twin: by itself it cannot fail on wrong work"
+                        if r.get("hollow_green") else
+                        "; fails on a hollow twin" if r.get("hollow_green") is False else
+                        f"; the hollow twin couldn't speak: {r.get('hollow_why')}" if "hollow_why" in r else "")
+                print(f"  {r['id']}: {state}{twin}")
         return 0
     print("usage: derive.py rows <work-repo> [--at <commit>] --seat <seat> --reviewer <seat> [--json] |\n"
           "       derive.py pin <program-dir> <run-parent> --at <commit> [--json] | "
@@ -323,6 +532,57 @@ def selftest():
         got = detect(*tree_of(r)[1:])
         check([g["id"] for g in got] == ["go.test"] and got[0]["oracle"] == ["go.mod", "go.sum"],
               f"E a go tree with its sum: {got}")
+
+        def oracle_of(repo):
+            return {g["id"]: g["oracle"] for g in detect(*tree_of(repo)[1:])}
+
+        # E1 what a manifest row pins beyond the manifest (review F10): the test
+        # paths a `test` target's recipe or a `test` script names, when they are
+        # in the tree and test-named. The code the command changes into is never
+        # pinned; a check or lint target's paths are the code under check; a
+        # source directory yields its test files only, never its source
+        r = repo_of({"Makefile": ".PHONY: test lint\n\ntest:\n\tcd src && python3 -m pytest -q tests/unit\n\n"
+                                "lint:\n\truff check tests\n",
+                     "src/a.py": "x = 1\n", "tests/unit/test_a.py": "x = 1\n", "tests/run.sh": "true\n"})
+        got = oracle_of(r)
+        check(got.get("make.test") == ["Makefile", "tests/unit"] and got.get("make.lint") == ["Makefile"],
+              f"E1 a test target's named test paths ride; source and a lint target's paths don't: {got}")
+        r = repo_of({"Makefile": "test:\n\t./tests/run.sh --fast\n\tcd src && python manage.py test app\n",
+                     "src/a.py": "x = 1\n", "tests/run.sh": "true\n", "app/tests.py": "x = 1\n",
+                     "app/models.py": "x = 1\n"})
+        got = oracle_of(r)
+        check(got == {"make.test": ["Makefile", "tests/run.sh", "app/tests.py"]},
+              f"E1b a test script in a test directory, and a source directory's test files alone: {got}")
+        r = repo_of({"Makefile": "test:\n\tcd src && python -m unittest\n", "src/a.py": "x = 1\n"})
+        check(oracle_of(r) == {"make.test": ["Makefile"]},
+              f"E1c a recipe that names no test path pins the manifest alone: {oracle_of(r)}")
+        r = repo_of({"package.json": json.dumps({"scripts": {"test": "jest tests/unit --coverage",
+                                                             "lint": "eslint tests"}}),
+                     "tests/unit/a.test.js": "x", "src/a.js": "x"})
+        got = oracle_of(r)
+        check(got.get("npm.test") == ["package.json", "tests/unit"] and got.get("npm.lint") == ["package.json"],
+              f"E2 a test script's named test paths ride; a lint script's don't: {got}")
+        r = repo_of({"package.json": json.dumps({"scripts": {"test": "jest"}}), "__tests__/a.test.js": "x"})
+        check(oracle_of(r) == {"npm.test": ["package.json"]},
+              f"E2b a script that names no path pins the manifest alone (jest's own convention is not read): {oracle_of(r)}")
+        # E3 cargo: the manifest and lockfile, cargo's own tests/, and the test
+        # targets the manifest names by path. E4 go: every _test.go
+        r = repo_of({"Cargo.toml": "[package]\nname = 'x'\n[[test]]\nname = 'a'\npath = 'tests/a.rs'\n"
+                                   "[[bench]]\nname = 'b'\npath = './benches/b.rs'\n",
+                     "src/lib.rs": "", "tests/a.rs": "", "benches/b.rs": ""})
+        check(oracle_of(r) == {"cargo.test": ["Cargo.toml", "tests", "benches/b.rs"]},
+              f"E3 a cargo tree pins its tests directory and the targets the manifest names: {oracle_of(r)}")
+        r = repo_of({"Cargo.toml": "[package]\nname = 'x'\n[[test]]\nname = 'c'\npath = 'integration/c.rs'\n"
+                                   "[[test]]\nname = 'gone'\npath = '../outside.rs'\n",
+                     "src/lib.rs": "", "integration/c.rs": "", "integration/helper.rs": ""})
+        check(oracle_of(r) == {"cargo.test": ["Cargo.toml", "integration/c.rs"]},
+              f"E3b a declared test target's path rides; one outside the tree doesn't; src is the work: {oracle_of(r)}")
+        r = repo_of({"Cargo.toml": "[package]\nname = 'x'\n[[test]]\nname = 'a'\npath = 'nope.rs'\n"})
+        check(oracle_of(r) == {"cargo.test": ["Cargo.toml"]},
+              f"E3c a declared test path that isn't in the tree is not pinned: {oracle_of(r)}")
+        r = repo_of({"go.mod": "module x\n", "go.sum": "", "pkg/a.go": "", "pkg/a_test.go": "", "cmd/main.go": ""})
+        check(oracle_of(r) == {"go.test": ["go.mod", "go.sum", "**/*_test.go"]},
+              f"E4 a go tree pins every _test.go: {oracle_of(r)}")
         # nothing
         r = repo_of({"README.md": "hi\n"})
         check(ids(r) == [], "F a tree with no runner derives no row")
@@ -356,6 +616,69 @@ def selftest():
                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
         check(out.returncode == 0 and "findings=0" in out.stdout,
               f"H the derived rows lint clean: rc={out.returncode} {out.stdout.strip()[-120:]}")
+        # H2 the rows with a glob or a directory in their oracle (go, cargo) and
+        # the manifest rows load and lint as a contract too
+        r = repo_of({"go.mod": "module x\n", "pkg/a.go": "", "pkg/a_test.go": "",
+                     "Cargo.toml": "[package]\nname = 'x'\n", "tests/a.rs": "",
+                     "Makefile": "test:\n\ttrue\n",
+                     "package.json": json.dumps({"scripts": {"test": "true", "lint": "true", "typecheck": "true"}}),
+                     "src/a.py": "x = 1\n"})
+        prog2 = os.path.join(base, "prog2")
+        os.makedirs(os.path.join(prog2, "roles"))
+        with open(os.path.join(prog2, "contract.toml"), "w", encoding="utf-8") as f:
+            f.write("schema = 2\n\n" + to_toml(rows_of(detect(*tree_of(r)[1:]), "writer", "reviewer")))
+        for name in ("team.toml", os.path.join("roles", "w.md")):
+            shutil.copy(os.path.join(prog, name), os.path.join(prog2, name))
+        try:
+            doc2 = contract_mod.load(prog2)
+            check(sorted(doc2["by_id"]) == ["cargo.test", "go.test", "make.test", "npm.lint", "npm.test",
+                                            "npm.typecheck"]
+                  and all(v["evidence"] == "sealed" for v in doc2["by_id"].values()),
+                  f"H2 the hollow-by-construction rows load, each labelled sealed: {sorted(doc2['by_id'])}")
+        except (contract_mod.Finding, contract_mod.Void) as e:
+            check(False, f"H2 the rows with a glob oracle load as a contract: {e}")
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "contract.py"), "lint", prog2],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(out.returncode == 0 and "findings=0" in out.stdout,
+              f"H2 and lint clean: rc={out.returncode} {out.stdout.strip()[-120:]}")
+        # I the hollow twin (docs/charter.md section 8): the same paths, every
+        # file outside the oracle emptied to zero bytes, links as they were
+        r = repo_of({"src/a.py": "x = 1\n", "src/b.py": "y = 2\n", "tests/test_a.py": "assert 1\n",
+                     "tests/data.json": "[1]\n"})
+        os.symlink("a.py", os.path.join(r, "src", "link.py"))
+        _commit_all(r, "link", _git_env())
+        head, _files, _read = tree_of(r)
+        clone, twin, hollowed = hollow_twin(r, head, ["tests"], contract_mod._match_repo_glob)
+        try:
+            shown = subprocess.run(["git", "-C", clone, "ls-tree", "-r", twin],
+                                   capture_output=True, text=True).stdout
+            nothing = subprocess.run(["git", "-C", clone, "hash-object", "--stdin"], input=b"",
+                                     capture_output=True).stdout.decode().strip()
+            oids = {ln.split("\t")[1]: ln.split()[2] for ln in shown.splitlines()}
+            check(hollowed == 2 and len(oids) == 5 and oids["src/a.py"] == nothing and oids["src/b.py"] == nothing
+                  and oids["tests/test_a.py"] != nothing and oids["tests/data.json"] != nothing
+                  and shown.count("120000 blob") == 1
+                  and open(os.path.join(clone, ".git", "info", "attributes")).read().strip() == contract_mod.ATTRIBUTES,
+                  f"I the hollow twin empties what's outside the oracle and keeps the links: {oids}")
+        finally:
+            shutil.rmtree(os.path.dirname(clone), ignore_errors=True)
+        # J the names a caller gives are names (review F16: --seat 'w"]...' used
+        # to land in the TOML as markup): a seat name or no rows
+        r = repo_of({"Makefile": "test:\n\ttrue\n"})
+        me = os.path.abspath(__file__)
+        for bad_seat in ('w"]\nreviewer = "x', "w\\", "W", "w x", "w" * 65, "w/x", ""):
+            out = subprocess.run([sys.executable, "-I", me, "rows", r, "--seat", bad_seat, "--reviewer", "r"],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            check(out.returncode == 2 and not out.stdout,
+                  f"J --seat {bad_seat!r} isn't a seat name: rc={out.returncode} {out.stderr.strip()[-80:]}")
+        out = subprocess.run([sys.executable, "-I", me, "rows", r, "--seat", "w", "--reviewer", 'r" #'],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(out.returncode == 2 and not out.stdout,
+              f"J --reviewer 'r\" #' isn't a seat name: rc={out.returncode} {out.stderr.strip()[-80:]}")
+        out = subprocess.run([sys.executable, "-I", me, "rows", r, "--seat", "w.1_x", "--reviewer", "r-2", "--json"],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(out.returncode == 0 and json.loads(out.stdout)["rows"][0]["seat"] == "w.1_x",
+              f"J a well-formed seat name is taken as it is: rc={out.returncode}")
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
@@ -420,12 +743,46 @@ def first_level():
         try:
             doc = contract_mod.load(prog)
             check(sorted(doc["by_id"]) == ["tests.unittest"], f"L0 the tree derives its unittest row: {sorted(doc['by_id'])}")
+            commits_before = subprocess.run(["git", "-C", parent, "rev-list", "--all", "--count"],
+                                            capture_output=True, text=True).stdout.strip()
+
+            def twin_rooms():
+                return sorted(d for d in os.listdir(tempfile.gettempdir()) if d.startswith("derive-hollow."))
+            rooms_before = twin_rooms()
             at_green = pin(prog, parent, green_sha)
             check(at_green and at_green[0]["id"] == "tests.unittest" and at_green[0]["known_red"] is False,
                   f"L1 a passing suite is green at the commit: {at_green}")
+            # L1b the same suite on a hollow twin of the commit (its source
+            # emptied, the tests the pin's) fails: it can fail on wrong work
+            check(at_green and at_green[0].get("hollow_green") is False,
+                  f"L1b the same suite fails on a hollow twin, so it can fail on wrong work: {at_green}")
             at_red = pin(prog, parent)
             check(at_red and at_red[0]["known_red"] is True,
                   f"L2 a failing test is the known-red baseline, said not hidden: {at_red}")
+            # L4 a row that cannot fail: a suite that asserts nothing is green at
+            # the pin and STAYS GREEN on the hollow twin, and the pin says so.
+            # It labels nothing and files nothing (the label is M3's)
+            prog_h = os.path.join(base, "prog-hollow")
+            os.makedirs(os.path.join(prog_h, "roles"))
+            with open(os.path.join(prog_h, "team.toml"), "w", encoding="utf-8") as f:
+                f.write('schema = 1\nname = "d"\n[seat.writer]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                        'write = ["src/**"]\n[seat.reviewer]\nrole = "roles/w.md"\nadapter = "stub"\n')
+            with open(os.path.join(prog_h, "roles", "w.md"), "w", encoding="utf-8") as f:
+                f.write("w\n")
+            rd_h, parent_h, _ = spawn_mod._world(home, "d-hollow", {
+                "src/a.py": "def add(a, b):\n    return a + b\n",
+                "tests/test_nothing.py": "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                                         "    def test_nothing(self):\n        self.assertTrue(True)\n"})
+            with open(os.path.join(prog_h, "contract.toml"), "w", encoding="utf-8") as f:
+                f.write("schema = 2\n\n" + to_toml(rows_of(detect(*tree_of(parent_h)[1:]), "writer", "reviewer")))
+            at_hollow = pin(prog_h, parent_h)
+            check(at_hollow and at_hollow[0].get("known_red") is False and at_hollow[0].get("hollow_green") is True,
+                  f"L4 a suite that asserts nothing stays green on a hollow twin, and the pin says so: {at_hollow}")
+            commits_after = subprocess.run(["git", "-C", parent, "rev-list", "--all", "--count"],
+                                           capture_output=True, text=True).stdout.strip()
+            check(commits_after == commits_before and twin_rooms() == rooms_before,
+                  f"L4b the twin lived in a scratch clone, since removed: the run parent holds "
+                  f"{commits_after} commits as before, the temp dir {len(twin_rooms())} twin rooms")
             log = os.path.join(home, "call-log.tsv")
             check(not os.path.exists(log) or "check:tests.unittest" not in open(log).read(),
                   "L3 the pin files no result: the baseline is reported, never recorded as a check")

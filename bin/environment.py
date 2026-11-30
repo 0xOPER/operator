@@ -33,16 +33,22 @@ engine's own tree, its state or the program, never a credential directory,
 never a home.
 
 usage: environment.py validate <program-dir> [--json]
-       environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] [--json] -- <cmd...>
+       environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] [--run NAME]
+                          [--json] -- <cmd...>
        environment.py --selftest | --first-level
 env: OPERATOR_HOME, CALL_LOG_FILE, CONTRACT_REPO and CONTRACT_PIN when the arm
-     ruling closes over a base commit, OPERATOR_CONTAINER_CLI (test seam: a
-     fixture under test/ in the runtime's shape)
+     ruling closes over a base commit (or the run that holds them: --run, and
+     the worker's own run at the door), OPERATOR_CONTAINER_CLI (test seam: a
+     fixture under test/ in the runtime's shape, honoured inside a selftest
+     only), OPERATOR_REQUIRE_LIVE=1
+     (the first-level suite's live container arms may not skip: exit 2)
 exit: 0 the command's own code, 1 refused or a finding, 2 usage or VOID,
       3 the call log is locked
 """
 import contextlib
+import datetime
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -78,7 +84,8 @@ DIGEST_RE = re.compile(r"^(?:[a-z0-9][a-z0-9._/-]{0,255}@)?sha256:([0-9a-f]{64})
 SIZE_RE = re.compile(r"^[0-9]+[kmg]$")
 STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 USER_RE = re.compile(r"^([1-9][0-9]{0,9}):([1-9][0-9]{0,9})$")
-HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+# a host, or (for [reach].allow and .deny) a leading dot: the proxy's "every subdomain"
+HOST_RE = re.compile(r"^\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 MOUNT_RE = re.compile(r"^(/[A-Za-z0-9._+/-]*):(ro|rw)$")
 WRITABLE_RE = re.compile(r"^(/[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*):([0-9]+[kmg])$")
 # the operator's vouch for a reach host: host=address:port (bin/reach.py reads it)
@@ -100,6 +107,9 @@ RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine")  # the door's own
 # names the release lint refuses)
 CREDENTIAL_DIRS = {(".ssh",), (".aws",), (".kube",), (".docker",), (".gnupg",),
                    (".claude",), (".codex",), (".config", "gh")}
+# /dev paths that are the host itself, not a device for a program
+HOST_DEVICES = ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/port", "/dev/cpu",
+                "/dev/vmci", "/dev/memproxy")
 LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps them
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
@@ -111,6 +121,8 @@ ENV_WORK = "/w/envwork"           # the seat's staged directory in the jail; /wo
 ENV_CLIENT = "/engine/op-env.py"  # the jailed client (bin/lib/op-env.py), read-only
 DOOR_OUT = 16 * 1024              # what one answer carries back to the jail
 DOOR_IN = 512 * 1024              # the largest request the door reads
+DOOR_READ = 10                    # seconds the door waits for one request to arrive whole
+RUNTIME_CALL = 120                # seconds any one call to the runtime may take
 MAX_ARGS, MAX_ARG = 64, 4096
 WORK_FILES, WORK_BYTES = 20000, 1024 * 1024 * 1024   # the receipt's fingerprint budget, at most
 
@@ -140,6 +152,16 @@ def sh(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
+def runtime_sh(argv, **kw):
+    """One call to the container runtime, with a deadline: a daemon that hangs
+    is VOID, never a thread of the door held for good (review F12)."""
+    try:
+        return sh(argv, timeout=RUNTIME_CALL, **kw)
+    except subprocess.TimeoutExpired:
+        raise Void(f"the runtime didn't answer `{argv[1] if len(argv) > 1 else argv[0]}` "
+                   f"within {RUNTIME_CALL} s")
+
+
 def short_dir():
     """Where an AF_UNIX socket may live: the shortest writable of /tmp and the
     temp dir. A socket path is capped at 108 bytes; an attempt's is not short."""
@@ -148,8 +170,10 @@ def short_dir():
 
 
 def extra_roots():
-    home = os.environ.get("OPERATOR_HOME")
-    return (ROOT,) + ((os.path.realpath(home),) if home else ())
+    """The engine's own tree and its state: what no environment may mount, the
+    same two roots a seat's ro paths may never touch (bin/team.py)."""
+    import team as team_mod
+    return team_mod.engine_roots()
 
 
 # --- the charter ------------------------------------------------------------------------
@@ -181,15 +205,35 @@ def _intext(v):
     return isinstance(v, str) and bool(v) and "\x00" not in v and not any(ord(c) < 32 for c in v)
 
 
+def _utf8_ok(text):
+    """Whether `text` encodes as UTF-8. A lone surrogate doesn't: it would raise
+    out of the runtime call."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _hosts(v):
     return isinstance(v, list) and all(isinstance(h, str) and HOST_RE.fullmatch(h) for h in v)
+
+
+def _stamp_epoch(text):
+    """The epoch of the charter's stamp (2030-01-01T00:00:00Z, UTC), or None."""
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def charter_findings(doc, prog=None):
     """Every finding of one charter; an empty list is a valid charter. The sections
     later milestones enforce (purse, reach, evidence, reserved) are shape-checked
     here and nothing more, except [reach].read: the read class's directories meet
-    the path law now (read_refusal), with the program among the roots when named."""
+    the path law now (read_refusal), with the program among the roots when named;
+    and [standing].not_after past its date, when nothing of the charter is law."""
     out = []
     if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:
         out.append(f"schema must be the integer {SCHEMA}, not {doc.get('schema')!r}")
@@ -221,6 +265,12 @@ def charter_findings(doc, prog=None):
     if "not_after" in standing and not (isinstance(standing["not_after"], str)
                                         and STAMP_RE.fullmatch(standing["not_after"])):
         out.append("[standing] not_after takes 2030-01-01T00:00:00Z, UTC")
+    if "not_after" in standing and _stamp_epoch(standing["not_after"]) is not None \
+            and _stamp_epoch(standing["not_after"]) <= time.time():
+        # the charter is standing until the owner says it stops: past that
+        # date nothing of it is law (the review's open question 12)
+        out.append(f"[standing] not_after has passed: the charter stood until {standing['not_after']}; "
+                   "the owner signs a new date")
     for k in ("usd", "minutes", "context"):
         if k in purse and not (_number(purse[k]) and purse[k] >= 0):
             out.append(f"[purse] {k} must be a non-negative number")
@@ -270,6 +320,7 @@ def pin_ok(pin):
 
 def mount_refusal(host, roots=()):
     """Why an environment may not mount this host path, or None when it may."""
+    import team as team_mod
     p = os.path.normpath(host)
     if p != host or "//" in host:
         return f"{host!r}: write it as one clean absolute path"
@@ -279,44 +330,41 @@ def mount_refusal(host, roots=()):
         return f"{host!r} is a container socket: the engine is the only container client"
     if p.startswith(SYSTEM_PREFIXES):
         return f"{host!r} is a system path: a spec mounts data, never the host"
-    for root in roots:
-        if p == root or p.startswith(root + "/"):
-            return f"{host!r} is the engine's own tree or state"
+    # the ro law of bin/team.py, literal and resolved: inside the engine's tree
+    # or state, or an ANCESTOR of either, crosses it
+    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):
+        return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
     if p in RESERVED or p.startswith("/w/"):
         return f"{host!r} is a path the door uses inside the environment"
     return None
 
 
 def read_roots(prog=None):
-    """The roots a read path may never touch or hold: the engine's own tree, its
-    state (the default state root too, when OPERATOR_HOME names none; every run
-    directory, and so every attempt's writable world, is under it), and the program."""
-    state = os.environ.get("OPERATOR_HOME") or os.path.join(
-        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "operator")
-    return (os.path.realpath(ROOT), os.path.realpath(state)) + (
-        (os.path.realpath(prog),) if prog else ())
+    """The roots a read path may never touch or hold: the engine's own tree and
+    its state (extra_roots, as for a mount: the default state root too, when
+    OPERATOR_HOME names none, since every run directory, and so every attempt's
+    writable world, is under it), and the program."""
+    return extra_roots() + ((os.path.realpath(prog),) if prog else ())
 
 
 def read_refusal(host, roots=(), homes=None):
     """Why a seat may not read this host path, or None when it may. The environment's
     mount law first (mount_refusal: one clean absolute path, never the host root, a
-    system path or prefix, a container socket, an engine root, a path the door uses),
+    system path or prefix, a container socket, at, inside or above an engine root --
+    the fence of bin/team.py, the program a root here too -- a path the door uses),
     then the stricter law the read class demands (docs/charter.md section 5): never
-    at or above an engine root; never a credential or SSH directory; never a home
-    directory or anything above one, whoever's it is (each tool keeps its credentials
-    in its user's home), and never inside another user's; no link anywhere on the
-    path (a link moves the bind's target off what was checked). `homes` is the user
-    database as (uid, home) pairs -- the selftest brings its own. Existence is the
-    caller's to ask: a charter is law, a grant is a directory on this host."""
+    a credential or SSH directory; never a home directory or anything above one,
+    whoever's it is (each tool keeps its credentials in its user's home), and never
+    inside another user's; no link anywhere on the path (a link moves the bind's
+    target off what was checked). `homes` is the user database as (uid, home)
+    pairs -- the selftest brings its own. Existence is the caller's to ask: a
+    charter is law, a grant is a directory on this host."""
     if not host.startswith("/"):
         return f"{host!r} is not an absolute host path"
     why = mount_refusal(host, roots)
     if why:
         return why
     p = os.path.normpath(host)
-    for root in roots:
-        if root.startswith(p + "/"):
-            return f"{host!r} holds the engine's own tree, its state or the program ({root})"
     parts = p.split("/")[1:]
     for i, part in enumerate(parts):
         if (part,) in CREDENTIAL_DIRS or (i and tuple(parts[i - 1:i + 1]) in CREDENTIAL_DIRS):
@@ -337,6 +385,26 @@ def read_refusal(host, roots=(), homes=None):
             return f"{host!r} has a link on its path ({cur!r}): name the real directory"
         if not os.path.lexists(cur):
             break
+    return None
+
+
+def device_refusal(path):
+    """Why an environment may not bind this /dev path, or None when it may.
+    The host's own memory, log and console and the network stack's control
+    nodes are refused by name, on every host; anything else that exists must
+    be a character device (a block device is the host's disk, a directory or a
+    file under /dev is not a device). One that doesn't exist here is the run's
+    Void, since it may exist on the host that runs the environment."""
+    if path == "/dev/net" or path.startswith("/dev/net/"):
+        return f"{path!r} is the network stack's own control node: a program gets its network from [reach], never from a device"
+    if path in HOST_DEVICES:
+        return f"{path!r} is the host itself, not a device for a program"
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISCHR(st.st_mode):
+        return f"{path!r} is not a character device: a block device is the host's disk"
     return None
 
 
@@ -378,6 +446,11 @@ def environment_findings(doc):
                     isinstance(d, str) and (d == "gpu" or (d.startswith("/dev/") and ".." not in d
                                                            and _intext(d))) for d in devs):
                 out.append(f"{w}: devices are 'gpu' or /dev paths, not {devs!r}")
+            else:
+                for d in devs:
+                    why = device_refusal(d) if d != "gpu" else None
+                    if why:
+                        out.append(f"{w}: device {why}")
         if "mounts" in spec:
             mounts = spec["mounts"]
             if not isinstance(mounts, list) or not all(isinstance(m, str) for m in mounts):
@@ -451,20 +524,66 @@ def environment(prog, name):
     return envs[name]
 
 
-def require_signed(prog):
+def _ruled_base(doc, run_name=None, run_dir=None):
+    """For the duration of a verification, the base the ruling closed over. The
+    owner signs with CONTRACT_REPO exported (docs/quickstart.md), so the closure
+    names a base; the engine's own environment holds neither value, and without
+    them the recomputed closure has no base and no longer equals the signed
+    bytes. When neither is set, both come from the run: its parent clone and
+    run.json's base_commit. What was there before is restored after. One law
+    for every verifier: the worker's door, the front door and spawn.verify."""
+    saved_cr, saved_cp = os.environ.get("CONTRACT_REPO"), os.environ.get("CONTRACT_PIN")
+    if not saved_cr and ((doc.get("closure") or {}).get("base")):
+        if run_dir is None and run_name:
+            import spawn as spawn_mod
+            run_dir = spawn_mod.run_dir_of(run_name)
+        parent = os.path.join(run_dir, "parent") if run_dir else None
+        if parent and os.path.isdir(os.path.join(parent, ".git")):
+            os.environ["CONTRACT_REPO"] = parent
+            runfile = os.path.join(run_dir, "run.json")
+            if not saved_cp and os.path.isfile(runfile):
+                try:
+                    base = json.load(open(runfile, encoding="utf-8")).get("base_commit")
+                    if base:
+                        os.environ["CONTRACT_PIN"] = str(base)
+                except (OSError, ValueError):
+                    pass
+    try:
+        yield
+    finally:
+        for k, v in (("CONTRACT_REPO", saved_cr), ("CONTRACT_PIN", saved_cp)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# the assignment, not the decorator: a line reading "@" + "contextlib." is an
+# e-mail shape to the release lint's history step (bin/run.py does the same)
+ruled_base = contextlib.contextmanager(_ruled_base)
+
+
+def require_signed(prog, run_name=None, run_dir=None):
     """The arm ruling covers the program as it stands: an environment is signed
-    with everything else in it, never on its own. Every run re-verifies it."""
+    with everything else in it, never on its own. Every run re-verifies it,
+    over the base it closed over (ruled_base)."""
     import ruling as ruling_mod
     newest = ruling_mod.newest(prog, "arm")
     if newest is None:
         raise Refused(f"no arm ruling exists for {prog}: sign the program first "
                       "(operator ruling sign <dir> --kind arm)")
+    name, doc = newest
     try:
-        ruling_mod.verify_one(prog, newest[0], newest[1])
+        with ruled_base(doc, run_name, run_dir):
+            ruling_mod.verify_one(prog, name, doc)
     except ruling_mod.Refused as e:
-        raise Refused(f"the environment is not signed: {e}. Re-sign the program "
-                      "(operator ruling sign <dir> --kind arm), with CONTRACT_REPO and "
-                      "CONTRACT_PIN at the run's values when the ruling closes over a base")
+        base = ((doc.get("closure") or {}).get("base") or "")[:12]
+        how = (f"The ruling closes over base {base} of the work repository: pass the "
+               "CONTRACT_REPO and CONTRACT_PIN it was signed with, or name the run "
+               "(--run) to take them from it; or " if base else "")
+        raise Refused(f"the environment is not signed: {e}. {how}re-sign the program "
+                      "(operator ruling sign <dir> --kind arm) with the values it "
+                      "will run with")
     except ruling_mod.Void as e:
         raise Void(str(e))
 
@@ -472,9 +591,25 @@ def require_signed(prog):
 # --- the door: the only container client ------------------------------------------------
 
 
+# said by a suite in its own process (selftest_mode) and by nothing else: no
+# environment variable can say it, so there is no host-level switch that turns
+# the door into "run it on the host" (review, open question 8)
+_SELFTEST = False
+
+
+def selftest_mode():
+    """A suite calls this, in its own process, before it uses the fixture
+    runtime: the one way OPERATOR_CONTAINER_CLI is honoured."""
+    global _SELFTEST
+    _SELFTEST = True
+
+
 def runtime_cli(spec):
     seam = os.environ.get("OPERATOR_CONTAINER_CLI")
     if seam:
+        if not _SELFTEST:
+            raise Refused("OPERATOR_CONTAINER_CLI is honoured inside a selftest only: the shipped "
+                          "fixture isolates nothing, so it is never a runtime of choice; unset it")
         real = os.path.realpath(seam)
         if not real.startswith(os.path.join(ROOT, "test") + os.sep) or not os.access(real, os.X_OK):
             raise Refused("OPERATOR_CONTAINER_CLI names a fixture under test/ or stays unset: "
@@ -489,7 +624,7 @@ def runtime_cli(spec):
 
 def require_image(cli, spec):
     image = spec["image"]
-    r = sh([cli, "image", "inspect", "--format", "{{.Id}}", image])
+    r = runtime_sh([cli, "image", "inspect", "--format", "{{.Id}}", image])
     if r.returncode != 0:
         raise Refused(f"image {image} isn't present locally and the engine never pulls; "
                       f"bring it yourself: {spec['runtime']} pull {image}")
@@ -553,18 +688,19 @@ def _binds_ok(src, dst, mode):
 
 
 def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
-            cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None):
+            cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None, run_dir=None):
     """One run in a signed environment. `work` is the caller's directory, writable
     at /work. `mounts` are (src, dst, mode) binds for a contract row's export and
     its read-only overlays. `abort` is an Event: set, it ends the run (rc 125).
     `work_caps` is the fingerprint's budget (files, bytes); None is the module's.
-    Returns (rc, out, meta)."""
+    `run_dir` is the run the ruling's base comes from (ruled_base), when the
+    caller belongs to one. Returns (rc, out, meta)."""
     spec = environment(prog, name)
     if abort is not None and abort.is_set():
         raise Refused("the turn that asked for this run is over")
     if check:
-        require_signed(prog)
-    if not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
+        require_signed(prog, run_dir=run_dir)
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
         raise Refused("a command is required: -- <cmd...>")
     if not isinstance(work, str) or not os.path.isabs(work) or not os.path.isdir(work):
         raise Refused(f"the work directory must be an existing absolute path, not {work!r}")
@@ -602,37 +738,46 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     cname = "op-env-" + os.urandom(6).hex()
     argv = run_argv(cli, spec, name, cname, work, cmd, env_pairs, mounts, cwd, work_mount)
     t0 = time.monotonic()
-    r = sh(argv)
+    r = runtime_sh(argv)
     if r.returncode != 0:
         raise Void(f"{spec['runtime']} run refused: {(r.stderr or r.stdout).strip()[:300]}")
     timed_out, aborted, oom, gave_up, rc, out = False, False, False, False, None, b""
     floor = int(os.environ.get("OPERATOR_DISK_FLOOR") or 512 * 1024 * 1024)
     try:
         while rc is None:
-            st = sh([cli, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", cname])
+            st = runtime_sh([cli, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+                             cname])
             parts = st.stdout.split()
             if st.returncode == 0 and len(parts) == 3 and parts[0] != "running":
                 rc, oom = int(parts[1]), parts[2] == "true"
                 break
             if abort is not None and abort.is_set() and not aborted:
                 aborted = True
-                sh([cli, "kill", cname])
+                runtime_sh([cli, "kill", cname])
             left = time.monotonic() - t0
             if left > limit or shutil.disk_usage(work).free < floor:
                 if not timed_out:
                     timed_out = True
-                    sh([cli, "kill", cname])
+                    runtime_sh([cli, "kill", cname])
                 if left > limit + KILL_GRACE:
                     gave_up = True
                     break
             time.sleep(POLL)
         if rc is None:
             rc = 125 if gave_up else 124
-        logs = subprocess.run([cli, "logs", cname], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        out = (logs.stdout or b"")[:cap]
+        logs = subprocess.Popen([cli, "logs", cname], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        try:
+            out = read_capped(logs.stdout, cap)
+        finally:
+            logs.stdout.close()   # past the cap nobody reads: the writer ends on its next write
+            try:
+                logs.wait(timeout=RUNTIME_CALL)
+            except subprocess.TimeoutExpired:
+                logs.kill()
+                logs.wait()
     finally:
-        sh([cli, "rm", "-f", cname])
+        runtime_sh([cli, "rm", "-f", cname])
     if timed_out:
         rc = 124
     if aborted:
@@ -695,6 +840,20 @@ def work_digest(work, cap_files=None, cap_bytes=None):
     return h.hexdigest()[:16], capped
 
 
+def read_capped(stream, cap):
+    """The first `cap` bytes of a stream, read as a stream: at most one chunk
+    past the cap is ever held, whatever the stream's size (review F17: the
+    runtime's log was read whole first). The caller closes the stream, which
+    ends the writer."""
+    out = bytearray()
+    while len(out) <= cap:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out[:cap])
+
+
 def receipt(name, meta, runfile):
     """The run's receipt: a hash-chained row in the log that holds every check."""
     argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", f"env:{name}",
@@ -714,10 +873,10 @@ def receipt(name, meta, runfile):
 
 
 def run_recorded(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
-                 cap=LOG_CAP, abort=None, work_caps=None):
+                 cap=LOG_CAP, abort=None, work_caps=None, run_dir=None):
     """run_env plus its receipt. Returns (rc, out, meta, call_id)."""
     rc, out, meta = run_env(prog, name, work, cmd, envs, mounts, cwd, timeout, cap, True, True, abort,
-                            work_caps=work_caps)
+                            work_caps=work_caps, run_dir=run_dir)
     fd, runfile = tempfile.mkstemp(prefix="envrun.")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -766,6 +925,7 @@ class Door:
         self.dir = os.path.join(attempt, "envd")
         self.work = os.path.join(self.dir, "work")
         self.record = os.path.join(self.dir, "sock")   # where the socket is, for the jail's binds
+        self.run_dir = os.path.dirname(os.path.dirname(attempt))   # <run>/attempts/<id>
         self.sock = None
         self._room = None
         self.prog = prog
@@ -821,6 +981,7 @@ class Door:
         while not self.abort.is_set():
             try:
                 conn, _ = srv.accept()
+                conn.settimeout(DOOR_READ)   # a request arrives whole, or the connection is cut
             except OSError:
                 break
             with conn:
@@ -838,7 +999,12 @@ class Door:
                 except (ValueError, UnicodeDecodeError):
                     req = None
                 try:
-                    conn.sendall(json.dumps(self._handle(req), sort_keys=True).encode("utf-8") + b"\n")
+                    reply = json.dumps(self._handle(req), sort_keys=True).encode("utf-8") + b"\n"
+                except Exception as e:   # one request never kills the seat's door for the turn
+                    reply = json.dumps({"rc": None, "void": f"the door could not answer this request: "
+                                            f"{type(e).__name__}"}, sort_keys=True).encode("utf-8") + b"\n"
+                try:
+                    conn.sendall(reply)
                 except OSError:
                     pass
 
@@ -863,6 +1029,11 @@ class Door:
                            for c in cmd):
             return self._refuse("argv must be a non-empty list of strings",
                                 f"at most {MAX_ARGS} arguments of {MAX_ARG} bytes each")
+        if not all(_utf8_ok(c) for c in cmd):
+            # a lone surrogate passes every check above and raises out of the
+            # runtime call, before anything is launched (review F11)
+            return self._refuse("argv must be UTF-8 text",
+                                "an argument that doesn't encode can't reach the runtime")
         t = req.get("timeout")
         if t is not None and not (_number(t) and 0 < t <= 86400):
             return self._refuse("timeout is a number of seconds, at most a day",
@@ -876,7 +1047,7 @@ class Door:
             t = left if t is None else min(t, left)
         try:
             rc, out, meta, cid = run_recorded(self.prog, name, self.work, cmd, timeout=t,
-                                              cap=DOOR_OUT, abort=self.abort)
+                                              cap=DOOR_OUT, abort=self.abort, run_dir=self.run_dir)
         except Locked as e:
             return {"rc": None, "void": str(e)}
         except (Refused, Finding) as e:
@@ -934,10 +1105,11 @@ def cmd_validate(prog, as_json=False):
 def cmd_run(argv):
     prog = argv[0]
     name = flag(argv, "--env")
+    run_name = flag(argv, "--run")
     as_json = "--json" in argv
     if not name or "--" not in argv:
         print("usage: environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] "
-              "[--json] -- <cmd...>", file=sys.stderr)
+              "[--run NAME] [--json] -- <cmd...>", file=sys.stderr)
         return 2
     cmd = argv[argv.index("--") + 1:]
     try:
@@ -949,7 +1121,16 @@ def cmd_run(argv):
         print("environment: --timeout is a non-negative number of seconds", file=sys.stderr)
         return 2
     work = flag(argv, "--work") or os.getcwd()
-    rc, out, meta, cid = run_recorded(prog, name, work, cmd, timeout=timeout or None)
+    run_dir = None
+    if run_name:
+        # the run whose base the ruling closed over (docs/quickstart.md signs
+        # with CONTRACT_REPO exported): the parent clone and run.json hold it
+        import spawn as spawn_mod
+        try:
+            run_dir = spawn_mod.run_dir_of(run_name)
+        except spawn_mod.Void as e:
+            die(str(e), 2)
+    rc, out, meta, cid = run_recorded(prog, name, work, cmd, timeout=timeout or None, run_dir=run_dir)
     if as_json:
         print(json.dumps({**meta, "call_id": cid,
                           "out": out[:4096].decode("utf-8", "replace")}, sort_keys=True))
@@ -975,7 +1156,7 @@ def main(argv):
         return cmd_run(argv[2:])
     print("usage: environment.py validate <program-dir> [--json]\n"
           "       environment.py run <program-dir> --env NAME [--work DIR] [--timeout S] "
-          "[--json] -- <cmd...>\n"
+          "[--run NAME] [--json] -- <cmd...>\n"
           "       environment.py --selftest | --first-level", file=sys.stderr)
     return 2
 
@@ -1051,6 +1232,7 @@ def selftest():
     """The room suite: the charter's laws, the contract row's laws, and the argv the
     door builds, all against test/lib/fake-container.py. The real daemon is the
     first-level suite's."""
+    selftest_mode()
     import ruling as ruling_mod
     ok, bad = [0], [0]
 
@@ -1104,6 +1286,17 @@ def selftest():
         # V the charter's laws (the program starts without one)
         check(charter(prog) is None and specs(prog) == {}, "V0 no charter is the degenerate charter")
         clean(charter_text(), "V1 a digest-pinned environment validates")
+        # V0b the charter is a regular file: a link in its place is never read
+        os.rename(cpath, cpath + ".real")
+        os.symlink(cpath + ".real", cpath)
+        try:
+            specs(prog)
+            check(False, "V0b a linked charter was read")
+        except Finding as e:
+            check("regular file" in str(e), f"V0b a linked charter refuses: {e}")
+        finally:
+            os.unlink(cpath)
+            os.rename(cpath + ".real", cpath)
         validates("pinned by digest", "V2 a tag is refused", charter_text(image='"tests:latest"'))
         validates("never the host", "V3 the host root is refused", charter_text(mounts='["/:ro"]'))
         validates("container socket", "V4 a container socket is refused",
@@ -1111,8 +1304,39 @@ def selftest():
         validates("system path", "V5 /proc is refused", charter_text(mounts='["/proc/x:ro"]'))
         validates("engine's own tree", "V6 the engine's tree is refused",
                   charter_text(mounts=f'["{ROOT}/bin:ro"]'))
+        validates("names an ancestor", "V6b an ancestor of the engine's tree is refused",
+                  charter_text(mounts=f'["{os.path.dirname(ROOT)}:rw"]'))
         validates("engine's own tree", "V7 the engine's state is refused",
                   charter_text(mounts=f'["{home}/signers:ro"]'))
+        validates("names an ancestor", "V7b an ancestor of the engine's state is refused",
+                  charter_text(mounts=f'["{os.path.dirname(home)}:rw"]'))
+        # V7c with OPERATOR_HOME unset the state is where bin/team.py puts it
+        # (XDG_STATE_HOME, else ~/.local/state): inside it and across it refuse too
+        xdg = os.path.join(base, "xdg-state")
+        old_xdg = os.environ.get("XDG_STATE_HOME")
+        os.environ.pop("OPERATOR_HOME", None)
+        os.environ["XDG_STATE_HOME"] = xdg
+        try:
+            validates("engine's own tree", "V7c with OPERATOR_HOME unset the default state is refused",
+                      charter_text(mounts=f'["{xdg}/operator/sub:rw"]'))
+            validates("names an ancestor", "V7d and so is an ancestor of it",
+                      charter_text(mounts=f'["{xdg}:rw"]'))
+        finally:
+            os.environ["OPERATOR_HOME"] = home
+            if old_xdg is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_xdg
+        # V20 a mount is one clean absolute path: no `..`, no doubled slash (the
+        # runtime binds the literal, so the validate-time literal is what counts)
+        validates("one clean absolute path", "V20 a mount path with `..` is refused",
+                  charter_text(mounts='["/data/../x:rw"]'))
+        validates("one clean absolute path", "V20b a mount path with a doubled slash is refused",
+                  charter_text(mounts='["//data/x:ro"]'))
+        # V21 nothing the door uses inside the environment is a mount target
+        for m in ("/w/export:ro", "/prog:ro", "/engine:rw"):
+            validates("path the door uses", f"V21 a mount onto the door's own {m} is refused",
+                      charter_text(mounts=f'["{m}"]'))
         validates("never root", "V8 root is refused", charter_text(user='"0:0"'))
         validates("limits names memory", "V9 a missing memory limit is refused",
                   charter_text(limits="cpus = 1\n  pids = 16\n  wall = 30"))
@@ -1124,6 +1348,24 @@ def selftest():
         validates("runtime is docker", "V14 an unbuilt runtime is refused", charter_text(runtime='"podman"'))
         validates("devices are", "V15 a path that isn't a /dev device is refused",
                   charter_text(devices='["/etc/passwd"]'))
+        # V15b a device that is the host itself is refused by name, on every
+        # host (the review's open question 1): memory, the kernel's log and
+        # console, the network stack's nodes; and whatever exists must be a
+        # character device. `gpu` stays: it is the owner's signed trust in the
+        # device, the NVIDIA runtime being no security boundary
+        for dev in ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/net", "/dev/net/tun"):
+            validates("is the host itself" if not dev.startswith("/dev/net") else "network stack",
+                      f"V15b {dev} is refused", charter_text(devices=f'["{dev}"]'))
+        validates("not a character device", "V15c a directory under /dev is refused",
+                  charter_text(devices='["/dev/shm"]'))
+        notdev = os.path.join(base, "not-a-device")
+        write(notdev, "")
+        check("not a character device" in (device_refusal(notdev) or ""),
+              f"V15d whatever exists and isn't a character device is refused: {device_refusal(notdev)}")
+        check(device_refusal("/dev/null") is None and device_refusal("/dev/no-such-node-here") is None,
+              "V15e a character device binds, and one this host lacks is the run's Void, not a finding")
+        if os.path.exists("/dev/sda"):   # the host's disk, where there is one
+            check("not a character device" in (device_refusal("/dev/sda") or ""), "V15f a block device is refused")
         validates("declared twice", "V16 an environment declared twice is refused",
                   charter_text() + "[[environment.t]]\nimage = \"" + IMAGE + "\"\nruntime = \"docker\"\n"
                   "user = \"1000:1000\"\n[environment.t.limits]\n" + LIMITS + "\n")
@@ -1146,6 +1388,9 @@ def selftest():
               "V18 the later milestones' sections hold their shape")
         validates("takes not_after", "V18b an unknown standing key is refused",
                   charter_text() + "\n[standing]\nuntil = \"x\"\n")
+        validates("not_after has passed: the charter stood until 2000-01-01T00:00:00Z",
+                  "V18e a charter past its not_after refuses at validate and names the date",
+                  charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n')
         validates("profile is closed, dev or research", "V18c an unknown reach profile is refused",
                   charter_text() + "\n[reach]\nprofile = \"open\"\n")
         validates("must be a non-negative number", "V18d a negative purse is refused",
@@ -1155,10 +1400,16 @@ def selftest():
                       charter_text() + f'\n[reach]\npins = ["{badpin}"]\n')
         clean(charter_text() + '\n[reach]\npins = ["a.example=192.0.2.1:8443"]\n',
               "V19 a well-formed reach pin validates")
+        # V19b a reach host may carry the proxy's leading dot (every subdomain)
+        clean(charter_text() + '\n[reach]\nallow = [".corp.example"]\ndeny = [".evil.example"]\n',
+              "V19b a leading-dot host validates on allow and on deny")
+        validates("must be a list of hosts", "V19c a dot alone, or a dot with no name after it, is refused",
+                  charter_text() + '\n[reach]\ndeny = [".", "."]\n')
         # V20 the read class (M2): [reach].read lists host directories, and each
-        # one meets the stricter path law -- the environment's mount law, then:
-        # never at or above an engine root (the program included), never a
-        # credential directory, never a home, no link anywhere on the path
+        # one meets the stricter path law -- the environment's mount law, which
+        # refuses what is at, inside or above an engine root (the program is one
+        # here), then: never a credential directory, never a home, no link
+        # anywhere on the path
         def rd(text, needle, label):
             write(cpath, charter_text() + "\n[reach]\nread = " + text + "\n")
             got = charter_findings(charter(prog), prog)
@@ -1175,7 +1426,7 @@ def selftest():
             (f'["{base}/datasets/../datasets"]', "one clean absolute path", "V20 `..` refuses"),
             (f'["{ROOT}/bin"]', "engine's own tree", "V20 the engine's own tree refuses"),
             (f'["{prog}/roles"]', "engine's own tree", "V20 the program refuses"),
-            (f'["{base}"]', "holds the engine's own tree", "V20 a directory above the state or the program refuses"),
+            (f'["{base}"]', "engine's own tree", "V20 a directory above the state or the program refuses"),
             (f'["{base}/.ssh"]', "credential or SSH directory", "V20 a credential directory refuses"),
             (f'["{base}/.config/gh"]', "credential or SSH directory", "V20 a nested credential directory refuses"),
         ]:
@@ -1200,6 +1451,41 @@ def selftest():
         check(read_refusal(os.path.join(base, "datasets"), read_roots(prog)) is None
               and read_refusal("datasets", read_roots(prog)) is not None,
               "V20 a plain data directory passes the law; a relative path never does")
+        # V20c the fence of bin/team.py (crosses_engine) is what refuses a read
+        # path at or above an engine root, the program a root here: the mount
+        # law answers first, with its own wording, for a mount and a read alike
+        for above, label in ((os.path.dirname(home), "above the state"),
+                             (os.path.dirname(prog), "above the program")):
+            r_fence = read_refusal(above, read_roots(prog))
+            check(r_fence is not None and "names an ancestor of it" in r_fence,
+                  f"V20c a read path {label} refuses on the fence, with its wording: {r_fence}")
+        # V20d with OPERATOR_HOME unset the state root a read path must avoid is
+        # the one bin/team.py computes (engine_roots, reached through extra_roots)
+        xdg_read = os.path.join(base, "xdg-read")
+        old_xdg_read = os.environ.get("XDG_STATE_HOME")
+        os.environ.pop("OPERATOR_HOME", None)
+        os.environ["XDG_STATE_HOME"] = xdg_read
+        try:
+            r_default = read_refusal(os.path.join(xdg_read, "operator", "sub"), read_roots(prog))
+            check(r_default is not None and "engine's own tree" in r_default,
+                  f"V20d with OPERATOR_HOME unset a read path inside the default state refuses: {r_default}")
+        finally:
+            os.environ["OPERATOR_HOME"] = home
+            if old_xdg_read is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_xdg_read
+        # V20e a device is a system path to the read class: the mount law refuses
+        # it before any device rule, which is an environment's `devices` law
+        rd('["/dev/null"]', "is a system path", "V20e a read path on a device refuses as a system path")
+        # V18f a charter past its not_after that also lists read directories:
+        # the date is the first finding, so the list neither hides nor delays it
+        write(cpath, charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+              f'[reach]\nread = ["{base}/datasets"]\n')
+        got = charter_findings(charter(prog), prog)
+        check(got[:1] == ["[standing] not_after has passed: the charter stood until "
+                          "2000-01-01T00:00:00Z; the owner signs a new date"],
+              f"V18f a charter past its not_after with a read list refuses at validate, the date first: {got}")
 
         # C a contract row's laws
         import contract as contract_mod
@@ -1254,6 +1540,21 @@ def selftest():
         rc, out, meta, cid = run(["sh", "-c", "echo hello; pwd; echo $HOME $PATH"])
         check(rc == 0 and out.startswith(b"hello\n") and out.rstrip().endswith(b"/tmp /usr/bin:/bin"),
               f"D1 a signed environment runs: rc={rc} out={out!r}")
+        # D1b the front door's own laws, each before anything is launched: a
+        # command is a non-empty list of NUL-free strings, the work directory's
+        # path carries no ':' or ',' (the runtime's mount syntax), and every
+        # bind the door adds is absolute, free of both, ro or rw
+        for bad_cmd in ([], "true", ["true", 7], ["true\x00x"]):
+            refused(lambda c=bad_cmd: run_env(prog, "t", work, c, check=False), "a command is required",
+                    f"D1b a command that isn't a non-empty list of NUL-free strings refuses: {bad_cmd!r}")
+        os.makedirs(os.path.join(base, "wo:rk"))
+        refused(lambda: run_env(prog, "t", os.path.join(base, "wo:rk"), ["true"], check=False),
+                "':' or a ','", "D1c a work directory whose path has a ':' refuses")
+        for bad_bind in (("rel", "/w/a", "ro"), (work, "w/a", "ro"),
+                         (work, "/w/a", "rw,ro"), (work, "/w/a:b", "ro"), (work + ",", "/w/a", "ro")):
+            refused(lambda b=bad_bind: run_env(prog, "t", work, ["true"], mounts=[b], check=False),
+                    "malformed", f"D1d a bind of the door that isn't absolute, ':'- and ','-free, "
+                    f"ro or rw VOIDs: {bad_bind}", void=True)
         (rc, out, meta, cid), d = recorded(["sh", "-c", "exit 0"])
         for k, v in (("--network", "none"), ("--read-only", True), ("--cap-drop", "ALL"),
                      ("--security-opt", "no-new-privileges"), ("--user", f"{os.getuid()}:{os.getgid()}"),
@@ -1275,11 +1576,36 @@ def selftest():
         (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
         check(rc == 137 and meta["oom"] is True, f"D3b a run killed by its memory limit says so: {meta}")
         t0 = time.monotonic()
-        (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=1)
+        (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
               f"D4 the wall clock kills a runaway: rc={rc} meta={meta}")
-        rc5, out5, _meta5 = run_env(prog, "t", work, ["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' x"], cap=100)
-        check(rc5 == 0 and len(out5) == 100, f"D5 the output keeps its first bytes only: {len(out5)}")
+        # D4b the disk floor: a run is killed the moment the work directory's
+        # filesystem has less than OPERATOR_DISK_FLOOR free (the seam stands in
+        # for a full disk here), and its receipt says the run was cut
+        os.environ["OPERATOR_DISK_FLOOR"] = str(2 ** 62)
+        try:
+            rc4b, _o4b, meta4b, _c4b = run(["sh", "-c", "sleep 20"], timeout=60)
+        finally:
+            os.environ["OPERATOR_DISK_FLOOR"] = "0"
+        check(rc4b == 124 and meta4b["timed_out"] is True,
+              f"D4b a run is killed when the disk floor is crossed: rc={rc4b} meta={meta4b}")
+        rc5, out5, _meta5 = run_env(prog, "t", work, ["sh", "-c", "head -c 2000000 /dev/zero | tr '\\0' x"], cap=100)
+        check(rc5 == 0 and out5 == b"x" * 100,
+              f"D5 the output keeps its first bytes only, read as a stream (2 MiB printed, 100 kept): {len(out5)}")
+
+        class Counted:
+            """A stream of `total` bytes that counts how much was asked of it."""
+
+            def __init__(self, total):
+                self.left, self.asked = total, 0
+
+            def read(self, n):
+                n = min(n, self.left)
+                self.asked, self.left = self.asked + n, self.left - n
+                return b"x" * n
+        big = Counted(256 * 1024 * 1024)
+        check(read_capped(big, 100) == b"x" * 100 and big.asked <= 100 + 65536,
+              f"D5b the log is read as a stream: {big.asked} bytes asked of 256 MiB for a cap of 100")
         log = os.environ["CALL_LOG_FILE"]
         erows = [[kv.split("=", 1) for kv in ln.split("\t")[3].split(",")]
                  for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
@@ -1351,6 +1677,15 @@ def selftest():
         refused(lambda: run(["true"], timeout=1), "test seam",
                 "D11 the runtime seam stays under test/")
         os.environ["OPERATOR_CONTAINER_CLI"] = FAKE
+        # D11b no host-level switch turns the door into "run it on the host"
+        # (the review's open question 8): the override is read inside a
+        # selftest only, a marker the suite sets in its own process
+        globals()["_SELFTEST"] = False
+        try:
+            refused(lambda: run(["true"], timeout=1), "selftest only",
+                    "D11b outside a selftest the override refuses, the fixture or not")
+        finally:
+            selftest_mode()
         write(cpath, charter_text(limits=LIMITS.replace('"64m"', '"32m"')))
         refused(lambda: run(["true"]), "no longer closes as it did when signed",
                 "D12 an edited environment is an unsigned program")
@@ -1431,14 +1766,42 @@ def selftest():
                                   text=True, stdin=subprocess.DEVNULL, timeout=240,
                                   env={**os.environ, "OPERATOR_ENV_SOCKET": sock_path})
 
+        # the documented signing flow (docs/quickstart.md; review F3): CONTRACT_REPO
+        # exported and no pin, so the ruling closes over a base. The engine's own
+        # environment holds neither, as in a tick; the door takes both from the
+        # run (its parent clone and run.json's base_commit) to verify it
+        write(os.path.join(e_rd, "run.json"), json.dumps({"base_commit": e_sha}))
+        os.environ["CONTRACT_REPO"] = e_parent
+        sign()
+        os.environ.pop("CONTRACT_REPO", None)
         door = Door(adir_f, prog, ["t"]).start()
         check(os.path.exists(door.sock) and os.path.isdir(door.work),
               "F0 the door starts with its socket and the seat's staged directory")
+        flat_c = door_binds(adir_f)
+        check(flat_c.count(ENV_CLIENT) == 1 and flat_c[flat_c.index(ENV_CLIENT) - 2] == "--ro-bind",
+              f"F0b the jailed client is bound read-only: {flat_c[-3:]}")
         a = ask(door.sock, "--env", "t", "--", "sh", "-c", "echo from-door; pwd")
         check(a.returncode == 0 and a.stdout.startswith("from-door\n")
               and a.stdout.strip().endswith("/work") and "receipt=" in a.stderr,
-              f"F1 a jailed client runs a command through the door: rc={a.returncode} out={a.stdout!r} "
-              f"err={a.stderr[-160:]!r}")
+              f"F1 a jailed client runs a command through the door, under a ruling signed "
+              f"over a base: rc={a.returncode} out={a.stdout!r} err={a.stderr[-160:]!r}")
+        check(os.environ.get("CONTRACT_REPO") is None and os.environ.get("CONTRACT_PIN") is None,
+              "F1b the engine's environment holds neither value after the door verified it")
+        # the front door: the same base from the same run when the run is named
+        # (--run); the ruling passes and the ask stops at the work directory,
+        # which isn't there. Without the run, the refusal names the base and the fix
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                fr_rc = cmd_run([prog, "--env", "t", "--run", "w1", "--work",
+                                 os.path.join(base, "no-such-work"), "--", "true"])
+            fr_err = ""
+        except Refused as e:
+            fr_rc, fr_err = 1, str(e)
+        check(fr_rc == 1 and "work directory must be an existing absolute path" in fr_err,
+              f"F1c the front door verifies a ruling over a base when the run is named: "
+              f"rc={fr_rc} {fr_err[-160:]!r}")
+        refused(lambda: run_recorded(prog, "t", work, ["true"]), f"closes over base {e_sha[:12]}",
+                "F1d with neither the values nor the run, the refusal names the ruled base and the fix")
         write(os.path.join(door.work, "note.txt"), "staged\n")
         a = ask(door.sock, "--env", "t", "--", "sh", "-c", "cat note.txt")
         check(a.returncode == 0 and a.stdout == "staged\n",
@@ -1449,10 +1812,10 @@ def selftest():
         a = ask(door.sock, "--env", "t", "--")
         check(a.returncode == 2, "F3b an empty command is a bad ask")
 
-        def raw(sock_path, obj):
+        def raw(sock_path, obj, as_text=False, timeout=120):
             """Asks the door without the client, so the door's own laws are what answer."""
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(120)
+            s.settimeout(timeout)
             s.connect(sock_path)
             s.sendall(json.dumps(obj).encode("utf-8"))
             s.shutdown(socket.SHUT_WR)
@@ -1463,7 +1826,7 @@ def selftest():
                     break
                 data += chunk
             s.close()
-            return json.loads(data.decode("utf-8"))
+            return data.decode("utf-8", "replace") if as_text else json.loads(data.decode("utf-8"))
         a = ask(door.sock, "--env", "t", "--timeout", "x", "--", "true")
         check(a.returncode == 2, "F3c a timeout that isn't seconds is a bad ask")
         r1 = raw(door.sock, {"env": "t", "argv": []})
@@ -1471,6 +1834,80 @@ def selftest():
         r3 = raw(door.sock, {"env": "t", "argv": ["true"] * (MAX_ARGS + 1)})
         check(all("refused" in r and "argv must be" in r["refused"] for r in (r1, r2, r3)),
               f"F3e the door refuses an empty, mixed or overlong argv by name: {[r.get('refused', r)[:40] if isinstance(r.get('refused', r), str) else r for r in (r1, r2, r3)]}")
+        # F3f the door's own timeout law, asked without the client: seconds, above
+        # zero, at most a day. A bad one reaches no run and kills no thread
+        for t_bad in ("x", True, 0, -1, 86401, float("nan")):
+            r = raw(door.sock, {"env": "t", "argv": ["true"], "timeout": t_bad})
+            check("timeout is a number of seconds" in r.get("refused", ""),
+                  f"F3f the door refuses a timeout that isn't seconds up to a day ({t_bad!r}): {r}")
+        # F3g the door reads a bounded request: past DOOR_IN it stops reading and
+        # refuses, without waiting for the client's end of stream. The read
+        # deadline is set past this arm's own wait for the answer, so that only
+        # the cap can give it (with the deadline inside the wait, a door that
+        # read for ever would answer too, ten seconds on, and the row survive)
+        real_read_g = DOOR_READ
+        globals()["DOOR_READ"] = 60
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.settimeout(20)   # a bound on failure only: the answer comes at once
+        held.connect(door.sock)
+        try:
+            held.sendall(b"{" + b" " * (DOOR_IN + 100))
+            reply_g = b""
+            try:
+                while True:
+                    chunk = held.recv(65536)
+                    if not chunk:
+                        break
+                    reply_g += chunk
+            except OSError:
+                reply_g = b""
+        finally:
+            held.close()
+            globals()["DOOR_READ"] = real_read_g
+        check(b"a request is one JSON object" in reply_g,
+              f"F3g a request past the door's cap is cut off and refused: {reply_g[:80]!r}")
+        check(door._thread.is_alive(), "F3g the door's thread survived both")
+        # F3h one request never kills the seat's door for the rest of the turn
+        # (review F11: an argument holding a lone surrogate raised out of the
+        # runtime call and took the thread with it). It is refused by name now;
+        # and whatever the handler raises is answered as void
+        r = raw(door.sock, {"env": "t", "argv": ["echo", "\ud800"]})
+        check("refused" in r and "UTF-8" in r["refused"],
+              f"F3h an argument that doesn't encode as UTF-8 is refused by name: {r}")
+        door._handle = lambda req: 1 / 0      # a handler that raises, for one request
+        try:
+            r = raw(door.sock, {"env": "t", "argv": ["true"]}, as_text=True)
+        finally:
+            del door._handle
+        a = ask(door.sock, "--env", "nope", "--", "true")
+        check('"void"' in r and "ZeroDivisionError" in r and "could not answer" in r
+              and a.returncode == 1 and "isn't granted to this seat" in a.stderr and door._thread.is_alive(),
+              f"F3h a request the door can't answer is void, and the door still serves: {r[:120]!r} "
+              f"rc={a.returncode}")
+        # F3i the door's waits have deadlines (review F12): a connection that
+        # sends nothing is cut after DOOR_READ seconds, so it holds neither the
+        # door nor the turn's end. The second ask's answer is what this waits on
+        real_read, real_call = DOOR_READ, RUNTIME_CALL
+        globals()["DOOR_READ"] = 0.2
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.connect(door.sock)
+        try:
+            try:
+                r = raw(door.sock, {"env": "nope", "argv": ["true"]}, timeout=5)
+                cut = "refused" in r and "isn't granted to this seat" in r["refused"]
+            except OSError:
+                cut, r = False, "no answer in 5 s"
+            check(cut, f"F3i a connection that sends nothing doesn't hold the door: the next ask is served: {r}")
+        finally:
+            held.close()
+            globals()["DOOR_READ"] = real_read
+        # F3j every call to the runtime has one too: a daemon that hangs is VOID
+        globals()["RUNTIME_CALL"] = 0.3
+        try:
+            refused(lambda: runtime_sh(["sh", "-c", "exec sleep 60"]), "didn't answer",
+                    "F3j a runtime call that doesn't answer in time is VOID, not a thread held", void=True)
+        finally:
+            globals()["RUNTIME_CALL"] = real_call
         a = ask(os.path.join(adir_f, "no.sock"), "--env", "t", "--", "true")
         check(a.returncode == 2 and "no environment socket" in a.stderr,
               "F3d a jail without the socket says so")
@@ -1488,25 +1925,39 @@ def selftest():
         door_b.close()
         check(time.monotonic() - t0b < 10 and not door_b._thread.is_alive(),
               f"F5c the turn's end is prompt and its thread is gone: {time.monotonic() - t0b:.1f}s")
-        # F6 the turn's end is a run's end: an in-flight run is killed
+        # F6 the turn's end is a run's end: an in-flight run is killed. The
+        # thread that ends the turn is woken by the event, not by a clock: the
+        # runtime has just launched the run when its `run` call returns
         door_c = Door(adir_f, prog, ["t"]).start()
         box = {}
+        launched = threading.Event()
+        real_sh = sh
+
+        def watch_sh(argv, **kw):
+            r = real_sh(argv, **kw)
+            if argv[1:2] == ["run"]:
+                launched.set()
+            return r
 
         def slow():
             box["r"] = ask(door_c.sock, "--env", "t", "--", "sh", "-c", "sleep 40; echo late")
 
-        th = threading.Thread(target=slow)
-        th.start()
-        time.sleep(1.5)
-        t0c = time.monotonic()
-        door_c.abort.set()
-        th.join(timeout=40)
-        a = box.get("r")
-        check(a is not None and a.returncode == 125 and "aborted" in a.stderr
-              and time.monotonic() - t0c < 25,
-              f"F6 a run in flight dies with the turn: rc={getattr(a, 'returncode', None)} "
-              f"err={getattr(a, 'stderr', '')[-120:]!r}")
-        door_c.close()
+        globals()["sh"] = watch_sh
+        try:
+            th = threading.Thread(target=slow)
+            th.start()
+            launched.wait(20)   # a bound on failure only
+            t0c = time.monotonic()
+            door_c.abort.set()
+            th.join(timeout=40)
+            a = box.get("r")
+            check(launched.is_set() and a is not None and a.returncode == 125 and "aborted" in a.stderr
+                  and time.monotonic() - t0c < 25,
+                  f"F6 a run in flight dies with the turn: rc={getattr(a, 'returncode', None)} "
+                  f"err={getattr(a, 'stderr', '')[-120:]!r}")
+        finally:
+            globals()["sh"] = real_sh
+            door_c.close()
         # F7 the door verifies the ruling on every run: an edited environment is
         # an unsigned program, whichever way it is asked for
         write(cpath, charter_text(limits=LIMITS.replace('"64m"', '"32m"')))
@@ -1516,6 +1967,38 @@ def selftest():
               f"F7 an edited environment refuses at the door: {a.stderr[-160:]!r}")
         door_d.close()
         sign()
+        # S the live arms never skip silently (review F1: CI printed `skipped`
+        # and passed on every commit). A host that can't run them says so; with
+        # OPERATOR_REQUIRE_LIVE=1 (CI's battery job) that is exit 2, at both
+        # places the first-level suite can skip; and a build that fails is never
+        # reported as a missing busybox
+        real_which, real_scratch = shutil.which, globals()["scratch_image"]
+        old_live = os.environ.pop("OPERATOR_REQUIRE_LIVE", None)
+        try:
+            shutil.which = lambda name, *a, **k: real_which(name, *a, **k) if name != "docker" else None
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                check(first_level() == 0 and "skipped: no container runtime" in said.getvalue(),
+                      f"S1 no runtime on PATH: the suite says it skipped: {said.getvalue()!r}")
+            os.environ["OPERATOR_REQUIRE_LIVE"] = "1"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+                check(first_level() == 2 and "VOID" in said.getvalue()
+                      and "OPERATOR_REQUIRE_LIVE" in said.getvalue(),
+                      f"S1b no runtime where the live arms are required: {said.getvalue()!r}")
+            shutil.which = lambda name, *a, **k: "/nowhere/docker" if name == "docker" else real_which(name, *a, **k)
+            globals()["scratch_image"] = lambda _cli, bb=None: (None, "no static busybox to build a scratch image from")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+                check(first_level() == 2 and "no static busybox" in said.getvalue(),
+                      f"S1c no static busybox where the live arms are required: {said.getvalue()!r}")
+            globals()["scratch_image"] = real_scratch
+            _img, why = real_scratch(FAKE, bb=sys.executable)   # a runtime that refuses the build
+            check(_img is None and why.startswith("the scratch image didn't build: "),
+                  f"S1d a build that fails says so, never 'no static busybox': {why!r}")
+        finally:
+            shutil.which, globals()["scratch_image"] = real_which, real_scratch
+            if old_live is None:
+                os.environ.pop("OPERATOR_REQUIRE_LIVE", None)
+            else:
+                os.environ["OPERATOR_REQUIRE_LIVE"] = old_live
     finally:
         for k, v in old.items():
             if v is None:
@@ -1530,8 +2013,8 @@ def selftest():
 # --- first level: the real daemon -------------------------------------------------------
 
 
-def scratch_image(cli):
-    """A local image from the host's static busybox: no registry, no pull."""
+def static_busybox():
+    """/bin/busybox when it is a static executable (ldd says so), else None."""
     bb = "/bin/busybox"
     ldd = shutil.which("ldd")
     if not (os.path.isfile(bb) and os.access(bb, os.X_OK) and ldd):
@@ -1539,6 +2022,16 @@ def scratch_image(cli):
     ldd_out = subprocess.run([ldd, bb], capture_output=True)   # says so on either stream
     if b"not a dynamic executable" not in ldd_out.stdout + ldd_out.stderr:
         return None
+    return bb
+
+
+def scratch_image(cli, bb=None):
+    """A local image from the host's static busybox: no registry, no pull.
+    Returns (image, why): the image's id, or None and why it wasn't built. No
+    static busybox is the host's fact; a build that fails says it failed."""
+    bb = bb or static_busybox()
+    if not bb:
+        return None, "no static busybox to build a scratch image from"
     ctx = tempfile.mkdtemp(prefix="envimg.")
     try:
         os.makedirs(os.path.join(ctx, "bin"))
@@ -1547,14 +2040,32 @@ def scratch_image(cli):
         with open(os.path.join(ctx, "Dockerfile"), "w") as f:
             f.write("FROM scratch\nCOPY bin /bin\n")
         r = sh([cli, "build", "-q", "-t", "op-env-selftest:local", ctx])
-        return r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
+        image = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+        if r.returncode != 0 or not DIGEST_RE.fullmatch(image):
+            return None, "the scratch image didn't build: " + " ".join((r.stderr or r.stdout).split())[:160]
+        return image, None
     finally:
         shutil.rmtree(ctx, ignore_errors=True)
 
 
+def live_skip(why):
+    """The live arms didn't run, and the suite says so. Where OPERATOR_REQUIRE_LIVE
+    is 1 (CI's battery job) that is exit 2, never a green line: a suite that
+    skipped is not a suite that passed."""
+    if os.environ.get("OPERATOR_REQUIRE_LIVE") == "1":
+        print(f"first-level: VOID (live container arms skipped: {why}. "
+              "OPERATOR_REQUIRE_LIVE=1 says this host runs them: a container "
+              "runtime on PATH, a static /bin/busybox and ldd)", file=sys.stderr)
+        return 2
+    print(f"first-level: OK (live container arms skipped: {why})")
+    return 0
+
+
 def first_level():
     """The real daemon: the flags hold, the limits kill, the sealed overlay is the
-    pin's, and a worker's jail sees no container socket."""
+    pin's, and a worker's jail sees no container socket. A host that can't run
+    them skips and says so; with OPERATOR_REQUIRE_LIVE=1 that skip is VOID."""
+    selftest_mode()
     import ruling as ruling_mod
     ok, bad = [0], [0]
 
@@ -1565,15 +2076,20 @@ def first_level():
             bad[0] += 1
             print(f"FAIL {label}", file=sys.stderr)
 
+    # L10 the device fence on this host's own block device, where it has one
+    # (a disk is the reviewer's example): refused; a character device binds
+    blocks = [n for n in sorted(os.listdir("/dev"))
+              if stat.S_ISBLK(os.lstat(os.path.join("/dev", n)).st_mode)]
+    if blocks:
+        check("not a character device" in (device_refusal(os.path.join("/dev", blocks[0])) or ""),
+              f"L10 the host's block device /dev/{blocks[0]} is refused")
+    check(device_refusal("/dev/null") is None, "L10b a character device binds")
     cli = shutil.which("docker")
     if not cli:
-        print("first-level: OK (live container arms skipped: no container runtime on this host)")
-        return 0
-    image = scratch_image(cli)
-    if not image or not DIGEST_RE.fullmatch(image):
-        print("first-level: OK (live container arms skipped: no static busybox to build a "
-              "scratch image from)")
-        return 0
+        return live_skip("no container runtime on this host")
+    image, why = scratch_image(cli)
+    if not image:
+        return live_skip(why)
     BB = "/bin/busybox"
     old = {k: os.environ.get(k) for k in ENV_KEYS_OF_SUITES}
     base = tempfile.mkdtemp(prefix="environment-fl.")
@@ -1688,11 +2204,17 @@ def first_level():
                             capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
         check(r8.returncode == 0,
               f"L8 a worker-shaped jail sees no container socket: rc={r8.returncode} {r8.stderr[-200:]!r}")
-        # L9 the whole way: a jailed seat's client -> the door -> the real daemon
+        # L9 the whole way: a jailed seat's client -> the door -> the real daemon.
+        # Signed the documented way (docs/quickstart.md): CONTRACT_REPO exported
+        # and no pin, so the ruling closes over a base the engine's environment
+        # does not hold, and the door takes it from the run (review F3)
         write(os.path.join(prog, "team.toml"),
               TEAM.replace('write = ["src/**"]\n', 'write = ["src/**"]\nenv = ["t"]\n', 1))
+        rd9, _p9, _sha9 = spawn_mod._world(home, "w9", {"src/a.py": "v=1\n"})
+        write(os.path.join(rd9, "run.json"), json.dumps({"base_commit": _sha9}))
+        os.environ["CONTRACT_REPO"] = _p9
         sign()
-        rd9, _p9, _ = spawn_mod._world(home, "w9", {"src/a.py": "v=1\n"})
+        os.environ.pop("CONTRACT_REPO", None)
         adir9 = spawn_mod.build_attempt(rd9, "w", ["src/**"], "integration/R", "a9", "t1", prog, ["w"])
         write(os.path.join(adir9, "repo", "ask.py"),
               "import subprocess, sys\n"
@@ -1711,7 +2233,8 @@ def first_level():
             spawn_mod.cmd_worker(adir9, 240, ["python3", "-I", "/w/repo/ask.py"])
         t9 = open(os.path.join(adir9, "transcript.out"), encoding="utf-8", errors="replace").read()
         check("from-a-jailed-seat" in t9 and "staged by the worker" in t9 and "GRANT-REFUSED" in t9,
-              f"L9 a jailed seat reached its environment through the door: {t9[-300:]!r}")
+              f"L9 a jailed seat reached its environment through the door, under a ruling signed "
+              f"over a base: {t9[-300:]!r}")
         check(not os.path.exists(open(os.path.join(adir9, "envd", "sock")).read().strip()),
               "L9b the turn's end closed the door")
     finally:
@@ -1728,6 +2251,9 @@ def first_level():
 
 
 if __name__ == "__main__":
+    # one module, however it is entered: another tool's `import environment`
+    # and this script must share the suite's marker (_SELFTEST)
+    sys.modules.setdefault("environment", sys.modules[__name__])
     try:
         sys.exit(main(sys.argv))
     except (Finding, Refused) as e:
