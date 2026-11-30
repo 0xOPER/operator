@@ -2947,8 +2947,7 @@ NEUTERS = [
      'bin/contract.py --first-level'),
     ('CT-mut-wall', CT,
      '        if time.monotonic() - t0 > MUTATION_WALL:',
-     '        if False:',
-     'bin/contract.py --first-level'),
+     '        if False:', 'test/evidence-check.py'),
     # no mutant is not a met floor (the review's F2): a floor above zero on a source the
     # generator makes no mutant of is red and says so; the floor's generator carries the
     # wide classes (arithmetic, constants, loops, returns) beside the comparisons and guards
