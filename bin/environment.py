@@ -878,53 +878,126 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     return rc, out, meta
 
 
+# how the walk of a work directory opens what it lists (review F7): a directory
+# with O_DIRECTORY | O_NOFOLLOW below its parent's descriptor, anything else
+# without following a link and never blocking, so a fifo swapped into a file's
+# place is opened and named, not waited on
+OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+WORK_DEPTH = 256              # directory levels one walk descends at most: one descriptor each
+
+
+class _Full(Exception):
+    """The walk named all the entries it may (work_digest)."""
+
+
+class _Walk:
+    """One walk of a work directory, by descriptor: each directory is opened
+    O_DIRECTORY | O_NOFOLLOW below its parent's descriptor and every child is
+    opened relative to that descriptor, so a directory swapped for a link
+    while the walk runs is named and never followed (review F7)."""
+
+    def __init__(self, cap_files, cap_bytes):
+        self.h, self.n, self.left, self.capped = hashlib.sha256(), 0, cap_bytes, False
+        self.cap_files = cap_files
+        self.entries = 2 * cap_files   # names at most twice the file budget in entries, directories and links included
+
+    def dir(self, dfd, rel, depth=0):
+        """Fingerprints the directory open at `dfd`, its entries below `rel` (bytes).
+        Takes the descriptor and closes it."""
+        subdirs = []
+        try:
+            try:
+                with os.scandir(dfd) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                self.capped = True
+                entries = []
+            for e in entries:
+                if self.entries <= 0:
+                    raise _Full
+                self.entries -= 1
+                path = (rel + b"/" if rel else b"") + os.fsencode(e.name)
+                try:
+                    is_dir = e.is_dir(follow_symlinks=False)
+                except OSError:
+                    is_dir = False
+                try:
+                    fd = os.open(e.name, OPEN_DIR if is_dir else OPEN_FILE, dir_fd=dfd)
+                except OSError as x:
+                    if x.errno == errno.ELOOP:
+                        self.h.update(b"L\0" + path + b"\0")   # a link now: named, never followed
+                    else:
+                        self.capped = True                     # gone, or not this engine's to open
+                    continue
+                if is_dir:
+                    if depth < WORK_DEPTH:
+                        subdirs.append((fd, path))
+                    else:
+                        os.close(fd)
+                        self.capped = True
+                    continue
+                st = os.fstat(fd)   # what was opened, not what was listed
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(fd)
+                    self.h.update(b"L\0" + path + b"\0")   # not a file any more (a directory, a fifo): named, not read
+                    continue
+                with os.fdopen(fd, "rb") as f:
+                    self.n += 1
+                    self.h.update(b"F\0" + path + b"\0" + str(st.st_size).encode("ascii") + b"\0")
+                    if self.capped or self.n > self.cap_files or st.st_size > self.left:
+                        self.capped = True
+                        continue
+                    while self.left > 0:
+                        chunk = f.read(min(1 << 20, self.left))
+                        if not chunk:
+                            break
+                        self.left -= len(chunk)
+                        self.h.update(chunk)
+                    if f.read(1):
+                        self.capped = True   # the budget ended before the file did
+            while subdirs:
+                fd, path = subdirs.pop(0)
+                self.dir(fd, path, depth + 1)
+        except _Full:
+            raise
+        except OSError:
+            # what was opened could not be read as a file: the rest of this directory
+            # is not named, and the receipt says the fingerprint is partial
+            self.capped = True
+        finally:
+            os.close(dfd)
+            for fd, _ in subdirs:   # what an unwind left un-walked
+                os.close(fd)
+
+
 def work_digest(work, cap_files=None, cap_bytes=None):
     """A fingerprint of what a run left in its work directory: the relative
     path and the bytes of every regular file, within a budget of files and of
     bytes (WORK_FILES, WORK_BYTES). A link is named and never read, a linked
     directory is not walked, and a file is opened O_NOFOLLOW, so nothing
-    outside the directory is read. Past a budget the rest of the tree is
-    fingerprinted by name and size only, and the receipt says so.
+    outside the directory is read, under a race too: the tree is walked by
+    descriptor (_Walk), each directory opened O_DIRECTORY | O_NOFOLLOW below
+    its parent's descriptor and each child opened relative to it (review F7).
+    Past a budget the rest of the tree is fingerprinted by name and size only.
+    The walk itself names at most twice the file budget in entries, directories
+    and links included, and descends at most WORK_DEPTH levels; past either the
+    rest is not named, and the receipt says so. An entry that cannot be opened or
+    read says the same: nothing after it in its directory is named, and nothing
+    raises past the top directory's open.
     Returns (16 hex, capped)."""
     cap_files = WORK_FILES if cap_files is None else cap_files
     cap_bytes = WORK_BYTES if cap_bytes is None else cap_bytes
-    h, n, left, capped = hashlib.sha256(), 0, cap_bytes, False
-    for root, dirs, files in os.walk(work, followlinks=False):
-        linked = [d for d in dirs if os.path.islink(os.path.join(root, d))]
-        dirs[:] = sorted(d for d in dirs if d not in linked)
-        for d in sorted(linked):
-            h.update(b"D\0" + os.path.relpath(os.path.join(root, d), work).encode("utf-8", "replace") + b"\0")
-        for name in sorted(files):
-            full = os.path.join(root, name)
-            try:
-                st = os.lstat(full)
-            except OSError:
-                capped = True
-                continue
-            rel = os.path.relpath(full, work).encode("utf-8", "replace")
-            if not stat.S_ISREG(st.st_mode):
-                h.update(b"L\0" + rel + b"\0")
-                continue
-            n += 1
-            h.update(b"F\0" + rel + b"\0" + str(st.st_size).encode("ascii") + b"\0")
-            if capped or n > cap_files or st.st_size > left:
-                capped = True
-                continue
-            try:
-                fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            except OSError:
-                capped = True
-                continue
-            with os.fdopen(fd, "rb") as f:
-                while left > 0:
-                    chunk = f.read(min(1 << 20, left))
-                    if not chunk:
-                        break
-                    left -= len(chunk)
-                    h.update(chunk)
-                if f.read(1):
-                    capped = True   # the budget ended before the file did
-    return h.hexdigest()[:16], capped
+    walk = _Walk(cap_files, cap_bytes)
+    try:
+        top = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return walk.h.hexdigest()[:16], walk.capped   # no directory to walk reads as an empty tree, as os.walk read it
+    try:
+        walk.dir(top, b"")
+    except _Full:
+        walk.capped = True
+    return walk.h.hexdigest()[:16], walk.capped
 
 
 def read_capped(stream, cap):
@@ -1491,6 +1564,22 @@ DEAD_ENGINE = ("import sys\n"
                "['/bin/sh', '-c', 'sleep 300'], check=False)\n")
 
 
+# the twin of jailed code that controls the tree while the engine walks it (review
+# F7): a process of the suite's own that swaps a directory and a file of the raced
+# tree between what they are and links to the outside, until the stop file exists
+SWAPPER = ("import os, sys\n"
+           "race, away, stop = sys.argv[1:4]\n"
+           "while not os.path.exists(stop):\n"
+           "    try:\n"
+           "        for name, parked, outside in (('d', 'stage-d', 'outside'), ('g', 'stage-g', 'outside-file')):\n"
+           "            os.rename(race + '/' + name, away + '/' + parked)\n"
+           "            os.symlink(away + '/' + outside, race + '/' + name)\n"
+           "            os.unlink(race + '/' + name)\n"
+           "            os.rename(away + '/' + parked, race + '/' + name)\n"
+           "    except OSError:\n"
+           "        pass\n")
+
+
 def running(pid):
     """Whether a process of the suite's own is alive (a signal nothing can see)."""
     try:
@@ -1953,13 +2042,154 @@ def selftest():
         check(d4[1] is True and d5[1] is True and d4[0] != d1[0] and d5[0] != d1[0],
               f"D6i past a budget the fingerprint changes and says so: {d4} {d5}")
         rc6, _out6, m6, _cid6 = run_recorded(prog, "t", wdir, ["true"], work_caps=(1, 1))
+        d4j = work_digest(wdir, 1, 1)
         rows6 = [[kv.split("=", 1) for kv in ln.split("\t")[3].split(",")]
                  for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
                  if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "env:t"]
         last6 = dict(rows6[-1]) if rows6 else {}
-        check(rc6 == 0 and m6["work_capped"] is True and last6.get("work") == m6["work"] == d4[0]
+        check(rc6 == 0 and m6["work_capped"] is True and last6.get("work") == m6["work"] == d4j[0]
               and last6.get("workcap") == "1",
               f"D6j a run past the budget files a receipt that says so: {m6} {last6}")
+
+        def expect(*records):
+            return hashlib.sha256(b"".join(records)).hexdigest()[:16]
+
+        # D6k the budgets as a digest written by hand reads them: at a file budget of
+        # one the first file is hashed, the second named by header only, the third
+        # never reached (the walk names at most twice the file budget in entries)
+        capx = os.path.join(base, "capx")
+        os.makedirs(capx)
+        for nm, body in (("a", "aaaa"), ("b", "bbbb"), ("c", "cccc")):
+            write(os.path.join(capx, nm), body)
+        d6k = work_digest(capx, cap_files=1, cap_bytes=100)
+        check(d6k == (expect(b"F\0a\0" + b"4\0" + b"aaaa", b"F\0b\0" + b"4\0"), True),
+              f"D6k at a file budget of one the first file is hashed, the second named, the third "
+              f"not reached: {d6k}")
+        # D6l what is opened and is not a regular file any more is named and never
+        # read, nor waited on: a fifo in the tree costs one line, not the turn
+        fdir = os.path.join(base, "fifodir")
+        os.makedirs(fdir)
+        os.mkfifo(os.path.join(fdir, "fifo"))
+        box = {}
+        walker = threading.Thread(target=lambda: box.update(d=work_digest(fdir)), daemon=True)
+        walker.start()
+        walker.join(timeout=5)
+        hung = walker.is_alive()
+        if hung:   # a walk that waits on the fifo: open it for writing, so it ends and the suite goes on
+            os.close(os.open(os.path.join(fdir, "fifo"), os.O_WRONLY | os.O_NONBLOCK))
+            walker.join(timeout=5)
+        check(not hung and box.get("d") == (expect(b"L\0fifo\0"), False),
+              f"D6l a fifo is named and never read, nor waited on: {box.get('d')} hung={hung}")
+        # H the walk under a race (review F7): jailed code controls the tree while the
+        # engine walks it. H0 the arm can tell the outside bytes. H1 a directory and a
+        # file of the tree are swapped, by a process of the suite's own, between what
+        # they are and links to the outside, through hundreds of walks: every digest
+        # is one a quiet tree gives (real, link or absent, for each of the two), and
+        # none holds the outside bytes. H2 the walk is bounded: it names at most twice
+        # the file budget in entries, so a tree of thousands of files, or of empty
+        # directories, is fingerprinted as its first so many and says capped. H3 it
+        # descends at most WORK_DEPTH levels
+        race, away = os.path.join(base, "race"), os.path.join(base, "away")
+        os.makedirs(os.path.join(race, "d", "sub"))
+        os.makedirs(os.path.join(away, "outside", "sub"))
+        for i in range(20):   # hashed before d and g are opened: the window the swaps land in
+            write(os.path.join(race, f"a{i:03d}"), "x" * 20000)
+        write(os.path.join(race, "d", "sub", "f"), "the inside file\n")
+        write(os.path.join(away, "outside", "sub", "f"), "THE OUTSIDE FILE\n")
+        write(os.path.join(race, "g"), "the inside file\n")
+        write(os.path.join(away, "outside-file"), "THE OUTSIDE FILE\n")
+
+        def place(path, state, parked, link_to):
+            """The entry at `path` as a real one, a link, or absent (parked under away)."""
+            if os.path.islink(path):
+                os.unlink(path)
+            elif os.path.lexists(path):
+                os.rename(path, parked)
+            if state == "real":
+                os.rename(parked, path)
+            elif state == "link":
+                os.symlink(link_to, path)
+
+        d_p, g_p = os.path.join(race, "d"), os.path.join(race, "g")
+        park_d = (os.path.join(away, "stage-d"), os.path.join(away, "outside"))
+        park_g = (os.path.join(away, "stage-g"), os.path.join(away, "outside-file"))
+        quiet = {}
+        for ds in ("real", "link", "gone"):
+            place(d_p, ds, *park_d)
+            for gs in ("real", "link", "gone"):
+                place(g_p, gs, *park_g)
+                quiet[ds, gs] = work_digest(race)[0]
+        place(d_p, "real", *park_d)
+        place(g_p, "real", *park_g)
+        must = {quiet[k] for k in (("real", "real"), ("link", "real"), ("real", "link"), ("link", "link"))}
+        # an entry listed and gone by the time it is opened says capped, and every
+        # file after it is named by header only: two more digests a quiet tree gives
+        a_recs = b"".join(b"F\0" + f"a{i:03d}".encode("ascii") + b"\0" + b"20000\0" + b"x" * 20000 for i in range(20))
+        legit = set(quiet.values()) | {expect(a_recs, b"F\0g\0" + b"16\0"), expect(a_recs, b"F\0d/sub/f\0" + b"16\0")}
+        write(os.path.join(d_p, "sub", "f"), "THE OUTSIDE FILE\n")
+        stray_d = work_digest(race)[0]
+        write(os.path.join(d_p, "sub", "f"), "the inside file\n")
+        write(g_p, "THE OUTSIDE FILE\n")
+        stray_g = work_digest(race)[0]
+        write(g_p, "the inside file\n")
+        check(stray_d not in quiet.values() and stray_g not in quiet.values() and stray_d != stray_g
+              and work_digest(race)[0] == quiet["real", "real"],
+              "H0 the outside bytes would move the fingerprint: the arm can tell them")
+        stop = os.path.join(base, "stop-swap")
+        seen, walks, deadline = {}, 0, time.monotonic() + 6   # a bound on failure only
+        swapper = subprocess.Popen([sys.executable, "-I", "-c", SWAPPER, race, away, stop],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            while time.monotonic() < deadline:
+                dg = work_digest(race)[0]
+                seen[dg] = seen.get(dg, 0) + 1
+                walks += 1
+                if walks >= 400 and must <= set(seen):
+                    break
+        finally:
+            write(stop, "")
+            try:
+                swapper.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                swapper.kill()   # the suite's own child, by its pid
+                swapper.wait()
+            place(d_p, "real", *park_d)
+            place(g_p, "real", *park_g)
+        check(walks >= 400 and must <= set(seen) and set(seen) <= legit,
+              f"H1 under a race that swaps a directory and a file for links to the outside, through "
+              f"{walks} walks, every digest is one a quiet tree gives: {len(set(seen) - legit)} "
+              f"stray of {len(seen)} digests, the four states both ways seen {len(must & set(seen))} of 4")
+        manyf, fewf, manyd, fewd = (os.path.join(base, n) for n in ("manyf", "fewf", "manyd", "fewd"))
+        for tree_ in (manyf, fewf, manyd, fewd):
+            os.makedirs(tree_)
+        t0h = time.monotonic()
+        for i in range(4000):
+            write(os.path.join(manyf, f"f{i:04d}"), "")
+            if i < 200:
+                write(os.path.join(fewf, f"f{i:04d}"), "")
+        for i in range(2000):
+            os.makedirs(os.path.join(manyd, f"d{i:04d}"))
+            if i < 200:
+                os.makedirs(os.path.join(fewd, f"d{i:04d}"))
+        h2f, h2d = work_digest(manyf, cap_files=100), work_digest(manyd, cap_files=100)
+        check(h2f[0] == work_digest(fewf, cap_files=100)[0] and h2f[1] is True
+              and h2d[0] == work_digest(fewd, cap_files=100)[0] and h2d[1] is True,
+              f"H2 the walk names at most twice the file budget in entries: 4,000 files and 2,000 empty "
+              f"directories fingerprint as their first 200 and say capped: {h2f} {h2d}")
+        deep = {}
+        for levels in (200, WORK_DEPTH + 40):
+            p_ = os.path.join(base, f"chain{levels}")
+            os.makedirs(p_)
+            for _ in range(levels):
+                p_ = os.path.join(p_, "n")
+                os.mkdir(p_)
+            write(os.path.join(p_, "leaf"), "deep\n")
+            deep[levels] = work_digest(os.path.join(base, f"chain{levels}"))
+        check(deep[200] == (expect(b"F\0" + b"n/" * 200 + b"leaf\0" + b"5\0" + b"deep\n"), False)
+              and deep[WORK_DEPTH + 40] == (expect(b""), True),
+              f"H3 the walk descends at most WORK_DEPTH={WORK_DEPTH} levels and says so past them: "
+              f"{deep[WORK_DEPTH + 40]}")
         good = open(cpath, encoding="utf-8").read()
 
         def swap(text):

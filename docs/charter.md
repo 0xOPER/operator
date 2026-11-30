@@ -158,10 +158,23 @@ Rules (`bin/environment.py`, built):
   the run left in its work directory: every regular file's path and bytes,
   within a budget of 20,000 files and 1 GiB. Past the budget the rest is
   fingerprinted by name and size only, and the receipt says `workcap=1`. A
-  link is named, never read (`--selftest`, arm D6g); that is not yet true
-  under a race, since a directory swapped for a link while the walk runs can
-  still be read through (review F7, not fixed here). Artifact globs chosen
-  by the caller are not built: the whole work directory is hashed.
+  link is named, never read, under a race too: the tree is walked by
+  descriptor, each directory opened `O_DIRECTORY | O_NOFOLLOW` below its
+  parent's descriptor and each child opened relative to it, so a directory
+  swapped for a link while the walk runs is named and never followed, and
+  what is opened is read only after `fstat` says it is a regular file
+  (`--selftest`, arms D6g, D6l, H1: a process of the suite's own swaps a
+  directory and a file for links to the outside through hundreds of walks,
+  and no digest holds the outside bytes; rows `EN-work-nofollow-dir`,
+  `EN-work-nofollow-file`, `EN-work-nonblock`, `EN-work-dirfd`,
+  `EN-work-bytes`, `EN-work-link`). The walk is bounded: it names at most
+  40,000 entries (twice the file budget, directories and links included) and
+  descends at most 256 levels; past either the rest is not named, and the
+  receipt says so (`--selftest`, arms D6k, H2, H3; rows `EN-work-bound`,
+  `EN-work-depth`, `EN-work-cap`). One directory's listing is still read
+  whole, so that what is named past a bound is the same on every filesystem.
+  Artifact globs chosen by the caller are not built: the whole work
+  directory is hashed.
 - Signing a new environment spec is reserved to the owner. Once per environment.
 - `operator environment validate <dir>` checks the charter;
   `operator environment run <dir> --env NAME [--run NAME] -- <cmd...>` is the
