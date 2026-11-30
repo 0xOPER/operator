@@ -2412,6 +2412,18 @@ NEUTERS = [
     ('RC-read-of', 'bin/reach.py',
      '            "read": [p for p in reach.get("read", []) if isinstance(p, str)],\n',
      '            "read": [],\n'),
+    # the declarers' lock is waited for on an event and no longer than DECLARED_WAIT, and a
+    # declarer that runs out of it is refused, naming the bound and the fix (the door's review,
+    # P3: with no bound the doors serving the request waited while the client timed out). The
+    # first row: a second declarer behind a held lock no longer waits (arm H); the second: the
+    # lock not obtained in time reads as taken, and the declaration is made without it (arm H,
+    # the held lock)
+    ('RC-allow-lock-wait', 'bin/reach.py',
+     '            got.wait_for(lambda: state["took"] is not None, DECLARED_WAIT)\n',
+     '            got.wait_for(lambda: state["took"] is not None, 0)\n'),
+    ('RC-allow-lock-refuse', 'bin/reach.py',
+     '            took = state["took"]\n',
+     '            took = state["took"] or True\n'),
     ('TM-read-law', 'bin/team.py',
      '                why = env_mod.read_refusal(v, env_mod.read_roots(prog))\n'
      '                if why is None and not os.path.isdir(v):\n'
