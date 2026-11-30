@@ -2164,7 +2164,6 @@ def selftest():
         manyf, fewf, manyd, fewd = (os.path.join(base, n) for n in ("manyf", "fewf", "manyd", "fewd"))
         for tree_ in (manyf, fewf, manyd, fewd):
             os.makedirs(tree_)
-        t0h = time.monotonic()
         for i in range(4000):
             write(os.path.join(manyf, f"f{i:04d}"), "")
             if i < 200:
@@ -2352,10 +2351,10 @@ def selftest():
             ({L_PROGRAM: mine, L_LAUNCH: f"{'f' * 36}:77:5"}, gone, False),
             (None, gone, False), (["x"], gone, False),
         ]
-        check(all(stale(l, mine, boot=boot, start_of=how) is want for l, how, want in table)
+        check(all(stale(lab, mine, boot=boot, start_of=how) is want for lab, how, want in table)
               and (engine_id() is None or stale({L_PROGRAM: mine, L_LAUNCH: engine_id()}, mine) is False),
               f"G3 only this program's container whose launcher is provably gone is reapable: "
-              f"{[stale(l, mine, boot=boot, start_of=how) for l, how, _ in table]}")
+              f"{[stale(lab, mine, boot=boot, start_of=how) for lab, how, _ in table]}")
         for n in os.listdir(rec):
             os.unlink(os.path.join(rec, n))
         os.environ["FAKE_FAST"] = "1"   # the twin and the other program's run pay no start-up time
