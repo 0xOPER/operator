@@ -467,13 +467,15 @@ in `run.json`), and from there a derived row whose twin stayed green is
 `reviewed-only` at most, before it ever runs: by its shape, by its result, in
 the task's mix and as the weakest link (`bin/contract.py`, `pin_twin`; rows
 `CT-pin-twin-label`, `CT-pin-twin-verdict`). A twin that did not run, or a
-record that disagrees with itself, is unknown and never clean: the row keeps
-its own label and is not promoted on it, and the line that shows the evidence
-says so: `1 sealed; the hollow twin did not run for make.lint (unknown, never
-clean)` on a task's line in `next` and in the digest, and one line naming the
-rows from `advance` and `done` (`contract.py done <program-dir> --run <name>`
-reads the run's record; without a run named, a row keeps the twin law of its
-own result alone). A twin that went red proves nothing either way. No row
+record that disagrees with itself, is unknown, and unknown is the weakest
+label: the row is `reviewed-only`, and the line that shows the evidence says
+why: `2 reviewed-only; the hollow twin did not run for make.lint (unknown,
+never clean)` on a task's line in `next` and in the digest, and one line
+naming the rows from `advance` and `done` (`contract.py done <program-dir>
+--run <name>` reads the run's record, an empty one when the run holds none;
+without a run named, a row keeps the twin law of its own result alone). A
+task whose machine rows are all unknown cannot close. A twin that went red
+proves nothing either way. No row
 writes the verdict for itself: `hollow_green`, `hollow_rc` or `pin_twin` in a
 row refuses at validate, naming the law and the fix (row `CT-pin-twin-forged`).
 

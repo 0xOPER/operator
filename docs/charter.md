@@ -561,11 +561,16 @@ More power to act needs stronger evidence law, not weaker.
   most, before it ever runs on a candidate: by its shape, by its result, in
   the mix and as the weakest link (`pin_twin` in `bin/contract.py`; the verdict
   rides the receipt). A twin that did not run, or a record that disagrees with
-  itself, is unknown and never clean: the row keeps its own label, is not
-  promoted on it, and `next`, the digest, `advance` and `done` say which row's
-  twin did not run. A twin that went red proves nothing either way. No row
-  writes the verdict: a `hollow*` key or `pin_twin` refuses at validate, naming
-  the law and the fix.
+  itself, is unknown, and unknown is the weakest label: the row counts as
+  `reviewed-only`, in the mix and in the digest, whether or not it ran green;
+  `next`, the digest, `advance` and `done` say which row's twin did not run,
+  and the digest names a baseline that was not measured, row by row, and one
+  that could not be, with its error. The record is held as empty when the pin
+  could not run, never absent; a run that holds none holds an empty one. A
+  task whose machine evidence is all unknown cannot close, whatever its rows
+  say. A twin that went red proves nothing either way. No row writes the
+  verdict: a `hollow*` key or `pin_twin` refuses at validate, naming the law
+  and the fix.
 - **Refusals for lies.** An existence-class command cannot claim
   `expect_base_fail`: it fails on base only because the file is new. It may
   anchor a row with a twin control, or carry the `reviewed-only` label. Built,
@@ -716,6 +721,7 @@ control is removed.
 | every config a linter reads is sealed, and a linter is judged by its one-line twin | a config the candidate plants (a nested `ruff.toml`, an ignore file) silenced a sealed lint row; an honest one read `reviewed-only` on its empty twin | rows `CT-config-linters`, `CT-lint-twin`, `CT-lint-twin-run`, `DV-lint-twin`, `DV-hollow-body` (`test/evidence-check.py`; the first levels of `contract.py`, arm N4f, and `derive.py`, arm L5) |
 | the runner configs stay on every row's twin | a row with no oracle emptied them on its twin, the runner died there, and a hollow check kept `author-reachable` and slipped past the existence-class refusal | rows `CT-twin-configs`, `CT-config-names`, `CT-config-go` (`bin/contract.py --first-level`, arm N4h; `test/evidence-check.py`) |
 | the signed closure, verified at the digest and at both gates as at start | a program edited after the start, its rows swapped, still reported its labels and promoted | rows `CT-closure-verify`, `CT-promote-closure`, `RN-report-closure`, `RN-gate-closure` (`test/evidence-check.py`, arm N1f; `bin/run.py --selftest`, arms OP4f to OP4i) |
+| unknown is the weakest label | a derived row whose twin did not run kept `sealed` in the mix, a pin that failed left no record, and a task closed on rows nobody had measured | rows `CT-pin-twin-unrun-label`, `CT-gate-all-unknown`, `CT-promote-all-unknown`, `CT-held-record`, `RN-pin-twin-gate`, `RN-pin-error-record`, `RN-digest-unmeasured` (`test/evidence-check.py`, arms P2 to P6; the first levels of `run.py`, arms FL2b3c and FL2b4) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

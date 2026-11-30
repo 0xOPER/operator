@@ -579,6 +579,25 @@ def main():
               and why7 is not None and "no longer closes as its arm ruling" in why7
               and "re-sign the program" in why7,
               f"N1f the promote gate verifies the signed closure before it reads a result: {why6} | {why7}")
+        # N1g ... then, that the task has a machine row that is known: a derived row whose
+        # twin did not run at the pin is unknown, and a task of nothing else cannot close,
+        # whatever its results say (the M3 review's F5)
+        g7p = prog('schema = 2\n[[row]]\nid = "go.test"\nstage = "t"\ndesc = "d"\nkind = "run"\n'
+                   'seat = "x"\nreviewer = "y"\ncmd = "go test ./..."\noracle = ["go.mod"]\n')
+        g7 = load(g7p)
+        sign_armed(g7p)
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g7p, "arm_hash": "-", "base_commit": "b" * 40,
+                       "derived_hollow": {}}, f)
+        record("go.test", "d" * 40, "-", 0, rf4, g7["prog_key"], pin="b" * 40, marks=measured)
+        why8 = gate_task_green(gate_rd, gate_rd, "go.test", "d" * 40)
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g7p, "arm_hash": "-", "base_commit": "b" * 40,
+                       "derived_hollow": {"go.test": {"hollow_green": False, "hollow_rc": 1}}}, f)
+        why9 = gate_task_green(gate_rd, gate_rd, "go.test", "d" * 40)
+        check(why8 is not None and "did not run at the pin for go.test" in why8
+              and "cannot close on machine evidence that is all unknown" in why8 and why9 is None,
+              f"N1g a task whose machine evidence is all unknown cannot promote, measured or not: {why8} | {why9}")
         for k, v in (("OPERATOR_HOME", old_home4), ("RULING_CORE_GIT", old_core4), ("CONTRACT_PIN", old_pin4)):
             if v is None:
                 os.environ.pop(k, None)
@@ -849,8 +868,9 @@ def main():
           and ct.pin_twin(rec("true", 0)) is None,
           "P1 the pin's record is believed only whole: a green with rc 0, a red with another rc")
     # P2 the label: a derived row whose twin stayed green at the pin is reviewed-only at
-    # most, by shape before it runs and by result after. A twin that went red, or did not
-    # run, leaves the row its own label; a row derive cannot name is never touched
+    # most, by shape before it runs and by result after. So is one whose twin did not run
+    # there: unknown is the weakest label (the M3 review's F5). A twin that went red
+    # leaves the row its own label; a row derive cannot name is never touched
     p_body = ('schema = 2\n[[row]]\nid = "make.test"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
               'seat = "w"\nreviewer = "r"\ncmd = "make test"\noracle = ["Makefile"]\n'
               '[[row]]\nid = "make.lint"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
@@ -867,31 +887,37 @@ def main():
     check(ct.label_of(b2["make.test"]) == REVIEWED_ONLY
           and result_evidence(b2["make.test"], 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
           and result_evidence(b2["make.test"], 1, {}) == REVIEWED_ONLY
-          and ct.label_of(b2["make.lint"]) == "sealed" and ct.label_of(b2["make.check"]) == "sealed"
+          and ct.label_of(b2["make.lint"]) == REVIEWED_ONLY
+          and result_evidence(b2["make.lint"], 0, {"twin": TWIN_RED, "line": LINE_RED}) == REVIEWED_ONLY
+          and result_evidence(b2["make.lint"], 1, {}) == REVIEWED_ONLY
+          and ct.label_of(b2["make.check"]) == "sealed"
           and result_evidence(b2["make.check"], 0, {"twin": TWIN_RED}) == "sealed"
           and ct.label_of(b2["own"]) == "sealed" and "pin_twin" not in b2["own"]
           and b2["make.test"]["pin_twin"] == TWIN_GREEN and b2["make.lint"]["pin_twin"] is None,
-          "P2 a derived row whose twin stayed green at the pin is reviewed-only at most; "
-          "another twin, or a row derive cannot name, changes nothing")
+          "P2 a derived row whose twin stayed green at the pin, or did not run, is reviewed-only "
+          "at most; a red twin, or a row derive cannot name, changes nothing")
     check(effective_label_of(p2, "make.test") == REVIEWED_ONLY
           and effective_label_of(p2, "make.check") == "sealed"
           and label_line([ct.label_of(b2["make.test"]), ct.label_of(b2["make.lint"])])
-          == "1 reviewed-only, 1 sealed"
-          and result_labels(p2, "c" * 7, "-", {}, {})["make.test"] == REVIEWED_ONLY,
-          "P2b the weakest link, the label line and advance's labels count the pin's verdict")
+          == "2 reviewed-only"
+          and result_labels(p2, "c" * 7, "-", {}, {})["make.test"] == REVIEWED_ONLY
+          and result_labels(p2, "c" * 7, "-", {}, {})["make.lint"] == REVIEWED_ONLY,
+          "P2b the weakest link, the label line and advance's labels count the pin's verdict, "
+          "an unknown twin included")
     p0 = load(prog(p_body))
     check(ct.label_of(p0["by_id"]["make.test"]) == "sealed" and ct.unrun_rows(p0["rows"]) == [],
           "P2c with no record held nothing is said: the rows keep their own labels")
     p9 = load(prog(p_body), hollow=["not", "a", "record"])
     check(ct.unrun_rows(p9["rows"]) == ["make.test", "make.lint", "make.check"]
-          and ct.label_of(p9["by_id"]["make.test"]) == "sealed",
+          and ct.label_of(p9["by_id"]["make.test"]) == REVIEWED_ONLY,
           "P2d a record that is not a record reads as a twin that did not run, for every derived row")
     # P3 the line that shows the evidence says which row's hollow twin did not run, and
-    # the row is not promoted on it: its count stays under its own label
+    # the row counts as the weakest label there (the M3 review's F5: before, it kept
+    # its own label and the mix read 3 sealed)
     p3 = task_mix(p2["rows"], [])
-    check(p3[REVIEWED_ONLY] == 1 and p3["sealed"] == 3 and p3["reviewed_only_only"] is False
+    check(p3[REVIEWED_ONLY] == 2 and p3["sealed"] == 2 and p3["reviewed_only_only"] is False
           and p3["twin_unrun"] == ["make.lint"]
-          and format_mix(p3) == "1 reviewed-only, 3 sealed; the hollow twin did not run for "
+          and format_mix(p3) == "2 reviewed-only, 2 sealed; the hollow twin did not run for "
           "make.lint (unknown, never clean)"
           and "twin_unrun" not in task_mix(p0["rows"])
           and task_mix([b2["make.test"]])["reviewed_only_only"] is True
@@ -921,12 +947,44 @@ def main():
     r5 = {r["id"]: r for r in recs5}
     check(ok5 and r5["make.test"]["evidence"] == REVIEWED_ONLY
           and r5["make.test"]["pin_twin"] == TWIN_GREEN
-          and r5["make.lint"]["evidence"] == "sealed" and r5["make.lint"]["pin_twin"] is None
+          and r5["make.lint"]["evidence"] == REVIEWED_ONLY and r5["make.lint"]["pin_twin"] is None
           and r5["make.check"]["pin_twin"] == TWIN_RED and "pin_twin" not in r5["own"]
-          and "make.test=green[reviewed-only]" in sum5 and "make.lint=green[sealed]" in sum5,
+          and "make.test=green[reviewed-only]" in sum5 and "make.lint=green[reviewed-only]" in sum5
+          and "make.check=green[sealed]" in sum5,
           f"P5 the gate's receipts carry the pin's verdict beside the earned label: {sum5}")
+    # P5b a task cannot close on machine evidence that is all unknown (the M3 review's F5,
+    # ruling 6): a derived row on its own, green, whose twin did not run at the pin, is
+    # reviewed-only and the gate says no, naming the row; an unknown row among known ones
+    # is only the weakest link (P5's task closes), and no machine row is nothing to refuse
+    p_body_u = p_body + ('[[row]]\nid = "go.test"\nstage = "t"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                         'reviewer = "r"\ncmd = "go test ./..."\noracle = ["go.mod"]\n')
+    rec_u = {"go.test": {"hollow_green": None, "hollow_rc": None, "hollow_why": "the jail refused"},
+             "make.test": rec(True, 0), "make.check": rec(False, 1)}
+    ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"],
+                                           {"twin": TWIN_RED, "line": LINE_RED})
+    try:
+        ok_u, recs_u, sum_u = evaluate_task_machine_rows(
+            prog(p_body_u), os.path.join(tempfile.gettempdir(), "norepo-u"), "d" * 40, "e" * 40, "p5b",
+            "go.test", call_log_path=os.path.join(tempfile.gettempdir(), "none-p5.tsv"), hollow=rec_u)
+    finally:
+        ct.run_check = real_check5
+    check(not ok_u and len(recs_u) == 1 and recs_u[0]["evidence"] == REVIEWED_ONLY and recs_u[0]["rc"] == 0
+          and "unknown, never clean: the hollow twin did not run at the pin for go.test, so the task "
+          "cannot close on it" in sum_u
+          and ct.all_unknown([b2["make.test"], b2["make.lint"], b2["make.check"], b2["own"]]) == []
+          and ct.all_unknown([]) == []
+          and ct.all_unknown([dict(b2["own"], id="go.test", pin_twin=None)]) == ["go.test"],
+          f"P5b a task whose machine evidence is all unknown cannot close: {sum_u}")
+    # P5c the promote gate says the same, before it reads a result: a run that holds an
+    # empty record makes every derived row unknown
+    check(ct.held_record({}) == {} and ct.held_record({"derived_hollow": ["x"]}) == {}
+          and ct.held_record({"derived_hollow": {"a": {}}}) == {"a": {}} and ct.held_record(None) == {},
+          "P5c a run that holds no record, or something that is not one, holds an empty record")
+
     # P6 the run's record: advance and done read it from the run they are named with, a
-    # run without one holds none, and a bad name or a missing run refuses, the fix named
+    # run without one holds an empty record (every derived row then reads as a twin that
+    # did not run: the M3 review's F5, where before nothing was said), and a bad name or a
+    # missing run refuses, the fix named
     p6_home = tempfile.mkdtemp(prefix="ev-run.")
     old_home = os.environ.get("OPERATOR_HOME")
     os.environ["OPERATOR_HOME"] = p6_home
@@ -938,10 +996,15 @@ def main():
         said = io.StringIO()
         with contextlib.redirect_stdout(said):
             ct._say_unrun(load(prog(p_body), hollow=ct.run_hollow("r6")))
-        check(ct.run_hollow("r6") == p_rec and ct.run_hollow(None) is None and ct.run_hollow("r0") is None
-              and said.getvalue() == "the hollow twin did not run for make.lint (unknown, never clean)\n",
-              f"P6 the run's record is read whole, a run without one holds none, and the line names "
-              f"the row: {said.getvalue()!r}")
+        said0 = io.StringIO()
+        with contextlib.redirect_stdout(said0):
+            ct._say_unrun(load(prog(p_body), hollow=ct.run_hollow("r0")))
+        check(ct.run_hollow("r6") == p_rec and ct.run_hollow(None) is None and ct.run_hollow("r0") == {}
+              and said.getvalue() == "the hollow twin did not run for make.lint (unknown, never clean)\n"
+              and said0.getvalue() == ("the hollow twin did not run for make.test make.lint make.check "
+                                       "(unknown, never clean)\n"),
+              f"P6 the run's record is read whole, a run without one holds an empty record, and the "
+              f"line names the rows: {said.getvalue()!r} {said0.getvalue()!r}")
         for bad_run, needle in ((os.path.join("..", "x"), "must be"), ("nope", "start one: run.py start")):
             try:
                 ct.run_hollow(bad_run)

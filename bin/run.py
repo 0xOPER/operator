@@ -596,7 +596,9 @@ def _known_red(prog, parent, base_commit, rows):
     try:
         out = _dv_mod.pin(prog, parent, at=base_commit)
     except (_dv_mod.Void, OSError) as e:
-        return {"known_red_error": str(e)[:200]}
+        # the record is held as empty, never absent: every derived row reads as a twin
+        # that did not run (the M3 review's F5)
+        return {"known_red_error": str(e)[:200], "derived_hollow": {}}
     doc = {"known_red": [r["id"] for r in out if r.get("known_red")]}
     quiet = {r["id"]: r.get("why") for r in out if r.get("known_red") is None}
     if quiet:
@@ -2144,7 +2146,7 @@ def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
             "closure=red(the program no longer closes as its arm ruling signed it)"
     return contract_mod.evaluate_task_machine_rows(
         prog, parent, cand_sha, pin_sha, arm_h, task,
-        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=run.get("derived_hollow"))
+        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))
 
 
 def _receipts_of(rd, t):
@@ -2236,7 +2238,7 @@ def cmd_next(prog, run_name, as_json):
     tasks = task_states(prog, rd)
     # the pin's record of the derived rows' hollow twins rides the contract, so a
     # line that shows the evidence carries what the twin did (or that it did not run)
-    ct = _ct_mod.load(prog, hollow=load_run(rd).get("derived_hollow"))
+    ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(load_run(rd)))
     signed = None
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
@@ -2794,7 +2796,7 @@ def cmd_report(prog, run_name, as_json):
             import review as _rv_mod
             _, seats, _ = spawn_mod.load_team(prog)
             # with the pin's record of the derived rows' hollow twins (see cmd_next)
-            ct = _ct_mod.load(prog, hollow=run.get("derived_hollow"))
+            ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
             # the evidence mix (docs/charter.md section 8): the label each row's
@@ -2901,6 +2903,7 @@ def cmd_report(prog, run_name, as_json):
                 f"reviewed_only_rows={len(reviewed_only)} "
                 f"env_receipts={sum(m['environment_receipts'] for m in task_mixes.values())} "
                 f"known_red={len(known_red)}"
+                + (f" unmeasured={len(run['known_red_unmeasured'])}" if run.get("known_red_unmeasured") else "")
                 + (f"; not counted: {closure}" if closure else ""))
         except Exception:
             doc["claims"] = "none yet; claims ride the contract's rows on the candidate"
@@ -2923,6 +2926,10 @@ def cmd_report(prog, run_name, as_json):
             if doc["known_red"]:
                 print(f"  known red at the base (the derived baseline; done means no new red): "
                       f"{' '.join(doc['known_red'])}")
+            for rid_u, why_u in sorted((doc.get("known_red_unmeasured") or {}).items()):
+                print(f"  baseline not measured: {rid_u} ({why_u})")
+            if doc.get("known_red_error"):
+                print(f"  the baseline could not be measured: {doc['known_red_error']}")
     return 1 if doc.get("closure") else 0
 
 
@@ -4414,14 +4421,14 @@ def selftest():
         # a finished run of `body` (the mix program's team and charter) whose tasks passed
         # with the given attempts: [(attempt id, task, receipts or None)], and no
         # contract.json where the receipts are None
-        def digest_run(name, body, attempts):
+        def digest_run(name, body, attempts, run_extra=None):
             p = spawn_mod._program(home, "pd" + name, team_body=mix_team, contract_body=body)
             shutil.copyfile(os.path.join(prog_mix, "charter.toml"), os.path.join(p, "charter.toml"))
             _rm4.sign(p, "arm", None, k)      # armed, as a started run's program is
             rdig = run_dir_of("dg" + name)
             os.makedirs(os.path.join(rdig, "attempts"), exist_ok=True)
             _save_run(rdig, {"state": "done", "autonomy": "attended", "program": p,
-                             "run": "dg" + name, "started_at": time.time()})
+                             "run": "dg" + name, "started_at": time.time(), **(run_extra or {})})
             with open(os.path.join(rdig, "ledger.tsv"), "w") as f:
                 for i, (aid, task, _recs) in enumerate(attempts):
                     f.write(f"{aid}\tw\t{task}\t1.0000\tsettled\t2026-01-01T00:{i:02d}:00Z\n")
@@ -4474,6 +4481,19 @@ def selftest():
         rep_add = digest_of(p_add, "add", True)
         te_add = rep_add.get("task_evidence") or {}
         out_add = digest_of(p_add, "add", False)
+        # OP4j (the M3 review's F5) a baseline that was not measured is named, row by row,
+        # and a baseline that could not be measured is named with its error: neither reads
+        # as known_red=0 and nothing more
+        p_unm, _ = digest_run("unm", mix_body, [("dg-unm-001", "suite", SEALED)], run_extra={
+            "known_red_unmeasured": {"tests.pytest": "ro path 'x' doesn't exist"},
+            "known_red_error": "git rev-parse refused in /x"})
+        out_unm = digest_of(p_unm, "unm", False)
+        rep_unm = digest_of(p_unm, "unm", True)
+        check("  baseline not measured: tests.pytest (ro path 'x' doesn't exist)" in out_unm
+              and "  the baseline could not be measured: git rev-parse refused in /x" in out_unm
+              and " unmeasured=1" in rep_unm["claims"] and rep_unm.get("known_red_error"),
+              f"OP4j the digest names the rows whose baseline was not measured and the error: "
+              f"{out_unm[-300:]!r} {rep_unm.get('claims')}")
         check(rep_add.get("done", {}).get("sealed") == 2 and te_add.get("suite", {}).get("sealed") == 2
               and te_add.get("suite", {}).get("no_receipt") == ["added-later"]
               and "sealed_rows=2" in rep_add["claims"]
@@ -4832,8 +4852,21 @@ def first_level():
             _dv_kr.pin = real_pin_kr
         check(doc_kr0 is not None and doc_kr0.get("derived_hollow") == {},
               f"FL2b3b a pin no twin ran for is held as an empty record, never as none: {doc_kr0}")
+
+        def _pin_void(*_a, **_k):
+            raise _dv_kr.Void("git refused in /x")
+        _dv_kr.pin = _pin_void
+        try:
+            doc_kr1 = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40,
+                                 [{"id": "tests.unittest"}])
+        finally:
+            _dv_mod.pin = real_pin_kr
+        check(doc_kr1 == {"known_red_error": "git refused in /x", "derived_hollow": {}},
+              f"FL2b3c a pin that could not run at all is held as an error and as an empty "
+              f"record, never as an absent one: {doc_kr1}")
         # FL2b4 the gate hands the run's record to the contract's rows (the gate is
-        # scripted: no candidate is built here); a run without a record hands none
+        # scripted: no candidate is built here); a run without a record holds an empty
+        # one: absent is never clean (the M3 review's F5)
         import contract as _ct_kr
         real_gate_kr = _ct_kr.evaluate_task_machine_rows
         seen_kr = []
@@ -4847,10 +4880,10 @@ def first_level():
         finally:
             _ct_kr.evaluate_task_machine_rows = real_gate_kr
         check([k.get("hollow") for k in seen_kr]
-              == [{"tests.unittest": {"hollow_green": True}}, None]
+              == [{"tests.unittest": {"hollow_green": True}}, {}]
               and all(k.get("call_log_path") == os.path.join(rd_kr, "call-log.tsv") for k in seen_kr),
-              f"FL2b4 the gate hands the contract the run's record, or none for a run without: "
-              f"{seen_kr}")
+              f"FL2b4 the gate hands the contract the run's record, an empty one for a run "
+              f"that holds none: {seen_kr}")
         kr_log = os.path.join(home, "call-log.tsv")
         with open(kr_log, encoding="utf-8") if os.path.isfile(kr_log) else open(os.devnull) as f:
             check("check:tests.unittest" not in f.read(),

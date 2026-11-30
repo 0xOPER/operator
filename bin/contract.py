@@ -867,6 +867,10 @@ def label_of(row):
     # it cannot fail on wrong work by itself, whatever this result did (pin_twin)
     if row.get("pin_twin") == TWIN_GREEN:
         return REVIEWED_ONLY
+    if "pin_twin" in row and row["pin_twin"] is None:
+        # ... and one whose twin did not run at the pin, or whose baseline was not
+        # measured: unknown is the weakest label (the M3 review's F5)
+        return REVIEWED_ONLY
     ev = row.get("evidence")
     if ev in EVIDENCE or ev == REVIEWED_ONLY:
         return ev
@@ -881,7 +885,8 @@ def pin_twin(record):
     TWIN_GREEN when the twin stayed green, TWIN_RED when it ran and the row failed on it,
     None when it did not run or the record is not the engine's shape. A green needs rc 0
     and a red an rc that is not 0: a record that disagrees with itself is not believed.
-    Unknown is never clean: the row keeps its own label and is not promoted on it."""
+    Unknown is never clean: the row is reviewed-only, and named on every line that
+    shows the evidence (label_of, task_mix)."""
     if not isinstance(record, dict):
         return None
     green, rc = record.get("hollow_green"), record.get("hollow_rc")
@@ -2282,6 +2287,13 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
         summary = "; ".join(
             f"{r['id']}={('green' if r['rc'] == 0 else 'red(rc=' + str(r['rc']) + ')')}[{r['evidence']}]"
             for r in receipts)
+        # a task cannot close on machine evidence that is all unknown (the M3 review's
+        # F5): every machine row a derived one whose twin did not run at the pin
+        unknown = all_unknown(mrows)
+        if unknown:
+            all_ok = False
+            summary += ("; unknown, never clean: the hollow twin did not run at the pin for "
+                        + " ".join(unknown) + ", so the task cannot close on it")
         for rec in receipts:
             if "pin_twin" in contract["by_id"].get(rec["id"], {}):
                 rec["pin_twin"] = contract["by_id"][rec["id"]]["pin_twin"]
@@ -2292,6 +2304,14 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def held_record(run):
+    """The pin's record a run holds (run.json's derived_hollow): a dict, empty when the
+    run holds none or holds something else. Absent is never clean: an empty record
+    reads as a twin that did not run, for every derived row (the M3 review's F5)."""
+    rec = run.get("derived_hollow") if isinstance(run, dict) else None
+    return rec if isinstance(rec, dict) else {}
 
 
 def closure_why(prog, run_dir=None):
@@ -2319,6 +2339,18 @@ def closure_why(prog, run_dir=None):
     return None
 
 
+def all_unknown(rows):
+    """The machine rows among `rows` when every one is a derived row whose hollow twin
+    did not run at the pin (its record is held and says nothing for it): an empty list
+    when any row is known, or when there is no machine row. Unknown is the weakest
+    label, and a task cannot close on machine evidence that is all unknown."""
+    machine = [r["id"] for r in rows if r["kind"] != "ruling" and r.get("driver") != "external"]
+    unknown = [rid for rid, r in ((r["id"], r) for r in rows)
+               if r["kind"] != "ruling" and r.get("driver") != "external"
+               and "pin_twin" in r and r["pin_twin"] is None]
+    return unknown if machine and len(unknown) == len(machine) else []
+
+
 def gate_task_green(rd, parent, task_id, cand_sha):
     """Hard promote gate: for any engine-driven run (run.json present), verify
     that every machine-checkable row for task_id passed at cand_sha in the run's
@@ -2340,10 +2372,17 @@ def gate_task_green(rd, parent, task_id, cand_sha):
     if why:
         return (f"task {task_id!r}: {why}; re-sign the program (operator ruling sign "
                 f"{prog} --kind arm) before anything promotes")
-    contract = load(prog)
+    # the run's record of the derived rows' hollow twins, held as empty when the run
+    # holds none: absent is never clean
+    contract = load(prog, hollow=held_record(rdoc))
     mrows = machine_rows_for(contract, task_id)
     if not mrows:
         return None
+    unknown = all_unknown(mrows)
+    if unknown:
+        return (f"task {task_id!r}: the hollow twin did not run at the pin for {' '.join(unknown)}: "
+                "unknown is never clean, and a task cannot close on machine evidence that is all "
+                "unknown; start the run again so the pin measures its baseline")
     arm = rdoc.get("arm_hash") or "-"
     pin = rdoc.get("base_commit")
     if not pin:
@@ -2986,7 +3025,9 @@ def _say_unrun(contract):
 def run_hollow(run):
     """The pin's record a run holds: run.json's derived_hollow, written by run.py start
     from derive's pin at the base commit. For advance and done named with --run; no run
-    named is no record, and the rows keep the twin law of their own results."""
+    named is no record, and the rows keep the twin law of their own results. A run
+    that holds none holds an empty record: absent is never clean, and every derived
+    row reads as a twin that did not run (the M3 review's F5)."""
     if run is None:
         return None
     if not ID_RE.fullmatch(run):
@@ -3002,7 +3043,7 @@ def run_hollow(run):
     except (OSError, ValueError):
         raise Void(f"{path} can't be read; a run's record is run.py's to write")
     hollow = rec.get("derived_hollow") if isinstance(rec, dict) else None
-    return hollow if isinstance(hollow, dict) else None
+    return hollow if isinstance(hollow, dict) else {}
 
 
 def repo_for():
