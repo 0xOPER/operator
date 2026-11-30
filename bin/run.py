@@ -742,6 +742,7 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=()):
     would have to trust. Every dynamic/worker-influenced span (task detail,
     escalation bodies, reviewer notes, refused hosts) crosses compose-fence
     with a per-turn random delimiter."""
+    import ctl as ctl_mod
     import review as _rv
     lines = [
         spawn_mod.DATA_CLAUSE,
@@ -782,6 +783,15 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=()):
         "retry it in the same directive so the mail delivers. A task at "
         "'ready ... awaiting <human> sign' is a ruling row: it waits for a "
         "signature, replies do nothing to it, resolve nothing.",
+        "",
+        "THE DOOR: `operator ctl <verb> key=value ...` is on your PATH and acts "
+        "NOW, inside this turn. Every call answers in JSON: what ran, or a "
+        "refusal with its code and its fix (`operator ctl why <code>` explains "
+        "any code; `operator ctl help` lists the verbs and what each takes). "
+        "The same verbs, the same law, as the report above: "
+        f"{'; '.join(ctl_mod.VERBS[v].usage() for v in ctl_mod.VERBS)}. "
+        "A `stop` ends this turn with the run. A turn that acted through the "
+        "door may leave the report empty or write no report.",
         "",
         "## task states",
     ]
@@ -1100,6 +1110,31 @@ def _execute_operator_action(rd, run_name, act, prog):
     return _op_refusal("E_ENGINE", f"REFUSED {verb} fell through")
 
 
+def _ctl_turn(adir):
+    """What the manager's door served in one operator turn, from the tally its
+    close wrote (bin/ctl.py Door.close): (a verb ran through it, one of them
+    was stop). (False, False) for a turn that opened no door: such a turn is
+    judged as it always was."""
+    try:
+        with open(os.path.join(adir, "ctld", "tally.json"), encoding="utf-8") as f:
+            tally = json.load(f)
+    except (OSError, ValueError):
+        return False, False
+    if not isinstance(tally, dict):
+        return False, False
+    verbs = tally.get("verbs") if isinstance(tally.get("verbs"), dict) else {}
+    ran = isinstance(tally.get("ran"), int) and tally["ran"] > 0
+    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0
+
+
+def _turn_failed(rc, ctl_stop):
+    """Whether an operator turn's own exit is a failure. A stop through the
+    manager's door ends the jail that asked, so that turn's exit -- killed, or
+    whatever the launcher makes of a killed child -- is the stop's doing, not
+    a failure: no episode, no backoff."""
+    return rc != 0 and not ctl_stop
+
+
 def cmd_operate(run_name, timeout_s=None, as_json=False):
     """The autonomy layer: an OPERATOR seat answers the run's escalations
     with a whitelisted directive the engine executes. The seat named 'op'
@@ -1168,7 +1203,12 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     # spend is never erased to $0.0000 and max_parallel is freed immediately.
     with_lock(rd, lambda: settle(rd, prog))
     rc = state if isinstance(state, int) else (state or {}).get("rc")
-    if rc != 0:
+    # what the manager's door served this turn (bin/ctl.py). A turn that acted
+    # through it is judged on that too: its stop ends the jail that asked, so
+    # the turn's own exit is no failure, and the report file is the other
+    # transport, not a duty. A turn that opened no door reads as it always did.
+    ctl_ran, ctl_stop = _ctl_turn(adir)
+    if _turn_failed(rc, ctl_stop):
         _record_op_backoff(rd, failed=True)
         escalate_file(rd, "episode",
                       f"the operator turn exited {rc}",
@@ -1184,12 +1224,15 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
             except (ValueError, RecursionError):
                 rep = None
     if not isinstance(rep, dict) or not isinstance(rep.get("actions"), list):
-        _record_op_backoff(rd, failed=True)
-        escalate_file(rd, "episode",
-                      f"the operator turn {aid} left no valid actions list",
-                      f"inspect {aid}; the next operate backs off exponentially")
-        raise Refused("the operator's report carries no actions list; the "
-                      "report channel's shape is the contract")
+        if ctl_ran:
+            rep = {"actions": []}
+        else:
+            _record_op_backoff(rd, failed=True)
+            escalate_file(rd, "episode",
+                          f"the operator turn {aid} left no valid actions list",
+                          f"inspect {aid}; the next operate backs off exponentially")
+            raise Refused("the operator's report carries no actions list; the "
+                          "report channel's shape is the contract")
     out = []
     if len(rep["actions"]) > 8:
         log_event(rd, "operate", attempt=aid, verb="-",
@@ -1205,7 +1248,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
                   detail=res[:200])
         if act.get("verb") == "stop" and not res.startswith("REFUSED"):
             break
-    productive = any(not r.startswith("REFUSED") for r in out)
+    productive = any(not r.startswith("REFUSED") for r in out) or ctl_ran
     if productive:
         _record_op_backoff(rd, failed=False)
     else:
@@ -3844,6 +3887,21 @@ def selftest():
               "OP the brief carries the states, the escalation, nonce fences, and the law")
         check('"verb": "net.allow"' in b_op and "net.allow" in b_op.split("DELIVERY FACTS")[0],
               "OP the brief offers net.allow and states its bounds")
+        # OP the brief names the door (M4): how to call it, where a refusal explains
+        # itself, and every verb's shape, rendered from the table the door validates with
+        import ctl as _ctl_mod
+        check("`operator ctl <verb> key=value ...` is on your PATH and acts NOW" in b_op
+              and "operator ctl why <code>" in b_op
+              and all(_ctl_mod.VERBS[v].usage() in b_op for v in _ctl_mod.VERBS),
+              "OP the brief names the door and every verb's shape from the table")
+        # OP a turn the door stopped is no failure, whatever its own exit; any other
+        # exit is (the turn itself is bin/ctl.py --first-level's, FL3 to FL5)
+        check(not _turn_failed(1, True) and not _turn_failed(None, True) and not _turn_failed(0, True)
+              and _turn_failed(1, False) and _turn_failed(None, False) and not _turn_failed(0, False),
+              "OP a turn the door stopped is no failure, whatever its own exit; any other exit is")
+        check(_ctl_turn(base) == (False, False)
+              and _ctl_turn(os.path.join(base, "no-such-dir")) == (False, False),
+              "OP a turn that opened no door reads as it always did")
         # OP1b net.allow is the declared rule's verb: the charter bounds it
         # here exactly as at the door, and a refusal names the fix
         import reach as _reach_mod
