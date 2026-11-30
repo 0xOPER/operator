@@ -35,6 +35,7 @@ bin/census.py
 bin/check.py
 bin/compose-fence.py
 bin/contract.py
+bin/ctl.py
 bin/demo.py
 bin/derive.py
 bin/egress-proxy.py
