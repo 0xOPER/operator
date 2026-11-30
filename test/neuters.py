@@ -2965,8 +2965,11 @@ NEUTERS = [
      '                ruling_mod.verify_one(prog, fn, doc)',
      '                pass'),
     ('RN-digest-human', RN,
-     '            done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)',
-     '            done_mix["human"] += 0'),
+     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            failed.append((fn, str(e)))\n'
+     '            continue',
+     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            pass'),
     ('RN-human-shape', RN,
      '            if "sig" not in doc or "closure_bytes" not in doc:',
      '            if False:'),
