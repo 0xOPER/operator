@@ -675,6 +675,21 @@ More power to act needs stronger evidence law, not weaker.
   a team file that no longer loads, receipts that are not records, a bug in the
   digest itself: each is named (`the digest could not be built: <type>:
   <message>`), the JSON carries `digest: refused`, and the verb exits 1.
+- **A verdict is the task's own, in this run, by its number.** `review.py`
+  reads a task's verdicts by their whole names (`<task>-<number>.json`, as
+  `review.py verdict` writes them) and takes the greatest number: never a
+  file whose name merely begins with the task's (`auth-docs-001.json` is
+  `auth-docs`', not `auth`'s), never by `signed_at` (two verdicts inside a
+  second, or a clock that steps back, would hand the task an older one). The
+  promote gate and the record's own check (`verify_record`) ask that the
+  verdict names this task and this run before anything else is read from it,
+  and refuse naming both; a signature that does not decode is a refusal that
+  says so, never a crash. The operator-evidence channel takes
+  `<run>/evidence/<task>.md`, that whole name and no other, in the pack and
+  in the brief. And `review.py verdict` without `--attempt` reads the task's
+  latest attempt by the ledger's order (the last row whose task matches and
+  whose directory exists, a review turn excepted), as `run.latest_attempt`
+  does: no directory listing orders anything (the M3 review's N14).
 - **Templates ship checks that can fail.** The starter's `docs` row went green
   on a four-byte file. Built: it now reads the document
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
@@ -781,6 +796,7 @@ control is removed.
 | the plan template runs on any repository | its rows' oracle named a `checks/` directory of the work repository that the rows never read, so on any repository without one every row was VOID, and the template ran nowhere but in its own arm | rows `FT-plan-oracle`, `FT-plan-control-anchor` (`bin/init.py --selftest`, arms E2, E3; `bin/contract.py --first-level`, arm D9, runs the rows green on such a repository) |
 | a git row is `reviewed-only`, forbid or not | a dummy `forbid` let a git row read `author-reachable`, `evaluate` printed the shape's label for a row that had run, and `done`'s effective count counted labels, not rows | rows `CT-git-reviewed`, `CT-git-shape`, `CT-git-line`, `CT-done-effective` (`test/evidence-check.py`, arms T3b, N5) |
 | a known red keeps the goal open | the words said "done means no new red", as if a row red at the base could stay red; a gate that skipped the baseline's rows would have made them true | row `CT-gate-known-red` (`test/evidence-check.py`, arm R11) |
+| the gate's verdict is the task's own, in this run, by its number | `latest` took any file whose name began with the task's (`auth-docs-001.json` for `auth`) and ordered by the clocks; the gate and the record's check never asked the verdict's task or run, so another task's green that named the candidate delivered; a signature that did not decode crashed the gate; the pack and the brief carried every `evidence/<task>.*.md`; the verb without `--attempt` ordered attempts by a directory listing | rows `RV-latest-exact`, `RV-latest-number`, `RV-verdict-task`, `RV-verdict-run`, `RV-sig-malformed`, `RV-pack-exact`, `SP-evidence-exact`, `RV-verdict-latest-attempt` (`bin/review.py --selftest`, arms B2b and N14a to N14f; `bin/spawn.py --selftest`, arm E9b) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

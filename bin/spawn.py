@@ -925,14 +925,16 @@ def compose_brief(attempt):
     # execute, and evidence had no road into the loop). They ride the
     # NEXT composed brief for THEIR task, fenced like all foreign bytes
     # and STATED operator-supplied: evidence to read, never instruction
-    # to obey. The dir is engine-owned run state -- no jail ever writes
-    # it; retirement is the supervisor's hand (mv to evidence/.retired/)
+    # to obey. The file is <task>.md, that whole name and no other:
+    # auth.other.md is not auth's (the M3 review's N14). The dir is
+    # engine-owned run state -- no jail ever writes it; retirement is the
+    # supervisor's hand (mv to evidence/.retired/)
     rd_ev = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
     evdir = os.path.join(rd_ev, "evidence")
     task_ev = str(meta.get("task") or "")
     if os.path.isdir(evdir) and task_ev:
         for name in sorted(os.listdir(evdir)):
-            if not (name.startswith(task_ev + ".") and name.endswith(".md")):
+            if name != task_ev + ".md":
                 continue
             p = os.path.join(evdir, name)
             if not os.path.isfile(p) or os.path.islink(p):
@@ -3421,6 +3423,17 @@ def selftest():
                   f"and stated: {be9[-200:]!r}")
             check(DATA_CLAUSE in be9,
                   "C1a the DATA LAW rides the fenced brief too")
+            # E9b the channel takes <task>.md, that whole name and no other: a
+            # file whose name merely began with the task's (r1.other.md) rode the
+            # brief before the M3 review's N14
+            with open(os.path.join(evd, "r1.other.md"), "w") as f:
+                f.write("PREFIX-EVIDENCE-8e2 not this task's file\n")
+            with contextlib_redirect():
+                brief_e9b = compose_brief(adir_e9)
+            be9b = open(brief_e9b, encoding="utf-8").read()
+            check("PREFIX-EVIDENCE-8e2" not in be9b and "r1.other.md" not in be9b
+                  and "EVIDENCE-BODY-3d7" in be9b,
+                  f"E9b only <task>.md rides the brief: {be9b[-200:]!r}")
         finally:
             shutil.rmtree(adir_e9, ignore_errors=True)
         # S-env a seat's environments (docs/charter.md): the grants ride the

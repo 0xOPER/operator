@@ -1653,6 +1653,43 @@ NEUTERS = [
     ("RV-verdict-pack-req", RV,
      '        if not pack_p or not os.path.isfile(pack_p):',
      '        if False:  # unpacked candidate signs anyway'),
+    # --- the M3 review's N14: the gate's verdict is bound to what it names ---
+    # latest takes the file named for the task alone, by its whole name: another
+    # task's green (esc-docs-001.json for esc) delivered
+    ("RV-latest-exact", RV,
+     '            if not m or m.group("task") != task:',
+     '            if not m or not m.group("task").startswith(task):  # a prefix is enough'),
+    # and by its number, never by the clocks: two verdicts inside a second, the
+    # second on a clock that stepped back, read the older one as latest
+    ("RV-latest-number", RV,
+     '            if best is None or k >= best[0]:',
+     '            if best is None or doc.get("signed_at", "") >= best[2].get("signed_at", ""):  # the clock orders'),
+    # the verdict's own task is asked at the gate
+    ("RV-verdict-task", RV,
+     '    if doc.get("task") != task:\n        return f"it names task',
+     '    if False:  # any task\'s verdict opens the gate\n        return f"it names task'),
+    # and its run: a verdict given in another run refused, both runs named
+    ("RV-verdict-run", RV,
+     '    if doc.get("run") != run_name:',
+     '    if False:  # a verdict from any run opens the gate'),
+    # a signature that does not decode is a refusal, never a crash
+    ("RV-sig-malformed", RV,
+     '    except (ValueError, TypeError) as e:\n        return (f"its signature does not decode ({type(e).__name__}: "',
+     '    except (ValueError, TypeError) as e:\n        sig_bytes = b"not a signature"\n        if False:\n            return (f"its signature does not decode ({type(e).__name__}: "'),
+    # the pack takes <task>.md alone, never a name that begins with it
+    ("RV-pack-exact", RV,
+     '            if name != f"{task}.md":',
+     '            if not name.startswith(f"{task}."):  # any of the task\'s files'),
+    # the verb without --attempt reads the ledger's latest attempt, never a
+    # directory listing (sorted by name, r-999 came after r-1000)
+    ("RV-verdict-latest-attempt", RV,
+     '    for r in rows:\n        if r[2] != task:\n            continue',
+     '    for r in sorted(os.listdir(os.path.join(rd, "attempts"))):\n'
+     '        r = [r, "w", task, "0", "settled", ""]\n        if False:\n            continue'),
+    # and the brief takes <task>.md alone, as the pack does
+    ("SP-evidence-exact", SP,
+     '            if name != task_ev + ".md":',
+     '            if not name.startswith(task_ev + "."):  # any of the task\'s files'),
     ("RN-human-review-wait", RN,
      '            if who and (seats.get(who) or {}).get("human") is True:',
      '            if False:  # human-reviewed row falls into _promote',
