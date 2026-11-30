@@ -2970,6 +2970,15 @@ NEUTERS = [
     ('CD-depth', CD,
      '    if not isinstance(req, dict) or _depth(req) > DEPTH:',
      '    if not isinstance(req, dict):'),
+    # ...the depth is walked, not recursed: a request nested past the interpreter's own limit is a
+    # shape with its row (the door's review, P1)...
+    ('CD-depth-walk', CD,
+     '            deepest = max(deepest, d + 1)\n',
+     '            pass\n'),
+    # ...and a request the door could not answer leaves one event: no request is without a trace
+    ('CD-void-event', CD,
+     '            self._event("-", {"ok": False, "code": "E_VOID", "result": doc["void"]}, False, None, doc["void"])\n',
+     '            pass\n'),
     ('CD-size', CD,
      '    if len(data) > IN:\n        return None, "E_SIZE"',
      '    if False:\n        return None, "E_SIZE"'),

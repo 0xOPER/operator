@@ -341,12 +341,17 @@ def log_ready():
 
 
 def _depth(node, deep=1):
-    """How deep a decoded request nests."""
-    if isinstance(node, dict):
-        return max([deep] + [_depth(v, deep + 1) for v in node.values()])
-    if isinstance(node, list):
-        return max([deep] + [_depth(v, deep + 1) for v in node])
-    return deep
+    """How deep a decoded request nests. By a walk with an explicit stack: a
+    request nested past the interpreter's own recursion limit is a shape the
+    door refuses and logs, never an error it cannot record."""
+    deepest, stack = deep, [(node, deep)]
+    while stack:
+        cur, d = stack.pop()
+        vals = cur.values() if isinstance(cur, dict) else cur if isinstance(cur, list) else ()
+        for v in vals:
+            deepest = max(deepest, d + 1)
+            stack.append((v, d + 1))
+    return deepest
 
 
 def _decode(data):
@@ -511,6 +516,8 @@ class Door:
         except Exception as e:   # one request never kills the seat's door for the turn
             doc = {"schema": SCHEMA, "ok": False, "code": "E_VOID", "logged": False, "rc": 2,
                    "void": f"the door could not answer this request: {type(e).__name__}"}
+            # no row for this one, so the run keeps the trace: that a request came, and that nothing was logged
+            self._event("-", {"ok": False, "code": "E_VOID", "result": doc["void"]}, False, None, doc["void"])
         reply = json.dumps(doc, sort_keys=True).encode("utf-8") + b"\n"
         if len(reply) > OUT:
             slim = {k: doc[k] for k in ("schema", "ok", "code", "logged", "rc") if k in doc}
@@ -1042,6 +1049,25 @@ def selftest():
         check([r["code"] for r in got] == ["E_ARG", "E_SHAPE", "E_VERB"] and [r["verb"] for r in got] == ["retry", "-", "nosuch"]
               and all(r["result"] == "refused" for r in got),
               f"D a refusal of the boundary has its row too: {[(r['verb'], r['code']) for r in got]}")
+        # D (the door's review, its P1): a request nested past the interpreter's own recursion limit is a
+        # shape the door refuses, and it has its row like every refusal of the boundary
+        n0 = len(rows())
+        ans = _ask(d, b'{"verb": "retry", "task": ' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}")
+        got = rows()[n0:]
+        check(refused(ans, "E_SHAPE") and len(got) == 1 and got[0]["code"] == "E_SHAPE",
+              f"D a request nested 1500 deep is refused as a shape and has its row: {_brief(ans)} {got}")
+        # ...and a request the door could not answer leaves one event: no request is without a trace
+        n_ev = len([e for e in events(rd) if e["kind"] == EVENT_KIND])
+        handle = d.handle
+        d.handle = lambda data: 1 / 0
+        try:
+            ans = json.loads(d.answer(b'{"verb": "retry", "task": "t1"}'))
+        finally:
+            d.handle = handle
+        ev_new = [e for e in events(rd) if e["kind"] == EVENT_KIND][n_ev:]
+        check(ans.get("code") == "E_VOID" and ans.get("logged") is False and len(ev_new) == 1
+              and ev_new[0]["logged"] is False and "ZeroDivisionError" in str(ev_new[0].get("void")),
+              f"D a request the door could not answer leaves one event that says so: {ans} {ev_new}")
         r = subprocess.run([call_log, "verify"], capture_output=True, text=True, env=dict(os.environ))
         check(r.returncode == 0, f"D the chain verifies: {r.stderr[:120]}")
         prog2 = _program(home, name="ctlp2")   # the call log is the record across programs: room for one more
