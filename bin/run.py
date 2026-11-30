@@ -945,6 +945,21 @@ def _auto_resolve_on_promote(rd, task):
             pass
 
 
+class OpRefusal(str):
+    """An operator verb's refusal: the engine's words as one string, which the
+    report transport prints as it always did, that also names its code -- the
+    manager's door answers with it (bin/ctl.py CODES, `operator ctl why`)."""
+
+    def __new__(cls, text, code):
+        ref = super().__new__(cls, text)
+        ref.code = code
+        return ref
+
+
+def _op_refusal(code, text):
+    return OpRefusal(text, code)
+
+
 def _operator_net_allow(prog, act):
     """net.allow, the declared rule's verb (bin/reach.py): one host for a seat
     that holds a network grant, inside the charter's number and lifetime. The
@@ -958,9 +973,9 @@ def _operator_net_allow(prog, act):
     try:
         e = reach_mod.allow(prog, seat, host, by="op")
     except reach_mod.Refused as e:
-        return f"REFUSED net.allow: {e}"
+        return _op_refusal("E_REACH", f"REFUSED net.allow: {e}")
     except (reach_mod.Void, OSError) as e:
-        return f"REFUSED net.allow: VOID {e}"
+        return _op_refusal("E_VOID", f"REFUSED net.allow: VOID {e}")
     return f"net.allow {e['host']} for {e['seat']}: ok until {e['until']}"
 
 
@@ -976,9 +991,11 @@ def _execute_operator_action(rd, run_name, act, prog):
         if verb == "retry":
             task = act.get("task")
             if not isinstance(task, str) or not spawn_mod.ID_RE.fullmatch(task):
-                return f"REFUSED retry: invalid task id {task!r}"
+                return _op_refusal("E_ARG", f"REFUSED retry: invalid task id {task!r}")
             if _has_active_review_red(rd, task):
-                return f"REFUSED retry {task}: protected review_red escalation requires human review"
+                return _op_refusal(
+                    "E_PROTECTED",
+                    f"REFUSED retry {task}: protected review_red escalation requires human review")
             # Enforce deterministic per-task retry ceiling for autonomous op retries
             max_r = MAX_TASK_RETRIES
             try:
@@ -1000,13 +1017,15 @@ def _execute_operator_action(rd, run_name, act, prog):
                         f"task {task} reached retry ceiling ({prior_retries}/{max_r})",
                         f"human review required; inspect attempts/.retired/ for {task}")
                     _page(rd, f"run {run_name}: task {task} hit retry ceiling ({prior_retries}/{max_r})")
-                return f"REFUSED retry {task}: retry ceiling {prior_retries}/{max_r} reached"
+                return _op_refusal(
+                    "E_RETRY_CAP",
+                    f"REFUSED retry {task}: retry ceiling {prior_retries}/{max_r} reached")
             cmd_retry(run_name, task, False, source="op")
             return f"retry {task}: ok"
         if verb == "reply":
             task = act.get("task")
             if not isinstance(task, str) or not spawn_mod.ID_RE.fullmatch(task):
-                return f"REFUSED reply: invalid task id {task!r}"
+                return _op_refusal("E_ARG", f"REFUSED reply: invalid task id {task!r}")
             note = str(act.get("note", ""))[:2000]
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as f:
                 f.write(note + "\n")
@@ -1022,41 +1041,43 @@ def _execute_operator_action(rd, run_name, act, prog):
             raw_file = act.get("file")
             if not isinstance(raw_file, str) or "/" in raw_file or "\\" in raw_file \
                     or raw_file in ("", ".", "..") or not raw_file.endswith(".md"):
-                return f"REFUSED no escalation {raw_file!r}"
+                return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {raw_file!r}")
             esc_dir = os.path.join(rd, "escalations")
             if not os.path.isdir(esc_dir) or raw_file not in os.listdir(esc_dir):
-                return f"REFUSED no escalation {raw_file!r}"
+                return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {raw_file!r}")
             name = raw_file
             src_f = os.path.join(esc_dir, name)
             dst = os.path.join(esc_dir, "resolved", name)
             if os.path.islink(src_f):
-                return f"REFUSED no escalation {name!r}"
+                return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {name!r}")
             fd = -1
             try:
                 fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 st_f = os.fstat(fd)
                 if not stat.S_ISREG(st_f.st_mode):
-                    return f"REFUSED no escalation {name!r}"
+                    return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {name!r}")
                 body = os.read(fd, 2048).decode("utf-8", "replace")
             except OSError:
-                return f"REFUSED resolve {name}: escalation unreadable"
+                return _op_refusal("E_UNREADABLE", f"REFUSED resolve {name}: escalation unreadable")
             finally:
                 if fd >= 0:
                     os.close(fd)
             ekind = _escalation_kind(name, body)
             if ekind in UNRESOLVABLE_ESC_KINDS:
-                return (f"REFUSED resolve {name}: protected escalation kind "
-                        f"{ekind!r} cannot be resolved by op")
+                return _op_refusal("E_PROTECTED",
+                                   f"REFUSED resolve {name}: protected escalation kind "
+                    f"{ekind!r} cannot be resolved by op")
             if ekind not in RESOLVABLE_ESC_KINDS:
-                return (f"REFUSED resolve {name}: unrecognized escalation kind "
-                        f"{ekind!r}; fail-closed")
+                return _op_refusal("E_KIND",
+                                   f"REFUSED resolve {name}: unrecognized escalation kind "
+                    f"{ekind!r}; fail-closed")
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.replace(src_f, dst)
             return f"resolve {name}: archived"
         if verb == "cancel":
             att = act.get("attempt")
             if not isinstance(att, str) or not spawn_mod.ID_RE.fullmatch(att):
-                return f"REFUSED cancel: invalid attempt id {att!r}"
+                return _op_refusal("E_ARG", f"REFUSED cancel: invalid attempt id {att!r}")
             cmd_cancel(run_name, att, False)
             return f"cancel {att}: done"
         if verb == "stop":
@@ -1070,13 +1091,13 @@ def _execute_operator_action(rd, run_name, act, prog):
                 f.write(reason + "\n")
             return "stop: live jails stopped and sentinel placed"
     except (Refused, Void, OSError, ValueError, KeyError, TypeError) as e:
-        return f"REFUSED {verb}: {str(e)[:160]}"
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: {str(e)[:160]}")
     except SystemExit as e:
         # the CLI verbs refuse through die() (sys.exit): a refusal is an
         # ANSWER, never a death -- the remaining actions still run (fired:
         # retry-on-ready killed whole operates before this)
-        return f"REFUSED {verb}: rc={e.code}"
-    return f"REFUSED {verb} fell through"
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: rc={e.code}")
+    return _op_refusal("E_ENGINE", f"REFUSED {verb} fell through")
 
 
 def cmd_operate(run_name, timeout_s=None, as_json=False):
