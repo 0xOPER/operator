@@ -23,6 +23,15 @@ configs mounted read-only over the export exactly as the jail binds them.
 A seat with env = ["<name>"] gets the door inside its jail as a socket
 (Door here, bin/lib/op-env.py there): the engine serves it, one request at a
 time, grants and budget checked on this side. The turn's end is the run's end.
+When the runtime, or the call log, refuses a run, the seat gets a fixed reason
+it can act on; the component's own text, which can name host paths, stays in
+the engine's log (its stderr), where nobody jailed reads it (review F13).
+
+Every run is labelled with what it is: the environment, the program, the run and
+the attempt it belongs to, and the engine process that launched it. No run
+outlives its engine: at every tick's start and before a door opens, the engine
+removes what a dead engine of the same program left in the daemon, by id and
+with a row in the call log, and touches nothing it cannot prove its own (reap).
 
 The read class (docs/charter.md section 5) is a host directory a seat may
 read, bound read-only at its own path. The charter lists the directories
@@ -47,6 +56,7 @@ exit: 0 the command's own code, 1 refused or a finding, 2 usage or VOID,
 """
 import contextlib
 import datetime
+import errno
 import hashlib
 import io
 import ipaddress
@@ -54,6 +64,7 @@ import json
 import os
 import pwd
 import re
+import select
 import shutil
 import socket
 import stat
@@ -110,10 +121,12 @@ CREDENTIAL_DIRS = {(".ssh",), (".aws",), (".kube",), (".docker",), (".gnupg",),
 # /dev paths that are the host itself, not a device for a program
 HOST_DEVICES = ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/port", "/dev/cpu",
                 "/dev/vmci", "/dev/memproxy")
+FSIZE = 512 * 1024 * 1024  # RLIMIT_FSIZE of every run, the jail's own limit (bin/spawn.py, bin/contract.py)
 LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps them
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
 KILL_GRACE = 30           # seconds a killed run gets to die before the door gives up on it
+WITNESS_WAIT = 2          # seconds the witness of a 137 reads the daemon's event stream for an `oom` logged late
 FAKE = os.path.join(ROOT, "test", "lib", "fake-container.py")
 # the worker's door: the environment socket a jail may carry when its seat holds env grants
 ENV_SOCK = "/op-envd.sock"        # the socket inside the jail
@@ -125,6 +138,20 @@ DOOR_READ = 10                    # seconds the door waits for one request to ar
 RUNTIME_CALL = 120                # seconds any one call to the runtime may take
 MAX_ARGS, MAX_ARG = 64, 4096
 WORK_FILES, WORK_BYTES = 20000, 1024 * 1024 * 1024   # the receipt's fingerprint budget, at most
+# what a run is, on the daemon (review F6): the environment, the program, the run, the
+# attempt, and the engine process that launched it (boot id, pid, the pid's start time)
+L_ENV, L_PROGRAM, L_RUN, L_ATTEMPT, L_LAUNCH = ("operator.env", "operator.program", "operator.run",
+                                                "operator.attempt", "operator.launcher")
+LAUNCH_RE = re.compile(r"^([0-9a-f-]{0,36}):([0-9]{1,10}):([0-9]{1,20})$")
+REAP_FORMAT = "{{.Id}} {{.Name}} {{.State.Status}} {{json .Config.Labels}}"   # one line per container
+KEY_RE = re.compile(r"[^A-Za-z0-9._-]")   # what a call-log key's value may hold
+# what a seat is told when an engine component's own error text would otherwise
+# reach it (review F13): the text can name host paths, and stays in the engine's log
+RUN_REFUSED = ("the runtime refused to start the run. The daemon's message is in the engine's "
+               "log, where nobody jailed reads it: ask again, and if it is refused twice, "
+               "tell the operator to look")
+LOG_REFUSED = ("the engine's call log refused this run's receipt, so the run leaves no record and "
+               "nothing unrecorded counts. The operator's log says why: tell the operator")
 
 
 class Void(Exception):
@@ -146,6 +173,11 @@ class Locked(Exception):
 def die(msg, code):
     print(f"environment: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def note(msg):
+    """A line for the engine's own log, its stderr: what no jailed seat reads."""
+    print(f"environment: {msg}", file=sys.stderr, flush=True)
 
 
 def sh(argv, **kw):
@@ -649,18 +681,23 @@ def _mount_flag(m):
     return f"{host}:{host}:{mode}"
 
 
-def run_argv(cli, spec, name, cname, work, cmd, envs, mounts, cwd, work_mount=True):
-    """The one argv shape. Everything the spec and the door decide is explicit here."""
+def run_argv(cli, spec, name, cname, work, cmd, envs, mounts, cwd, work_mount=True, labels=()):
+    """The one argv shape. Everything the spec and the door decide is explicit here.
+    `labels` say what the run is (run_labels)."""
     lim = spec["limits"]
-    argv = [cli, "run", "-d", "--name", cname, "--label", f"operator.env={name}",
+    argv = [cli, "run", "-d", "--name", cname, "--label", f"{L_ENV}={name}",
             "--network", spec["network"], "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--user", spec["user"],
             "--memory", lim["memory"], "--memory-swap", lim["memory"],
             "--cpus", str(lim["cpus"]), "--pids-limit", str(lim["pids"]),
+            # the jail's own limits on disk (review F8): no file past FSIZE, no core
+            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",
             "--log-driver", "json-file", "--log-opt", f"max-size={LOG_MAX}",
             "--log-opt", "max-file=1",
             "--tmpfs", "/tmp:size=64m,mode=1777"]
+    for kv in labels:
+        argv += ["--label", kv]
     for w in spec["writable"]:
         path, size = w.rsplit(":", 1)
         argv += ["--tmpfs", f"{path}:size={size},mode=1777"]
@@ -687,14 +724,53 @@ def _binds_ok(src, dst, mode):
             and ":" not in src and "," not in src and ":" not in dst and "," not in dst)
 
 
+def memory_kill(cli, target, since):
+    """Whether the daemon's own event stream says a run that exited 137 was killed
+    by its memory limit: an `oom` action for that container, read once after the
+    exit, so it does not race with it. The daemon can publish the exit before it
+    sets State.OOMKilled (CI run 46429382758: arm L4 read `exited 137 false`), so
+    the flag alone is not a cause. The read returns the moment the action is seen
+    and stops at WITNESS_WAIT seconds after it began, for an `oom` the daemon logs
+    after the `die`. A daemon that can't be asked says no: nothing is claimed
+    without a witness."""
+    until = time.time() + WITNESS_WAIT
+    try:
+        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(int(until)),
+                              "--filter", f"container={target}", "--format", "{{.Action}}"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        return False
+    try:
+        seen = b""
+        while True:
+            left = until - time.time()
+            if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+                return False      # the bound passed: no `oom` came
+            chunk = os.read(p.stdout.fileno(), 4096)
+            if not chunk:
+                return False      # the daemon ended the stream
+            seen += chunk
+            if b"oom" in (b"\n" + seen).split(b"\n"):
+                return True
+    except OSError:
+        return False
+    finally:
+        if p.poll() is None:
+            p.kill()   # the engine's own client, still held by its bound
+            p.wait()
+        p.stdout.close()
+
+
 def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
-            cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None, run_dir=None):
+            cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None, run_dir=None,
+            attempt=None):
     """One run in a signed environment. `work` is the caller's directory, writable
     at /work. `mounts` are (src, dst, mode) binds for a contract row's export and
     its read-only overlays. `abort` is an Event: set, it ends the run (rc 125).
     `work_caps` is the fingerprint's budget (files, bytes); None is the module's.
     `run_dir` is the run the ruling's base comes from (ruled_base), when the
-    caller belongs to one. Returns (rc, out, meta)."""
+    caller belongs to one, and `attempt` the attempt a worker's door serves: both
+    ride the run's labels (run_labels). Returns (rc, out, meta)."""
     spec = environment(prog, name)
     if abort is not None and abort.is_set():
         raise Refused("the turn that asked for this run is over")
@@ -736,11 +812,16 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     limit = wall if timeout is None else min(timeout, wall)
     env_pairs = [("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"), *envs]
     cname = "op-env-" + os.urandom(6).hex()
-    argv = run_argv(cli, spec, name, cname, work, cmd, env_pairs, mounts, cwd, work_mount)
-    t0 = time.monotonic()
+    argv = run_argv(cli, spec, name, cname, work, cmd, env_pairs, mounts, cwd, work_mount,
+                    run_labels(prog, run_dir, attempt))
+    t0, started = time.monotonic(), time.time()   # the daemon's event stream is read from here
     r = runtime_sh(argv)
     if r.returncode != 0:
-        raise Void(f"{spec['runtime']} run refused: {(r.stderr or r.stdout).strip()[:300]}")
+        # the daemon's text names host paths (the mount source it was creating): it
+        # goes to the engine's log, and a seat gets a reason it can act on (review F13)
+        note(f"{spec['runtime']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")
+        raise Void(RUN_REFUSED)
+    target = cname if not re.fullmatch("[0-9a-f]{64}", r.stdout.strip()) else r.stdout.strip()
     timed_out, aborted, oom, gave_up, rc, out = False, False, False, False, None, b""
     floor = int(os.environ.get("OPERATOR_DISK_FLOOR") or 512 * 1024 * 1024)
     try:
@@ -765,6 +846,12 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
             time.sleep(POLL)
         if rc is None:
             rc = 125 if gave_up else 124
+        ran = round(time.monotonic() - t0, 3)   # the run's own time; what follows is the door's
+        if rc == 137 and not (timed_out or aborted):
+            # a 137 the door did not cause, with the flag still false, is not yet a cause: one
+            # bounded read of the daemon's event stream after the exit is the witness. With
+            # none the run stays killed with its cause unknown, and the front door says so
+            oom = oom or memory_kill(cli, target, started)
         logs = subprocess.Popen([cli, "logs", cname], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
@@ -785,10 +872,103 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     work_h, work_capped = work_digest(work, *(work_caps or (None, None)))
     meta = {"env": name, "image": DIGEST_RE.fullmatch(spec["image"]).group(1)[:16],
             "argv": hashlib.sha256(b"\0".join(c.encode("utf-8") for c in cmd)).hexdigest()[:16],
-            "rc": rc, "secs": round(time.monotonic() - t0, 3), "runtime": spec["runtime"],
+            "rc": rc, "secs": ran, "runtime": spec["runtime"],
             "oom": oom, "timed_out": timed_out, "aborted": aborted,
             "work": work_h, "work_capped": work_capped}
     return rc, out, meta
+
+
+# how the walk of a work directory opens what it lists (review F7): a directory
+# with O_DIRECTORY | O_NOFOLLOW below its parent's descriptor, anything else
+# without following a link and never blocking, so a fifo swapped into a file's
+# place is opened and named, not waited on
+OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+WORK_DEPTH = 256              # directory levels one walk descends at most: one descriptor each
+
+
+class _Full(Exception):
+    """The walk named all the entries it may (work_digest)."""
+
+
+class _Walk:
+    """One walk of a work directory, by descriptor: each directory is opened
+    O_DIRECTORY | O_NOFOLLOW below its parent's descriptor and every child is
+    opened relative to that descriptor, so a directory swapped for a link
+    while the walk runs is named and never followed (review F7)."""
+
+    def __init__(self, cap_files, cap_bytes):
+        self.h, self.n, self.left, self.capped = hashlib.sha256(), 0, cap_bytes, False
+        self.cap_files = cap_files
+        self.entries = 2 * cap_files   # names at most twice the file budget in entries, directories and links included
+
+    def dir(self, dfd, rel, depth=0):
+        """Fingerprints the directory open at `dfd`, its entries below `rel` (bytes).
+        Takes the descriptor and closes it."""
+        subdirs = []
+        try:
+            try:
+                with os.scandir(dfd) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                self.capped = True
+                entries = []
+            for e in entries:
+                if self.entries <= 0:
+                    raise _Full
+                self.entries -= 1
+                path = (rel + b"/" if rel else b"") + os.fsencode(e.name)
+                try:
+                    is_dir = e.is_dir(follow_symlinks=False)
+                except OSError:
+                    is_dir = False
+                try:
+                    fd = os.open(e.name, OPEN_DIR if is_dir else OPEN_FILE, dir_fd=dfd)
+                except OSError as x:
+                    if x.errno == errno.ELOOP:
+                        self.h.update(b"L\0" + path + b"\0")   # a link now: named, never followed
+                    else:
+                        self.capped = True                     # gone, or not this engine's to open
+                    continue
+                if is_dir:
+                    if depth < WORK_DEPTH:
+                        subdirs.append((fd, path))
+                    else:
+                        os.close(fd)
+                        self.capped = True
+                    continue
+                st = os.fstat(fd)   # what was opened, not what was listed
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(fd)
+                    self.h.update(b"L\0" + path + b"\0")   # not a file any more (a directory, a fifo): named, not read
+                    continue
+                with os.fdopen(fd, "rb") as f:
+                    self.n += 1
+                    self.h.update(b"F\0" + path + b"\0" + str(st.st_size).encode("ascii") + b"\0")
+                    if self.capped or self.n > self.cap_files or st.st_size > self.left:
+                        self.capped = True
+                        continue
+                    while self.left > 0:
+                        chunk = f.read(min(1 << 20, self.left))
+                        if not chunk:
+                            break
+                        self.left -= len(chunk)
+                        self.h.update(chunk)
+                    if f.read(1):
+                        self.capped = True   # the budget ended before the file did
+            while subdirs:
+                fd, path = subdirs.pop(0)
+                self.dir(fd, path, depth + 1)
+        except _Full:
+            raise
+        except OSError:
+            # what was opened could not be read as a file: the rest of this directory
+            # is not named, and the receipt says the fingerprint is partial
+            self.capped = True
+        finally:
+            os.close(dfd)
+            for fd, _ in subdirs:   # what an unwind left un-walked
+                os.close(fd)
 
 
 def work_digest(work, cap_files=None, cap_bytes=None):
@@ -796,48 +976,28 @@ def work_digest(work, cap_files=None, cap_bytes=None):
     path and the bytes of every regular file, within a budget of files and of
     bytes (WORK_FILES, WORK_BYTES). A link is named and never read, a linked
     directory is not walked, and a file is opened O_NOFOLLOW, so nothing
-    outside the directory is read. Past a budget the rest of the tree is
-    fingerprinted by name and size only, and the receipt says so.
+    outside the directory is read, under a race too: the tree is walked by
+    descriptor (_Walk), each directory opened O_DIRECTORY | O_NOFOLLOW below
+    its parent's descriptor and each child opened relative to it (review F7).
+    Past a budget the rest of the tree is fingerprinted by name and size only.
+    The walk itself names at most twice the file budget in entries, directories
+    and links included, and descends at most WORK_DEPTH levels; past either the
+    rest is not named, and the receipt says so. An entry that cannot be opened or
+    read says the same: nothing after it in its directory is named, and nothing
+    raises past the top directory's open.
     Returns (16 hex, capped)."""
     cap_files = WORK_FILES if cap_files is None else cap_files
     cap_bytes = WORK_BYTES if cap_bytes is None else cap_bytes
-    h, n, left, capped = hashlib.sha256(), 0, cap_bytes, False
-    for root, dirs, files in os.walk(work, followlinks=False):
-        linked = [d for d in dirs if os.path.islink(os.path.join(root, d))]
-        dirs[:] = sorted(d for d in dirs if d not in linked)
-        for d in sorted(linked):
-            h.update(b"D\0" + os.path.relpath(os.path.join(root, d), work).encode("utf-8", "replace") + b"\0")
-        for name in sorted(files):
-            full = os.path.join(root, name)
-            try:
-                st = os.lstat(full)
-            except OSError:
-                capped = True
-                continue
-            rel = os.path.relpath(full, work).encode("utf-8", "replace")
-            if not stat.S_ISREG(st.st_mode):
-                h.update(b"L\0" + rel + b"\0")
-                continue
-            n += 1
-            h.update(b"F\0" + rel + b"\0" + str(st.st_size).encode("ascii") + b"\0")
-            if capped or n > cap_files or st.st_size > left:
-                capped = True
-                continue
-            try:
-                fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            except OSError:
-                capped = True
-                continue
-            with os.fdopen(fd, "rb") as f:
-                while left > 0:
-                    chunk = f.read(min(1 << 20, left))
-                    if not chunk:
-                        break
-                    left -= len(chunk)
-                    h.update(chunk)
-                if f.read(1):
-                    capped = True   # the budget ended before the file did
-    return h.hexdigest()[:16], capped
+    walk = _Walk(cap_files, cap_bytes)
+    try:
+        top = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return walk.h.hexdigest()[:16], walk.capped   # no directory to walk reads as an empty tree, as os.walk read it
+    try:
+        walk.dir(top, b"")
+    except _Full:
+        walk.capped = True
+    return walk.h.hexdigest()[:16], walk.capped
 
 
 def read_capped(stream, cap):
@@ -868,15 +1028,16 @@ def receipt(name, meta, runfile):
     if r.returncode == 3:
         raise Locked("the call log is locked")
     if r.returncode != 0 or not r.stdout.strip():
-        raise Void(f"the call log refused the environment receipt: {r.stderr.strip()}")
+        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")
+        raise Void(LOG_REFUSED)
     return r.stdout.strip()
 
 
 def run_recorded(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
-                 cap=LOG_CAP, abort=None, work_caps=None, run_dir=None):
+                 cap=LOG_CAP, abort=None, work_caps=None, run_dir=None, attempt=None):
     """run_env plus its receipt. Returns (rc, out, meta, call_id)."""
     rc, out, meta = run_env(prog, name, work, cmd, envs, mounts, cwd, timeout, cap, True, True, abort,
-                            work_caps=work_caps, run_dir=run_dir)
+                            work_caps=work_caps, run_dir=run_dir, attempt=attempt)
     fd, runfile = tempfile.mkstemp(prefix="envrun.")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -911,6 +1072,175 @@ def run_check_env(prog, name, export, overlays, cmd, envs, timeout, cap=LOG_CAP)
         shutil.rmtree(out, ignore_errors=True)
 
 
+# --- what a dead engine leaves behind (review F6) -----------------------------------------
+
+
+def _proc_start(pid):
+    """Field 22 of /proc/<pid>/stat: when the pid started, so a recycled pid is another
+    process (bin/spawn.py pins its workers by it). No such pid raises; None when
+    /proc can't say."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except OSError as e:
+        if e.errno == errno.ENOENT:
+            raise
+        return None
+    except IndexError:
+        return None
+
+
+def boot_id():
+    """This boot of this host, as proc's own random id names it; '' where there is none."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def engine_id(pid=None):
+    """An engine process as a later engine can tell it is gone: this boot's id, the
+    pid, and the time the pid started. None where /proc can't say: then nothing
+    the engine launches is reapable, which is the safe side."""
+    try:
+        started = _proc_start(os.getpid() if pid is None else pid)
+    except OSError:
+        return None
+    return f"{boot_id()}:{os.getpid() if pid is None else pid}:{started}"
+
+
+def program_id(prog):
+    """A program's identity on a label: 16 hex of its directory's real path. No host
+    path rides the daemon's metadata, and a call-log key takes no slash."""
+    return hashlib.sha256(os.path.realpath(prog).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def run_labels(prog, run_dir=None, attempt=None):
+    """What a run is, for the daemon to hold: the program, the run and the attempt it
+    belongs to ('-' where there is none: the front door without --run, a contract
+    row's check), and the engine that launched it."""
+    return [f"{L_PROGRAM}={program_id(prog)}",
+            f"{L_RUN}={os.path.basename(os.path.normpath(run_dir)) if run_dir else '-'}",
+            f"{L_ATTEMPT}={attempt or '-'}", f"{L_LAUNCH}={engine_id() or '-'}"]
+
+
+def stale(labels, mine, boot=None, start_of=None):
+    """Whether the container behind these labels is provably this engine's to remove:
+    its program is this program, and the engine that launched it is gone -- no such
+    pid, or a pid that started at another time. Everything else is not: another
+    program's (several share one daemon, and a live sibling's run is never
+    stopped), a run of an older engine that names no program or no launcher, a
+    launcher of another boot (not this engine's to judge), and one /proc can't read."""
+    if not isinstance(labels, dict) or labels.get(L_PROGRAM) != mine:
+        return False
+    launch = labels.get(L_LAUNCH)
+    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None
+    if not m:
+        return False
+    lboot, pid, started = m.group(1), int(m.group(2)), m.group(3)
+    if lboot != (boot_id() if boot is None else boot):
+        return False
+    start_of = start_of or _proc_start
+    try:
+        now = start_of(pid)
+    except FileNotFoundError:
+        return True       # no such process
+    except OSError:
+        return False      # /proc can't say: alive, as far as this engine knows
+    return now is not None and now != started
+
+
+def reap_row(labels, mine, cid, name, state):
+    """One row in the call log for one reap: what was removed, and why it was this
+    engine's to remove. The text is the engine's own; a seat never reads it.
+    Returns the call id. Locked and Void say no row was written."""
+    def key(k, v):
+        return f"{k}={KEY_RE.sub('', '' if v is None else str(v))[:199] or '-'}"
+    env = KEY_RE.sub("", str(labels.get(L_ENV) or "-"))[:64] or "-"
+    fd, runfile = tempfile.mkstemp(prefix="envreap.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"removed {name} ({cid}), {state}: labels {json.dumps(labels, sort_keys=True)}; "
+                    f"its launcher is gone, and program {mine} is this engine's\n")
+        argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", f"env-reap:{env}",
+                "--key", key("env", env), "--key", key("program", mine),
+                "--key", key("run", labels.get(L_RUN)), "--key", key("attempt", labels.get(L_ATTEMPT)),
+                "--key", key("container", name), "--key", key("state", state), "--", "cat", runfile]
+        r = sh(argv)
+    finally:
+        os.unlink(runfile)
+    if r.returncode == 3:
+        raise Locked("the call log is locked")
+    if r.returncode != 0 or not r.stdout.strip():
+        raise Void(f"the call log refused the reap's row: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def reap(prog):
+    """What a dead engine of this program left in the daemon: every container
+    labelled with this program whose launcher is gone is removed by id, one
+    call-log row each, the row before the removal (nothing is removed without
+    it). The listing is the daemon's own, by the program's label, and every
+    candidate is judged again here (stale): what is not provably this engine's
+    is never touched. Housekeeping: a daemon that can't be asked, a charter that
+    doesn't load or a log that won't take a row leaves everything where it is and
+    says so on the engine's stderr. Returns the names removed."""
+    if not prog:
+        return []
+    try:
+        envs = specs(prog)
+        if not envs:
+            return []
+        cli = runtime_cli(next(iter(envs.values())))
+        mine = program_id(prog)
+        ids = runtime_sh([cli, "ps", "-aq", "--filter", f"label={L_PROGRAM}={mine}"])
+    except (OSError, Refused, Finding, Void) as e:
+        note(f"what a dead engine left behind can't be asked of the runtime: {e}")
+        return []
+    if ids.returncode != 0:
+        note(f"the runtime wouldn't list this program's containers: {(ids.stderr or ids.stdout).strip()[:160]}")
+        return []
+    gone = []
+    if not ids.stdout.strip():
+        return gone
+    try:
+        rows = runtime_sh([cli, "inspect", "--format", REAP_FORMAT, *ids.stdout.split()])
+    except Void as e:
+        note(f"the runtime wouldn't say what it listed: {e}")
+        return gone
+    if rows.returncode != 0:
+        note(f"the runtime wouldn't say what it listed: {(rows.stderr or rows.stdout).strip()[:160]}")
+        return gone
+    for line in rows.stdout.splitlines():
+        cid, name, state, raw = (line.split(" ", 3) + [""] * 4)[:4]
+        try:
+            labels = json.loads(raw)
+        except ValueError:
+            labels = None
+        if not stale(labels, mine):
+            continue
+        try:
+            reap_row(labels, mine, cid, name.lstrip("/"), state)
+        except (Locked, Void) as e:
+            note(f"a dead engine's {name} stays: no row, no removal ({e})")
+            continue
+        try:
+            r = runtime_sh([cli, "rm", "-f", cid])
+        except Void as e:
+            note(f"a dead engine's {name} stays: {e}")
+            continue
+        if r.returncode != 0:
+            note(f"a dead engine's {name} stays: the runtime wouldn't remove it: "
+                 f"{(r.stderr or r.stdout).strip()[:160]}")
+            continue
+        name = name.lstrip("/")
+        gone.append(name)
+        note(f"removed {name}, {state}: its launcher {labels.get(L_LAUNCH)} is gone "
+             f"(run {labels.get(L_RUN) or '-'}, attempt {labels.get(L_ATTEMPT) or '-'})")
+    return gone
+
+
 # --- the worker's door: the environment socket a jail may carry --------------------------
 
 
@@ -926,6 +1256,7 @@ class Door:
         self.work = os.path.join(self.dir, "work")
         self.record = os.path.join(self.dir, "sock")   # where the socket is, for the jail's binds
         self.run_dir = os.path.dirname(os.path.dirname(attempt))   # <run>/attempts/<id>
+        self.attempt = os.path.basename(os.path.abspath(attempt))
         self.sock = None
         self._room = None
         self.prog = prog
@@ -937,6 +1268,7 @@ class Door:
         self._thread = None
 
     def start(self):
+        reap(self.prog)   # what an engine of this program that died left running goes before the door
         os.makedirs(self.work, mode=0o700, exist_ok=True)
         # an AF_UNIX path is capped at 108 bytes and an attempt's path is not
         # the engine's to shorten: the socket lives in a short private directory
@@ -1046,7 +1378,7 @@ class Door:
                                     "team.toml); the owner raises it")
             t = left if t is None else min(t, left)
         try:
-            rc, out, meta, cid = run_recorded(self.prog, name, self.work, cmd, timeout=t,
+            rc, out, meta, cid = run_recorded(self.prog, name, self.work, cmd, timeout=t, attempt=self.attempt,
                                               cap=DOOR_OUT, abort=self.abort, run_dir=self.run_dir)
         except Locked as e:
             return {"rc": None, "void": str(e)}
@@ -1139,7 +1471,8 @@ def cmd_run(argv):
         if out and not out.endswith(b"\n"):
             sys.stdout.buffer.write(b"\n")
         note = ("killed by its memory limit" if meta["oom"] else
-                "killed at its wall clock" if meta["timed_out"] else "")
+                "killed at its wall clock" if meta["timed_out"] else
+                "killed, cause unknown" if rc == 137 and not meta["aborted"] else "")
         print(f"environment: {name} rc={rc} secs={meta['secs']} receipt={cid}"
               + (f" ({note})" if note else ""), file=sys.stderr)
     return rc
@@ -1218,6 +1551,42 @@ def _signed_world(base):
     os.makedirs(os.path.join(prog, "roles"))
     write(os.path.join(prog, "roles", "w.md"), "You are the fixture seat.\n")
     return home, key, prog, core
+
+
+# the twin of an engine that dies mid-run (review F6): a process of the suite's own
+# that launches one run on the runtime and polls it, as the door does, until the
+# suite kills it by its pid. The suite's program, environment and work directory.
+DEAD_ENGINE = ("import sys\n"
+               "sys.path.insert(0, sys.argv[4] + '/bin')\n"
+               "import environment\n"
+               "environment.selftest_mode()   # the suite's own process, on the runtime it names\n"
+               "environment.run_env(sys.argv[1], sys.argv[2], sys.argv[3], "
+               "['/bin/sh', '-c', 'sleep 300'], check=False)\n")
+
+
+# the twin of jailed code that controls the tree while the engine walks it (review
+# F7): a process of the suite's own that swaps a directory and a file of the raced
+# tree between what they are and links to the outside, until the stop file exists
+SWAPPER = ("import os, sys\n"
+           "race, away, stop = sys.argv[1:4]\n"
+           "while not os.path.exists(stop):\n"
+           "    try:\n"
+           "        for name, parked, outside in (('d', 'stage-d', 'outside'), ('g', 'stage-g', 'outside-file')):\n"
+           "            os.rename(race + '/' + name, away + '/' + parked)\n"
+           "            os.symlink(away + '/' + outside, race + '/' + name)\n"
+           "            os.unlink(race + '/' + name)\n"
+           "            os.rename(away + '/' + parked, race + '/' + name)\n"
+           "    except OSError:\n"
+           "        pass\n")
+
+
+def running(pid):
+    """Whether a process of the suite's own is alive (a signal nothing can see)."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 ENV_KEYS_OF_SUITES = ("OPERATOR_HOME", "RULING_CORE_GIT", "CALL_LOG_FILE",
@@ -1559,13 +1928,19 @@ def selftest():
         for k, v in (("--network", "none"), ("--read-only", True), ("--cap-drop", "ALL"),
                      ("--security-opt", "no-new-privileges"), ("--user", f"{os.getuid()}:{os.getgid()}"),
                      ("--memory", "64m"), ("--memory-swap", "64m"), ("--cpus", "1"),
-                     ("--pids-limit", "16"), ("--label", "operator.env=t"),
+                     ("--pids-limit", "16"),
                      ("--log-driver", "json-file"), ("image", IMAGE)):
             check(d.get(k) == v, f"D2 the argv carries {k}={v}: got {d.get(k)!r}")
+        check(d.get("labels") == [f"{L_ENV}=t", f"{L_PROGRAM}={program_id(prog)}", f"{L_RUN}=-",
+                                  f"{L_ATTEMPT}=-", f"{L_LAUNCH}={engine_id() or '-'}"],
+              f"G0 a run is labelled with what it is, its environment, program, run, attempt and "
+              f"launching engine: {d.get('labels')}")
         check(d.get("tmpfs") == ["/tmp:size=64m,mode=1777", "/scratch:size=8m,mode=1777"],
               f"D2b scratch space is size-capped tmpfs: {d.get('tmpfs')}")
         check(d.get("log_opt") == ["max-size=4m", "max-file=1"],
               f"D2c the daemon's log is capped: {d.get('log_opt')}")
+        check(d.get("ulimit") == [f"fsize={FSIZE}", "core=0"],
+              f"D2f2 the jail's own limits on disk ride every run: {d.get('ulimit')}")
         check(d.get("env") == {"HOME": "/tmp", "PATH": "/usr/bin:/bin"},
               f"D2d only the door's env reaches the command: {d.get('env')}")
         check(d.get("mounts") == [[work, "/work", "rw"]], f"D2e the work directory is /work: {d.get('mounts')}")
@@ -1575,6 +1950,26 @@ def selftest():
         check(rc == 7, f"D3 the command's own exit code comes back: {rc}")
         (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
         check(rc == 137 and meta["oom"] is True, f"D3b a run killed by its memory limit says so: {meta}")
+        # D3c a 137 is not yet a cause (CI run 46429382758: arm L4 flaked with `exited 137
+        # false`): the daemon can publish the exit before it sets OOMKilled. The witness is
+        # the daemon's event stream, read once after the exit. Here the flag is late and the
+        # stream says oom: a memory kill. D3d a 137 with no witness (the run exits 137
+        # itself) is killed with its cause unknown, and the front door's note says so
+        os.environ.update({"FAKE_OOM_LATE": "1", "FAKE_FAST": "1"})   # the fixture answers at once
+        try:
+            (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+        finally:
+            os.environ.pop("FAKE_OOM_LATE", None)
+        check(rc == 137 and meta["oom"] is True,
+              f"D3c a 137 whose flag is late is a memory kill when the daemon's event stream says oom: {meta}")
+        with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            fr = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c", "exit 137"])
+        os.environ.pop("FAKE_FAST", None)
+        check(fr == 137 and "killed, cause unknown" in said.getvalue()
+              and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
+              f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
+              f"{said.getvalue()[-120:]!r}")
         t0 = time.monotonic()
         (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
@@ -1648,13 +2043,154 @@ def selftest():
         check(d4[1] is True and d5[1] is True and d4[0] != d1[0] and d5[0] != d1[0],
               f"D6i past a budget the fingerprint changes and says so: {d4} {d5}")
         rc6, _out6, m6, _cid6 = run_recorded(prog, "t", wdir, ["true"], work_caps=(1, 1))
+        d4j = work_digest(wdir, 1, 1)
         rows6 = [[kv.split("=", 1) for kv in ln.split("\t")[3].split(",")]
                  for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
                  if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "env:t"]
         last6 = dict(rows6[-1]) if rows6 else {}
-        check(rc6 == 0 and m6["work_capped"] is True and last6.get("work") == m6["work"] == d4[0]
+        check(rc6 == 0 and m6["work_capped"] is True and last6.get("work") == m6["work"] == d4j[0]
               and last6.get("workcap") == "1",
               f"D6j a run past the budget files a receipt that says so: {m6} {last6}")
+
+        def expect(*records):
+            return hashlib.sha256(b"".join(records)).hexdigest()[:16]
+
+        # D6k the budgets as a digest written by hand reads them: at a file budget of
+        # one the first file is hashed, the second named by header only, the third
+        # never reached (the walk names at most twice the file budget in entries)
+        capx = os.path.join(base, "capx")
+        os.makedirs(capx)
+        for nm, body in (("a", "aaaa"), ("b", "bbbb"), ("c", "cccc")):
+            write(os.path.join(capx, nm), body)
+        d6k = work_digest(capx, cap_files=1, cap_bytes=100)
+        check(d6k == (expect(b"F\0a\0" + b"4\0" + b"aaaa", b"F\0b\0" + b"4\0"), True),
+              f"D6k at a file budget of one the first file is hashed, the second named, the third "
+              f"not reached: {d6k}")
+        # D6l what is opened and is not a regular file any more is named and never
+        # read, nor waited on: a fifo in the tree costs one line, not the turn
+        fdir = os.path.join(base, "fifodir")
+        os.makedirs(fdir)
+        os.mkfifo(os.path.join(fdir, "fifo"))
+        box = {}
+        walker = threading.Thread(target=lambda: box.update(d=work_digest(fdir)), daemon=True)
+        walker.start()
+        walker.join(timeout=5)
+        hung = walker.is_alive()
+        if hung:   # a walk that waits on the fifo: open it for writing, so it ends and the suite goes on
+            os.close(os.open(os.path.join(fdir, "fifo"), os.O_WRONLY | os.O_NONBLOCK))
+            walker.join(timeout=5)
+        check(not hung and box.get("d") == (expect(b"L\0fifo\0"), False),
+              f"D6l a fifo is named and never read, nor waited on: {box.get('d')} hung={hung}")
+        # H the walk under a race (review F7): jailed code controls the tree while the
+        # engine walks it. H0 the arm can tell the outside bytes. H1 a directory and a
+        # file of the tree are swapped, by a process of the suite's own, between what
+        # they are and links to the outside, through hundreds of walks: every digest
+        # is one a quiet tree gives (real, link or absent, for each of the two), and
+        # none holds the outside bytes. H2 the walk is bounded: it names at most twice
+        # the file budget in entries, so a tree of thousands of files, or of empty
+        # directories, is fingerprinted as its first so many and says capped. H3 it
+        # descends at most WORK_DEPTH levels
+        race, away = os.path.join(base, "race"), os.path.join(base, "away")
+        os.makedirs(os.path.join(race, "d", "sub"))
+        os.makedirs(os.path.join(away, "outside", "sub"))
+        for i in range(20):   # hashed before d and g are opened: the window the swaps land in
+            write(os.path.join(race, f"a{i:03d}"), "x" * 20000)
+        write(os.path.join(race, "d", "sub", "f"), "the inside file\n")
+        write(os.path.join(away, "outside", "sub", "f"), "THE OUTSIDE FILE\n")
+        write(os.path.join(race, "g"), "the inside file\n")
+        write(os.path.join(away, "outside-file"), "THE OUTSIDE FILE\n")
+
+        def place(path, state, parked, link_to):
+            """The entry at `path` as a real one, a link, or absent (parked under away)."""
+            if os.path.islink(path):
+                os.unlink(path)
+            elif os.path.lexists(path):
+                os.rename(path, parked)
+            if state == "real":
+                os.rename(parked, path)
+            elif state == "link":
+                os.symlink(link_to, path)
+
+        d_p, g_p = os.path.join(race, "d"), os.path.join(race, "g")
+        park_d = (os.path.join(away, "stage-d"), os.path.join(away, "outside"))
+        park_g = (os.path.join(away, "stage-g"), os.path.join(away, "outside-file"))
+        quiet = {}
+        for ds in ("real", "link", "gone"):
+            place(d_p, ds, *park_d)
+            for gs in ("real", "link", "gone"):
+                place(g_p, gs, *park_g)
+                quiet[ds, gs] = work_digest(race)[0]
+        place(d_p, "real", *park_d)
+        place(g_p, "real", *park_g)
+        must = {quiet[k] for k in (("real", "real"), ("link", "real"), ("real", "link"), ("link", "link"))}
+        # an entry listed and gone by the time it is opened says capped, and every
+        # file after it is named by header only: two more digests a quiet tree gives
+        a_recs = b"".join(b"F\0" + f"a{i:03d}".encode("ascii") + b"\0" + b"20000\0" + b"x" * 20000 for i in range(20))
+        legit = set(quiet.values()) | {expect(a_recs, b"F\0g\0" + b"16\0"), expect(a_recs, b"F\0d/sub/f\0" + b"16\0")}
+        write(os.path.join(d_p, "sub", "f"), "THE OUTSIDE FILE\n")
+        stray_d = work_digest(race)[0]
+        write(os.path.join(d_p, "sub", "f"), "the inside file\n")
+        write(g_p, "THE OUTSIDE FILE\n")
+        stray_g = work_digest(race)[0]
+        write(g_p, "the inside file\n")
+        check(stray_d not in quiet.values() and stray_g not in quiet.values() and stray_d != stray_g
+              and work_digest(race)[0] == quiet["real", "real"],
+              "H0 the outside bytes would move the fingerprint: the arm can tell them")
+        stop = os.path.join(base, "stop-swap")
+        seen, walks, deadline = {}, 0, time.monotonic() + 6   # a bound on failure only
+        swapper = subprocess.Popen([sys.executable, "-I", "-c", SWAPPER, race, away, stop],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            while time.monotonic() < deadline:
+                dg = work_digest(race)[0]
+                seen[dg] = seen.get(dg, 0) + 1
+                walks += 1
+                if walks >= 400 and must <= set(seen):
+                    break
+        finally:
+            write(stop, "")
+            try:
+                swapper.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                swapper.kill()   # the suite's own child, by its pid
+                swapper.wait()
+            place(d_p, "real", *park_d)
+            place(g_p, "real", *park_g)
+        check(walks >= 400 and must <= set(seen) and set(seen) <= legit,
+              f"H1 under a race that swaps a directory and a file for links to the outside, through "
+              f"{walks} walks, every digest is one a quiet tree gives: {len(set(seen) - legit)} "
+              f"stray of {len(seen)} digests, the four states both ways seen {len(must & set(seen))} of 4")
+        manyf, fewf, manyd, fewd = (os.path.join(base, n) for n in ("manyf", "fewf", "manyd", "fewd"))
+        for tree_ in (manyf, fewf, manyd, fewd):
+            os.makedirs(tree_)
+        t0h = time.monotonic()
+        for i in range(4000):
+            write(os.path.join(manyf, f"f{i:04d}"), "")
+            if i < 200:
+                write(os.path.join(fewf, f"f{i:04d}"), "")
+        for i in range(2000):
+            os.makedirs(os.path.join(manyd, f"d{i:04d}"))
+            if i < 200:
+                os.makedirs(os.path.join(fewd, f"d{i:04d}"))
+        h2f, h2d = work_digest(manyf, cap_files=100), work_digest(manyd, cap_files=100)
+        check(h2f[0] == work_digest(fewf, cap_files=100)[0] and h2f[1] is True
+              and h2d[0] == work_digest(fewd, cap_files=100)[0] and h2d[1] is True,
+              f"H2 the walk names at most twice the file budget in entries: 4,000 files and 2,000 empty "
+              f"directories fingerprint as their first 200 and say capped: {h2f} {h2d}")
+        deep = {}
+        for levels in (200, WORK_DEPTH + 40):
+            p_ = os.path.join(base, f"chain{levels}")
+            os.makedirs(p_)
+            for _ in range(levels):
+                p_ = os.path.join(p_, "n")
+                os.mkdir(p_)
+            write(os.path.join(p_, "leaf"), "deep\n")
+            deep[levels] = work_digest(os.path.join(base, f"chain{levels}"))
+        check(deep[200] == (expect(b"F\0" + b"n/" * 200 + b"leaf\0" + b"5\0" + b"deep\n"), False)
+              and deep[WORK_DEPTH + 40] == (expect(b""), True),
+              f"H3 the walk descends at most WORK_DEPTH={WORK_DEPTH} levels and says so past them: "
+              f"{deep[WORK_DEPTH + 40]}")
         good = open(cpath, encoding="utf-8").read()
 
         def swap(text):
@@ -1737,18 +2273,33 @@ def selftest():
         # E2 the whole way: a contract row's check leaves the jail only for its
         # environment, and its receipt says so
         import spawn as spawn_mod
+        os.makedirs(os.path.join(prog, "env"), exist_ok=True)   # the program's installed tree
         write(os.path.join(prog, "contract.toml"),
               ROW.replace('cmd = "true"', 'cmd = "echo ran-in-export"') + 'env = "t"\n')
         sign()
         e_rd, e_parent, e_sha = spawn_mod._world(home, "w1", {"src/a.py": "v=1\n"})
+        for n in os.listdir(rec):
+            os.unlink(os.path.join(rec, n))
+        os.environ["FAKE_NO_RM"] = "1"   # the fixture keeps its argv record for this arm to read
         try:
             e_row = contract_mod.load(prog)["by_id"]["e1"]
             e_rc, e_file, e_cid, _ = contract_mod.run_check(e_row, prog, e_parent, e_sha, "arm-st", {}, "prog-st")
             e_out = open(e_file, "rb").read() if e_file else b""
         except (contract_mod.Finding, contract_mod.Void, OSError) as e:
             e_rc, e_out = None, repr(e).encode()
+        finally:
+            os.environ.pop("FAKE_NO_RM", None)
         check(e_rc == 0 and e_out.strip() == b"ran-in-export",
               f"E2 a row's check runs in its environment: rc={e_rc} out={e_out!r}")
+        e_names = [n for n in os.listdir(rec) if n.endswith(".argv.json")]
+        e_mounts = [tuple(m) for m in (json.load(open(os.path.join(rec, e_names[0]))).get("mounts", [])
+                                       if e_names else [])]
+        check(any(m[1:] == ("/env", "ro") and m[0] == os.path.join(prog, "env") for m in e_mounts)
+              and all(sum(1 for m in e_mounts if m[1] == f"/etc/{f}" and m[2] == "ro"
+                          and os.path.basename(m[0]) == f) == 1
+                      for f in ("passwd", "hosts", "machine-id", "hostname")),
+              f"E2c the check's container carries the jail's overlays: the installed tree at /env and the "
+              f"generated /etc identifiers, read-only: {e_mounts}")
         krows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
                  for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
                  if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "check:e1"]
@@ -1761,9 +2312,9 @@ def selftest():
                                          prog, ["w"])
         client = os.path.join(ROOT, "bin", "lib", "op-env.py")
 
-        def ask(sock_path, *args):
+        def ask(sock_path, *args, timeout=240):
             return subprocess.run([sys.executable, "-I", client, *args], capture_output=True,
-                                  text=True, stdin=subprocess.DEVNULL, timeout=240,
+                                  text=True, stdin=subprocess.DEVNULL, timeout=timeout,
                                   env={**os.environ, "OPERATOR_ENV_SOCKET": sock_path})
 
         # the documented signing flow (docs/quickstart.md; review F3): CONTRACT_REPO
@@ -1774,7 +2325,92 @@ def selftest():
         os.environ["CONTRACT_REPO"] = e_parent
         sign()
         os.environ.pop("CONTRACT_REPO", None)
-        door = Door(adir_f, prog, ["t"]).start()
+        # G what a dead engine leaves behind (review F6). G1 the twin of the review's
+        # reproduction: an engine SIGKILLed mid-run, its run's process alive afterwards,
+        # and the next door of the program removes it, with one row in the call log. G2
+        # the ruling: a labelled container of another program, its launcher just as
+        # dead, stays alive through that reap. G3 the decision on a table: what is not
+        # provably this engine's is never its to remove. G4 the listing the daemon is
+        # asked for is scoped by the program's label before any candidate reaches G3
+        mine, boot = program_id(prog), boot_id()
+
+        def gone(_pid):
+            raise FileNotFoundError(2, "No such file or directory")
+
+        def denied(_pid):
+            raise PermissionError(13, "Permission denied")
+
+        table = [   # (labels, how /proc answers for the launcher's pid, reapable)
+            ({L_PROGRAM: mine, L_LAUNCH: f"{boot}:77:5"}, gone, True),
+            ({L_PROGRAM: mine, L_LAUNCH: f"{boot}:77:5"}, lambda pid: "6", True),
+            ({L_PROGRAM: mine, L_LAUNCH: f"{boot}:77:5"}, lambda pid: "5", False),
+            ({L_PROGRAM: mine, L_LAUNCH: f"{boot}:77:5"}, denied, False),
+            ({L_PROGRAM: mine, L_LAUNCH: f"{boot}:77:5"}, lambda pid: None, False),
+            ({L_PROGRAM: "0" * 16, L_LAUNCH: f"{boot}:77:5"}, gone, False),
+            ({L_PROGRAM: mine}, gone, False),
+            ({L_PROGRAM: mine, L_LAUNCH: "pid 77"}, gone, False),
+            ({L_PROGRAM: mine, L_LAUNCH: f"{'f' * 36}:77:5"}, gone, False),
+            (None, gone, False), (["x"], gone, False),
+        ]
+        check(all(stale(l, mine, boot=boot, start_of=how) is want for l, how, want in table)
+              and (engine_id() is None or stale({L_PROGRAM: mine, L_LAUNCH: engine_id()}, mine) is False),
+              f"G3 only this program's container whose launcher is provably gone is reapable: "
+              f"{[stale(l, mine, boot=boot, start_of=how) for l, how, _ in table]}")
+        for n in os.listdir(rec):
+            os.unlink(os.path.join(rec, n))
+        os.environ["FAKE_FAST"] = "1"   # the twin and the other program's run pay no start-up time
+        helper = subprocess.Popen([sys.executable, "-I", "-c", DEAD_ENGINE, prog, "t", work, ROOT],
+                                  env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), cwd=ROOT,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        foreign, stale_name, stale_pid, foreign_pid = "op-env-" + os.urandom(6).hex(), None, 0, 0
+        try:
+            deadline = time.monotonic() + 60   # a bound on failure only
+            while stale_name is None and time.monotonic() < deadline:
+                pids = sorted(n for n in os.listdir(rec) if n.startswith("op-env-") and n.endswith(".pid"))
+                if pids:
+                    stale_name = pids[0][:-4]
+                    with open(os.path.join(rec, pids[0])) as f:
+                        stale_pid = int(f.read())
+                else:
+                    time.sleep(0.01)
+            helper.kill()   # the engine dies mid-run: its own pid, and nothing else
+            helper.wait()
+            check(stale_name and running(stale_pid),
+                  f"G1 an engine killed mid-run leaves its run's process alive: {stale_name} {stale_pid}")
+            # another program's, alive, its launcher as dead as the twin's: through the
+            # fixture itself, with the labels the door writes
+            sh([FAKE, "run", "-d", "--name", foreign, "--label", f"{L_ENV}=t", "--label",
+                f"{L_PROGRAM}={'0' * 16}", "--label", f"{L_LAUNCH}={boot}:77:5", "--", IMAGE,
+                "/bin/sh", "-c", "sleep 300"])
+            with open(os.path.join(rec, foreign + ".pid")) as f:
+                foreign_pid = int(f.read())
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                door = Door(adir_f, prog, ["t"]).start()
+            check(stale_name and not running(stale_pid) and not os.path.exists(os.path.join(rec, stale_name + ".argv.json")),
+                  f"G1b the next door of the program removes what the dead engine left: {stale_name}")
+            rrows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
+                     for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
+                     if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "env-reap:t"]
+            check(rrows and rrows[-1].get("container") == stale_name and rrows[-1].get("program") == mine
+                  and rrows[-1].get("run") == "-" and f"removed {stale_name}" in said.getvalue(),
+                  f"G1c each reap is one row in the call log, and a line in the engine's own log: "
+                  f"{rrows[-1] if rrows else None} {said.getvalue()[-120:]!r}")
+            check(running(foreign_pid) and os.path.exists(os.path.join(rec, foreign + ".argv.json")),
+                  f"G2 a labelled container of another program, alive, stays alive through the reap: {foreign}")
+            asked = os.path.join(rec, "ps.argv.log")
+            check(os.path.exists(asked) and json.loads(open(asked).read().splitlines()[-1])
+                  == [FAKE, "ps", "-aq", "--filter", f"label={L_PROGRAM}={mine}"],
+                  f"G4 the listing is the daemon's own, by the program's label: "
+                  f"{open(asked).read().splitlines()[-1:] if os.path.exists(asked) else None}")
+        finally:
+            if helper.poll() is None:
+                helper.kill()
+                helper.wait()
+            os.environ.pop("FAKE_FAST", None)
+            sh([FAKE, "rm", "-f", foreign])
+            if stale_name:
+                sh([FAKE, "rm", "-f", stale_name])
         check(os.path.exists(door.sock) and os.path.isdir(door.work),
               "F0 the door starts with its socket and the seat's staged directory")
         flat_c = door_binds(adir_f)
@@ -1879,11 +2515,23 @@ def selftest():
             r = raw(door.sock, {"env": "t", "argv": ["true"]}, as_text=True)
         finally:
             del door._handle
-        a = ask(door.sock, "--env", "nope", "--", "true")
+        # the next ask waits ten seconds, not the client's own timeout: a door whose
+        # thread died takes the connection into its backlog and never answers, and
+        # the arm has to see that in seconds (the row of this arm used to sit out
+        # 240 s here, a minute under the ratchet's own ceiling)
+        try:
+            a = ask(door.sock, "--env", "nope", "--", "true", timeout=10)
+        except subprocess.TimeoutExpired:
+            a = None
         check('"void"' in r and "ZeroDivisionError" in r and "could not answer" in r
-              and a.returncode == 1 and "isn't granted to this seat" in a.stderr and door._thread.is_alive(),
+              and getattr(a, "returncode", None) == 1 and "isn't granted to this seat" in getattr(a, "stderr", "")
+              and door._thread.is_alive(),
               f"F3h a request the door can't answer is void, and the door still serves: {r[:120]!r} "
-              f"rc={a.returncode}")
+              f"rc={getattr(a, 'returncode', None)}")
+        if a is None:
+            # nothing after this arm can be asked of a door whose thread is gone: end the
+            # suite here, a failure, rather than let the next asks wait out their timeouts
+            die("the door's thread is gone: an ask went unanswered for ten seconds (F3h)", 1)
         # F3i the door's waits have deadlines (review F12): a connection that
         # sends nothing is cut after DOOR_READ seconds, so it holds neither the
         # door nor the turn's end. The second ask's answer is what this waits on
@@ -1908,6 +2556,44 @@ def selftest():
                     "F3j a runtime call that doesn't answer in time is VOID, not a thread held", void=True)
         finally:
             globals()["RUNTIME_CALL"] = real_call
+        # F3k a refusal whose daemon text names a host path reaches the seat without
+        # it (review F13): the fixture refuses as a daemon does, naming the seat's own
+        # staged directory on the host; the seat's answer is the fixed reason, and the
+        # daemon's text is in the engine's own log. The call log's refusal is the same
+        # channel: its stderr can name the log's path
+        os.environ.update({"FAKE_RUN_REFUSAL": "Error response from daemon: error while creating mount "
+                                               f"source path '{door.work}': mkdir /tmp: read-only file system",
+                          "FAKE_FAST": "1"})
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                r = raw(door.sock, {"env": "t", "argv": ["true"]})
+                a = ask(door.sock, "--env", "t", "--", "true")
+                fr = "the front door ran"
+                try:
+                    cmd_run([prog, "--env", "t", "--run", "w1", "--work", work, "--", "true"])
+                except Void as e:
+                    fr = str(e)
+        finally:
+            os.environ.pop("FAKE_RUN_REFUSAL", None)
+            os.environ.pop("FAKE_FAST", None)
+        check("void" in r and r["void"] == RUN_REFUSED and door.work not in r["void"]
+              and a.returncode == 2 and "op-env: VOID: the runtime refused to start the run" in a.stderr
+              and door.work not in a.stderr and f"path '{door.work}'" in said.getvalue(),
+              f"F3k a refusal that names a host path in its daemon text reaches the seat without it: "
+              f"{r} err={a.stderr[-120:]!r} log={said.getvalue()[-160:]!r}")
+        check(fr == RUN_REFUSED, f"F3m the front door answers the same fixed reason: {fr}")
+        os.environ["CALL_LOG_FILE"] = os.path.join(write(os.path.join(base, "blocked-log"), ""), "call-log.tsv")
+        os.environ["FAKE_FAST"] = "1"
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                r = raw(door.sock, {"env": "t", "argv": ["true"]})
+        finally:
+            os.environ["CALL_LOG_FILE"] = log
+            os.environ.pop("FAKE_FAST", None)
+        check("void" in r and r["void"] == LOG_REFUSED and "blocked-log" not in r["void"]
+              and "blocked-log" in said.getvalue(),
+              f"F3l the call log's own refusal reaches the seat without the log's path: {r} "
+              f"log={said.getvalue()[-160:]!r}")
         a = ask(os.path.join(adir_f, "no.sock"), "--env", "t", "--", "true")
         check(a.returncode == 2 and "no environment socket" in a.stderr,
               "F3d a jail without the socket says so")
@@ -2063,7 +2749,8 @@ def live_skip(why):
 
 def first_level():
     """The real daemon: the flags hold, the limits kill, the sealed overlay is the
-    pin's, and a worker's jail sees no container socket. A host that can't run
+    pin's, a worker's jail sees no container socket, and what a dead engine left
+    behind is reaped by id and never another program's. A host that can't run
     them skips and says so; with OPERATOR_REQUIRE_LIVE=1 that skip is VOID."""
     selftest_mode()
     import ruling as ruling_mod
@@ -2084,6 +2771,7 @@ def first_level():
         check("not a character device" in (device_refusal(os.path.join("/dev", blocks[0])) or ""),
               f"L10 the host's block device /dev/{blocks[0]} is refused")
     check(device_refusal("/dev/null") is None, "L10b a character device binds")
+    real_fsize = FSIZE
     cli = shutil.which("docker")
     if not cli:
         return live_skip("no container runtime on this host")
@@ -2152,10 +2840,124 @@ def first_level():
         rc, out, meta = run_env(prog, "t", work, [BB, "sh", "-c",
                                                   'x=aaaaaaaaaa; while :; do x="$x$x"; done; echo alive'])
         check(rc == 137 and meta["oom"] is True, f"L4 the memory limit kills a runaway: rc={rc} meta={meta}")
+        # L12 the jail's own limits on disk (review F8): a file the run writes stops at
+        # FSIZE (SIGXFSZ: 153), and no core file may be written. The limit is set to
+        # one MiB for the arm, at a size it can write past in a moment
+        globals()["FSIZE"] = 1 << 20
+        try:
+            rc, out, meta = run_env(prog, "t", work, bb("head -c 2097153 /dev/zero > /work/big",
+                                                        "echo head=$?", "grep 'file size' /proc/self/limits"))
+        finally:
+            globals()["FSIZE"] = real_fsize
+        check(rc == 0 and b"head=153" in out and b"1048576" in out
+              and os.path.getsize(os.path.join(work, "big")) == 1 << 20
+              and re.search(rb"Max core file size\s+0\s+0", out),
+              f"L12 a write past the file-size limit fails, and no core is written: rc={rc} out={out!r}")
+        os.unlink(os.path.join(work, "big"))
         t0 = time.monotonic()
         rc, out, meta = run_env(prog, "t", work, [BB, "sleep", "60"], timeout=2)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 20,
               f"L5 the wall clock kills a long run: rc={rc} secs={time.monotonic() - t0:.0f}")
+        # L4b the same kill's witness on the real daemon: the daemon's event stream says oom for
+        # that container (memory_kill), and for a 137 with no witness (the run exits 137 itself: a
+        # container's init, pid 1, cannot SIGKILL itself from inside) it says nothing, within its bound.
+        # Both containers are this suite's own, launched here and removed by id
+        ran_id, plain_id = None, None
+        try:
+            since = time.time()
+            ran_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
+                         "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
+                         "--cap-drop", "ALL",
+                         "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                         "--", image, BB, "sh", "-c", 'x=aaaaaaaaaa; while :; do x="$x$x"; done']).stdout.strip()
+            plain_since = time.time()
+            plain_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
+                           "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
+                           "--cap-drop", "ALL",
+                           "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                           "--", image, BB, "sh", "-c", "exit 137"]).stdout.strip()
+            for cid_ in (ran_id, plain_id):   # the exits, as the door waits for them: on the daemon's word
+                deadline = time.monotonic() + 30
+                while sh([cli, "inspect", "--format", "{{.State.Status}}", cid_]).stdout.strip() == "running"                         and time.monotonic() < deadline:
+                    time.sleep(POLL)
+            t0b = time.monotonic()
+            witnessed = memory_kill(cli, ran_id, since)
+            t_wit = time.monotonic() - t0b
+            t0b = time.monotonic()
+            unwitnessed = memory_kill(cli, plain_id, plain_since)
+            t_un = time.monotonic() - t0b
+            plain_state = sh([cli, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", plain_id])
+            check(witnessed is True and unwitnessed is False and t_un < WITNESS_WAIT + 10
+                  and plain_state.returncode == 0 and plain_state.stdout.strip() == "137 false",
+                  f"L4b the witness on the real daemon: the event stream says oom for a memory kill and "
+                  f"nothing for a 137 with no witness (took {t_wit:.1f}s and {t_un:.1f}s): {witnessed} "
+                  f"{unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
+        finally:
+            for cid_ in (ran_id, plain_id):
+                if cid_:
+                    sh([cli, "rm", "-f", cid_])
+        # L11 what a dead engine leaves behind, on the real daemon (review F6): the
+        # twin of the review's reproduction, with the daemon's own containers. While
+        # its engine lives, a run is never another engine's to remove; the engine
+        # killed mid-run, its container outlives it, with no wall clock and no disk
+        # floor left; the next reap of the program removes it by id, one row in the
+        # call log; and a labelled container of another program, alive, stays alive
+        # through that reap. Everything here is launched by this suite and removed
+        # by its id, whatever the arms find
+        mine = program_id(prog)
+
+        def state_of(cid):
+            r = sh([cli, "inspect", "--format", "{{.State.Status}}", cid])
+            return r.stdout.strip() if r.returncode == 0 else f"gone ({(r.stderr or r.stdout).strip()[:60]})"
+
+        dead = subprocess.Popen([sys.executable, "-I", "-c", DEAD_ENGINE, prog, "t", work, ROOT],
+                                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), cwd=ROOT,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        stale_id, foreign_id, stale_name = None, None, "-"
+        try:
+            launch, deadline = engine_id(dead.pid), time.monotonic() + 60   # a bound on failure only
+            while not stale_id and dead.poll() is None and time.monotonic() < deadline:
+                q = sh([cli, "ps", "-aq", "--filter", f"label={L_LAUNCH}={launch}"])
+                stale_id = q.stdout.split()[0] if q.returncode == 0 and q.stdout.split() else None
+                if not stale_id:
+                    time.sleep(0.05)
+            before = state_of(stale_id)
+            kept = reap(prog)
+            check(stale_id and before == "running" and state_of(stale_id) == "running" and not kept,
+                  f"L11 a live engine's run is never another engine's to remove: {stale_id} {before} {kept}")
+            dead.kill()   # the engine dies mid-run: its own pid, and nothing else
+            dead.wait()
+            check(state_of(stale_id) == "running",
+                  f"L11b an engine killed mid-run leaves its container running, past every limit of the door: {stale_id}")
+            reaped = reap(prog)
+            stale_name = reaped[0] if reaped else "-"
+            rrows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
+                     for ln in (open(log_c, encoding="utf-8").read().splitlines() if os.path.exists(log_c) else [])
+                     if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "env-reap:t"]
+            check(reaped == [stale_name] and stale_name.startswith("op-env-") and "no such object" in state_of(stale_id).lower()
+                  and rrows and rrows[-1].get("container") == stale_name and rrows[-1].get("program") == mine,
+                  f"L11c the next reap of the program removes it by id, with one row in the call log: "
+                  f"{reaped} {state_of(stale_id)} {rrows[-1] if rrows else None}")
+            # another program's, alive, its launcher as dead as the twin's: launched here
+            # with the labels the door writes and the door's own hardening
+            foreign_name = "op-env-" + os.urandom(6).hex()
+            foreign_id = sh([cli, "run", "-d", "--name", foreign_name, "--label", f"{L_ENV}=t", "--label",
+                             f"{L_PROGRAM}={'0' * 16}", "--label", f"{L_LAUNCH}={boot_id()}:1:1",
+                             "--network", "none", "--read-only", "--cap-drop", "ALL",
+                             "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                             "--memory", "64m", "--memory-swap", "64m", "--pids-limit", "16",
+                             "--", image, BB, "sleep", "300"]).stdout.strip()
+            check(foreign_id and state_of(foreign_id) == "running" and reap(prog) == []
+                  and state_of(foreign_id) == "running",
+                  f"L11d a labelled container of another program, alive, stays alive through the reap: {foreign_id}")
+        finally:
+            if dead.poll() is None:
+                dead.kill()
+                dead.wait()
+            for cid in (stale_id, foreign_id):
+                if cid:
+                    sh([cli, "rm", "-f", cid])
         charter_of(ABSENT)
         sign()
         try:
@@ -2167,11 +2969,14 @@ def first_level():
         charter_of(image)
         import contract as contract_mod
         import spawn as spawn_mod
-        cmd = f"{BB} cat /w/export/oracle/f; {BB} touch /w/export/oracle/x 2>/dev/null && echo WRITABLE || echo ro"
+        cmd = (f"{BB} cat /w/export/oracle/f; {BB} touch /w/export/oracle/x 2>/dev/null && echo WRITABLE || echo ro; "
+               f"{BB} cat /etc/machine-id /etc/hostname /etc/passwd /env/f")
         write(os.path.join(prog, "contract.toml"),
               "schema = 2\n[[row]]\nid = \"e1\"\nstage = \"s\"\ndesc = \"d\"\nkind = \"run\"\n"
               "seat = \"w\"\nreviewer = \"r\"\ncmd = '" + cmd + "'\noracle = [\"oracle\"]\n"
               "env = \"t\"\nrunner = \"raw\"\ntimeout = 60\n")
+        os.makedirs(os.path.join(prog, "env"))   # the program's installed tree, bound at /env in the jail
+        write(os.path.join(prog, "env", "f"), "ENVFILE\n")
         rd, parent, base_sha = spawn_mod._world(home, "w1", {"src/a.py": "v=1\n", "oracle/f": "PIN\n"})
         write(os.path.join(parent, "oracle", "f"), "CANDIDATE\n")
         subprocess.run(["git", "-C", parent, "add", "-A"], capture_output=True, env=_git_env())
@@ -2187,8 +2992,12 @@ def first_level():
             os.environ.pop("CONTRACT_REPO", None)
             os.environ.pop("CONTRACT_PIN", None)
         tail = open(r_file, "rb").read() if r_file and os.path.exists(r_file) else b""
-        check(r_rc == 0 and tail.split() == [b"PIN", b"ro"],
+        check(r_rc == 0 and tail.split()[:2] == [b"PIN", b"ro"],
               f"L7 the sealed overlay is the pin's and read-only: rc={r_rc} out={tail!r}")
+        check(r_rc == 0 and tail.split()[2:7] == [b"engine-jail", b"engine-jail", b"root:x:0:0:root:/root:/bin/sh",
+                                                   b"nobody:x:65534:65534:nobody:/:/bin/false", b"ENVFILE"],
+              f"L7c the check's container carries the jail's overlays, the generated /etc identifiers and the "
+              f"installed tree at /env, as far as a run can show: {tail!r}")
         with open(os.environ["CALL_LOG_FILE"], encoding="utf-8") as f:
             krows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
                      for ln in f.read().splitlines() if ln.split("\t")[2] == "check:e1"]
@@ -2237,6 +3046,12 @@ def first_level():
               f"over a base: {t9[-300:]!r}")
         check(not os.path.exists(open(os.path.join(adir9, "envd", "sock")).read().strip()),
               "L9b the turn's end closed the door")
+        # L11e a run that ends normally leaves no container: the door removes it when
+        # it ends (its rm in the finally, measured here on the daemon: M1), so --rm
+        # is not wanted, and would take the exit code away from the poll besides
+        left = sh([cli, "ps", "-aq", "--filter", f"label={L_LAUNCH}={engine_id()}"])
+        check(left.returncode == 0 and not left.stdout.strip(),
+              f"L11e a run that ends normally leaves no container behind: {left.stdout.split()}")
     finally:
         sh([cli, "rmi", "-f", "op-env-selftest:local"])
         for k, v in old.items():

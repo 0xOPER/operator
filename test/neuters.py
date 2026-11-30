@@ -438,6 +438,12 @@ NEUTERS = [
      '    pass  # dump dropped',
      "bin/fixtures.py --first-level"),
     ('EP-ech', EP, '            if etype == 0xfe0d:', '            if False:'),
+    # review F13: a boundary that won't load answered with its cause, which can name
+    # the policy file, a host path, to a jailed client. The reply is the fixed reason
+    # now and the log row keeps the cause (proxy arm I5)
+    ('EP-load-path', EP,
+     '        reply(conn, b"403 Forbidden", "the boundary won\'t load; the operator\'s proxy log says why")',
+     '        reply(conn, b"403 Forbidden", reason)'),
     ("EP-pin", EP, "addrs = [pinned[0]] if pinned else public_addrs(host, conn.port, resolve_fn,",
      "addrs = public_addrs(host, conn.port, resolve_fn,"),
     # demo.py: the three refusals and the missing sandbox
@@ -1791,15 +1797,18 @@ NEUTERS = [
     ('EN-work-cap-receipt', 'bin/environment.py',
      '        argv += ["--key", "workcap=1"]',
      '        pass'),
+    # re-anchored on the descriptor walk (review F7): the same three guards, the
+    # lines they live on now (what is opened is read as bytes; what is opened and
+    # is not a regular file is named; past a budget a file is named, not read)
     ('EN-work-bytes', 'bin/environment.py',
-     '                    h.update(chunk)',
-     '                    pass'),
+     '                        self.h.update(chunk)',
+     '                        pass'),
     ('EN-work-link', 'bin/environment.py',
-     '            if not stat.S_ISREG(st.st_mode):',
-     '            if False:'),
+     '                if not stat.S_ISREG(st.st_mode):',
+     '                if False:'),
     ('EN-work-cap', 'bin/environment.py',
-     '            if capped or n > cap_files or st.st_size > left:',
-     '            if False:'),
+     '                    if self.capped or self.n > self.cap_files or st.st_size > self.left:',
+     '                    if False:'),
     ('EN-overlays', 'bin/environment.py',
      '        if binds[i] in ("--ro-bind", "--bind") and os.path.isabs(binds[i + 1]) \\',
      '        if False and binds[i] in ("--ro-bind", "--bind") and os.path.isabs(binds[i + 1]) \\'),
@@ -1838,6 +1847,14 @@ NEUTERS = [
      '                     extra=(("env", row["env"]), ("image", env_meta["image"]),\n'
      '                            ("work", env_meta["work"])) if env_meta else ())',
      '                     extra=(("env", row["env"]), ("image", env_meta["image"])) if env_meta else ())',
+     'bin/environment.py --selftest'),
+
+    # review F8: a contract row's check in its environment lacked two overlays the
+    # jail has: the generated /etc identifiers and the installed tree at /env
+    # (overlays_of was given the binds before `extra` was completed; arm E2c)
+    ('CT-env-overlays', 'bin/contract.py',
+     '                prog, row["env"], export, env_mod.overlays_of(extra), inner_cmd,',
+     '                prog, row["env"], export, env_mod.overlays_of(binds), inner_cmd,',
      'bin/environment.py --selftest'),
 
     # --- the worker's environment socket (M1): the door's own laws, a seat's grants,
@@ -1927,6 +1944,20 @@ NEUTERS = [
     ('EN-door-survive', 'bin/environment.py',
      "                except Exception as e:   # one request never kills the seat's door for the turn",
      "                except KeyboardInterrupt as e:   # one request never kills the seat's door for the turn"),
+    # the CI flake of L4 (run 46429382758): the daemon can publish the exit before it sets
+    # OOMKilled, so the flag alone read a memory kill as "137, not by the memory limit". A 137
+    # the door did not cause is a memory kill only on a witness, the daemon's event stream read
+    # once after the exit; with none it is killed with its cause unknown, and the note says so
+    # (arms D3c, D3d)
+    ('EN-oom-witness', 'bin/environment.py',
+     '            oom = oom or memory_kill(cli, target, started)',
+     '            oom = oom or False'),
+    ('EN-oom-unknown', 'bin/environment.py',
+     '            oom = oom or memory_kill(cli, target, started)',
+     '            oom = oom or True'),
+    ('EN-oom-note', 'bin/environment.py',
+     '                "killed, cause unknown" if rc == 137 and not meta["aborted"] else "")',
+     '                "")'),
     # review F12: the door's two waits have deadlines, a request that never
     # arrives whole and a runtime call that never answers (arms F3i, F3j)
     ('EN-door-read-deadline', 'bin/environment.py',
@@ -1935,6 +1966,86 @@ NEUTERS = [
     ('EN-runtime-deadline', 'bin/environment.py',
      '        return sh(argv, timeout=RUNTIME_CALL, **kw)',
      '        return sh(argv, **kw)'),
+    # review F6: a container run outlived its turn when the engine died, and nothing
+    # reaped it. Runs are labelled with what they are, and the next door of the
+    # program (and every tick) removes what a dead engine left, by id, with one row
+    # in the call log; what is not provably this engine's is never touched (several
+    # programs share one daemon). The listing is the daemon's own, by the program's
+    # label, and the decision is made again on every candidate. Each mutant here
+    # removes nothing but the suite's own fixture runs, or nothing at all (arms G1
+    # to G4; run.py's D_reap)
+    ('EN-reap-door', 'bin/environment.py',
+     '        reap(self.prog)   # what an engine of this program that died left running goes before the door',
+     '        pass'),
+    ('EN-reap-filter', 'bin/environment.py',
+     '"--filter", f"label={L_PROGRAM}={mine}"])',
+     '"--filter", f"label={L_ENV}"])'),
+    ('EN-reap-scope', 'bin/environment.py',
+     '    if not isinstance(labels, dict) or labels.get(L_PROGRAM) != mine:',
+     '    if not isinstance(labels, dict):'),
+    ('EN-reap-nolaunch', 'bin/environment.py',
+     '    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None\n    if not m:\n        return False',
+     '    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None\n    if not m:\n        return True'),
+    ('EN-reap-other-boot', 'bin/environment.py',
+     '    if lboot != (boot_id() if boot is None else boot):\n        return False',
+     '    if False:\n        return False'),
+    ('EN-reap-live', 'bin/environment.py',
+     '    return now is not None and now != started',
+     '    return True'),
+    ('EN-reap-unreadable', 'bin/environment.py',
+     '    except OSError:\n        return False      # /proc can\'t say: alive, as far as this engine knows',
+     '    except OSError:\n        return True'),
+    ('EN-reap-row', 'bin/environment.py',
+     '            reap_row(labels, mine, cid, name.lstrip("/"), state)',
+     '            pass'),
+    ('RN-env-reap-start', 'bin/run.py',
+     '    env_mod.reap(prog)\n',
+     '    pass\n'),
+    # review F13: host paths reached the jailed seat through the runtime's error
+    # text, and through the call log's on the same channel. A seat gets a fixed
+    # reason it can act on; the text stays in the engine's own log (arms F3k to F3m)
+    ('EN-daemon-text', 'bin/environment.py',
+     '        raise Void(RUN_REFUSED)',
+     '        raise Void(f"the runtime refused the run: {(r.stderr or r.stdout).strip()[:300]}")'),
+    ('EN-daemon-note', 'bin/environment.py',
+     '        note(f"{spec[\'runtime\']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")',
+     '        pass'),
+    ('EN-log-text', 'bin/environment.py',
+     '        raise Void(LOG_REFUSED)',
+     '        raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
+    ('EN-log-note', 'bin/environment.py',
+     '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '        pass'),
+    # review F8: the container path had no file-size limit and no core limit, where
+    # every jail carries prlimit --fsize --core=0 (arm D2f2 on the argv; the daemon's
+    # own answer is the first-level arm L12)
+    ('EN-fsize', 'bin/environment.py',
+     '            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",',
+     '            "--ulimit", "core=0",'),
+    ('EN-core', 'bin/environment.py',
+     '            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",',
+     '            "--ulimit", f"fsize={FSIZE}",'),
+    # review F7: the fingerprint's walk went by path, so a directory swapped for a
+    # link to the outside while the walk ran was followed, and the walk's cost was
+    # not bounded. It goes by descriptor now (arms D6k, D6l, H1 to H3)
+    ('EN-work-nofollow-dir', 'bin/environment.py',
+     'OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC',
+     'OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC'),
+    ('EN-work-nofollow-file', 'bin/environment.py',
+     'OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK',
+     'OPEN_FILE = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK'),
+    ('EN-work-nonblock', 'bin/environment.py',
+     'OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK',
+     'OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC'),
+    ('EN-work-dirfd', 'bin/environment.py',
+     '                    fd = os.open(e.name, OPEN_DIR if is_dir else OPEN_FILE, dir_fd=dfd)',
+     '                    fd = os.open(e.name, OPEN_DIR if is_dir else OPEN_FILE)'),
+    ('EN-work-bound', 'bin/environment.py',
+     '        self.entries = 2 * cap_files',
+     '        self.entries = 10 ** 9'),
+    ('EN-work-depth', 'bin/environment.py',
+     '                    if depth < WORK_DEPTH:',
+     '                    if True:'),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',

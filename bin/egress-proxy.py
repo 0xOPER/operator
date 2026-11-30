@@ -432,8 +432,10 @@ def one_connection(sock, policy_path, log_path, resolve_fn, connect_fn, local):
         verdict, reason = "refused", str(e)
         reply(conn, b"403 Forbidden", reason)
     except Void as e:
+        # the cause can name a host path (the policy file): the log row keeps it, and
+        # a jailed client reads the fixed reason (review F13)
         verdict, reason = "refused", f"the boundary won't load: {e}"
-        reply(conn, b"403 Forbidden", reason)
+        reply(conn, b"403 Forbidden", "the boundary won't load; the operator's proxy log says why")
     except Exception as e:  # every connection gets its log row, whatever broke
         verdict, reason = "error", type(e).__name__
         reply(conn, b"502 Bad Gateway", reason)
@@ -950,6 +952,38 @@ def selftest():
             sb.close()
             check(slot_rep.startswith(b"HTTP/1.1 403") and b"too many connections" in slot_rep,
                   f"I4b exhausted SLOTS refuses excess connection: {slot_rep[:80]!r}")
+            # I5 a boundary that won't load answers a fixed reason: the cause can name
+            # the policy file, a host path, and stays in the log row alone, flattened
+            # as every reason there is (review F13)
+            f13_dir = os.path.join(base, "f13-sub")
+            os.makedirs(f13_dir, exist_ok=True)
+            fa, fb = socket.socketpair()
+            fb.sendall(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n")
+            fb.shutdown(socket.SHUT_WR)
+            one_connection(fa, os.path.join(f13_dir, "no-such-policy"), os.path.join(f13_dir, "f13.log"),
+                           fake_resolve, fake_connect, lambda _a: False)
+            f13_rep = b""
+            fb.settimeout(10)
+            try:
+                while True:
+                    chunk = fb.recv(4096)
+                    if not chunk:
+                        break
+                    f13_rep += chunk
+            except OSError:
+                pass
+            fb.close()
+            with open(os.path.join(f13_dir, "f13.log"), encoding="ascii") as f:
+                f13_row = f.read()
+            # the row keeps the cause as it keeps every reason (letters, digits and
+            # .:-_, 120 characters at most), so what is asked of it is the errno
+            # class, never the path: where the path sits depends on TMPDIR's length
+            check(f13_rep.startswith(b"HTTP/1.1 403") and b"the boundary won't load; the operator's proxy log" in f13_rep
+                  and b"won't read" not in f13_rep and b"Errno" not in f13_rep and b"No such file" not in f13_rep
+                  and "refused" in f13_row and "No such file or directory" in f13_row and "won t load" in f13_row
+                  and "proxy log" not in f13_row,
+                  f"I5 a boundary that won't load answers a fixed reason, its cause in the log row alone: "
+                  f"{f13_rep[-90:]!r} row={f13_row[-90:]!r}")
         finally:
             for fd_s in held_fds:
                 os.close(fd_s)

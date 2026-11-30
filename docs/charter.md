@@ -112,7 +112,7 @@ user = "1000:1000"                 # never root
 | `devices` | `gpu` binds the host's compute devices; a `/dev` path binds that device. Refused: the host's own memory, kernel log and console, anything under `/dev/net`, and whatever exists and is not a character device (a block device is the host's disk). A GPU is the owner's signed trust in the device: the NVIDIA runtime (`--gpus all`) is not a security boundary (`bin/environment.py --selftest`, arms V15b to V15f; rows `EN-device-net`, `EN-device-host`, `EN-device-kind`) |
 | `mounts` | host paths the environment may see, each `ro` or `rw`, at the same path inside |
 | `network` | `none`, or a reach profile (section 5) |
-| `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit (arm L4 of `bin/environment.py --first-level`, against a real daemon) |
+| `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit (arm L4 of `bin/environment.py --first-level`, against a real daemon). Every run also carries the jail's own limits on disk: no file past 512 MiB, no core file (arm L12) |
 | `user` | `uid:gid`, both above zero, and the engine's own uid, so the files a run writes stay the engine's |
 | `rootfs` | read-only unless a path is declared writable |
 | `writable` | tmpfs mounts with a size, for scratch space |
@@ -136,15 +136,16 @@ Rules (`bin/environment.py`, built):
   arm L9; `bin/spawn.py --selftest`, arm H1b; rows `EN-ruled-base`,
   `EN-door-run-dir`, `EN-front-run`, `SP-verify-base`).
 - No network, a read-only rootfs, every capability dropped, no new privileges,
-  a size-capped log, and memory, CPU, process and wall limits. A runaway is
-  killed by its memory limit. The room suite proves the argv against the
+  a size-capped log, memory, CPU, process and wall limits, and the jail's own
+  file-size and core limits. A runaway is killed by its memory limit. The
+  room suite proves the argv against the
   shipped fixture, which isolates nothing (`--selftest`, arms D2 to D4); what
   the daemon does with it is arms L1 to L9 of `--first-level`, which CI's
   battery job runs through `scripts/run-first-level-selftests.sh` with
   `OPERATOR_REQUIRE_LIVE=1`, where a skip is exit 2 and never a green suite
   (arms S1 to S1c, rows `EN-require-live`, `EN-scratch-build-fails`). Those
   arms have run green on one host, the Linux VM the review-fixes work used
-  (`first-level: OK (18 checks, live container arms)`, and under the
+  (`first-level: OK (26 checks, live container arms)`, and under the
   runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
   CI's first run with the switch has not happened as this is written.
 - A spec that mounts the host root, a container socket, a system directory, the
@@ -157,14 +158,36 @@ Rules (`bin/environment.py`, built):
   the run left in its work directory: every regular file's path and bytes,
   within a budget of 20,000 files and 1 GiB. Past the budget the rest is
   fingerprinted by name and size only, and the receipt says `workcap=1`. A
-  link is named, never read (`--selftest`, arm D6g); that is not yet true
-  under a race, since a directory swapped for a link while the walk runs can
-  still be read through (review F7, not fixed here). Artifact globs chosen
-  by the caller are not built: the whole work directory is hashed.
+  link is named, never read, under a race too: the tree is walked by
+  descriptor, each directory opened `O_DIRECTORY | O_NOFOLLOW` below its
+  parent's descriptor and each child opened relative to it, so a directory
+  swapped for a link while the walk runs is named and never followed, and
+  what is opened is read only after `fstat` says it is a regular file
+  (`--selftest`, arms D6g, D6l, H1: a process of the suite's own swaps a
+  directory and a file for links to the outside through hundreds of walks,
+  and no digest holds the outside bytes; rows `EN-work-nofollow-dir`,
+  `EN-work-nofollow-file`, `EN-work-nonblock`, `EN-work-dirfd`,
+  `EN-work-bytes`, `EN-work-link`). The walk is bounded: it names at most
+  40,000 entries (twice the file budget, directories and links included) and
+  descends at most 256 levels; past either the rest is not named, and the
+  receipt says so (`--selftest`, arms D6k, H2, H3; rows `EN-work-bound`,
+  `EN-work-depth`, `EN-work-cap`). One directory's listing is still read
+  whole, so that what is named past a bound is the same on every filesystem.
+  Artifact globs chosen by the caller are not built: the whole work
+  directory is hashed.
 - Signing a new environment spec is reserved to the owner. Once per environment.
 - `operator environment validate <dir>` checks the charter;
   `operator environment run <dir> --env NAME [--run NAME] -- <cmd...>` is the
   door.
+- A kill has a cause only on a witness. A run that exits 137 by the door's
+  own hand (its wall clock, the turn's end) is reported as such. Any other
+  137 is a memory kill only when the daemon says so: its flag at the exit,
+  or its event stream read once after the exit (an `oom` action for that
+  container, waited for two seconds at most), because the daemon can publish
+  the exit before it sets the flag. With no witness the run is killed with
+  its cause unknown, and the front door's note says so (`--selftest`, arms
+  D3c, D3d; `--first-level`, arm L4b; rows `EN-oom-witness`, `EN-oom-unknown`,
+  `EN-oom-note`).
 
 Rows gain `env = "<name>"`. A `run` row with an environment executes its check
 there, with the candidate export and the pinned oracle mounted.
@@ -188,8 +211,32 @@ request that never arrives whole is cut, and a call to the runtime that never
 answers is `void` (arms F3i, F3j; rows `EN-door-read-deadline`,
 `EN-runtime-deadline`). The output a run returns is read as a stream and cut
 at its cap, whatever the runtime's log holds (arms D5, D5b; rows `EN-cap`,
-`EN-log-stream`). Not yet carried into the container: the jail's file-size
-and core limits (review F8, not fixed here).
+`EN-log-stream`). A run is labelled with what it is (the environment, the
+program, the run, the attempt and the engine process that launched it), and
+no run outlives its engine: at the start of every tick and before a door
+opens, the engine removes what a dead engine of the same program left in the
+daemon, by id, with one call-log row `env-reap:<name>` per removal. It removes
+only what it can prove its own and unowned: the same program by label, and a
+launcher that is gone (no such pid, or a pid that started at another time).
+Another program's container, a live engine's, a run of an older engine that
+names no program or launcher, and a launcher of another boot are never touched
+(`bin/environment.py --selftest`, arms G0 to G4, against the shipped fixture;
+`bin/run.py --selftest`, arm D_reap; `--first-level`, arms L11 to L11e, on a
+real daemon; rows `EN-reap-*`, `RN-env-reap-start`). A refusal carries no
+host path to a seat: when the runtime, or the engine's call log, refuses a
+run, the seat's answer is a fixed reason it can act on, and the component's
+own text, which can name host paths, stays in the engine's log
+(`--selftest`, arms F3k to F3m; rows `EN-daemon-text`, `EN-daemon-note`,
+`EN-log-text`, `EN-log-note`).
+- The container is not weaker than the jail it replaces, on disk: every run
+  carries `--ulimit fsize=<FSIZE> --ulimit core=0`, so a file a run writes
+  stops at 512 MiB and none is a core file (`--selftest`, arm D2f2 on the
+  argv; `--first-level`, arm L12: a write past the limit dies with SIGXFSZ
+  and the file holds exactly the limit; rows `EN-fsize`, `EN-core`). A
+  contract row's check carries the jail's overlays it lacked: the generated
+  `/etc` identifiers (`passwd`, `hosts`, `machine-id`, `hostname`) and the
+  program's installed tree at `/env`, read-only (`--selftest`, arm E2c;
+  `--first-level`, arm L7c; row `CT-env-overlays`).
 
 ## 5. Reach
 
@@ -223,6 +270,10 @@ only).
 The proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`),
 wherever it sits: encrypted ClientHello would hide the real name behind an
 allowed front (`bin/egress-proxy.py --selftest`, arms K; row `EP-ech`).
+A boundary that won't load answers a jailed client with a fixed reason: the
+cause, which can name the policy file's host path, stays in the connection's
+log row, flattened as every reason there is (`--selftest`, arm I5; row
+`EP-load-path`).
 
 "Fetch only" holds by construction: no worker or manager holds a credential,
 and the broker stays the only door that has one.
@@ -662,7 +713,7 @@ each row by delegation.
 | # | Milestone | Un-rails | Status |
 |---|---|---|---|
 | M0 | Charter law | the signed plan | this document |
-| M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
+| M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | open |
