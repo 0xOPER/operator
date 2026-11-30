@@ -1910,6 +1910,20 @@ NEUTERS = [
     ('EN-door-survive', 'bin/environment.py',
      "                except Exception as e:   # one request never kills the seat's door for the turn",
      "                except KeyboardInterrupt as e:   # one request never kills the seat's door for the turn"),
+    # the CI flake of L4 (run 46429382758): the daemon can publish the exit before it sets
+    # OOMKilled, so the flag alone read a memory kill as "137, not by the memory limit". A 137
+    # the door did not cause is a memory kill only on a witness, the daemon's event stream read
+    # once after the exit; with none it is killed with its cause unknown, and the note says so
+    # (arms D3c, D3d)
+    ('EN-oom-witness', 'bin/environment.py',
+     '            oom = oom or memory_kill(cli, target, started)',
+     '            oom = oom or False'),
+    ('EN-oom-unknown', 'bin/environment.py',
+     '            oom = oom or memory_kill(cli, target, started)',
+     '            oom = oom or True'),
+    ('EN-oom-note', 'bin/environment.py',
+     '                "killed, cause unknown" if rc == 137 and not meta["aborted"] else "")',
+     '                "")'),
     # review F12: the door's two waits have deadlines, a request that never
     # arrives whole and a runtime call that never answers (arms F3i, F3j)
     ('EN-door-read-deadline', 'bin/environment.py',

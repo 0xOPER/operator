@@ -64,6 +64,7 @@ import json
 import os
 import pwd
 import re
+import select
 import shutil
 import socket
 import stat
@@ -124,6 +125,7 @@ LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
 KILL_GRACE = 30           # seconds a killed run gets to die before the door gives up on it
+WITNESS_WAIT = 2          # seconds the witness of a 137 reads the daemon's event stream for an `oom` logged late
 FAKE = os.path.join(ROOT, "test", "lib", "fake-container.py")
 # the worker's door: the environment socket a jail may carry when its seat holds env grants
 ENV_SOCK = "/op-envd.sock"        # the socket inside the jail
@@ -719,6 +721,43 @@ def _binds_ok(src, dst, mode):
             and ":" not in src and "," not in src and ":" not in dst and "," not in dst)
 
 
+def memory_kill(cli, target, since):
+    """Whether the daemon's own event stream says a run that exited 137 was killed
+    by its memory limit: an `oom` action for that container, read once after the
+    exit, so it does not race with it. The daemon can publish the exit before it
+    sets State.OOMKilled (CI run 46429382758: arm L4 read `exited 137 false`), so
+    the flag alone is not a cause. The read returns the moment the action is seen
+    and stops at WITNESS_WAIT seconds after it began, for an `oom` the daemon logs
+    after the `die`. A daemon that can't be asked says no: nothing is claimed
+    without a witness."""
+    until = time.time() + WITNESS_WAIT
+    try:
+        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(int(until)),
+                              "--filter", f"container={target}", "--format", "{{.Action}}"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        return False
+    try:
+        seen = b""
+        while True:
+            left = until - time.time()
+            if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+                return False      # the bound passed: no `oom` came
+            chunk = os.read(p.stdout.fileno(), 4096)
+            if not chunk:
+                return False      # the daemon ended the stream
+            seen += chunk
+            if b"oom" in (b"\n" + seen).split(b"\n"):
+                return True
+    except OSError:
+        return False
+    finally:
+        if p.poll() is None:
+            p.kill()   # the engine's own client, still held by its bound
+            p.wait()
+        p.stdout.close()
+
+
 def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
             cap=LOG_CAP, check=True, work_mount=True, abort=None, work_caps=None, run_dir=None,
             attempt=None):
@@ -772,13 +811,14 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     cname = "op-env-" + os.urandom(6).hex()
     argv = run_argv(cli, spec, name, cname, work, cmd, env_pairs, mounts, cwd, work_mount,
                     run_labels(prog, run_dir, attempt))
-    t0 = time.monotonic()
+    t0, started = time.monotonic(), time.time()   # the daemon's event stream is read from here
     r = runtime_sh(argv)
     if r.returncode != 0:
         # the daemon's text names host paths (the mount source it was creating): it
         # goes to the engine's log, and a seat gets a reason it can act on (review F13)
         note(f"{spec['runtime']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")
         raise Void(RUN_REFUSED)
+    target = cname if not re.fullmatch("[0-9a-f]{64}", r.stdout.strip()) else r.stdout.strip()
     timed_out, aborted, oom, gave_up, rc, out = False, False, False, False, None, b""
     floor = int(os.environ.get("OPERATOR_DISK_FLOOR") or 512 * 1024 * 1024)
     try:
@@ -803,6 +843,12 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
             time.sleep(POLL)
         if rc is None:
             rc = 125 if gave_up else 124
+        ran = round(time.monotonic() - t0, 3)   # the run's own time; what follows is the door's
+        if rc == 137 and not (timed_out or aborted):
+            # a 137 the door did not cause, with the flag still false, is not yet a cause: one
+            # bounded read of the daemon's event stream after the exit is the witness. With
+            # none the run stays killed with its cause unknown, and the front door says so
+            oom = oom or memory_kill(cli, target, started)
         logs = subprocess.Popen([cli, "logs", cname], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
@@ -823,7 +869,7 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     work_h, work_capped = work_digest(work, *(work_caps or (None, None)))
     meta = {"env": name, "image": DIGEST_RE.fullmatch(spec["image"]).group(1)[:16],
             "argv": hashlib.sha256(b"\0".join(c.encode("utf-8") for c in cmd)).hexdigest()[:16],
-            "rc": rc, "secs": round(time.monotonic() - t0, 3), "runtime": spec["runtime"],
+            "rc": rc, "secs": ran, "runtime": spec["runtime"],
             "oom": oom, "timed_out": timed_out, "aborted": aborted,
             "work": work_h, "work_capped": work_capped}
     return rc, out, meta
@@ -1349,7 +1395,8 @@ def cmd_run(argv):
         if out and not out.endswith(b"\n"):
             sys.stdout.buffer.write(b"\n")
         note = ("killed by its memory limit" if meta["oom"] else
-                "killed at its wall clock" if meta["timed_out"] else "")
+                "killed at its wall clock" if meta["timed_out"] else
+                "killed, cause unknown" if rc == 137 and not meta["aborted"] else "")
         print(f"environment: {name} rc={rc} secs={meta['secs']} receipt={cid}"
               + (f" ({note})" if note else ""), file=sys.stderr)
     return rc
@@ -1809,6 +1856,25 @@ def selftest():
         check(rc == 7, f"D3 the command's own exit code comes back: {rc}")
         (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
         check(rc == 137 and meta["oom"] is True, f"D3b a run killed by its memory limit says so: {meta}")
+        # D3c a 137 is not yet a cause (CI run 46429382758: arm L4 flaked with `exited 137
+        # false`): the daemon can publish the exit before it sets OOMKilled. The witness is
+        # the daemon's event stream, read once after the exit. Here the flag is late and the
+        # stream says oom: a memory kill. D3d a 137 with no witness (the run exits 137
+        # itself) is killed with its cause unknown, and the front door's note says so
+        os.environ["FAKE_OOM_LATE"] = "1"
+        try:
+            (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+        finally:
+            os.environ.pop("FAKE_OOM_LATE", None)
+        check(rc == 137 and meta["oom"] is True,
+              f"D3c a 137 whose flag is late is a memory kill when the daemon's event stream says oom: {meta}")
+        with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            fr = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c", "exit 137"])
+        check(fr == 137 and "killed, cause unknown" in said.getvalue()
+              and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
+              f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
+              f"{said.getvalue()[-120:]!r}")
         t0 = time.monotonic()
         (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
@@ -2508,6 +2574,44 @@ def first_level():
         rc, out, meta = run_env(prog, "t", work, [BB, "sleep", "60"], timeout=2)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 20,
               f"L5 the wall clock kills a long run: rc={rc} secs={time.monotonic() - t0:.0f}")
+        # L4b the same kill's witness on the real daemon: the daemon's event stream says oom for
+        # that container (memory_kill), and for a 137 with no witness (the run exits 137 itself: a
+        # container's init, pid 1, cannot SIGKILL itself from inside) it says nothing, within its bound.
+        # Both containers are this suite's own, launched here and removed by id
+        ran_id, plain_id = None, None
+        try:
+            since = time.time()
+            ran_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
+                         "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
+                         "--cap-drop", "ALL",
+                         "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                         "--", image, BB, "sh", "-c", 'x=aaaaaaaaaa; while :; do x="$x$x"; done']).stdout.strip()
+            plain_since = time.time()
+            plain_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
+                           "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
+                           "--cap-drop", "ALL",
+                           "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                           "--", image, BB, "sh", "-c", "exit 137"]).stdout.strip()
+            for cid_ in (ran_id, plain_id):   # the exits, as the door waits for them: on the daemon's word
+                deadline = time.monotonic() + 30
+                while sh([cli, "inspect", "--format", "{{.State.Status}}", cid_]).stdout.strip() == "running"                         and time.monotonic() < deadline:
+                    time.sleep(POLL)
+            t0b = time.monotonic()
+            witnessed = memory_kill(cli, ran_id, since)
+            t_wit = time.monotonic() - t0b
+            t0b = time.monotonic()
+            unwitnessed = memory_kill(cli, plain_id, plain_since)
+            t_un = time.monotonic() - t0b
+            plain_state = sh([cli, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", plain_id])
+            check(witnessed is True and unwitnessed is False and t_un < WITNESS_WAIT + 10
+                  and plain_state.returncode == 0 and plain_state.stdout.strip() == "137 false",
+                  f"L4b the witness on the real daemon: the event stream says oom for a memory kill and "
+                  f"nothing for a 137 with no witness (took {t_wit:.1f}s and {t_un:.1f}s): {witnessed} "
+                  f"{unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
+        finally:
+            for cid_ in (ran_id, plain_id):
+                if cid_:
+                    sh([cli, "rm", "-f", cid_])
         # L11 what a dead engine leaves behind, on the real daemon (review F6): the
         # twin of the review's reproduction, with the daemon's own containers. While
         # its engine lives, a run is never another engine's to remove; the engine

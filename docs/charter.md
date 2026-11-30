@@ -165,6 +165,15 @@ Rules (`bin/environment.py`, built):
 - `operator environment validate <dir>` checks the charter;
   `operator environment run <dir> --env NAME [--run NAME] -- <cmd...>` is the
   door.
+- A kill has a cause only on a witness. A run that exits 137 by the door's
+  own hand (its wall clock, the turn's end) is reported as such. Any other
+  137 is a memory kill only when the daemon says so: its flag at the exit,
+  or its event stream read once after the exit (an `oom` action for that
+  container, waited for two seconds at most), because the daemon can publish
+  the exit before it sets the flag. With no witness the run is killed with
+  its cause unknown, and the front door's note says so (`--selftest`, arms
+  D3c, D3d; `--first-level`, arm L4b; rows `EN-oom-witness`, `EN-oom-unknown`,
+  `EN-oom-note`).
 
 Rows gain `env = "<name>"`. A `run` row with an environment executes its check
 there, with the candidate export and the pinned oracle mounted.

@@ -12,7 +12,8 @@ that a container held. bin/environment.py --first-level proves the real daemon.
 
 records: $FAKE_CONTAINER_DIR (the caller names it; without it nothing runs)
 special command text: __fake_oom__ marks the run as killed by its memory limit
-special env: FAKE_RUN_REFUSAL, when set, is printed by `run` as a daemon's refusal (rc 125)
+special env: FAKE_RUN_REFUSAL, when set, is printed by `run` as a daemon's refusal (rc 125);
+  FAKE_OOM_LATE, when set, is the daemon that publishes the exit before it sets OOMKilled
 """
 import json
 import os
@@ -115,6 +116,14 @@ def main(argv):
                 if all(any(kv == w or kv.partition("=")[0] == w for kv in labels) for w in wanted):
                     out(n[:-len(".argv.json")])
         return 0
+    if argv[1] == "events":
+        # the witness of a 137 (bin/environment.py memory_kill): the actions of one container
+        name = next((a.partition("=")[2] for a in argv if a.startswith("container=")), "")
+        acts = ["create", "start"] + (["oom"] if os.path.exists(rec(name, ".oom")) else []) \
+            + (["die"] if os.path.exists(rec(name, ".rc")) else [])
+        for a in acts:
+            out(a)
+        return 0
     if argv[1] == "run" and os.environ.get("FAKE_RUN_REFUSAL"):
         out(os.environ["FAKE_RUN_REFUSAL"], file=sys.stderr)   # refused as a daemon does
         return 125
@@ -163,7 +172,7 @@ def main(argv):
                 rc, status = f.read().strip() or "0", "exited"
         else:
             rc, status = "0", "running"
-        oom = "true" if os.path.exists(rec(name, ".oom")) else "false"
+        oom = "false" if os.environ.get("FAKE_OOM_LATE") else "true" if os.path.exists(rec(name, ".oom")) else "false"
         out(argv[argv.index("--format") + 1]
             .replace("{{.State.Status}}", status)
             .replace("{{.State.ExitCode}}", rc)
