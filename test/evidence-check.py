@@ -353,6 +353,35 @@ def main():
           and "reviewed-only unless its hollow twins stay red" in lint_out.getvalue(),
           f"E4 an unanchored row carries the label instead of a refusal: {lint_out.getvalue()}")
 
+    # --- the linters' configs and twin (the M3 review's N3). A linter finds nothing wrong
+    # with an empty file, so its empty twin stayed green and every honest lint and type
+    # row collapsed to reviewed-only: such a row runs the one-line twin alone, and a
+    # green is kept on that verdict. Every config the tools read is sealed (the live
+    # arm is the first level's N4f): the names here are each tool's own discovery ---
+    import derive as dv_n3
+    lint_n3 = {"id": "lint.ruff", "kind": "run", "evidence": "sealed"}
+    check(ct.twin_marks(lint_n3) == ("line",) and ct.twin_marks({"id": "vet.go"}) == ("line",)
+          and ct.twin_marks(sealed) == ("twin", "line")
+          and ct.twin_marks({"id": "tests.unittest"}) == ("twin", "line")
+          and ct.LINT_IDS <= dv_n3.DERIVED_IDS
+          and judge_twin(lint_n3, 0, None, 1) == (0, {"line": LINE_RED}, b"")
+          and judge_twin(lint_n3, 0, None, 0) == (0, {"line": LINE_GREEN}, b"")
+          and result_evidence(lint_n3, 0, {"line": LINE_GREEN}) == REVIEWED_ONLY
+          and result_evidence(lint_n3, 0, {"line": LINE_RED}) == "sealed"
+          and kept_result(lint_n3, 0, {"line": LINE_RED}) is True
+          and kept_result(lint_n3, 0, {"twin": TWIN_RED}) is False
+          and not kept_result(sealed, 0, {"line": LINE_RED}),
+          "N3 a linter or a type check runs the one-line twin alone, and a green is kept on its verdict")
+    check({"ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml", ".flake8",
+           "mypy.ini", ".mypy.ini", "clippy.toml", ".clippy.toml", ".cargo/config.toml", ".cargo/config",
+           "**/tsconfig.json", ".gitignore", "**/.gitignore", ".ignore", "**/.ignore"} <= set(ct.RUNNER_CONFIG_NAMES)
+          and ct._match_repo_glob("src/ruff.toml", "**/ruff.toml")
+          and ct._match_repo_glob("web/app/tsconfig.json", "**/tsconfig.json")
+          and ct._match_repo_glob("pkg/pyproject.toml", "**/pyproject.toml")
+          and not ct._match_repo_glob("src/ruff.toml", ".ruff.toml")
+          and "src/anything.py" not in ct.RUNNER_CONFIG_NAMES,
+          "N3b every config the linters read is sealed, nested and ignore files among them")
+
     # --- a control is measured as the row it is (the review's N1). Before: a control
     # ran bare (no base probe, no twin) and filed a green that overwrote the control's
     # own measured result in the call log, and the promote gate read any green ---

@@ -105,7 +105,21 @@ RUNNER_CONFIG_NAMES = (
     "Makefile", "GNUmakefile", "Cargo.toml", "build.rs",
     "package.json", "tsconfig.json",
     "**/conftest.py", "**/*.pth", "jest.config.*", "vitest.config.*", ".mocharc.*",
+    # the linters' and type checks' own (the M3 review's N3), each from the tool's
+    # discovery: ruff reads the closest ruff.toml, .ruff.toml or pyproject.toml up
+    # the tree and the ignore files of every directory; flake8, mypy and clippy read
+    # one file at the root; cargo its .cargo/config; tsc each project's tsconfig
+    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",
+    ".gitignore", "**/.gitignore", ".ignore", "**/.ignore",
+    ".prettierignore", "**/.prettierignore",
+    ".flake8", "mypy.ini", ".mypy.ini", "clippy.toml", ".clippy.toml",
+    ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",
 )
+# the derived rows that look for what is wrong in a body (bin/derive.py, _linters): a
+# linter or a type check finds nothing wrong with an empty file, so its empty twin says
+# nothing about whether it tests the work; the one-line twin, a body no parser reads as
+# code, is the one that does (the M3 review's N3)
+LINT_IDS = frozenset(("lint.ruff", "lint.flake8", "type.mypy", "type.tsc", "lint.cargo", "vet.go"))
 TRIVIAL_CMDS = {"true", "false", ":", "pass", "exit 0", "exit 1", "echo ok"}
 # --- evidence (docs/charter.md section 8) ---
 REVIEWED_ONLY = "reviewed-only"                 # no row writes it: the engine sets it on a result
@@ -933,7 +947,11 @@ def twinnable(row):
 
 
 def twin_marks(row):
-    """The marks a green of this row is filed with: the verdict of each twin it runs."""
+    """The marks a green of this row is filed with: the verdict of each twin it runs.
+    A linter or a type check (LINT_IDS) runs the one-line twin only: nothing is wrong
+    with an empty file, so its empty twin would stay green whatever the row measures."""
+    if row["id"] in LINT_IDS:
+        return ("line",)
     return TWIN_MARKS
 
 
@@ -1571,12 +1589,18 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
     the same way (pin first, the diff outside the oracle, runner configs pinned) and
     then every body the seal does not pin is emptied, so the twin cannot read an
     oracle the candidate could not; hollow="line" is the one-line twin, every body
-    replaced by one line of text instead. mutate is one mutant of the candidate's
+    replaced by one line of text instead. A row runs the twins twin_marks names
+    (a linter the one-line one only): asked for another, this returns None, it did
+    not run. mutate is one mutant of the candidate's
     source, (path, start, end, replacement), laid over the export instead. twin=True
     runs a green row once against each twin (a row that stays green on either
     carries the reviewed-only label, an expect_base_fail one refuses) and then, for
     a row with a mutation floor, its own tests against the mutants of its changed
     source."""
+    if hollow and (hollow is True and "twin" not in twin_marks(row)
+                   or hollow == "line" and "line" not in twin_marks(row)):
+        # the twin this row does not run (a linter's empty twin): it did not run
+        return None, None, "twin-not-run", {}
     raw_pin = os.environ.get("CONTRACT_PIN")
     if row["oracle"] and not raw_pin:
         raise Void(f"row {row['id']}: sealed row requires CONTRACT_PIN; refusing to pin candidate tip")
@@ -3711,20 +3735,20 @@ def first_level():
     with open(os.path.join(prog, "tools", "x.txt"), "w") as f:
         f.write("tool\n")
 
-    def prog_with(row_cmd, extra=""):
+    def prog_with(row_cmd, extra="", row_id="a.check"):
         with open(os.path.join(prog, "contract.toml"), "w") as f:
-            f.write(f'schema = 2\n[[row]]\nid = "a.check"\nstage = "s"\ndesc = "one check"\n'
+            f.write(f'schema = 2\n[[row]]\nid = "{row_id}"\nstage = "s"\ndesc = "one check"\n'
                     f'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = {json_str(row_cmd)}\n{extra}')
 
     def json_str(s):
         return json.dumps(s)
 
-    def run_row(env_extra=None, arm="a"):
+    def run_row(env_extra=None, arm="a", row_id="a.check"):
         logf = os.path.join(base, "cl.tsv")
         e = {**os.environ, "CONTRACT_REPO": repo, "CONTRACT_TIP": "HEAD", "CONTRACT_ARM": arm,
              "CALL_LOG_FILE": logf}
         e.update(env_extra or {})
-        return subprocess.run([sys.executable, os.path.abspath(__file__), "run", prog, "a.check"],
+        return subprocess.run([sys.executable, os.path.abspath(__file__), "run", prog, row_id],
                               capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL)
 
     # D8 the research citation law, live: a saved source greens an honest
@@ -4040,6 +4064,18 @@ def first_level():
         logtext = f.read()
     check("line=line-red,twin=hollow-green" in logtext and "line=line-green,twin=hollow-red" in logtext,
           f"TWIN-L both twins' verdicts are in the chain: {logtext[-300:]}")
+    # TWIN-LT (the M3 review's N3) a linter's twin is the one-line one: nothing is wrong
+    # with an empty file, so the empty twin is not run for a derived linter's id; the
+    # one-line twin is red, and the row keeps its label, its filed row carrying that
+    # verdict alone (the same check under another id was reviewed-only, TWIN-L)
+    prog_with("python3 -m compileall -q src", row_id="lint.ruff")
+    r = run_row(arm="tw5", row_id="lint.ruff")
+    check(r.returncode == 0 and "evidence=author-reachable" in r.stdout and REVIEWED_ONLY not in r.stdout,
+          f"TWIN-LT a linter row is judged by its one-line twin alone: {r.stdout}{r.stderr}")
+    with open(os.path.join(base, "cl.tsv")) as f:
+        lt_rows = [ln for ln in f.read().splitlines() if "row=lint.ruff" in ln and "arm=tw5" in ln]
+    check(len(lt_rows) == 1 and "line=line-red" in lt_rows[0] and "twin=" not in lt_rows[0],
+          f"TWIN-LT its filed row carries the one-line twin's verdict alone: {lt_rows}")
     # G the gpu row: on a GPU host the nodes land inside the check jail (their
     # own dev mounts past the fresh /dev); on a gpu-less host the row Voids
     # with the fix named -- never a mysterious CUDA init failure
@@ -4381,6 +4417,55 @@ def first_level():
     check(len(by_rows) == 1 and "line=line-green" in by_rows[0] and "twin=hollow-red" in by_rows[0]
           and "rc=1" in by_rows[0],
           f"N4e the refusal is filed once, with both twins' verdicts beside it: {by_rows}")
+    # N4f (the M3 review's N3) every config a linter reads is pinned: one the candidate
+    # plants, at the root or beside the code, is not in a sealed row's export, so it
+    # cannot silence the row. The linter is a stand-in of the engine's (in $PROG): it
+    # reads the closest config up the tree, as ruff does, and flags a file that is
+    # not code
+    with open(os.path.join(prog, "tools", "lint.py"), "w") as f:
+        f.write("import ast, pathlib, sys\n"
+                "for cfg in (pathlib.Path('src/ruff.toml'), pathlib.Path('.ruff.toml')):\n"
+                "    if cfg.exists() and 'exclude' in cfg.read_text():\n"
+                "        print('everything excluded by', cfg)\n"
+                "        sys.exit(0)\n"
+                "bad = []\n"
+                "for p in pathlib.Path('src').glob('*.py'):\n"
+                "    try:\n"
+                "        ast.parse(p.read_text())\n"
+                "    except SyntaxError:\n"
+                "        bad.append(str(p) + ' (syntax)')\n"
+                "    if 'BAD' in p.read_text():\n"
+                "        bad.append(str(p))\n"
+                "print('violations:', bad)\n"
+                "sys.exit(1 if bad else 0)\n")
+    with open(os.path.join(prog, "contract.toml"), "w") as f:
+        f.write(
+            'schema = 2\n'
+            '[[row]]\nid = "lint.ruff"\nstage = "s"\ndesc = "a sealed lint row"\nkind = "run"\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "python3 -I $PROG/tools/lint.py"\n'
+            'oracle = ["tests/t.txt"]\n'
+        )
+    with open(os.path.join(repo, "src", "bad.py"), "w") as f:
+        f.write("x = 'BAD'\n")
+    with open(os.path.join(repo, ".ruff.toml"), "w") as f:
+        f.write('exclude = ["*"]\n')
+    with open(os.path.join(repo, "src", "ruff.toml"), "w") as f:
+        f.write('exclude = ["*"]\n')
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "a violation and the configs that hide it", cwd=repo)
+    ebf_silenced = git("rev-parse", "HEAD", cwd=repo)
+    ok_cf, recs_cf, sum_cf = evaluate_task_machine_rows(
+        prog, repo, ebf_silenced, ebf_base, "ebf4", "lint.ruff", call_log_path=logf)
+    check(not ok_cf and recs_cf[0]["rc"] == 1 and "src/bad.py" in recs_cf[0]["tail"],
+          f"N4f a config the candidate plants cannot silence a sealed lint row: {sum_cf} "
+          f"{recs_cf[0]['tail'][-200:]}")
+    git("rm", "-q", "src/bad.py", ".ruff.toml", "src/ruff.toml", cwd=repo)
+    git("commit", "-qm", "the violation fixed", cwd=repo)
+    ebf_clean = git("rev-parse", "HEAD", cwd=repo)
+    ok_cl, recs_cl, sum_cl = evaluate_task_machine_rows(
+        prog, repo, ebf_clean, ebf_base, "ebf5", "lint.ruff", call_log_path=logf)
+    check(ok_cl and recs_cl[0]["rc"] == 0 and recs_cl[0]["evidence"] == "sealed",
+          f"N4g an honest sealed lint row is sealed, judged by its one-line twin: {recs_cl}")
 
     # N5 pytest-guard in-process sabotage rejection (os._exit(0), atexit, monkeypatch, runtime skip,
     # sys._getframe / oracle-read audit hook), nested/file/glob oracle, & test_paths transplantation

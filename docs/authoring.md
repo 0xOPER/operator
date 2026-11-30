@@ -315,9 +315,12 @@ The default derives from the shape, and an explicit label that lies refuses:
   cannot fail on wrong work, so its result carries `reviewed-only`
   (`twin=hollow-green` or `line=line-green` in the call log), its receipts say
   so, the reviewer's pack says so beside the row, and every task that rests on
-  the row is only as strong as it. A `git` row
-  that only `require`s paths is its own hollow twin. The label changes no exit
-  code and blocks no promotion; `evidence = "reviewed-only"` in a row refuses.
+  the row is only as strong as it. A linter or a type check among the derived
+  rows (`lint.ruff`, `lint.flake8`, `type.mypy`, `type.tsc`, `lint.cargo`,
+  `vet.go`) runs the one-line twin alone: nothing is wrong with an empty file,
+  and its empty twin said nothing. A `git` row that only `require`s paths is
+  its own hollow twin. The label changes no exit code and blocks no promotion;
+  `evidence = "reviewed-only"` in a row refuses.
 
 ### The twin law (`control`) and differential falsifiability (`expect_base_fail`)
 

@@ -515,7 +515,11 @@ More power to act needs stronger evidence law, not weaker.
   tests it does not name (`docs/authoring.md`, a derived baseline). Linters and
   type checks are their own rows: ruff, flake8 and mypy by their config, tsc by
   `tsconfig.json`, go vet and cargo clippy with their toolchain, each pinning
-  the config it reads. The pin runs every derived row twice, on the tree (the
+  the config it reads; every config the tool reads is sealed in the row's
+  export, from the tool's own discovery (ruff's nested `ruff.toml` and
+  `pyproject.toml` and its ignore files among them), so a config the candidate
+  plants cannot silence the row. The pin runs every derived row twice, on the
+  tree (the
   red ones are the known-red baseline) and on a hollow twin, and prints which
   rows stay green there (`bin/derive.py --first-level`, arms L1b and L4); it
   files nothing, and `run.py start` holds its record (`derived_hollow` in
@@ -539,8 +543,12 @@ More power to act needs stronger evidence law, not weaker.
   row. So `sealed` promises this much: the check went red on both hollow twins
   before it was green on the candidate. A check that needs one byte, one line,
   or any letter or digit of a file the seal does not pin is caught; one that
-  needs a specific word of a file is not, and that weakness rides the review. A git row that only requires paths is its own hollow
-  twin. No row writes the label: a `reviewed*` key is an unknown key, and
+  needs a specific word of a file is not, and that weakness rides the review.
+  One class runs the one-line twin alone: a linter or a type check (the derived
+  `lint.*`, `type.*`, `vet.go`), because nothing is wrong with an empty file
+  and its empty twin stayed green whatever it measured. A `git` row that only
+  requires paths is its own hollow twin. No row writes the label: a `reviewed*`
+  key is an unknown key, and
   `evidence = "reviewed-only"` refuses at validate. The label refuses nothing: a
   green stays green and promotes as the law already allows. A result filed
   before the twin existed is not kept; the engine files it again. A derived
@@ -698,6 +706,7 @@ control is removed.
 | no mutant is not a met floor | a floor above zero on a source the generator made no mutant of read green with nothing measured; the generator had no arithmetic, constant, loop or return to mutate | rows `CT-mut-no-mutant`, `CT-mut-wide`, `CT-mut-unmeasured-receipt`, `AM-wide-opt-in`, `AM-wide-arith`, `AM-wide-aug`, `AM-wide-const`, `AM-wide-loop`, `AM-wide-ret`, `AM-wide-kill` (`test/evidence-check.py`, `bin/contract.py --first-level`, `scripts/ast-mutants.py --selftest`) |
 | the digest reads what the results earned | a digest that trusted the contract on disk read `sealed` for rows that had earned `reviewed-only`, and counted a row added after the pass | rows `CT-mix-passed`, `-missing`, `-named`, `RN-report-passed`, `RN-claims-earned`, `RN-receipts-why` |
 | a human row counts when its ruling verifies, once | any file that said `kind: row` counted as a signed ruling, and one signed row counted twice | rows `RN-digest-human`, `RN-human-verify`, `-shape`, `CT-mix-human-once` (`bin/run.py --selftest`, arm OP4c; `test/evidence-check.py`) |
+| every config a linter reads is sealed, and a linter is judged by its one-line twin | a config the candidate plants (a nested `ruff.toml`, an ignore file) silenced a sealed lint row; an honest one read `reviewed-only` on its empty twin | rows `CT-config-linters`, `CT-lint-twin`, `CT-lint-twin-run`, `DV-lint-twin`, `DV-hollow-body` (`test/evidence-check.py`; the first levels of `contract.py`, arm N4f, and `derive.py`, arm L5) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |

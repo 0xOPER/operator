@@ -2812,6 +2812,28 @@ NEUTERS = [
     ('RV-human-verdict', RV,
      '    return (seats.get(who) or {}).get("human") is True',
      '    return False', "bin/review.py --selftest"),
+    # the linters' configs and twin (the M3 review's N3): every config the tools read is
+    # sealed in a row's export, and a linter or a type check runs the one-line twin alone
+    ('CT-lint-twin', CT,
+     '    if row["id"] in LINT_IDS:\n        return ("line",)',
+     '    if False:\n        return ("line",)', 'test/evidence-check.py'),
+    ('CT-lint-twin-run', CT,
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)):',
+     '    if False:', 'bin/contract.py --first-level'),
+    ('CT-config-linters', CT,
+     '    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",\n'
+     '    ".gitignore", "**/.gitignore", ".ignore", "**/.ignore",\n'
+     '    ".prettierignore", "**/.prettierignore",\n'
+     '    ".flake8", "mypy.ini", ".mypy.ini", "clippy.toml", ".clippy.toml",\n'
+     '    ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",',
+     '    ".mypy.ini",', 'test/evidence-check.py'),
+    ('DV-lint-twin', DV,
+     '        body = b"" if "twin" in contract_mod.twin_marks(row) else contract_mod.HOLLOW_LINE',
+     '        body = b""', 'bin/derive.py --first-level'),
+    ('DV-hollow-body', DV,
+     '    empty = git("hash-object", "-w", "--stdin", stdin=body).strip()',
+     '    empty = git("hash-object", "-w", "--stdin", stdin=b"").strip()'),
     ('RV-reviewed-only-note', RV,
      '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
      '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',

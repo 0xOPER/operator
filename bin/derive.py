@@ -30,8 +30,10 @@ twice at the commit, through the same jail every check runs in: once on the
 tree, which says which rows are red there (the known-red baseline: done then
 means no new red), and once on a hollow twin of it, the same paths with every
 file outside the row's oracle emptied. A row that stays green on the hollow
-twin cannot fail on wrong work by itself, and the pin prints that it does. The
-pin reports and files nothing; run.py start holds its record (run.json's
+twin cannot fail on wrong work by itself, and the pin prints that it does (a
+linter or a type check reads its one-line twin instead: nothing is wrong with
+an empty file, and a body that is no parser's code is). The pin reports and
+files nothing; run.py start holds its record (run.json's
 derived_hollow), and there the `reviewed-only` label reads hollow_green
 (docs/charter.md section 8, bin/contract.py).
 
@@ -326,10 +328,11 @@ def to_toml(rows):
     return "\n".join(out)
 
 
-def hollow_twin(repo, commit, keep, match_glob):
+def hollow_twin(repo, commit, keep, match_glob, body=b""):
     """A hollow twin of the tree at `commit` (docs/charter.md section 8): the
     same paths, in a scratch clone, with every file outside `keep` emptied to
-    zero bytes. Links and submodules stay as they are (an emptied link exports
+    zero bytes, or holding `body` (the one-line twin: bin/contract.py's
+    HOLLOW_LINE). Links and submodules stay as they are (an emptied link exports
     nothing). Returns (clone, commit, files emptied); the clone carries the
     export line a check's export needs."""
     import contract as contract_mod
@@ -353,7 +356,7 @@ def hollow_twin(repo, commit, keep, match_glob):
                        capture_output=True, stdin=subprocess.DEVNULL, env=env)
     if r.returncode != 0:
         raise Void(f"the hollow twin's clone refused: {(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
-    empty = git("hash-object", "-w", "--stdin", stdin=b"").strip()
+    empty = git("hash-object", "-w", "--stdin", stdin=body).strip()
     rows, hollowed = [], 0
     for rec in git("ls-tree", "-r", "-z", commit).split(b"\0"):
         if not rec:
@@ -367,7 +370,8 @@ def hollow_twin(repo, commit, keep, match_glob):
     git("update-index", "--index-info", stdin=b"".join(rows))
     tree = git("write-tree").decode("ascii").strip()
     twin = git("commit-tree", tree, "-p", commit, "-m",
-               "hollow twin: every file outside the oracle emptied").decode("ascii").strip()
+               "hollow twin: every file outside the oracle emptied" if not body
+               else "one-line twin: every file outside the oracle one line of text").decode("ascii").strip()
     info = os.path.join(clone, ".git", "info")
     os.makedirs(info, exist_ok=True)
     with open(os.path.join(info, "attributes"), "w", encoding="utf-8") as f:
@@ -376,16 +380,20 @@ def hollow_twin(repo, commit, keep, match_glob):
 
 
 def hollow_of(row, prog, repo, commit):
-    """What the row does on a hollow twin of the commit: the pin's oracle and
-    runner configs over a tree whose every other file is empty. A row that
-    stays green (`hollow_green`) cannot fail on wrong work by itself. The fact
-    only, in the record the pin returns: the reviewed-only label reads it where
-    run.py start holds that record (bin/contract.py, pin_twin). The twin's clone
-    is gone when this returns, and nothing is filed."""
+    """What the row does on its hollow twin of the commit: the pin's oracle and
+    runner configs over a tree whose every other file is empty -- or, for a
+    linter or a type check, holds one line of text (bin/contract.py,
+    twin_marks: nothing is wrong with an empty file). A row that stays green
+    (`hollow_green`) cannot fail on wrong work by itself. The fact only, in the
+    record the pin returns: the reviewed-only label reads it where run.py start
+    holds that record (bin/contract.py, pin_twin). The twin's clone is gone
+    when this returns, and nothing is filed."""
     import contract as contract_mod
     room = None
     try:
-        clone, twin, _hollowed = hollow_twin(repo, commit, row["oracle"], contract_mod._match_repo_glob)
+        body = b"" if "twin" in contract_mod.twin_marks(row) else contract_mod.HOLLOW_LINE
+        clone, twin, _hollowed = hollow_twin(repo, commit, row["oracle"], contract_mod._match_repo_glob,
+                                             body)
         room = os.path.dirname(clone)
         saved = os.environ.get("CONTRACT_REPO")
         os.environ["CONTRACT_REPO"] = clone
@@ -746,19 +754,33 @@ def selftest():
         _commit_all(r, "link", _git_env())
         head, _files, _read = tree_of(r)
         clone, twin, hollowed = hollow_twin(r, head, ["tests"], contract_mod._match_repo_glob)
+        clone_l, twin_l, hollowed_l = hollow_twin(r, head, ["tests"], contract_mod._match_repo_glob,
+                                                  body=contract_mod.HOLLOW_LINE)
         try:
             shown = subprocess.run(["git", "-C", clone, "ls-tree", "-r", twin],
                                    capture_output=True, text=True).stdout
+            shown_l = subprocess.run(["git", "-C", clone_l, "ls-tree", "-r", twin_l],
+                                     capture_output=True, text=True).stdout
             nothing = subprocess.run(["git", "-C", clone, "hash-object", "--stdin"], input=b"",
                                      capture_output=True).stdout.decode().strip()
+            one_line = subprocess.run(["git", "-C", clone_l, "hash-object", "--stdin"],
+                                      input=contract_mod.HOLLOW_LINE, capture_output=True).stdout.decode().strip()
             oids = {ln.split("\t")[1]: ln.split()[2] for ln in shown.splitlines()}
+            oids_l = {ln.split("\t")[1]: ln.split()[2] for ln in shown_l.splitlines()}
             check(hollowed == 2 and len(oids) == 5 and oids["src/a.py"] == nothing and oids["src/b.py"] == nothing
                   and oids["tests/test_a.py"] != nothing and oids["tests/data.json"] != nothing
                   and shown.count("120000 blob") == 1
                   and open(os.path.join(clone, ".git", "info", "attributes")).read().strip() == contract_mod.ATTRIBUTES,
                   f"I the hollow twin empties what's outside the oracle and keeps the links: {oids}")
+            # I2 the one-line twin (a linter's): the same paths, every file outside the
+            # oracle holding the engine's one line of text
+            check(hollowed_l == 2 and len(oids_l) == 5 and oids_l["src/a.py"] == one_line
+                  and oids_l["src/b.py"] == one_line and one_line != nothing
+                  and oids_l["tests/test_a.py"] != one_line and oids_l["tests/data.json"] != one_line,
+                  f"I2 the one-line twin gives what's outside the oracle one line of text: {oids_l}")
         finally:
             shutil.rmtree(os.path.dirname(clone), ignore_errors=True)
+            shutil.rmtree(os.path.dirname(clone_l), ignore_errors=True)
         # J the names a caller gives are names (review F16: --seat 'w"]...' used
         # to land in the TOML as markup): a seat name or no rows
         r = repo_of({"Makefile": "test:\n\ttrue\n"})
@@ -890,6 +912,33 @@ def first_level():
             log = os.path.join(home, "call-log.tsv")
             check(not os.path.exists(log) or "check:tests.unittest" not in open(log).read(),
                   "L3 the pin files no result: the baseline is reported, never recorded as a check")
+            # L5 (the M3 review's N3) a linter's twin is the one-line one: a check that
+            # passes empty files, as a linter does, stays green on the hollow twin of the
+            # commit; under a derived linter's id it reads the one-line twin instead and
+            # fails there, so the pin no longer says it cannot fail on wrong work
+            prog_l = os.path.join(base, "prog-lint")
+            shutil.copytree(prog_h, prog_l)
+            LROW = ('[[row]]\nid = "{rid}"\nstage = "verify"\ndesc = "a check that passes empty files"\n'
+                    'kind = "run"\nseat = "writer"\nreviewer = "reviewer"\n'
+                    'cmd = "python3 -m compileall -q src"\noracle = ["pyproject.toml"]\n')
+            with open(os.path.join(prog_l, "contract.toml"), "w", encoding="utf-8") as f:
+                f.write("schema = 2\n\n" + LROW.format(rid="type.mypy") + LROW.format(rid="compile.check"))
+            doc_l = contract_mod.load(prog_l)
+            old_pin_l, old_repo_l = os.environ.get("CONTRACT_PIN"), os.environ.get("CONTRACT_REPO")
+            os.environ["CONTRACT_PIN"], os.environ["CONTRACT_REPO"] = green_sha, parent
+            try:
+                h_lint = hollow_of(doc_l["by_id"]["type.mypy"], prog_l, parent, green_sha)
+                h_plain = hollow_of(doc_l["by_id"]["compile.check"], prog_l, parent, green_sha)
+            finally:
+                for k, v in (("CONTRACT_PIN", old_pin_l), ("CONTRACT_REPO", old_repo_l)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            check(h_lint == {"hollow_rc": 1, "hollow_green": False}
+                  and h_plain == {"hollow_rc": 0, "hollow_green": True},
+                  f"L5 a linter reads the one-line twin and fails on it; another row reads the "
+                  f"empty one and passes: {h_lint} {h_plain}")
         finally:
             for k in ("CONTRACT_PIN", "CONTRACT_REPO"):
                 os.environ.pop(k, None)
