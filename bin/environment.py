@@ -1451,6 +1451,41 @@ def selftest():
         check(read_refusal(os.path.join(base, "datasets"), read_roots(prog)) is None
               and read_refusal("datasets", read_roots(prog)) is not None,
               "V20 a plain data directory passes the law; a relative path never does")
+        # V20c the fence of bin/team.py (crosses_engine) is what refuses a read
+        # path at or above an engine root, the program a root here: the mount
+        # law answers first, with its own wording, for a mount and a read alike
+        for above, label in ((os.path.dirname(home), "above the state"),
+                             (os.path.dirname(prog), "above the program")):
+            r_fence = read_refusal(above, read_roots(prog))
+            check(r_fence is not None and "names an ancestor of it" in r_fence,
+                  f"V20c a read path {label} refuses on the fence, with its wording: {r_fence}")
+        # V20d with OPERATOR_HOME unset the state root a read path must avoid is
+        # the one bin/team.py computes (engine_roots, reached through extra_roots)
+        xdg_read = os.path.join(base, "xdg-read")
+        old_xdg_read = os.environ.get("XDG_STATE_HOME")
+        os.environ.pop("OPERATOR_HOME", None)
+        os.environ["XDG_STATE_HOME"] = xdg_read
+        try:
+            r_default = read_refusal(os.path.join(xdg_read, "operator", "sub"), read_roots(prog))
+            check(r_default is not None and "engine's own tree" in r_default,
+                  f"V20d with OPERATOR_HOME unset a read path inside the default state refuses: {r_default}")
+        finally:
+            os.environ["OPERATOR_HOME"] = home
+            if old_xdg_read is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_xdg_read
+        # V20e a device is a system path to the read class: the mount law refuses
+        # it before any device rule, which is an environment's `devices` law
+        rd('["/dev/null"]', "is a system path", "V20e a read path on a device refuses as a system path")
+        # V18f a charter past its not_after that also lists read directories:
+        # the date is the first finding, so the list neither hides nor delays it
+        write(cpath, charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+              f'[reach]\nread = ["{base}/datasets"]\n')
+        got = charter_findings(charter(prog), prog)
+        check(got[:1] == ["[standing] not_after has passed: the charter stood until "
+                          "2000-01-01T00:00:00Z; the owner signs a new date"],
+              f"V18f a charter past its not_after with a read list refuses at validate, the date first: {got}")
 
         # C a contract row's laws
         import contract as contract_mod

@@ -870,6 +870,18 @@ human = true
                   f'profile = "dev"\nread = ["{ds_x}"]\n')
     rc, out, err = inproc(d, env=with_manifests(*ALL))
     check(rc == 0 and "needs-waiver rule-of-two" in out, f"R rule of two: {out}{err}")
+    # R-standing (M2 beside the review's open question 12): a charter past its
+    # not_after refuses the team at validate, naming the date, before its read
+    # list is honoured. load() reads the charter through environment.specs()
+    # for the seat's environments, and the date is a finding there
+    d = prog(read_team(f'["{ds_x}"]'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "st"\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+                f'[reach]\nread = ["{ds_x}"]\n')
+    rc, out, err = inproc(d, env=earned)
+    check(rc == 1 and "not_after has passed: the charter stood until 2000-01-01T00:00:00Z" in err,
+          f"R-standing a charter past its not_after refuses at validate before its read list is "
+          f"honoured: rc={rc} {out}{err[:200]}")
     # R-ro the older seat key ro beside a network grant owes the same waiver:
     # the same worker could exfiltrate what it reads. The law is a function of
     # the seat alone, so the room can hold it (the ro path law itself needs a
@@ -914,6 +926,36 @@ human = true
     r = run_(d, env=with_manifests(*ALL))
     check(r.returncode == 0 and "rule-of-two" not in r.stdout,
           f"F an environment with mounts and no network asks for no waiver: {r.stdout}")
+    # F-env the merge of ruling 9 with M2's one function: with the program named
+    # (d still declares `tests` with a mount), env for an environment that mounts
+    # is asked beside read and ro, and the note is one line naming each grant
+    # that owes it; without the program the environments are not read
+    for seat, owes, label in [
+        ({"ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}, ["ro", "env"],
+         "F-env ro and an environment that mounts beside network owe it, both named"),
+        ({"read": ["/d"], "ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}, ["read", "ro", "env"],
+         "F-env read, ro and the environment beside network: all three named"),
+        ({"env": ["tests"], "network": ["pypi.org"]}, ["env"],
+         "F-env the environment alone beside network owes it"),
+        ({"env": ["tests"]}, [], "F-env the environment without network owes nothing"),
+    ]:
+        check(rule_of_two_grants(seat, d) == owes, f"{label}: {rule_of_two_grants(seat, d)}")
+    check(rule_of_two_grants({"ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}) == ["ro"],
+          "F-env without the program the environments are not read: the seat alone owes nothing for env")
+    ds_e = tempfile.mkdtemp(prefix="tm-env.")        # a listed directory on this host
+    try:
+        d = prog(read_team(f'["{ds_e}"]', 'network = ["pypi.org"]\nenv = ["tests"]\n'),
+                 roles=("worker.md", "reviewer.md"))
+        with open(os.path.join(d, "charter.toml"), "w") as f:
+            f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]').replace(
+                'profile = "dev"\n', f'profile = "dev"\nread = ["{ds_e}"]\n'))
+        rc, out, err = inproc(d, env=with_manifests(*ALL))
+        check(rc == 0 and out.count("needs-waiver rule-of-two") == 1
+              and "holds read grants and an environment with host mounts and network effects together" in out,
+              f"F-env read and an environment that mounts beside network: asked once, both named: "
+              f"rc={rc} {out}{err}")
+    finally:
+        shutil.rmtree(ds_e, ignore_errors=True)
     # F-net the charter bounds a seat's reach: a host outside it refuses by name
     for hosts, why in ((['outside.test'], "outside the charter's reach"), (["*"], "closed")):
         netx = BASE.replace('adapter = "claude-code"\n[seat.rev]',
