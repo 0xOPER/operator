@@ -915,6 +915,139 @@ def main():
     check(rc9 == 1 and b"ran out of its wall budget (600 s) after 0 of 3 mutants (0 killed)" in note9
           and facts9 == {"mutants": "0", "killed": "0"},
           f"F9 a floor that runs out of its wall is red and says so: {note9!r}")
+    # F8b the sample is sized from the candidate's own run and from nothing else: the
+    # time run_check hands the floor is the candidate's, taken before any twin ran (a
+    # suite slow only on its twins is not a slow suite). run_check runs whole here, under
+    # a scripted jail that reads each export it is handed and moves a scripted clock
+    # (the first level's N7g ran this through bwrap; the row is killed here now)
+    # ... with it: the three exports a green row runs in, each as the engine built it,
+    # and the floor's receipt and line (the rows CT-line-build, CT-line-run,
+    # CT-lint-twin-run, CT-twin-configs and CT-mut-unmeasured-receipt are killed here
+    # too; each used to name the first level, a jailed run of 140 s per row)
+    import time as _time_mod
+    import types as _types
+    rc_base = tempfile.mkdtemp(prefix="rcheck.")
+    rc_repo = os.path.join(rc_base, "repo")
+    os.makedirs(os.path.join(rc_repo, "src"))
+    rc_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                  GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def rc_git(*a):
+        subprocess.run(["git", "-C", rc_repo, *a], check=True, capture_output=True, env=rc_env,
+                       stdin=subprocess.DEVNULL)
+
+    rc_git("init", "-q")
+    os.makedirs(os.path.join(rc_repo, ".git", "info"), exist_ok=True)
+    with open(os.path.join(rc_repo, ".git", "info", "attributes"), "w") as f:
+        f.write(ct.ATTRIBUTES + "\n")
+    for rel5, body5 in (("src/a.py", "v = 1\n"), ("pytest.ini", "[pytest]\n"),
+                        ("tests/test_a.py", "def test_a():\n    assert 1\n")):
+        fp5 = os.path.join(rc_repo, rel5)
+        os.makedirs(os.path.dirname(fp5), exist_ok=True)
+        with open(fp5, "w") as f:
+            f.write(body5)
+    rc_git("add", "-A")
+    rc_git("commit", "-qm", "c")
+    rc_sha = subprocess.run(["git", "-C", rc_repo, "rev-parse", "HEAD"], capture_output=True,
+                            text=True, check=True).stdout.strip()
+    rc_prog = os.path.join(rc_base, "prog")
+    os.makedirs(rc_prog)
+    with open(os.path.join(rc_prog, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "rc"\n[evidence]\nmin_mutation_kill = 0.5\n')
+    with open(os.path.join(rc_prog, "contract.toml"), "w") as f:
+        f.write('schema = 2\n'
+                '[[row]]\nid = "x.check"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                'reviewer = "r"\ncmd = "cat src/a.py"\n'
+                '[[row]]\nid = "lint.ruff"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                'reviewer = "r"\ncmd = "cat src/a.py"\n'
+                '[[row]]\nid = "floor.check"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                'reviewer = "r"\ncmd = "cat src/a.py"\nexpect_base_fail = true\ntest_paths = ["tests"]\n'
+                '[[row]]\nid = "feat"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "x"\n'
+                'reviewer = "y"\ncmd = "python3 -m unittest discover -s tests"\n'
+                'expect_base_fail = true\ntest_paths = ["tests"]\n')
+    rc_keys = ("CONTRACT_REPO", "CONTRACT_TIP", "CONTRACT_PIN", "CONTRACT_ARM", "CALL_LOG_FILE")
+    rc_old = {k: os.environ.get(k) for k in rc_keys}
+    os.environ.update(CONTRACT_REPO=rc_repo, CONTRACT_TIP=rc_sha, CONTRACT_PIN=rc_sha,
+                      CONTRACT_ARM="rc", CALL_LOG_FILE=os.path.join(rc_base, "cl.tsv"))
+    rc_seen, rc_tc, rc_clock = [], [], [100.0]
+
+    def rc_jail(argv, _timeout, _cap):
+        # the export this run was about to run in: the path bound at /w/export
+        src = argv[argv.index("/w/export") - 1]
+
+        def has(rel):
+            p = os.path.join(src, rel)
+            return open(p, "rb").read() if os.path.isfile(p) else None
+        rc_seen.append((has("src/a.py"), has("pytest.ini"), has("tests/test_a.py")))
+        # the candidate is quick and green; its twins are slow and red (an honest row)
+        rc_clock[0] += 1.0 if len(rc_seen) == 1 else 2.5
+        return (0 if len(rc_seen) == 1 else 1), b""
+
+    def rc_floor(_row, _prog, _repo, _commit, _arm, _results, _key, _base, _keep, t_c):
+        rc_tc.append(t_c)
+        return 0, b"", {"mutants": "5", "killed": "5"}
+
+    rc_real = ct.run_capped, ct._mutation_floor, ct.time, ct.run_check, ct._verify_expect_base_fail
+    ct.run_capped, ct._mutation_floor = rc_jail, rc_floor
+    ct.time = _types.SimpleNamespace(monotonic=lambda: rc_clock[0], time=_time_mod.time,
+                                     sleep=_time_mod.sleep, gmtime=_time_mod.gmtime,
+                                     strftime=_time_mod.strftime)
+    try:
+        rc_rows = load(rc_prog)
+        body5 = b"def test_a():\n    assert 1\n"
+        rc_run = ct.run_check(rc_rows["by_id"]["x.check"], rc_prog, rc_repo, rc_sha, "rc", {}, "k",
+                              twin=True)
+        check(rc_run[0] == 0 and rc_seen == [
+                  (b"v = 1\n", b"[pytest]\n", body5),
+                  (b"", b"[pytest]\n", b""),                    # a row with no test_paths: its
+                  (ct.HOLLOW_LINE, b"[pytest]\n", ct.HOLLOW_LINE)]   # tests are not kept either
+              and rc_run[3].get("twin") == TWIN_RED and rc_run[3].get("line") == LINE_RED,
+              f"RC1 a green row runs in its own export, then in the empty twin and the one-line "
+              f"twin, the runner configs kept on both: {rc_seen} {rc_run[3]}")
+        rc_seen.clear()
+        ct.run_check(rc_rows["by_id"]["lint.ruff"], rc_prog, rc_repo, rc_sha, "rc", {}, "k", twin=True)
+        check(len(rc_seen) == 2 and rc_seen[1][0] == ct.HOLLOW_LINE,
+              f"RC2 a linter row runs the one-line twin alone: {rc_seen}")
+        rc_seen.clear()
+        ct.run_check(rc_rows["by_id"]["floor.check"], rc_prog, rc_repo, rc_sha, "rc", {}, "k", twin=True)
+        check(rc_seen[1][2] == body5 and rc_tc == [1.0],
+              f"F8b the floor is handed the candidate's own run time, before any twin, and the "
+              f"row's own tests stay on the twin: {rc_tc} {rc_seen[1]}")
+    finally:
+        ct.run_capped, ct._mutation_floor, ct.time, ct.run_check, ct._verify_expect_base_fail = rc_real
+        for k, v in rc_old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    # F2b no mutant is not a met floor, in the receipt the digest and the pack read; and
+    # F8c the row's line says sampled= when the floor sampled (both under a scripted
+    # run_check: the refusal and the sampling themselves are F2's and F8's arms above)
+    def rc_check(row, _prog, _repo, _commit, _arm, _done, _key, **_kw):
+        facts = {"twin": TWIN_RED, "line": LINE_RED}
+        if row["id"] == "feat":
+            facts.update(killed="5", mutants="5", sampled="5of177")
+        else:
+            facts.update(mutants="0", unmeasured="no-mutant")
+        return (0 if row["id"] == "feat" else 1), "stub.out", "c-" + row["id"], facts
+
+    def rc_base_ok(_row, _prog, _repo, _commit, _arm, _done, _key):
+        return True, "", "0" * 40
+
+    ct.run_check, ct._verify_expect_base_fail = rc_check, rc_base_ok
+    try:
+        ok_nr, recs_nr, _ = evaluate_task_machine_rows(rc_prog, os.getcwd(), rc_sha, rc_sha, "rc2",
+                                                       "floor.check", call_log_path=os.path.join(rc_base, "cl.tsv"))
+        check(not ok_nr and recs_nr[0]["rc"] == 1
+              and recs_nr[0].get("mutation") == "unmeasured: the generator makes no mutant of this source",
+              f"F2b a floor that could not run says so in its receipt: {recs_nr}")
+        red_fl, lines_fl = evaluate(load(rc_prog), rc_prog, os.getcwd(), rc_sha, "rc3",
+                                    [rc_rows["by_id"]["feat"]], {}, facts={})
+        check(red_fl == 0 and len(lines_fl) == 1 and "rc=0" in lines_fl[0] and "sampled=5of177" in lines_fl[0],
+              f"F8c the row's line says sampled= when the floor sampled: {lines_fl}")
+    finally:
+        ct.run_check, ct._verify_expect_base_fail = rc_real[3], rc_real[4]
+    shutil.rmtree(rc_base, ignore_errors=True)
     # F6 a kept green with a floor is kept only when its mutants were counted
     frow = dict(sealed, mutation_floor=0.5)
     check(kept_result(frow, 0, {"twin": TWIN_RED, "line": LINE_RED}) is False

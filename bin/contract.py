@@ -4950,88 +4950,11 @@ def first_level():
           and len(big_rows) == 1 and "sampled=5of177" in big_rows[0] and "mutants=5" in big_rows[0],
           f"N7c a row past the cap is sampled deterministically and the receipt says so: "
           f"{recs_mb[0].get('mutation')} {big_rows}")
-    # N7f the line that shows the evidence carries `sampled=` (the M3 review's F8): a
-    # measured result whose floor sampled, read as a row run fresh. The run is stubbed
-    # here, in-process: the sampling itself is N7c's, through the jail, and a second
-    # jailed run of the big commit would be paid by every row that names this suite
-    def _stub_run_check(row, _prog, _repo, _commit, _arm, _done, _key, **_kw):
-        return 0, "stub.out", "c7", {"twin": TWIN_RED, "line": LINE_RED, "killed": "5",
-                                     "mutants": "5", "sampled": "5of177"}
-
-    def _stub_base_fail(_row, _prog, _repo, _commit, _arm, _done, _key):
-        return True, "", "0" * 40
-
-    rc_was, bf_was, globals()["run_check"], globals()["_verify_expect_base_fail"] = (
-        run_check, _verify_expect_base_fail, _stub_run_check, _stub_base_fail)
-    try:
-        mf_c6 = load(mf_prog)
-        red_mf, lines_mf = evaluate(mf_c6, mf_prog, mf_repo, mf_big, "mf6",
-                                    [mf_c6["by_id"]["feat"]], {}, facts={})
-    finally:
-        globals()["run_check"], globals()["_verify_expect_base_fail"] = rc_was, bf_was
-    check(red_mf == 0 and len(lines_mf) == 1 and "rc=0" in lines_mf[0]
-          and "sampled=5of177" in lines_mf[0],
-          f"N7f the row's line says sampled= when the floor sampled: {lines_mf}")
-    # N7g (the M3 review's F8) the sample is sized from the candidate's own run, before
-    # any twin: the kept test file sleeps only on a hollow twin, so a floor sized from
-    # the twins' time too saw a slower suite than the candidate's. Under a wall that fits
-    # the candidate and not the twins, that floor refused; it is met
-    SLOW_TWIN = ("import os, sys, time, unittest\n"
-                 "if open('src/calc.py').read().strip() == '' or 'hollow twin' in open('src/calc.py').read():\n"
-                 "    time.sleep(1)   # a hollow twin: the candidate's own run never waits\n"
-                 "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
-                 "from src.calc import add, clamp\n\n\n"
-                 "class T(unittest.TestCase):\n"
-                 + "".join(f"    def test_g{i}(self):\n        from src.gen{i} import g{i}\n"
-                           f"        self.assertEqual(g{i}(-5, 0, 10), 0)\n"
-                           f"        self.assertEqual(g{i}(15, 0, 10), 10)\n"
-                           f"        self.assertEqual(g{i}(5, 0, 10), 5)\n" for i in range(24)))
-    mf_slow = mf_commit(SLOW_TWIN)
-    # a 10 s wall sizes a sample of 5 or more from a run under a second, and of one
-    # from a run the two twins' seconds were added to (its rung is 4)
-    wall_was, globals()["MUTATION_WALL"] = MUTATION_WALL, 10
-    try:
-        ok_sg, recs_sg, sum_sg = mf_run(mf_slow, "mf7")
-    finally:
-        globals()["MUTATION_WALL"] = wall_was
-    _sg = re.fullmatch(r"(\d+) of (\d+) mutants killed \(sampled (\d+) of 177\)",
-                       recs_sg[0].get("mutation", "") if recs_sg else "")
-    check(ok_sg and recs_sg[0]["rc"] == 0 and _sg and _sg.group(2) == _sg.group(3)
-          and int(_sg.group(2)) >= MUTANT_SAMPLE_MIN,
-          f"N7g the sample is sized from the candidate's own run, never the twins': "
-          f"{recs_sg[0].get('mutation') if recs_sg else sum_sg} {recs_sg[0]['tail'][-160:] if recs_sg else ''}")
-    wall_was, globals()["MUTATION_WALL"] = MUTATION_WALL, 0
-    try:
-        ok_mw2, recs_mw2, sum_mw2 = mf_run(mf_big, "mf4")
-    finally:
-        globals()["MUTATION_WALL"] = wall_was
-    tail_mw2 = recs_mw2[0]["tail"] if recs_mw2 else ""
-    check(not ok_mw2 and recs_mw2[0]["rc"] == 1
-          and "the wall cannot measure this floor" in tail_mw2
-          and recs_mw2[0].get("mutation") == "unmeasured: the wall allows under five mutants",
-          f"N7d a floor the wall cannot size a sample for is red and says so: {sum_mw2} {tail_mw2[-200:]}")
-    # N7e (the review's F2) no mutant is not a met floor: a commit whose source the
-    # generator makes no mutant of (tests and a data file only) is red and says so
-    git("reset", "-q", "--hard", mf_pin, cwd=mf_repo)
-    os.makedirs(os.path.join(mf_repo, "tests"), exist_ok=True)   # the base commit has no tests
-    with open(os.path.join(mf_repo, "src", "util.py"), "w") as f:
-        f.write('"""Names the suite reads."""\n\nNAME = "calc"\n')   # no comparison, guard,
-    # arithmetic, number, loop or return: the generator makes no mutant of it
-    with open(os.path.join(mf_repo, "tests", "test_util.py"), "w") as f:
-        f.write("import os, sys, unittest\n"
-                "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
-                "from src.util import NAME\n\n\nclass T(unittest.TestCase):\n"
-                "    def test_name(self):\n        self.assertEqual(NAME, 'calc')\n")
-    git("add", "-A", cwd=mf_repo)
-    git("commit", "-qm", "a module of names, and its test", cwd=mf_repo)
-    mf_data = git("rev-parse", "HEAD", cwd=mf_repo)
-    ok_mn, recs_mn, sum_mn = mf_run(mf_data, "mf5")
-    tail_mn = recs_mn[0]["tail"] if recs_mn else ""
-    check(not ok_mn and recs_mn[0]["rc"] == 1
-          and "the floor is 0.5 and the generator makes no mutant of this source; unmeasured" in tail_mn
-          and recs_mn[0].get("mutation") == "unmeasured: the generator makes no mutant of this source",
-          f"N7e a floor on a source with no mutant is red and says so: {sum_mn} {tail_mn[-300:]}")
-
+    # The floor's sample sized from the candidate's own run (N7d, N7f, N7g of the M3
+    # review's F8) and no mutant is not a met floor (N7e, F2) are measured in
+    # test/evidence-check.py now (arms F2b, F8, F8b, F8c, F9), under a scripted jail and
+    # clock: the same engine functions, a millisecond a run, where each of these was a
+    # jailed run of the big commit in a suite the ratchet reads once per row that names it
     # the hollow-suite battery rides the first-level suite (it jails)
     r9 = subprocess.run([sys.executable, "-I",
                          os.path.join(ROOT, "test", "forge", "hollow.py"), "all"],

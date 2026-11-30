@@ -2732,12 +2732,12 @@ NEUTERS = [
     ('CT-line-build', CT,
      '                         body=HOLLOW_LINE if hollow == "line" else b"")',
      '                         body=b"")',
-     'bin/contract.py --first-level'),
+     'test/evidence-check.py'),
     ('CT-line-run', CT,
      '            lrc = run_check(row, prog, repo, commit, arm, results, prog_key,\n'
      '                            record_log=False, hollow="line")[0]',
      '            lrc = None',
-     'bin/contract.py --first-level'),
+     'test/evidence-check.py'),
     ('CT-line-verdict', CT,
      '        facts["line"] = LINE_GREEN if lrc == 0 else LINE_RED',
      '        facts["line"] = LINE_RED', 'test/evidence-check.py'),
@@ -2820,7 +2820,7 @@ NEUTERS = [
     ('CT-lint-twin-run', CT,
      '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
      '                   or hollow == "line" and "line" not in twin_marks(row)):',
-     '    if False:', 'bin/contract.py --first-level'),
+     '    if False:', 'test/evidence-check.py'),
     ('CT-config-linters', CT,
      '    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",\n'
      '    ".gitignore", "**/.gitignore", ".ignore", "**/.ignore",\n'
@@ -2840,7 +2840,7 @@ NEUTERS = [
     ('CT-twin-configs', CT,
      '        keep = ([p for p, t in resolved_oracles if t == "blob"] + runner_configs_present(exp_files),',
      '        keep = ([p for p, t in resolved_oracles if t == "blob"],',
-     'bin/contract.py --first-level'),
+     'test/evidence-check.py'),
     ('CT-config-names', CT,
      '    return sorted(p for p in files if rx.fullmatch(p))',
      '    return []', 'test/evidence-check.py'),
@@ -2959,7 +2959,7 @@ NEUTERS = [
      'out.extend(gen.generate_for_source(rel, raw.decode("utf-8")))', 'test/evidence-check.py'),
     ('CT-mut-unmeasured-receipt', CT,
      '            elif rfacts.get("unmeasured") == "no-mutant":',
-     '            elif False:', 'bin/contract.py --first-level'),
+     '            elif False:', 'test/evidence-check.py'),
     # the sample is sized from the candidate's own run, before any twin, and a sample
     # under five is red (the M3 review's F8); the line says sampled=
     ('CT-mut-sample-min', CT,
@@ -2967,16 +2967,16 @@ NEUTERS = [
      '    if False:', 'test/evidence-check.py'),
     ('CT-mut-own-time', CT,
      "        t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)",
-     "        t_c = (time.monotonic() - t_run) * 21", 'bin/contract.py --first-level'),
+     "        t_c = (time.monotonic() - t_run) * 21", 'test/evidence-check.py'),
     ('CT-mut-sampled-line', CT,
      '                     + (f" sampled={rfacts[\'sampled\']}" if rfacts.get("sampled") else "")',
-     '                     + ""', 'bin/contract.py --first-level'),
+     '                     + ""', 'test/evidence-check.py'),
     # the plan template runs on any repository (the M3 review's F9): its rows carry no
     # oracle and read author-reachable; one named a checks/ of the work repository that
     # the rows never read, so on a repository without one every row was VOID
     ('FT-plan-oracle', 'profiles/templates/plan/contract.toml',
      'goals_lint.py plan.md"\nevidence = "author-reachable"\n',
-     'goals_lint.py plan.md"\noracle = ["checks"]\n', 'bin/contract.py --first-level'),
+     'goals_lint.py plan.md"\noracle = ["checks"]\n', 'bin/init.py --selftest'),
     ('FT-plan-control-anchor', 'profiles/templates/plan/contract.toml',
      'expect_base_fail = true', 'expect_base_fail = false', 'bin/init.py --selftest'),
     # a git row is reviewed-only, forbid or not (the M3 review's N5): a dummy forbid used to
