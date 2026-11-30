@@ -382,6 +382,35 @@ def main():
           and "src/anything.py" not in ct.RUNNER_CONFIG_NAMES,
           "N3b every config the linters read is sealed, nested and ignore files among them")
 
+    # --- the runner configs stay on every row's twin (the M3 review's N4): what the
+    # twin keeps is what the seal names, go's module and sums among them, and a row
+    # with no oracle keeps them too (the live arm is the first level's N4h) ---
+    n4_files = ["package.json", "src/a.py", "web/app/tsconfig.json", "Makefile", "x/go.mod", "go.sum",
+                "src/latest.py", "pkg/pyproject.toml", "lib/x.pth", "a/b/.ignore"]
+    check(ct.runner_configs_present(n4_files) == sorted(p for p in n4_files if p != "src/a.py"
+                                                        and p != "src/latest.py")
+          and all((p in ct.runner_configs_present([p])) == any(ct._match_repo_glob(p, n) for n in ct.RUNNER_CONFIG_NAMES)
+                  for p in n4_files + ["src/ruff.toml", "pytest.ini", "docs/pytest.ini/x.py", "Cargo.toml"]),
+          f"N4 the runner configs are named one way, the seal's: {ct.runner_configs_present(n4_files)}")
+    cfg_tw = tempfile.mkdtemp(prefix="cfg-twin.")
+    try:
+        for rel, body in (("package.json", b'{"test": "true"}\n'), ("pyproject.toml", b"[tool]\n"),
+                          ("src/a.py", b"x = 1\n"), ("src/go.mod", b"module x\n")):
+            fp4 = os.path.join(cfg_tw, "x", rel)
+            os.makedirs(os.path.dirname(fp4), exist_ok=True)
+            with open(fp4, "wb") as f:
+                f.write(body)
+
+        def cfg_body(rel):
+            return open(os.path.join(cfg_tw, "x", rel), "rb").read()
+        listed = ct.runner_configs_present(["package.json", "pyproject.toml", "src/a.py", "src/go.mod"])
+        hollow_export(os.path.join(cfg_tw, "x"), (listed, []))
+        check(cfg_body("package.json") == b'{"test": "true"}\n' and cfg_body("pyproject.toml") == b"[tool]\n"
+              and cfg_body("src/a.py") == b"",
+              f"N4b a twin built on what the seal names keeps the runner configs whole: {listed}")
+    finally:
+        shutil.rmtree(cfg_tw, ignore_errors=True)
+
     # --- a control is measured as the row it is (the review's N1). Before: a control
     # ran bare (no base probe, no twin) and filed a green that overwrote the control's
     # own measured result in the call log, and the promote gate read any green ---

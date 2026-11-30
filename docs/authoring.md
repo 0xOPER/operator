@@ -311,7 +311,8 @@ The default derives from the shape, and an explicit label that lies refuses:
   Every green `run` row runs once more against two hollow twins of the
   candidate: the same export with every body the seal does not pin emptied, and
   again with every body replaced by one line of text (the oracle, the runner
-  configs and the row's own `test_paths` stay). A row that stays green on either
+  configs and the row's own `test_paths` stay, on every row). A row that stays
+  green on either
   cannot fail on wrong work, so its result carries `reviewed-only`
   (`twin=hollow-green` or `line=line-green` in the call log), its receipts say
   so, the reviewer's pack says so beside the row, and every task that rests on

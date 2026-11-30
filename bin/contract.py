@@ -114,6 +114,8 @@ RUNNER_CONFIG_NAMES = (
     ".prettierignore", "**/.prettierignore",
     ".flake8", "mypy.ini", ".mypy.ini", "clippy.toml", ".clippy.toml",
     ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",
+    # go reads its module and its sums (the M3 review's N4)
+    "go.mod", "go.sum",
 )
 # the derived rows that look for what is wrong in a body (bin/derive.py, _linters): a
 # linter or a type check finds nothing wrong with an empty file, so its empty twin says
@@ -1236,6 +1238,26 @@ def _assert_disk_floor(path):
         pass
 
 
+def _runner_config_re():
+    """One regex matching every name in RUNNER_CONFIG_NAMES the way the seal does: an
+    exact path; `**/name`, a file of that name in any directory; a root file that
+    matches a wildcard."""
+    alts = []
+    for name in RUNNER_CONFIG_NAMES:
+        body = re.escape(name[3:] if name.startswith("**/") else name)
+        body = body.replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+        alts.append(("(?:.+/)?" if name.startswith("**/") else "") + body)
+    return re.compile("|".join(f"(?:{a})" for a in alts) + r"\Z")
+
+
+def runner_configs_present(files):
+    """The runner configs among a built export's paths (RUNNER_CONFIG_NAMES). They
+    stay on every row's hollow twin (the M3 review's N4: emptied, they killed the
+    runner on the twin, and a hollow check read twin=hollow-red)."""
+    rx = _runner_config_re()
+    return sorted(p for p in files if rx.fullmatch(p))
+
+
 def _match_repo_glob(rel_path, pat):
     """Match repo-relative path against `pat`, supporting `**/` zero-or-more segments."""
     if pat == "**":
@@ -1691,17 +1713,16 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                     open(gone, "wb").close()
                 binds += ["--ro-bind", os.path.join(od, o_path),
                           os.path.join("/w/export", o_path)]
+        exp_files = []
+        for rd_e, _, fns_e in os.walk(export):
+            for fn_e in fns_e:
+                exp_files.append(os.path.relpath(os.path.join(rd_e, fn_e), export).replace(os.sep, "/"))
         if row["oracle"] and binds_ok:
             # Seal root and nested test-runner config files against candidate tampering:
             # restore pinned blob read-only or remove candidate-planted copy.
             rcfg_dir = os.path.join(tmp, "rcfg")
             os.makedirs(rcfg_dir, exist_ok=True)
             pin_entries = _git_ls_entries(repo, pin)
-            exp_files = []
-            for rd_e, _, fns_e in os.walk(export):
-                for fn_e in fns_e:
-                    fp_e = os.path.join(rd_e, fn_e)
-                    exp_files.append(os.path.relpath(fp_e, export).replace(os.sep, "/"))
             mutable_set = set(row.get("mutable_configs") or ())
             oracle_trees = [p for p, t in resolved_oracles if t == "tree"]
             oracle_blobs = {p for p, t in resolved_oracles if t == "blob"}
@@ -1744,9 +1765,10 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                             shutil.rmtree(cand_cfg, ignore_errors=True)
                         elif os.path.lexists(cand_cfg):
                             os.unlink(cand_cfg)
-        # what the seal pins: the oracle, and the row's own tests. The hollow twin
-        # keeps it and empties the rest; the mutation floor leaves it unmutated
-        keep = ([p for p, t in resolved_oracles if t == "blob"],
+        # what the seal pins: the oracle, the runner configs and the row's own tests,
+        # on every row. The hollow twin keeps it and empties the rest; the mutation
+        # floor leaves it unmutated
+        keep = ([p for p, t in resolved_oracles if t == "blob"] + runner_configs_present(exp_files),
                 [p for p, t in resolved_oracles if t == "tree"]
                 + list(row.get("test_paths") or ()))
         if hollow:
@@ -4466,6 +4488,35 @@ def first_level():
         prog, repo, ebf_clean, ebf_base, "ebf5", "lint.ruff", call_log_path=logf)
     check(ok_cl and recs_cl[0]["rc"] == 0 and recs_cl[0]["evidence"] == "sealed",
           f"N4g an honest sealed lint row is sealed, judged by its one-line twin: {recs_cl}")
+    # N4h (the M3 review's N4) the runner configs stay on every row's twin: a hollow
+    # check that reads its runner's entry from a manifest used to die on the twin, the
+    # manifest emptied, and so keep its label and slip past the existence-class
+    # refusal. The manifest stays, the twin runs the hollow entry, and the row refuses
+    with open(os.path.join(repo, "package.json"), "w") as f:
+        f.write('{"test": "true"}\n')
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "the manifest set to a hollow entry", cwd=repo)
+    ebf_pkg = git("rev-parse", "HEAD", cwd=repo)
+    PKG_PY = ('import json, subprocess, sys; d = json.load(open("package.json")); '
+              'sys.exit(subprocess.call(["/bin/sh", "-c", d["test"]]))')
+    with open(os.path.join(prog, "contract.toml"), "w") as f:
+        f.write(
+            'schema = 2\n'
+            '[[row]]\nid = "pkg.check"\nstage = "s"\ndesc = "the runner\'s entry point, from its manifest"\n'
+            'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+            'cmd = ' + json_str("python3 -I -c '" + PKG_PY + "'") + '\n'
+            'expect_base_fail = true\ntest_paths = ["tests"]\n'
+        )
+    ok_pk, recs_pk, sum_pk = evaluate_task_machine_rows(
+        prog, repo, ebf_pkg, ebf_base, "ebf7", "pkg.check", call_log_path=logf)
+    pk_tail = recs_pk[0]["tail"] if recs_pk else ""
+    check(not ok_pk and recs_pk[0]["rc"] == 1 and "existence-class anchor" in pk_tail,
+          f"N4h a hollow check that reads a manifest refuses instead of dying on the twin: "
+          f"{sum_pk} {pk_tail[-300:]}")
+    with open(logf, encoding="utf-8") as f:
+        pk_rows = [ln for ln in f.read().splitlines() if "row=pkg.check" in ln]
+    check(len(pk_rows) == 1 and "twin=hollow-green" in pk_rows[0] and "rc=1" in pk_rows[0],
+          f"N4i the refusal is filed with the twin's verdict beside it: {pk_rows}")
 
     # N5 pytest-guard in-process sabotage rejection (os._exit(0), atexit, monkeypatch, runtime skip,
     # sys._getframe / oracle-read audit hook), nested/file/glob oracle, & test_paths transplantation

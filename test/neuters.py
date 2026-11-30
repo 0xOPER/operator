@@ -2834,6 +2834,19 @@ NEUTERS = [
     ('DV-hollow-body', DV,
      '    empty = git("hash-object", "-w", "--stdin", stdin=body).strip()',
      '    empty = git("hash-object", "-w", "--stdin", stdin=b"").strip()'),
+    # the runner configs stay on every row's twin (the M3 review's N4): emptied, they
+    # killed the runner on the twin of a row with no oracle, and a hollow check kept its
+    # label; go's module and sums are runner configs
+    ('CT-twin-configs', CT,
+     '        keep = ([p for p, t in resolved_oracles if t == "blob"] + runner_configs_present(exp_files),',
+     '        keep = ([p for p, t in resolved_oracles if t == "blob"],',
+     'bin/contract.py --first-level'),
+    ('CT-config-names', CT,
+     '    return sorted(p for p in files if rx.fullmatch(p))',
+     '    return []', 'test/evidence-check.py'),
+    ('CT-config-go', CT,
+     '    "go.mod", "go.sum",\n)',
+     '    "go.sum",\n)', 'test/evidence-check.py'),
     ('RV-reviewed-only-note', RV,
      '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
      '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',

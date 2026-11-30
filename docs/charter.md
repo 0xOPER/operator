@@ -535,8 +535,11 @@ More power to act needs stronger evidence law, not weaker.
   built by the one function that builds the candidate's (`run_check` in
   `bin/contract.py`: pin first, the diff outside the oracle, runner configs
   pinned), with every body the seal does not pin emptied, or replaced by one
-  line. The oracle, the runner configs and the row's own `test_paths` stay. A
-  green run row runs once more against each. A green that stays green on either
+  line. The oracle, the runner configs and the row's own `test_paths` stay, on
+  every row, with an oracle or without (before, a row with no oracle emptied
+  the runner configs on its twin, the runner died there, and a hollow check
+  kept its label and slipped past the refusal); go's `go.mod` and `go.sum`
+  are runner configs. A green run row runs once more against each. A green that stays green on either
   wears `reviewed-only` on its filed result (`twin=hollow-green` or
   `line=line-green` in the call log), in the task's receipts, beside the row in
   the reviewer's pack, and as the weakest link of every task that rests on the
@@ -707,6 +710,7 @@ control is removed.
 | the digest reads what the results earned | a digest that trusted the contract on disk read `sealed` for rows that had earned `reviewed-only`, and counted a row added after the pass | rows `CT-mix-passed`, `-missing`, `-named`, `RN-report-passed`, `RN-claims-earned`, `RN-receipts-why` |
 | a human row counts when its ruling verifies, once | any file that said `kind: row` counted as a signed ruling, and one signed row counted twice | rows `RN-digest-human`, `RN-human-verify`, `-shape`, `CT-mix-human-once` (`bin/run.py --selftest`, arm OP4c; `test/evidence-check.py`) |
 | every config a linter reads is sealed, and a linter is judged by its one-line twin | a config the candidate plants (a nested `ruff.toml`, an ignore file) silenced a sealed lint row; an honest one read `reviewed-only` on its empty twin | rows `CT-config-linters`, `CT-lint-twin`, `CT-lint-twin-run`, `DV-lint-twin`, `DV-hollow-body` (`test/evidence-check.py`; the first levels of `contract.py`, arm N4f, and `derive.py`, arm L5) |
+| the runner configs stay on every row's twin | a row with no oracle emptied them on its twin, the runner died there, and a hollow check kept `author-reachable` and slipped past the existence-class refusal | rows `CT-twin-configs`, `CT-config-names`, `CT-config-go` (`bin/contract.py --first-level`, arm N4h; `test/evidence-check.py`) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
