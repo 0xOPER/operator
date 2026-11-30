@@ -108,6 +108,19 @@ def run_test(tree, tool, cmd, tmpdir=None):
     return rc, has_fail, why(out)
 
 
+def shell_shebang(path):
+    """A file with no shell's suffix whose first line names a shell."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            first = f.readline()
+    except OSError:
+        return False
+    if not first.startswith("#!"):
+        return False
+    named = [os.path.basename(w) for w in first[2:].split()[:2]]
+    return "sh" in named or "bash" in named
+
+
 def parses(path):
     if path.suffix == ".tsv":  # a rule file: its tool's selftest reads it
         return True
@@ -115,8 +128,12 @@ def parses(path):
         cmd = [sys.executable, "-c", "import sys,tomllib; tomllib.load(open(sys.argv[1], 'rb'))"]
     elif path.suffix == ".py":
         cmd = [sys.executable, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"]
-    else:
+    elif path.suffix in (".sh", ".bash") or shell_shebang(path):
         cmd = ["bash", "-n"]
+    else:
+        # prose and data (a plan, JSON): no grammar of ours to parse. bash -n read a plan's
+        # English as the shell's, and one apostrophe in it would have VOIDed the ratchet
+        return True
     return subprocess.run([*cmd, str(path)], capture_output=True).returncode == 0
 
 
@@ -289,6 +306,24 @@ def selftest():
     # the three shards CI runs are this table whole
     sizes = [len(select_rows(NEUTERS, (i, 3))) for i in (1, 2, 3)]
     check(sum(sizes) == len(NEUTERS), f"the three shards CI runs are the table whole: {sizes} of {len(NEUTERS)}")
+    # a mutant must still be a file its tool can read. Prose is not the shell's: bash -n
+    # read a plan's English, and one apostrophe in it VOIDed the ratchet
+    with tempfile.TemporaryDirectory(prefix="neuter-parses.") as pdir_:
+        pdir = pathlib.Path(pdir_)
+        (pdir / "plan.md").write_text("# Plan\n\nA goal's check fails until the work is there (it is not).\n")
+        (pdir / "data.json").write_text('{"a": "it\'s"}\n')
+        (pdir / "no.sh").write_text("if true; then echo a\n")
+        (pdir / "yes.sh").write_text("if true; then echo a; fi\n")
+        (pdir / "tool").write_text("#!/usr/bin/env bash\nif true; then echo a\n")
+        (pdir / "tool.py").write_text("def f(:\n")
+        (pdir / "ok.py").write_text("def f():\n    return 1\n")
+        (pdir / "no.toml").write_text("[a\n")
+        check(parses(pdir / "plan.md") and parses(pdir / "data.json"),
+              "prose and data parse: there is no grammar of ours to read them by")
+        check(not parses(pdir / "no.sh") and parses(pdir / "yes.sh"), "a shell script is read by bash -n")
+        check(not parses(pdir / "tool"), "a shell by its shebang, with no suffix, is read by bash -n")
+        check(not parses(pdir / "tool.py") and parses(pdir / "ok.py"), "Python is read by its parser")
+        check(not parses(pdir / "no.toml"), "a manifest is read as TOML")
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
 
