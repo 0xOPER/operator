@@ -2958,9 +2958,22 @@ NEUTERS = [
     ('RN-digest-done', RN,
      '                        done_mix[k] += task_mixes[t["task"]][k]',
      '                        pass'),
+    # a human row counts when its ruling verifies (the review's F4): every `row` ruling
+    # on disk is verified with ruling.verify_one over the base it closed over, what does
+    # not verify is dropped and named, and a ruling row is counted once
+    ('RN-human-verify', RN,
+     '                ruling_mod.verify_one(prog, fn, doc)',
+     '                pass'),
     ('RN-digest-human', RN,
      '            done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)',
      '            done_mix["human"] += 0'),
+    ('RN-human-shape', RN,
+     '            if "sig" not in doc or "closure_bytes" not in doc:',
+     '            if False:'),
+    ('CT-mix-human-once', CT,
+     '                if signed is None or row["id"] in signed:\n                    counts["human"] += 1',
+     '                if signed is None or row["id"] in signed:\n                    counts["human"] += 2',
+     'test/evidence-check.py'),
     ('RN-digest-reviewed', RN,
      '            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)',
      '            reviewed_only = []'),

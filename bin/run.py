@@ -2181,24 +2181,45 @@ def _mix_line(mix):
     return line
 
 
-def _signed_rows(prog):
-    """The contract rows a person has signed: the `row` rulings on disk (their
-    envelope is verified where it is spent; the digest only counts them)."""
-    out = set()
+def _signed_rows(prog, run_name=None, rd=None):
+    """The contract rows a person has signed, each by a `row` ruling that verifies:
+    ruling.verify_one, the program's closure and the signature, the verification
+    spawn.verify gives the arm ruling at start, over the base the ruling closed over
+    (environment.ruled_base, which takes it from the run when the environment holds
+    neither value). What does not verify is dropped and named: (row ids, [(ruling,
+    why)]). The digest used to count any file that said `kind: row` (the review's
+    F4: an unsigned file counted as a signed ruling)."""
+    import ruling as ruling_mod
+    import environment as env_mod
+    verified, failed = set(), []
     rdir = os.path.join(prog, "rulings")
     if not os.path.isdir(rdir):
-        return out
+        return verified, failed
     for fn in sorted(os.listdir(rdir)):
         fp = os.path.join(rdir, fn)
-        if not fn.endswith(".json") or os.path.islink(fp):
+        if not fn.endswith(".json"):
+            continue
+        if os.path.islink(fp):
+            failed.append((fn, "is a link, not a ruling"))
             continue
         try:
-            rec = json.load(open(fp, encoding="utf-8"))
-        except (OSError, ValueError):
+            doc = json.load(open(fp, encoding="utf-8"))
+            if not isinstance(doc, dict) or doc.get("kind") != "row":
+                continue
+            if "sig" not in doc or "closure_bytes" not in doc:
+                raise ValueError("no signature over a closure: not a ruling record")
+        except (OSError, ValueError) as e:
+            failed.append((fn, f"doesn't read as a ruling: {e}"[:200]))
             continue
-        if isinstance(rec, dict) and rec.get("kind") == "row" and isinstance(rec.get("row"), str):
-            out.add(rec["row"])
-    return out
+        try:
+            with env_mod.ruled_base(doc, run_name, rd):
+                ruling_mod.verify_one(prog, fn, doc)
+        except (ruling_mod.Refused, ruling_mod.Void) as e:
+            failed.append((fn, str(e)))
+            continue
+        if isinstance(doc.get("row"), str):
+            verified.add(doc["row"])
+    return verified, failed
 
 
 def cmd_next(prog, run_name, as_json):
@@ -2209,11 +2230,16 @@ def cmd_next(prog, run_name, as_json):
     # the pin's record of the derived rows' hollow twins rides the contract, so a
     # line that shows the evidence carries what the twin did (or that it did not run)
     ct = _ct_mod.load(prog, hollow=load_run(rd).get("derived_hollow"))
+    signed = None
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
-        # it ran, by its rows' shape until then
+        # it ran, by its rows' shape until then; a ruling row of a task that passed
+        # counts as human only when its ruling verifies (read once, when first needed)
         receipts, why = _receipts_of(rd, t)
-        t["evidence"] = _task_mix(ct, t, receipts, passed=t["state"] == "passed", missing=why)
+        passed = t["state"] == "passed"
+        if passed and signed is None and any(r["kind"] == "ruling" for r in _ct_mod.task_rows_for(ct, t["task"])):
+            signed, _unverified = _signed_rows(prog, run_name, rd)
+        t["evidence"] = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
     if all(t["state"] == "passed" for t in tasks) and tasks:
         action, reason = "done", "every task passed"
     elif any(t["state"] == "escalated" for t in tasks):
@@ -2765,6 +2791,9 @@ def cmd_report(prog, run_name, as_json):
             # result earned when it ran, read from the engine's own receipts, and
             # each task's mix; a row not run yet keeps its shape's label
             labels, task_mixes = {}, {}
+            # a human row counts when its ruling verifies: every `row` ruling on disk
+            # is verified here, once per report, and what does not verify is dropped
+            signed, unverified = _signed_rows(prog, run_name, rd)
             for t in ts:
                 # what the results earned, read from the engine's own receipts; a task
                 # that passed counts by its receipts alone (contract.task_mix)
@@ -2776,6 +2805,7 @@ def cmd_report(prog, run_name, as_json):
                         labels[crow["id"]] = _ct_mod.result_evidence(
                             crow, by[crow["id"]].get("rc", 1), by[crow["id"]])
                 task_mixes[t["task"]] = _ct_mod.task_mix(trows, receipts, passed=t["state"] == "passed",
+                                                         signed=signed if t["state"] == "passed" else None,
                                                          missing=why)
             done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
             for t in ts:
@@ -2784,12 +2814,13 @@ def cmd_report(prog, run_name, as_json):
                         done_mix[k] += task_mixes[t["task"]][k]
             done_mix["environment_receipts"] = sum(
                 task_mixes[t["task"]]["environment_receipts"] for t in ts if t["state"] == "passed")
-            signed = _signed_rows(prog)
-            done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)
+            # the human count is the ruling rows of the passed tasks whose ruling
+            # verifies, each once (contract.task_mix): there is no second count
             # the claims line reads what the results earned, row by row: a row that ran
             # wears the label its receipt earned (never its shape), and a row that did
             # not run counts nowhere but under the pin's verdict, below
             sealed_ran = sum(1 for lab in labels.values() if lab == "sealed")
+            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)
             # a derived row the pin's hollow twin made reviewed-only is one before it runs
             reviewed_only = sorted(set(reviewed_only) | {
                 crow["id"] for crow in ct["rows"] if "pin_twin" in crow
@@ -2833,6 +2864,8 @@ def cmd_report(prog, run_name, as_json):
             doc["done"] = done_mix
             doc["task_evidence"] = task_mixes
             doc["reviewed_only_rows"] = reviewed_only
+            if unverified:
+                doc["rulings_unverified"] = [{"ruling": name, "why": why} for name, why in unverified]
             doc["known_red"] = known_red
             if run.get("known_red_unmeasured"):
                 doc["known_red_unmeasured"] = run["known_red_unmeasured"]
@@ -2860,6 +2893,8 @@ def cmd_report(prog, run_name, as_json):
             for t in doc["tasks"]["states"]:
                 print(f"  {t['state']:9} {t['task']} -- evidence: "
                       f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
+            for ru in doc.get("rulings_unverified") or []:
+                print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
             if doc["known_red"]:
                 print(f"  known red at the base (the derived baseline; done means no new red): "
                       f"{' '.join(doc['known_red'])}")
@@ -4168,7 +4203,14 @@ def selftest():
               f"OP4 cmd_report structured summary + autonomy_metrics: {rep_doc}")
         # OP4c the digest reports the evidence mix (docs/charter.md section 8): a run
         # with one of each reports each count, a task closing on reviewed-only
-        # evidence only says so in its line, and the known red is in the digest
+        # evidence only says so in its line, and the known red is in the digest.
+        # A human row counts when its ruling verifies, and once (the review's F4): the
+        # human task here has passed, and its ruling is signed with the fixture key
+        # (ruling.sign --kind row). An unsigned file that says `kind: row` counts
+        # nothing and is named, beside a signed ruling or alone; so does a signed
+        # ruling over a program that has since moved; with no ruling at all the row
+        # is named. (The arm used to count that unsigned file, on a task that never
+        # passed, twice: it pinned the breaking of this law.)
         import io as _io
         mix_body = ('schema = 2\n'
                     '[[row]]\nid = "suite"\nstage = "s"\ndesc = "sealed"\nkind = "run"\nseat = "w"\n'
@@ -4195,7 +4237,8 @@ def selftest():
                            "run": "mixr", "started_at": time.time(), "known_red": ["tests.pytest"]})
         with open(os.path.join(rd_mix, "ledger.tsv"), "w") as f:
             f.write("mix-001\tw\tsuite\t1.0000\tsettled\t2026-01-01T00:00:00Z\n"
-                    "mix-002\tw\tdocs\t1.0000\tsettled\t2026-01-01T00:01:00Z\n")
+                    "mix-002\tw\tdocs\t1.0000\tsettled\t2026-01-01T00:01:00Z\n"
+                    "mix-003\towner\tsign\t1.0000\tsettled\t2026-01-01T00:02:00Z\n")
 
         def mix_attempt(aid, receipts):
             adir = os.path.join(rd_mix, "attempts", aid)
@@ -4215,14 +4258,40 @@ def selftest():
              "env": "tests"}])
         mix_attempt("mix-002", [
             {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
+        # the human task passed: its attempt has no contract.json, a ruling row runs nothing
+        sign_dir = os.path.join(rd_mix, "attempts", "mix-003")
+        os.makedirs(sign_dir)
+        with open(os.path.join(sign_dir, "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1}, f)
+        open(os.path.join(sign_dir, "promoted"), "w").close()
         os.makedirs(os.path.join(prog_mix, "rulings"))
         with open(os.path.join(prog_mix, "rulings", "sign-001.json"), "w") as f:
             json.dump({"kind": "row", "row": "sign", "signer": "owner",
                        "signed_at": "2026-01-01T00:02:00Z"}, f)
-        buf = _io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            cmd_report(prog_mix, "mixr", True)
-        rep_mix = json.loads(buf.getvalue())
+
+        def mix_report(as_json):
+            buf_r = _io.StringIO()
+            with contextlib.redirect_stdout(buf_r):
+                cmd_report(prog_mix, "mixr", as_json)
+            return json.loads(buf_r.getvalue()) if as_json else buf_r.getvalue()
+
+        # with the unsigned file alone the row is not human evidence: nothing is counted
+        # for it, and the digest names the file and why
+        rep_unsigned = mix_report(True)
+        out_unsigned = mix_report(False)
+        check(rep_unsigned.get("done", {}).get("human") == 0
+              and rep_unsigned.get("task_evidence", {}).get("sign", {}).get("human", 1) == 0
+              and rep_unsigned.get("task_evidence", {}).get("sign", {}).get("unsigned") == ["sign"]
+              and [ru["ruling"] for ru in rep_unsigned.get("rulings_unverified") or []] == ["sign-001.json"]
+              and "no signature over a closure" in rep_unsigned["rulings_unverified"][0]["why"]
+              and "ruling not verified: sign-001.json: " in out_unsigned
+              and "passed    sign -- evidence: no rows; ruling not verified: sign" in out_unsigned,
+              f"OP4c an unsigned file is no human evidence: {rep_unsigned.get('done')} "
+              f"{rep_unsigned.get('rulings_unverified')} {out_unsigned[-300:]}")
+        # signed with the fixture key (ruling.py sign --kind row): it verifies, and counts once
+        import ruling as _rm4
+        _rm4.sign(prog_mix, "row", "sign", k)
+        rep_mix = mix_report(True)
         check(rep_mix.get("done") == {"reviewed-only": 1, "sealed": 2, "author-reachable": 0,
                                       "human": 1, "environment_receipts": 1}
               and rep_mix.get("reviewed_only_rows") == ["docs"]
@@ -4232,10 +4301,7 @@ def selftest():
               and rep_mix["task_evidence"]["suite"]["reviewed_only_only"] is False
               and rep_mix["effective_evidence"].get("reviewed-only") == 2,
               f"OP4c the digest counts one of each: {rep_mix.get('done')} {rep_mix.get('task_evidence')}")
-        txt = _io.StringIO()
-        with contextlib.redirect_stdout(txt):
-            cmd_report(prog_mix, "mixr", False)
-        out_mix = txt.getvalue()
+        out_mix = mix_report(False)
         nxt = _io.StringIO()
         with contextlib.redirect_stdout(nxt):
             cmd_next(prog_mix, "mixr", False)
@@ -4248,8 +4314,30 @@ def selftest():
               and "passed    docs seat=w attempt mix-002 promoted -- evidence: "
               "1 reviewed-only; closes on reviewed-only evidence only" in out_nxt
               and "promoted -- evidence: 2 sealed, 1 environment receipt" in out_nxt
-              and "ready     sign seat=owner  -- evidence: 1 human" in out_nxt,
+              and "passed    sign seat=owner attempt mix-003 promoted -- evidence: 1 human" in out_nxt,
               f"OP4c the digest and each task's line carry the mix: {out_mix} {out_nxt}")
+        # a signed ruling over a program that has since moved does not verify: dropped and
+        # named with the reason (the copy keeps this program whole for the arms below)
+        prog_moved = os.path.join(base, "pmix-moved")
+        shutil.copytree(prog_mix, prog_moved)
+        with open(os.path.join(prog_moved, "charter.toml"), "a") as f:
+            f.write("\n# moved after the ruling was signed\n")
+        os.makedirs(run_dir_of("mixmoved"))
+        _save_run(run_dir_of("mixmoved"), {"state": "done", "autonomy": "attended", "program": prog_moved,
+                                           "run": "mixmoved", "started_at": time.time(),
+                                           "known_red": ["tests.pytest"]})
+        shutil.copyfile(os.path.join(rd_mix, "ledger.tsv"), os.path.join(run_dir_of("mixmoved"), "ledger.tsv"))
+        shutil.copytree(os.path.join(rd_mix, "attempts"), os.path.join(run_dir_of("mixmoved"), "attempts"))
+        buf_m = _io.StringIO()
+        with contextlib.redirect_stdout(buf_m):
+            cmd_report(prog_moved, "mixmoved", True)
+        rep_moved = json.loads(buf_m.getvalue())
+        check(rep_moved.get("done", {}).get("human") == 0
+              and rep_moved.get("task_evidence", {}).get("sign", {}).get("unsigned") == ["sign"]
+              and any("no longer closes as it did when signed" in ru["why"] and ru["ruling"].endswith("row.sign.json")
+                      for ru in rep_moved.get("rulings_unverified") or []),
+              f"OP4c a ruling over a program that moved does not count: "
+              f"{rep_moved.get('done')} {rep_moved.get('rulings_unverified')}")
 
         # a finished run of `body` (the mix program's team and charter) whose tasks passed
         # with the given attempts: [(attempt id, task, receipts or None)], and no
