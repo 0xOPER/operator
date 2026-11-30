@@ -2224,7 +2224,7 @@ def _signed_rows(prog, run_name=None, rd=None):
             continue
         try:
             with env_mod.ruled_base(doc, run_name, rd):
-                ruling_mod.verify_one(prog, fn, doc)
+                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)
         except (ruling_mod.Refused, ruling_mod.Void) as e:
             failed.append((fn, str(e)))
             continue
@@ -4425,6 +4425,21 @@ def selftest():
                           run_dir_of("unarmed"), {"program": prog_unarmed, "run": "unarmed"})
         check(g_unarmed[0] is False and "no arm ruling exists" in g_unarmed[1][0].get("tail", ""),
               f"OP4i the gate of an attempt refuses a program nobody armed: {g_unarmed}")
+        # OP4l (the M3 review's N10) a ruling is law for the run it was signed for: a row
+        # ruling signed --run mixr verifies under mixr; one signed for another run is dropped
+        # and named, and the digest says which file and why
+        _rm4.sign(prog_mix, "row", "sign", k, run="mixr")
+        bound_other = os.path.basename(_rm4.sign(prog_mix, "row", "sign", k, run="otherr"))
+        rep_bind = mix_report(True)
+        out_bind = mix_report(False)
+        unv_bind = {ru["ruling"]: ru["why"] for ru in rep_bind.get("rulings_unverified") or []}
+        check(rep_bind.get("done", {}).get("human") == 1
+              and set(unv_bind) == {bound_other, "sign-001.json"}
+              and "binds run 'otherr', not 'mixr'" in unv_bind.get(bound_other, "")
+              and f"ruling not verified: {bound_other}: " in out_bind
+              and "sign -- evidence: 1 human" in out_bind,
+              f"OP4l a row ruling signed for another run is dropped and named, one signed for this "
+              f"run counts: {rep_bind.get('rulings_unverified')} {out_bind[-300:]}")
 
         # a finished run of `body` (the mix program's team and charter) whose tasks passed
         # with the given attempts: [(attempt id, task, receipts or None)], and no

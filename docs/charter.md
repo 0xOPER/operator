@@ -655,7 +655,8 @@ More power to act needs stronger evidence law, not weaker.
   `environment_receipts=0` and no mutation line. A task whose machine rows are all
   `reviewed-only` says on its line that it closes on reviewed-only evidence
   only. A human row counts when its row ruling verifies (`ruling.verify_one`:
-  the closure and the signature, over the base the ruling closed over), and it
+  the closure and the signature, the ruling's `not_after` and the run it was
+  signed for, over the base the ruling closed over), and it
   counts once; a ruling that does not verify is dropped and named (`rulings
   not verified`), an unsigned file among them. The digest and both gates (the
   gate of an attempt and the promote gate) verify the signed closure as

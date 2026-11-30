@@ -3009,6 +3009,21 @@ NEUTERS = [
      '          f"(effective: {label_line(set(effs))})")', 'test/evidence-check.py'),
     # a known red keeps the goal open (ruling 11): the gate decides on the result and never
     # reads the baseline; the words used to promise "no new red"
+    # a ruling's own limits are law wherever it verifies (the M3 review's N10): its not-after
+    # and the run it was signed for, in ruling.verify_one, asked with the run's name by the
+    # closure check and by the digest's row rulings
+    ('RL-not-after', RT,
+     '        if time.time() > ends:\n            raise Refused(f"{name}: the ruling passed its not-after {doc[\'not_after\']}; re-sign it")',
+     '        if False:\n            raise Refused(f"{name}: the ruling passed its not-after {doc[\'not_after\']}; re-sign it")'),
+    ('RL-run-binding', RT,
+     '    if run_name is not None and doc.get("run") and doc["run"] != run_name:',
+     '    if False:'),
+    ('RN-row-ruling-run', RN,
+     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
+     '                ruling_mod.verify_one(prog, fn, doc)'),
+    ('CT-closure-run', CT,
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
+     '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),
     ('CT-gate-known-red', CT,
      '        elif hit[0] != 0:\n            failed.append(f"{row[\'id\']}(rc={hit[0]})")',
      '        elif hit[0] != 0 and row["id"] not in (rdoc.get("known_red") or []):\n'

@@ -2418,9 +2418,12 @@ def closure_why(prog, run_dir=None):
     if newest is None:
         return f"no arm ruling exists for {prog}: nothing arms its rows"
     name, doc = newest
+    # the run's name, where the verifier knows the run: a ruling signed for another run
+    # refuses here as it does at the run's start (the M3 review's N10)
+    run_name = os.path.basename(os.path.normpath(run_dir)) if run_dir else None
     try:
         with env_mod.ruled_base(doc, None, run_dir):
-            ruling_mod.verify_one(prog, name, doc)
+            ruling_mod.verify_one(prog, name, doc, run_name=run_name)
     except (ruling_mod.Refused, ruling_mod.Void) as e:
         return f"the program no longer closes as its arm ruling {name} signed it: {e}"
     return None

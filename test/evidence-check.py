@@ -34,7 +34,7 @@ from contract import (Finding, HOLLOW_LINE, LINE_GREEN, LINE_RED, MUTANT_CAP,  #
                       effective_label_of, evaluate, evaluate_task_machine_rows, format_mix,
                       gate_task_green, hollow_export, judge_mutants, judge_twin, kept_result,
                       label_line, load,
-                      mutant_budget, mutant_deadline, mutants_of, record, result_evidence,
+                      closure_why, mutant_budget, mutant_deadline, mutants_of, record, result_evidence,
                       result_labels, results_for, sample_mutants, task_mix, twinnable)
 
 # the fixture contract the arms load: a sealed row and a ruling row that rests on it
@@ -593,8 +593,8 @@ def main():
         old_pin4 = os.environ.pop("CONTRACT_PIN", None)
         import ruling as rv4
 
-        def sign_armed(p):
-            rv4.sign(p, "arm", None, key4)   # no work repo named: the closure's base is empty
+        def sign_armed(p, **limits):
+            rv4.sign(p, "arm", None, key4, **limits)   # no work repo named: the closure's base is empty
         gate_rd = tempfile.mkdtemp(prefix="gate.")
         g4p = prog(SOUND)
         g4 = load(g4p)
@@ -651,6 +651,24 @@ def main():
               and why7 is not None and "no longer closes as its arm ruling" in why7
               and "re-sign the program" in why7,
               f"N1f the promote gate verifies the signed closure before it reads a result: {why6} | {why7}")
+        # N10 (the third review) a ruling's own limits are law wherever it verifies: an arm
+        # ruling past its not-after closes nothing at the promote gate, and one signed for
+        # another run closes nothing at the digest's closure check; each names date or run
+        g10p = prog(SOUND)
+        sign_armed(g10p, not_after="2000-01-01T00:00:00Z")
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g10p, "arm_hash": "-", "base_commit": "b" * 40}, f)
+        why10 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
+        g11p = prog(SOUND)
+        sign_armed(g11p, run="r1")
+        why11 = closure_why(g11p, gate_rd)
+        sign_armed(g11p, run=os.path.basename(gate_rd))
+        check(why10 is not None and "passed its not-after 2000-01-01T00:00:00Z; re-sign it" in why10
+              and "re-sign the program" in why10
+              and why11 is not None and f"binds run 'r1', not '{os.path.basename(gate_rd)}'" in why11
+              and closure_why(g11p, gate_rd) is None and closure_why(g10p, gate_rd) is not None,
+              f"N10 an arm ruling past its date, or signed for another run, closes nothing: "
+              f"{why10} | {why11}")
         # N1g ... then, that the task has a machine row that is known: a derived row whose
         # twin did not run at the pin is unknown, and a task of nothing else cannot close,
         # whatever its results say (the M3 review's F5)

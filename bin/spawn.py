@@ -280,7 +280,7 @@ def verify(prog, seat, run_name):
     import environment as env_mod
     try:
         with env_mod.ruled_base(newest[1], run_name=run_name):
-            ruling_mod.verify_one(prog, newest[0], newest[1])
+            ruling_mod.verify_one(prog, newest[0], newest[1], run_name=run_name)
     except ruling_mod.Void as e:
         raise Void(str(e))
     except ruling_mod.Refused as e:

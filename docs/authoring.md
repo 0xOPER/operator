@@ -214,7 +214,12 @@ and closes with it: a run in flight is killed.
 
 When signing an arm ruling (`bin/operator.sh ruling sign <dir> --kind arm`),
 you can also bind it to a single run (`--run <name>`) and/or an expiry time
-(`--not-after <UTC ISO-8601>`).
+(`--not-after <UTC ISO-8601>`). Both are law wherever the ruling verifies, not
+only at the run's start: a ruling past its not-after refuses at the digest and
+at both gates (`passed its not-after <date>; re-sign it`), and a ruling signed
+for another run is refused there and dropped from the digest's human rows,
+named (`ruling not verified: <file>: the ruling binds run 'r1', not 'r2'`). A
+row ruling takes the same two limits.
 
 Rows with the same seat, stage and deps form ONE task: one attempt, one
 delivery, one review.
