@@ -2751,13 +2751,12 @@ NEUTERS = [
      'all(m in keys for m in twin_marks(row))',
      '"twin" in keys', 'test/evidence-check.py'),
     ('CT-line-receipt', CT,
-     '            for mark in twin_marks(row):\n                if mark in rfacts:\n                    rec[mark] = rfacts[mark]',
-     '            for mark in twin_marks(row):\n                if mark == "twin" and mark in rfacts:\n'
-     '                    rec[mark] = rfacts[mark]', 'test/evidence-check.py'),
+     '    for mark in TWIN_MARKS:\n        if mark in facts:\n            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS:\n        if mark == "twin" and mark in facts:\n'
+     '            rec[mark] = facts[mark]', 'test/evidence-check.py'),
     ('CT-line-receipt-kept', CT,
-     '                for mark in twin_marks(row):\n                    if mark in facts.get(key, {}):\n'
-     '                        kept_rec[mark] = facts[key][mark]',
-     '                if False:\n                    pass', 'test/evidence-check.py'),
+     '                kept_rec = measured_receipt({',
+     '                kept_rec = ({', 'test/evidence-check.py'),
     # the plan template's lint names the one-byte shapes and measures the rest in a tree
     # where every path holds one line (the engine's one-line twin, ahead of a candidate)
     ('PL-one-byte-shapes', PL2,
@@ -2959,8 +2958,8 @@ NEUTERS = [
      'out.extend(gen.generate_for_source(rel, raw.decode("utf-8"), wide=True))',
      'out.extend(gen.generate_for_source(rel, raw.decode("utf-8")))', 'test/evidence-check.py'),
     ('CT-mut-unmeasured-receipt', CT,
-     '            elif rfacts.get("unmeasured") == "no-mutant":',
-     '            elif False:', 'test/evidence-check.py'),
+     '    elif facts.get("unmeasured") == "no-mutant":',
+     '    elif False:', 'test/evidence-check.py'),
     # a kept result's receipt is the result it is (the M3 review's N9): one helper derives a
     # receipt's measured keys from the facts, for the fresh path and the kept path
     ('CT-receipt-env', CT,
@@ -3070,8 +3069,8 @@ NEUTERS = [
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]',
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k) and k != REVIEWED_ONLY]', 'test/evidence-check.py'),
     ('CT-mix-receipt-twin', CT,
-     '            for mark in twin_marks(row):\n                if mark in rfacts:\n                    rec[mark] = rfacts[mark]',
-     '            for mark in ():\n                if mark in rfacts:\n                    rec[mark] = rfacts[mark]', 'test/evidence-check.py'),
+     '    for mark in TWIN_MARKS:\n        if mark in facts:\n            rec[mark] = facts[mark]',
+     '    for mark in ():\n        if mark in facts:\n            rec[mark] = facts[mark]', 'test/evidence-check.py'),
     ('DV-derived-ids', DV,
      'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
      'DERIVED_IDS = frozenset(("tests.unittest", "make.test", "make.check",'),
