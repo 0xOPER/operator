@@ -2919,8 +2919,9 @@ NEUTERS = [
      '                row["mutation_floor"] = float(charter_floor)',
      '                pass', 'test/evidence-check.py'),
     ('CT-mut-cap', CT,
-     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))',
-     '    return rung, max(1, MUTATION_WALL // max(1, int(2 * rung)))', 'test/evidence-check.py'),
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung)))',
+     '    return rung, max(1, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung))',
+     'test/evidence-check.py'),
     ('CT-mut-sample', CT,
      '    return [mutants[i] for i in sorted({round(i * last / (n - 1)) for i in range(n)})]',
      '    return mutants[-n:]', 'test/evidence-check.py'),
@@ -2946,7 +2947,7 @@ NEUTERS = [
      '        if False and twin and record_log and rc == 0 and row.get("mutation_floor") is not None:',
      'bin/contract.py --first-level'),
     ('CT-mut-wall', CT,
-     '        if time.monotonic() - t0 > MUTATION_WALL:',
+     '        if left <= WALL_GRACE:',
      '        if False:', 'test/evidence-check.py'),
     # no mutant is not a met floor (the review's F2): a floor above zero on a source the
     # generator makes no mutant of is red and says so; the floor's generator carries the
