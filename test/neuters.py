@@ -850,11 +850,12 @@ NEUTERS = [
     # ONE law: inside the engine's tree or state, or an ANCESTOR of either,
     # crosses it; and the state is OPERATOR_HOME or where bin/lib/paths puts it
     # when unset, so an unset home protects the default state all the same
+    # ruling 9 sits inside rule_of_two_grants (two packages merged): the
+    # environment term needs the program; off, a seat that holds env for an
+    # environment that mounts beside network asks for no waiver (arm F)
     ("TM-rule-two-env", TM,
-     '                     "an environment with host mounts" if seat.get("env")\n'
-     '                     and _mounts_an_environment(prog, seat["env"]) else "")',
-     '                     "" if seat.get("env")\n'
-     '                     and _mounts_an_environment(prog, seat["env"]) else "")'),
+     '            and _mounts_an_environment(prog, seat["env"]):',
+     '            and False:'),
     ("TM-engine-ancestor", TM,
      '                mine.startswith(real + os.sep):',
      '                False:'),
@@ -2216,9 +2217,13 @@ NEUTERS = [
     ('EN-read-mountlaw', 'bin/environment.py',
      '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    p = os.path.normpath(host)\n',
      '    p = os.path.normpath(host)\n'),
+    # at or above an engine root (the program included) refuses on the mount
+    # fence's line: the read class's own check was answered first by it once
+    # the two packages met, so the row sits on the fence and removes the
+    # ancestor half alone (arms V6b, V7b, V7d, V20)
     ('EN-read-holds-root', 'bin/environment.py',
-     '        if root.startswith(p + "/"):\n',
-     '        if False:\n'),
+     '    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):',
+     '    if any(c == mine or c.startswith(mine + "/") for c in (p, os.path.realpath(p)) for mine in roots):'),
     ('EN-read-credential', 'bin/environment.py',
      '        if (part,) in CREDENTIAL_DIRS or (i and tuple(parts[i - 1:i + 1]) in CREDENTIAL_DIRS):\n',
      '        if False:\n'),
