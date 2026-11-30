@@ -93,8 +93,8 @@ arguments --, `result`, `code`; the row's stdout hash is the answer's) and one
 The report directive (above) still works in a turn that holds the door: both
 transports call the same functions. A turn that ran a verb through the door may
 leave the report empty or write none. `stop` through the door ends the turn
-that asked: its row is written engine-side, and its answer may not reach the
-jail.
+that asked: its row is written engine-side, its answer may not reach the
+jail, and the door closes with it, so nothing more is served in that turn.
 
 | Verb | Takes | Bound | Never |
 |---|---|---|---|

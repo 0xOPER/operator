@@ -556,8 +556,11 @@ class Door:
                     "run": self.run_name, "seat": self.seat, "attempt": self.attempt_id,
                     "result": f"REFUSED {verb}: the verb did not run. {not_ready}", **_code_fields("E_UNLOGGED")}
         res, detail = self._apply(verb, act)
-        return self._finish(verb, _normalize(res), detail=detail,
-                            fix=_die_fix((detail or {}).get("err", "")), args=json.dumps(act, sort_keys=True).encode("utf-8"))
+        doc = self._finish(verb, _normalize(res), detail=detail,
+                           fix=_die_fix((detail or {}).get("err", "")), args=json.dumps(act, sort_keys=True).encode("utf-8"))
+        if verb == "stop" and doc["ok"]:
+            self.abort.set()   # a stop ends the turn that asked: the door closes with it, and answers nothing more
+        return doc
 
     def _apply(self, verb, act):
         """The verb through the engine's own function. What it prints is kept
@@ -993,20 +996,29 @@ def selftest():
               f"C cancel refused by the state, with the engine's words and fix: {_brief(ans)}")
         ans = _ask(d, {"verb": "cancel", "attempt": "w-9"})
         check(refused(ans, "E_ENGINE") and "no attempt" in ans.get("detail", {}).get("err", ""), f"C cancel of no attempt: {_brief(ans)}")
-        # stop
+        # stop: its refusals first, then the stop itself. An ok stop ends the turn that asked, so
+        # the door closes with it (the door's review): the arms that need a live door come first
         rd = _fixture_run(prog, "c-stop")
         d = Door(_op_attempt(rd))
+        ans = _ask(d, {"verb": "stop", "reason": "r" * 201})
+        check(refused(ans, "E_ARG") and "201" in ans["result"], f"C stop past its bound is E_ARG: {_brief(ans)}")
+        check(refused(_ask(d, {"verb": "stop", "resume": "true"}), "E_ARG"), "C stop takes no resume")
         ans = _ask(d, {"verb": "stop", "reason": "door arm"})
         check(ran(ans, "stop: live jails stopped and sentinel placed")
               and run_mod.load_run(rd)["state"] == "stopped"
               and open(os.path.join(rd, "STOP"), encoding="utf-8").read().strip() == "door arm"
               and json.loads(ans.get("detail", {}).get("out", ""))["stop_sentinel"] is True,
               f"C stop: the run is stopped, the sentinel holds the reason, the engine's doc is kept: {_brief(ans)}")
+        n_stop = len([e for e in events(rd) if e["kind"] == EVENT_KIND])
+        after = _ask(d, {"verb": "retry", "task": "t1"})
+        check(after.get("code") == "E_CLOSED" and after.get("logged") is False and after.get("rc") == 2
+              and len([e for e in events(rd) if e["kind"] == EVENT_KIND]) == n_stop
+              and run_mod.load_run(rd)["state"] == "stopped",
+              f"C an ok stop closes the door that asked: nothing more is served, logged or run: {after}")
+        rd = _fixture_run(prog, "c-stop2")
+        d = Door(_op_attempt(rd))
         check(ran(_ask(d, {"verb": "stop"})) and "operator stop" in open(os.path.join(rd, "STOP"), encoding="utf-8").read(),
               "C stop with no reason keeps the engine's own words")
-        ans = _ask(d, {"verb": "stop", "reason": "r" * 201})
-        check(refused(ans, "E_ARG") and "201" in ans["result"], f"C stop past its bound is E_ARG: {_brief(ans)}")
-        check(refused(_ask(d, {"verb": "stop", "resume": "true"}), "E_ARG"), "C stop takes no resume")
         # net.allow
         rd = _fixture_run(prog, "c-net")
         d = Door(_op_attempt(rd))

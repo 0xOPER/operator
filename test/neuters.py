@@ -2979,6 +2979,10 @@ NEUTERS = [
     ('CD-void-event', CD,
      '            self._event("-", {"ok": False, "code": "E_VOID", "result": doc["void"]}, False, None, doc["void"])\n',
      '            pass\n'),
+    # ...and an ok stop closes the door that asked: a stopped run is served nothing more
+    ('CD-stop-abort', CD,
+     '            self.abort.set()   # a stop ends the turn that asked: the door closes with it, and answers nothing more\n',
+     '            pass\n'),
     ('CD-size', CD,
      '    if len(data) > IN:\n        return None, "E_SIZE"',
      '    if False:\n        return None, "E_SIZE"'),
