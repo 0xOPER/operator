@@ -2164,8 +2164,8 @@ NEUTERS = [
      '            if False:'),
     # the review's open question 11: one declarer at a time (arm H)
     ('RC-allow-lock', 'bin/reach.py',
-     '        fcntl.flock(fd, fcntl.LOCK_EX)\n        yield',
-     '        yield'),
+     '            fcntl.flock(fd, fcntl.LOCK_EX)\n',
+     '            pass\n'),
     ('RC-netallow-log', 'bin/reach.py',
      '    r = env_mod.sh(argv)',
      '    r = type("R", (), {"returncode": 0, "stdout": "forged\\n", "stderr": ""})()'),
