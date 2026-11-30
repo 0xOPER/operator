@@ -62,6 +62,8 @@ EP = "bin/egress-proxy.py"
 DM = "bin/demo.py"
 LE = "bin/lint-spawn.py"
 PN = "bin/panel.py"
+NT = "test/neuter.py"
+NTS = "test/neuter.py --selftest"
 
 NEUTERS = [
     # state defaults
@@ -2238,4 +2240,37 @@ NEUTERS = [
     ("CT-exec-bit-755-only", CT,
      'if new_mode == "100755":',
      'if new_mode != "160000":'),
+    # --- the ratchet's own shards: CI runs the table as three, and a shard must be the rows the flag names ---
+    # a shard that takes the next stride's rows is still whole and apart: only the stride itself sees it
+    ("NT-shard-stride", NT,
+     'if k % n == i - 1]',
+     'if k % n == i]',
+     NTS),
+    # ...and one that takes the first stride's rows again runs its own rows nowhere
+    ("NT-shard-drop", NT,
+     'if k % n == i - 1]',
+     'if k % n == i % n]',
+     NTS),
+    # 4/3 names no row: a usage error before anything runs, not a shard that runs nothing
+    ("NT-shard-bounds", NT,
+     'if i > n:',
+     'if False:',
+     NTS),
+    # one kill per tool: a shard sees a third of the kills and reads the rest from the table;
+    # a shard that reads nothing names no untested tool
+    ("NT-shard-untested", NT,
+     'return [t for t in tools if t not in tested and pathlib.Path(t).name not in exceptions]',
+     'return [] if shard else [t for t in tools if t not in tested and pathlib.Path(t).name not in exceptions]',
+     NTS),
+    # the baseline: a shard judges the rows it ran; one that judges none never calls an entry stale
+    ("NT-shard-stale", NT,
+     'or s in ran}',
+     'or False}',
+     NTS),
+    # --only in a shard names a row the shard does not hold: without the refusal nothing runs,
+    # and the run reads as a pass
+    ("NT-shard-outside", NT,
+     'if outside:',
+     'if False:',
+     NTS),
 ]
