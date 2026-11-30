@@ -3024,6 +3024,15 @@ NEUTERS = [
     ('CT-closure-run', CT,
      '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),
+    # the contract's own seat-write fence returns a list on every path (the M3 review's N13):
+    # a seat that may write nothing writes nothing; a team file that does not load raises
+    ('CT-seat-readonly', CT,
+     '    return list((seats_doc.get(row["seat"]) or {}).get("write") or [])',
+     '    return list((seats_doc.get(row["seat"]) or {}).get("write")) if (seats_doc.get(row["seat"]) or {}).get("write") else None',
+     'test/evidence-check.py'),
+    ('CT-seat-team-raises', CT,
+     '    except team_mod.Finding as e:\n        raise Finding(f"the team no longer loads: {e}")',
+     '    except team_mod.Finding:\n        return None', 'test/evidence-check.py'),
     ('CT-gate-known-red', CT,
      '        elif hit[0] != 0:\n            failed.append(f"{row[\'id\']}(rc={hit[0]})")',
      '        elif hit[0] != 0 and row["id"] not in (rdoc.get("known_red") or []):\n'

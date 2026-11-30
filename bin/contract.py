@@ -1436,21 +1436,23 @@ def _resolve_oracle_at_pin(repo, pin, patterns, row_id):
 
 
 def _seat_allowed_writes(prog, row_id):
-    tpath = os.path.join(prog, "team.toml")
-    if not os.path.isfile(tpath):
-        return None
+    """The paths the row's seat may write, as team.toml grants them: a list on every path,
+    so the candidate's diff is checked on every path. A seat with no `write`, and a seat
+    the team does not name, may write nothing ([]): a candidate that touched anything
+    outside the oracle is then refused, path by path. A team file that is missing or does
+    not load raises, as the contract's own load does: nothing is caught here (the M3
+    review's N13: each of these returned None, which switched the fence off, and any
+    exception from the team's load with it)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import team as team_mod
     try:
         _, seats_doc, _ = team_mod.load(prog)
-    except Exception:
-        return None
-    contract = load(prog)
-    by_id = contract["by_id"]
-    row = by_id.get(row_id)
-    if not row or row["seat"] not in seats_doc or "write" not in seats_doc[row["seat"]]:
-        return None
-    return list(seats_doc[row["seat"]].get("write") or [])
+    except team_mod.Finding as e:
+        raise Finding(f"the team no longer loads: {e}")
+    except team_mod.Void as e:
+        raise Void(f"the team no longer loads: {e}")
+    row = load(prog)["by_id"][row_id]
+    return list((seats_doc.get(row["seat"]) or {}).get("write") or [])
 
 
 def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_oracles, row_id):
@@ -3944,6 +3946,20 @@ def first_level():
     os.makedirs(os.path.join(prog, "tools"))
     with open(os.path.join(prog, "tools", "x.txt"), "w") as f:
         f.write("tool\n")
+    # the seat-write fence reads the team on every path (the M3 review's N13): these arms
+    # measure the oracle and kept results, not grants, so the fixture's seat writes all
+    os.makedirs(os.path.join(prog, "roles"))
+    with open(os.path.join(prog, "team.toml"), "w") as f:
+        f.write('schema = 1\nname = "fl"\n[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                'write = ["src/**", "tests/**", "docs/**", ".gitattributes", ".ruff.toml", '
+                '"ruff.toml", "package.json", "pyproject.toml", "pytest.ini", "Makefile", '
+                '"go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "tsconfig.json", ".flake8", '
+                '"mypy.ini", "clippy.toml", "out.tsv", "a.md", "README.md", "notes.txt", '
+                '"plan.md", "setup.cfg", "tox.ini", ".gitignore", ".ignore"]\n'
+                '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
+    for who in ("w", "r"):
+        with open(os.path.join(prog, "roles", who + ".md"), "w") as f:
+            f.write(f"You are the {who} seat.\n")
 
     def prog_with(row_cmd, extra="", row_id="a.check"):
         with open(os.path.join(prog, "contract.toml"), "w") as f:
@@ -4756,6 +4772,18 @@ def first_level():
                 'seat = "w"\nreviewer = "r"\ncmd = "pytest -q pkg/tests"\n'
                 'oracle = ["pkg/**/tests", "scope.txt"]\n'
             )
+        # the seat's grants cover every file these arms' candidates touch, so the seat-write
+        # fence (N13: a sealed row's diff is checked against the team's grants, and a team
+        # that does not load raises) stays out of their way; the oracle's own check judges
+        # scope.txt
+        os.makedirs(os.path.join(pg_prog, "roles"), exist_ok=True)
+        for pg_who in ("w", "r"):
+            with open(os.path.join(pg_prog, "roles", f"{pg_who}.md"), "w") as f:
+                f.write(f"role {pg_who}\n")
+        with open(os.path.join(pg_prog, "team.toml"), "w") as f:
+            f.write('schema = 1\nname = "pg"\n[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                    'write = ["src/**", "scope.txt", "pkg/**"]\n'
+                    '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
         pg_log = os.path.join(pg_base_dir, "cl.tsv")
 
         def _pg_try(calc_body, tag):

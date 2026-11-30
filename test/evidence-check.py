@@ -715,6 +715,86 @@ def main():
                 os.environ[k] = v
         shutil.rmtree(n1_base, ignore_errors=True)
 
+    # --- the contract's own seat-write fence returns a list on every path (the third
+    # review's N13). Before: None for a seat with no write, for a seat the team does not
+    # name, for a program with no team file, and on any exception from the team's load; and
+    # the diff was checked only when the list was not None
+    n13_base = tempfile.mkdtemp(prefix="n13.")
+    C13 = ('schema = 2\n[[row]]\nid = "impl"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "s"\n'
+           'reviewer = "r"\ncmd = "cat src/a.py"\noracle = ["tests"]\n')
+
+    def n13_program(write, broken=False, team=True):
+        p = prog(C13)
+        os.makedirs(os.path.join(p, "roles"))
+        if team:
+            with open(os.path.join(p, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\n[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+                        '[seat.s]\nrole = "roles/s.md"\nadapter = "stub"\n' + write)
+        for who in ("r", "s"):
+            with open(os.path.join(p, "roles", who + ".md"), "w") as f:
+                f.write(f"You are the {who} seat.\n")
+        if broken:
+            with open(os.path.join(p, "team.toml"), "w") as f:
+                f.write("this is not a team file = [\n")
+        return p
+
+    def n13_raises(p):
+        try:
+            ct._seat_allowed_writes(p, "impl")
+            return None
+        except (Finding, ct.Void) as e:
+            return f"{type(e).__name__}: {e}"
+
+    p_ro, p_gr, p_bk, p_nt = (n13_program(""), n13_program('write = ["src/**"]\n'),
+                              n13_program("", broken=True), n13_program("", team=False))
+    check(ct._seat_allowed_writes(p_ro, "impl") == [] and ct._seat_allowed_writes(p_gr, "impl") == ["src/**"],
+          f"N13a a seat with no write may write nothing (a list, never None), a seat with grants its list: "
+          f"{ct._seat_allowed_writes(p_ro, 'impl')!r}")
+    why_bk, why_nt = n13_raises(p_bk), n13_raises(p_nt)
+    check(why_bk is not None and why_bk.startswith("Finding: the team no longer loads: team.toml doesn't parse")
+          and why_nt is not None and why_nt.startswith("Void: the team no longer loads: no team.toml"),
+          f"N13b a team file that does not load, or is missing, raises its own refusal and never None: "
+          f"{why_bk} | {why_nt}")
+    # through the diff: the read-only seat's candidate touching one file outside the oracle is
+    # refused, path by path; the same diff under the grants is applied
+    repo13 = os.path.join(n13_base, "repo")
+    os.makedirs(os.path.join(repo13, "src"))
+
+    def git13(*a):
+        subprocess.run(["git", "-C", repo13, *a], check=True, capture_output=True, env=genv5,
+                       stdin=subprocess.DEVNULL)
+    git13("init", "-q")
+    for rel13, body13 in (("tests/t.py", "v = 1\n"), ("src/a.py", "v = 1\n")):
+        fp13 = os.path.join(repo13, rel13)
+        os.makedirs(os.path.dirname(fp13), exist_ok=True)
+        with open(fp13, "w") as f:
+            f.write(body13)
+    git13("add", "-A")
+    git13("commit", "-qm", "T0")
+    t013 = subprocess.run(["git", "-C", repo13, "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    with open(os.path.join(repo13, "src", "a.py"), "w") as f:
+        f.write("v = 2\n")
+    git13("commit", "-qam", "C1")
+    c113 = subprocess.run(["git", "-C", repo13, "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    refusals13 = []
+    for p13 in (p_ro, p_gr):
+        ex13 = os.path.join(n13_base, "export-" + os.path.basename(p13))
+        os.makedirs(ex13)
+        subprocess.run(["git", "-C", repo13, "archive", t013], stdout=open(os.path.join(n13_base, "t0.tar"), "wb"),
+                       check=True)
+        subprocess.run(["tar", "-x", "-C", ex13, "-f", os.path.join(n13_base, "t0.tar")], check=True)
+        try:
+            ct._apply_candidate_diff(repo13, t013, c113, ex13, ct._seat_allowed_writes(p13, "impl"), [], "impl")
+            refusals13.append((os.path.basename(p13), None,
+                               open(os.path.join(ex13, "src", "a.py")).read().strip()))
+        except Finding as e:
+            refusals13.append((os.path.basename(p13), str(e), ""))
+    check(refusals13[0][1] is not None and "outside seat write grants" in refusals13[0][1]
+          and refusals13[1][1] is None and refusals13[1][2] == "v = 2",
+          f"N13c the read-only seat's diff outside the oracle is refused, the granted one applied: {refusals13}")
+    shutil.rmtree(n13_base, ignore_errors=True)
     # --- a kept result's receipt is the result it is (the third review's N9). A row with an
     # environment and a floor, evaluated twice through the engine's task evaluation: the
     # check and the base probe are scripted, the call log is real. Before: the kept receipt
@@ -1206,9 +1286,17 @@ def main():
     rc_sha = subprocess.run(["git", "-C", rc_repo, "rev-parse", "HEAD"], capture_output=True,
                             text=True, check=True).stdout.strip()
     rc_prog = os.path.join(rc_base, "prog")
-    os.makedirs(rc_prog)
+    os.makedirs(os.path.join(rc_prog, "roles"))
     with open(os.path.join(rc_prog, "charter.toml"), "w") as f:
         f.write('schema = 1\nname = "rc"\n[evidence]\nmin_mutation_kill = 0.5\n')
+    # the seat-write fence reads the team on every path (N13): this harness measures
+    # receipts, not grants, so its seats write all
+    with open(os.path.join(rc_prog, "team.toml"), "w") as f:
+        f.write('schema = 1\nname = "rc"\n[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                'write = ["src/**", "tests/**"]\n[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
+    for who in ("w", "r"):
+        with open(os.path.join(rc_prog, "roles", who + ".md"), "w") as f:
+            f.write(f"You are the {who} seat.\n")
     with open(os.path.join(rc_prog, "contract.toml"), "w") as f:
         f.write('schema = 2\n'
                 '[[row]]\nid = "x.check"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
