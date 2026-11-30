@@ -484,6 +484,45 @@ def main():
                 os.environ[k] = v
         shutil.rmtree(n1_base, ignore_errors=True)
 
+    # --- a verdict closes an external row (the review's N2): never sealed, never
+    # author-reachable; it pins nothing and writes no label of its own ---
+    X_ROW = ('schema = 2\n[[row]]\nid = "ext"\nstage = "s"\ndesc = "a verdict closes it"\nkind = "run"\n'
+             'seat = "x"\nreviewer = "y"\ndriver = "external"\n')
+    for extra in ('oracle = ["tests"]\n', 'oracle_from = "other"\n', 'evidence = "sealed"\n',
+                  'evidence = "author-reachable"\n'):
+        try:
+            load(prog(X_ROW + extra))
+            check(False, f"X1 an external row refuses {extra.strip()}")
+        except Finding as e:
+            check("a verdict closes an external row" in str(e) and "drop the key" in str(e)
+                  and "reviewed-only otherwise" in str(e),
+                  f"X1 an external row refuses {extra.strip()}, the fix named: {e}")
+    x2 = load(prog(X_ROW))["by_id"]["ext"]
+    check(ct.label_of(x2) == REVIEWED_ONLY and x2["evidence"] == REVIEWED_ONLY
+          and result_evidence(x2, 0) == REVIEWED_ONLY and result_evidence(x2, 1) == REVIEWED_ONLY
+          and effective_label_of({"by_id": {"ext": x2}}, "ext") == REVIEWED_ONLY
+          and task_mix([x2])[REVIEWED_ONLY] == 1 and task_mix([x2])["sealed"] == 0
+          and not twinnable(x2),
+          "X2 an external row is reviewed-only by shape, in a result, as a weakest link and in a mix")
+    import review as rv_x
+    x3p = prog(X_ROW)
+    x3 = load(x3p)
+    x_norepo = os.path.join(tempfile.gettempdir(), "x-norepo")
+    real_gate, real_human = rv_x.gate_for_row, rv_x.human_verdict
+    rv_x.gate_for_row = lambda repo, rid: None      # a verified green verdict for the row
+    try:
+        for who, want in ((True, "human"), (False, REVIEWED_ONLY)):
+            rv_x.human_verdict = lambda repo, rid, who=who: who
+            red_x, lines_x = evaluate(x3, x3p, x_norepo, "d" * 40, "x", [x3["by_id"]["ext"]], {}, facts={})
+            check(red_x == 0 and lines_x == [f"green  ext driver=external evidence={want} -- a verified verdict"],
+                  f"X3 an external row's green prints the verdict's own class ({want}): {lines_x}")
+        rv_x.gate_for_row = lambda repo, rid: "the latest verdict is 'red'"
+        red_y, lines_y = evaluate(x3, x3p, x_norepo, "d" * 40, "x", [x3["by_id"]["ext"]], {}, facts={})
+        check(red_y == 1 and lines_y[0] == "red    ext driver=external evidence=reviewed-only -- the latest verdict is 'red'",
+              f"X3b a red verdict is red, and names no stronger class: {lines_y}")
+    finally:
+        rv_x.gate_for_row, rv_x.human_verdict = real_gate, real_human
+
     # --- the mutation floor (M3): the row's own tests against mutants of its changed source ---
     # F0 a program without a charter is answered without importing environment.py:
     # every contract load asks (each child the selftest starts, run.py, team.py),

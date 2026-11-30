@@ -657,6 +657,14 @@ def load(prog, hollow=None):
                 if f in row:
                     raise Finding(f"row {rid}: a git row takes no {f} -- the engine "
                                   "evaluates the delivery itself")
+        if kind == "run" and row.get("driver") == "external" and any(
+                k in row for k in ("oracle", "oracle_from", "evidence")):
+            # a verdict closes this row and nothing of it runs here: an oracle pins
+            # no check and a written label is the row's own say-so (the review's N2)
+            raise Finding(f"row {rid}: a verdict closes an external row, so it takes no "
+                          + ", ".join(k for k in ("oracle", "oracle_from", "evidence") if k in row)
+                          + ": drop the key; its green is the verdict's own class, human when a "
+                          "person's signed verdict verifies, reviewed-only otherwise")
         # the evidence label: what the row's pass is WORTH. The DEFAULT
         # derives from the shape -- an oracle-pinned row IS sealed by
         # construction; an explicit label must match the shape or it's a lie.
@@ -683,6 +691,10 @@ def load(prog, hollow=None):
                           "kind must be ruling")
         if "evidence" in row and row.get("oracle") and ev == "human":
             raise Finding(f"row {rid}: human evidence takes no oracle")
+        if kind == "run" and row.get("driver") == "external":
+            # never sealed and never author-reachable: a verdict closed it, and
+            # label_of gives the green the verdict's own class
+            row["evidence"] = REVIEWED_ONLY
         row.setdefault("ro", [])
         row.setdefault("oracle", [])
         row.setdefault("timeout", TIMEOUT_DEFAULT)
@@ -830,7 +842,7 @@ def label_of(row):
     if row.get("pin_twin") == TWIN_GREEN:
         return REVIEWED_ONLY
     ev = row.get("evidence")
-    if ev in EVIDENCE:
+    if ev in EVIDENCE or ev == REVIEWED_ONLY:
         return ev
     if row["kind"] == "ruling":
         return "human"
@@ -1980,6 +1992,9 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
             repo_dir = os.environ.get("CONTRACT_REPO", "")
             why = review_mod.gate_for_row(repo_dir, rid)
             if why is None:
+                # the verdict's own class: a person's signed verdict is human
+                # evidence, anything else is reviewed-only (never sealed)
+                ev = "human" if review_mod.human_verdict(repo_dir, rid) else REVIEWED_ONLY
                 lines.append(f"{'green':6} {rid} driver=external evidence={ev} "
                              "-- a verified verdict")
                 continue
@@ -2984,13 +2999,19 @@ deps = ["tests.frozen"]
                                    .replace('forbid = ["secrets/**"]\n', "")))
     check(r.returncode == 1 and "require and/or forbid" in r.stderr,
           f"D a git row names its globs: {r.stderr}")
-    # driver=external: the review path's row -- no cmd
+    # driver=external: the review path's row -- no cmd, and nothing pinned or labelled
+    # (the review's N2): a verdict closes it, so an oracle or a written evidence refuses
+    r = run_verb("validate", prog(SOUND.replace(
+        'cmd = "python3 -I $PROG/tools/expect-red.py"\noracle = ["tests"]\n', 'driver = "external"\n', 1)))
+    check(r.returncode == 0, f"D driver=external validates without cmd or oracle: {r.stderr}")
     r = run_verb("validate", prog(SOUND.replace(
         'cmd = "python3 -I $PROG/tools/expect-red.py"\n', 'driver = "external"\n', 1)))
-    check(r.returncode == 0, f"D driver=external validates without cmd: {r.stderr}")
+    check(r.returncode == 1 and "a verdict closes an external row" in r.stderr
+          and "drop the key" in r.stderr,
+          f"D2 an external row with an oracle refuses, the fix named: {r.stderr}")
     r = run_verb("validate", prog(SOUND.replace(
-        'cmd = "python3 -I $PROG/tools/expect-red.py"',
-        'driver = "external"\ncmd = "x"', 1)))
+        'cmd = "python3 -I $PROG/tools/expect-red.py"\noracle = ["tests"]\n',
+        'driver = "external"\ncmd = "x"\n', 1)))
     check(r.returncode == 1 and "review path" in r.stderr,
           f"D driver=external takes no cmd: {r.stderr}")
     # the evidence labels: the default derives from the shape; a lie refuses

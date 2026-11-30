@@ -278,7 +278,11 @@ diff_base = "step"                  # git rows only: "step" (commit^1, default) 
 
 *(Note: `driver = "external"` routes a `run` row through an external verdict
 gate and cannot be combined with `cmd` on the same row; `bin/contract.py`
-refuses both together.)*
+refuses both together. A verdict closes such a row, so it takes no `oracle`,
+`oracle_from` or `evidence` either: validate refuses each, the fix named. It is
+never sealed and never author-reachable, and its green is the verdict's own
+class: `human` when a person's signed verdict verifies, `reviewed-only`
+otherwise.)*
 
 ### The evidence label
 

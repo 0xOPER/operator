@@ -664,6 +664,22 @@ def gate_for_row(repo_dir, task):
     return why
 
 
+def human_verdict(repo_dir, task):
+    """Whether the row's reviewer is a human seat, so its verifying verdict is a
+    person's signed one. An external row's green prints the verdict's own class
+    (docs/charter.md section 8): human here, reviewed-only otherwise."""
+    rd = os.path.dirname(os.path.abspath(repo_dir or "."))
+    prog = _prog_of(rd, task)
+    who = reviewer_of(prog, task)
+    if not prog or who is None:
+        return False
+    try:
+        _, seats, _ = spawn_mod.load_team(prog)
+    except Exception:
+        return False
+    return (seats.get(who) or {}).get("human") is True
+
+
 def verify_record(doc, rd):
     """The verdict's own signature, verified against the signers law (the
     signers file, with rotation history) over the canonical payload minus the
@@ -1103,6 +1119,18 @@ def selftest():
               and body_ro.index("- suite [run/sealed]") < body_ro.index("the hollow twin did not run"),
               f"B1d a row whose hollow twin did not run at the base says so beside its row: "
               f"{body_ro[-500:]!r}")
+        # B1e a verdict's class is its reviewer's: a human seat's verdict is a person's
+        # signed one, and an external row's green prints that class (the review's N2)
+        hv_rd = tempfile.mkdtemp(prefix="hv.")
+        os.makedirs(os.path.join(hv_rd, "attempts", "a1"))
+        with open(os.path.join(hv_rd, "attempts", "a1", "attempt.json"), "w") as f:
+            json.dump({"task": "t1", "prog": prog}, f)
+        # called as gate_for_row is, with the run's parent repo: the run dir is one level up
+        check(human_verdict(os.path.join(hv_rd, "parent"), "t1") is True
+              and human_verdict(os.path.join(hv_rd, "parent"), "no-such-row") is False,
+              f"B1e a human seat's verdict is a person's, an unknown row's is none: "
+              f"{reviewer_of(prog, 't1')}")
+        shutil.rmtree(hv_rd, ignore_errors=True)
         os.unlink(os.path.join(adir, "contract.json"))
         # B2 the operator-evidence channel: <run>/evidence/<task>.md rides
         # the pack for ITS task, fenced and stated; another task's never
