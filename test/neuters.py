@@ -3102,7 +3102,7 @@ NEUTERS = [
     # on disk is verified with ruling.verify_one over the base it closed over, what does
     # not verify is dropped and named, and a ruling row is counted once
     ('RN-human-verify', RN,
-     '                ruling_mod.verify_one(prog, fn, doc)',
+     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
      '                pass'),
     ('RN-digest-human', RN,
      '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
@@ -3146,7 +3146,7 @@ NEUTERS = [
     # no longer closes as armed counts nothing in the digest, which exits 1; the gate of
     # an attempt and the promote gate refuse before a row runs
     ('CT-closure-verify', CT,
-     '            ruling_mod.verify_one(prog, name, doc)',
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            pass', 'test/evidence-check.py'),
     ('CT-promote-closure', CT,
      '    why = closure_why(prog, rd)\n    if why:',
