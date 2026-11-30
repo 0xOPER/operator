@@ -2311,9 +2311,9 @@ def selftest():
                                          prog, ["w"])
         client = os.path.join(ROOT, "bin", "lib", "op-env.py")
 
-        def ask(sock_path, *args):
+        def ask(sock_path, *args, timeout=240):
             return subprocess.run([sys.executable, "-I", client, *args], capture_output=True,
-                                  text=True, stdin=subprocess.DEVNULL, timeout=240,
+                                  text=True, stdin=subprocess.DEVNULL, timeout=timeout,
                                   env={**os.environ, "OPERATOR_ENV_SOCKET": sock_path})
 
         # the documented signing flow (docs/quickstart.md; review F3): CONTRACT_REPO
@@ -2512,11 +2512,23 @@ def selftest():
             r = raw(door.sock, {"env": "t", "argv": ["true"]}, as_text=True)
         finally:
             del door._handle
-        a = ask(door.sock, "--env", "nope", "--", "true")
+        # the next ask waits ten seconds, not the client's own timeout: a door whose
+        # thread died takes the connection into its backlog and never answers, and
+        # the arm has to see that in seconds (the row of this arm used to sit out
+        # 240 s here, a minute under the ratchet's own ceiling)
+        try:
+            a = ask(door.sock, "--env", "nope", "--", "true", timeout=10)
+        except subprocess.TimeoutExpired:
+            a = None
         check('"void"' in r and "ZeroDivisionError" in r and "could not answer" in r
-              and a.returncode == 1 and "isn't granted to this seat" in a.stderr and door._thread.is_alive(),
+              and getattr(a, "returncode", None) == 1 and "isn't granted to this seat" in getattr(a, "stderr", "")
+              and door._thread.is_alive(),
               f"F3h a request the door can't answer is void, and the door still serves: {r[:120]!r} "
-              f"rc={a.returncode}")
+              f"rc={getattr(a, 'returncode', None)}")
+        if a is None:
+            # nothing after this arm can be asked of a door whose thread is gone: end the
+            # suite here, a failure, rather than let the next asks wait out their timeouts
+            die("the door's thread is gone: an ask went unanswered for ten seconds (F3h)", 1)
         # F3i the door's waits have deadlines (review F12): a connection that
         # sends nothing is cut after DOOR_READ seconds, so it holds neither the
         # door nor the turn's end. The second ask's answer is what this waits on
