@@ -2671,7 +2671,7 @@ NEUTERS = [
      '        rk = _PROV_RANK.get(labels.get(cur) or label_of(r), 0)',
      '        rk = _PROV_RANK.get(label_of(r), 0)', 'test/evidence-check.py'),
     ('CT-twin-unmeasured', CT,
-     '    return (rc != 0 or not twinnable(row) or "twin" in keys) and (\n'
+     '    return (rc != 0 or not twinnable(row) or all(m in keys for m in twin_marks(row))) and (\n'
      '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
      '    return True', 'test/evidence-check.py'),
     ('CT-twin-facts', CT,
@@ -2778,7 +2778,7 @@ NEUTERS = [
      '    for rid in unanchored:\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "',
      '    for rid in ():\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "', 'test/evidence-check.py'),
     ('CT-exist-wired', CT,
-     '        rc, facts, note = judge_twin(row, rc, trc)',
+     '        rc, facts, note = judge_twin(row, rc, trc, lrc)',
      '        rc, facts, note = rc, ({"twin": TWIN_RED} if trc == 0 else {}), b""',
      'bin/contract.py --first-level'),
 
@@ -2866,8 +2866,8 @@ NEUTERS = [
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]',
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k) and k != REVIEWED_ONLY]', 'test/evidence-check.py'),
     ('CT-mix-receipt-twin', CT,
-     '            if "twin" in rfacts:\n                rec["twin"] = rfacts["twin"]',
-     '            if False:\n                rec["twin"] = rfacts["twin"]', 'test/evidence-check.py'),
+     '            for mark in twin_marks(row):\n                if mark in rfacts:\n                    rec[mark] = rfacts[mark]',
+     '            for mark in ():\n                if mark in rfacts:\n                    rec[mark] = rfacts[mark]', 'test/evidence-check.py'),
     ('DV-derived-ids', DV,
      'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
      'DERIVED_IDS = frozenset(("tests.unittest", "make.test", "make.check",'),
