@@ -35,7 +35,8 @@ def out(*a, **kw):
 
 
 def parse_run(argv):
-    d = {"mounts": [], "env": {}, "tmpfs": [], "devices": [], "log_opt": [], "gpus": None, "labels": []}
+    d = {"mounts": [], "env": {}, "tmpfs": [], "devices": [], "log_opt": [], "gpus": None, "labels": [],
+         "ulimit": []}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -60,6 +61,9 @@ def parse_run(argv):
             i += 1
         elif a in ("--log-opt",):
             d["log_opt"].append(argv[i + 1])
+            i += 1
+        elif a == "--ulimit":
+            d["ulimit"].append(argv[i + 1])
             i += 1
         elif a in ("--device",):
             d["devices"].append(argv[i + 1])

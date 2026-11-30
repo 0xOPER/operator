@@ -1313,7 +1313,6 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             extra += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
         if env_dir:
             extra += ["--ro-bind", env_dir, "/env"]
-        extra += ["--ro-bind", os.path.abspath(prog), "/prog"]
         inner_limits = ["prlimit", f"--nproc={NPROC}"]
         if not row.get("gpu"):
             inner_limits.append(f"--as={as_cap()}")
@@ -1328,14 +1327,16 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         env_meta = None
         if row.get("env"):
             # The environment door: the same export, the same read-only overlays
-            # (the pinned oracle, the runner configs, pytest-guard's files) at the
+            # (the pinned oracle, the runner configs, pytest-guard's files, the
+            # generated /etc identifiers and the installed tree at /env) at the
             # same paths, in a container the owner signed. bin/environment.py is
             # the only container client and verifies the ruling before every run.
             import environment as env_mod
             rc, kept, env_meta = env_mod.run_check_env(
-                prog, row["env"], export, env_mod.overlays_of(binds), inner_cmd,
+                prog, row["env"], export, env_mod.overlays_of(extra), inner_cmd,
                 base_setenvs, row["timeout"], OUT_CAP)
         else:
+            extra += ["--ro-bind", os.path.abspath(prog), "/prog"]
             argv = ["prlimit", f"--fsize={FSIZE}", "--core=0"] + \
                 bwrap_args(binds=extra, setenvs=base_setenvs,
                            chdir="/w/export", export=export, export_dest="/w/export") + \

@@ -121,6 +121,7 @@ CREDENTIAL_DIRS = {(".ssh",), (".aws",), (".kube",), (".docker",), (".gnupg",),
 # /dev paths that are the host itself, not a device for a program
 HOST_DEVICES = ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/port", "/dev/cpu",
                 "/dev/vmci", "/dev/memproxy")
+FSIZE = 512 * 1024 * 1024  # RLIMIT_FSIZE of every run, the jail's own limit (bin/spawn.py, bin/contract.py)
 LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps them
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
@@ -690,6 +691,8 @@ def run_argv(cli, spec, name, cname, work, cmd, envs, mounts, cwd, work_mount=Tr
             "--user", spec["user"],
             "--memory", lim["memory"], "--memory-swap", lim["memory"],
             "--cpus", str(lim["cpus"]), "--pids-limit", str(lim["pids"]),
+            # the jail's own limits on disk (review F8): no file past FSIZE, no core
+            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",
             "--log-driver", "json-file", "--log-opt", f"max-size={LOG_MAX}",
             "--log-opt", "max-file=1",
             "--tmpfs", "/tmp:size=64m,mode=1777"]
@@ -1847,6 +1850,8 @@ def selftest():
               f"D2b scratch space is size-capped tmpfs: {d.get('tmpfs')}")
         check(d.get("log_opt") == ["max-size=4m", "max-file=1"],
               f"D2c the daemon's log is capped: {d.get('log_opt')}")
+        check(d.get("ulimit") == [f"fsize={FSIZE}", "core=0"],
+              f"D2f2 the jail's own limits on disk ride every run: {d.get('ulimit')}")
         check(d.get("env") == {"HOME": "/tmp", "PATH": "/usr/bin:/bin"},
               f"D2d only the door's env reaches the command: {d.get('env')}")
         check(d.get("mounts") == [[work, "/work", "rw"]], f"D2e the work directory is /work: {d.get('mounts')}")
@@ -2037,18 +2042,33 @@ def selftest():
         # E2 the whole way: a contract row's check leaves the jail only for its
         # environment, and its receipt says so
         import spawn as spawn_mod
+        os.makedirs(os.path.join(prog, "env"), exist_ok=True)   # the program's installed tree
         write(os.path.join(prog, "contract.toml"),
               ROW.replace('cmd = "true"', 'cmd = "echo ran-in-export"') + 'env = "t"\n')
         sign()
         e_rd, e_parent, e_sha = spawn_mod._world(home, "w1", {"src/a.py": "v=1\n"})
+        for n in os.listdir(rec):
+            os.unlink(os.path.join(rec, n))
+        os.environ["FAKE_NO_RM"] = "1"   # the fixture keeps its argv record for this arm to read
         try:
             e_row = contract_mod.load(prog)["by_id"]["e1"]
             e_rc, e_file, e_cid = contract_mod.run_check(e_row, prog, e_parent, e_sha, "arm-st", {}, "prog-st")
             e_out = open(e_file, "rb").read() if e_file else b""
         except (contract_mod.Finding, contract_mod.Void, OSError) as e:
             e_rc, e_out = None, repr(e).encode()
+        finally:
+            os.environ.pop("FAKE_NO_RM", None)
         check(e_rc == 0 and e_out.strip() == b"ran-in-export",
               f"E2 a row's check runs in its environment: rc={e_rc} out={e_out!r}")
+        e_names = [n for n in os.listdir(rec) if n.endswith(".argv.json")]
+        e_mounts = [tuple(m) for m in (json.load(open(os.path.join(rec, e_names[0]))).get("mounts", [])
+                                       if e_names else [])]
+        check(any(m[1:] == ("/env", "ro") and m[0] == os.path.join(prog, "env") for m in e_mounts)
+              and all(sum(1 for m in e_mounts if m[1] == f"/etc/{f}" and m[2] == "ro"
+                          and os.path.basename(m[0]) == f) == 1
+                      for f in ("passwd", "hosts", "machine-id", "hostname")),
+              f"E2c the check's container carries the jail's overlays: the installed tree at /env and the "
+              f"generated /etc identifiers, read-only: {e_mounts}")
         krows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
                  for ln in (open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else [])
                  if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "check:e1"]
@@ -2502,6 +2522,7 @@ def first_level():
         check("not a character device" in (device_refusal(os.path.join("/dev", blocks[0])) or ""),
               f"L10 the host's block device /dev/{blocks[0]} is refused")
     check(device_refusal("/dev/null") is None, "L10b a character device binds")
+    real_fsize = FSIZE
     cli = shutil.which("docker")
     if not cli:
         return live_skip("no container runtime on this host")
@@ -2570,6 +2591,20 @@ def first_level():
         rc, out, meta = run_env(prog, "t", work, [BB, "sh", "-c",
                                                   'x=aaaaaaaaaa; while :; do x="$x$x"; done; echo alive'])
         check(rc == 137 and meta["oom"] is True, f"L4 the memory limit kills a runaway: rc={rc} meta={meta}")
+        # L12 the jail's own limits on disk (review F8): a file the run writes stops at
+        # FSIZE (SIGXFSZ: 153), and no core file may be written. The limit is set to
+        # one MiB for the arm, at a size it can write past in a moment
+        globals()["FSIZE"] = 1 << 20
+        try:
+            rc, out, meta = run_env(prog, "t", work, bb("head -c 2097153 /dev/zero > /work/big",
+                                                        "echo head=$?", "grep 'file size' /proc/self/limits"))
+        finally:
+            globals()["FSIZE"] = real_fsize
+        check(rc == 0 and b"head=153" in out and b"1048576" in out
+              and os.path.getsize(os.path.join(work, "big")) == 1 << 20
+              and re.search(rb"Max core file size\s+0\s+0", out),
+              f"L12 a write past the file-size limit fails, and no core is written: rc={rc} out={out!r}")
+        os.unlink(os.path.join(work, "big"))
         t0 = time.monotonic()
         rc, out, meta = run_env(prog, "t", work, [BB, "sleep", "60"], timeout=2)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 20,
@@ -2685,11 +2720,14 @@ def first_level():
         charter_of(image)
         import contract as contract_mod
         import spawn as spawn_mod
-        cmd = f"{BB} cat /w/export/oracle/f; {BB} touch /w/export/oracle/x 2>/dev/null && echo WRITABLE || echo ro"
+        cmd = (f"{BB} cat /w/export/oracle/f; {BB} touch /w/export/oracle/x 2>/dev/null && echo WRITABLE || echo ro; "
+               f"{BB} cat /etc/machine-id /etc/hostname /etc/passwd /env/f")
         write(os.path.join(prog, "contract.toml"),
               "schema = 2\n[[row]]\nid = \"e1\"\nstage = \"s\"\ndesc = \"d\"\nkind = \"run\"\n"
               "seat = \"w\"\nreviewer = \"r\"\ncmd = '" + cmd + "'\noracle = [\"oracle\"]\n"
               "env = \"t\"\nrunner = \"raw\"\ntimeout = 60\n")
+        os.makedirs(os.path.join(prog, "env"))   # the program's installed tree, bound at /env in the jail
+        write(os.path.join(prog, "env", "f"), "ENVFILE\n")
         rd, parent, base_sha = spawn_mod._world(home, "w1", {"src/a.py": "v=1\n", "oracle/f": "PIN\n"})
         write(os.path.join(parent, "oracle", "f"), "CANDIDATE\n")
         subprocess.run(["git", "-C", parent, "add", "-A"], capture_output=True, env=_git_env())
@@ -2705,8 +2743,12 @@ def first_level():
             os.environ.pop("CONTRACT_REPO", None)
             os.environ.pop("CONTRACT_PIN", None)
         tail = open(r_file, "rb").read() if r_file and os.path.exists(r_file) else b""
-        check(r_rc == 0 and tail.split() == [b"PIN", b"ro"],
+        check(r_rc == 0 and tail.split()[:2] == [b"PIN", b"ro"],
               f"L7 the sealed overlay is the pin's and read-only: rc={r_rc} out={tail!r}")
+        check(r_rc == 0 and tail.split()[2:7] == [b"engine-jail", b"engine-jail", b"root:x:0:0:root:/root:/bin/sh",
+                                                   b"nobody:x:65534:65534:nobody:/:/bin/false", b"ENVFILE"],
+              f"L7c the check's container carries the jail's overlays, the generated /etc identifiers and the "
+              f"installed tree at /env, as far as a run can show: {tail!r}")
         with open(os.environ["CALL_LOG_FILE"], encoding="utf-8") as f:
             krows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
                      for ln in f.read().splitlines() if ln.split("\t")[2] == "check:e1"]

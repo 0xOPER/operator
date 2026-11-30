@@ -1823,6 +1823,14 @@ NEUTERS = [
      '                     extra=(("env", row["env"]), ("image", env_meta["image"])) if env_meta else ())',
      'bin/environment.py --selftest'),
 
+    # review F8: a contract row's check in its environment lacked two overlays the
+    # jail has: the generated /etc identifiers and the installed tree at /env
+    # (overlays_of was given the binds before `extra` was completed; arm E2c)
+    ('CT-env-overlays', 'bin/contract.py',
+     '                prog, row["env"], export, env_mod.overlays_of(extra), inner_cmd,',
+     '                prog, row["env"], export, env_mod.overlays_of(binds), inner_cmd,',
+     'bin/environment.py --selftest'),
+
     # --- the worker's environment socket (M1): the door's own laws, a seat's grants,
     # every jail shape, and the turn that opens and closes it ---
     ('EN-door-grant', 'bin/environment.py',
@@ -1982,6 +1990,15 @@ NEUTERS = [
     ('EN-log-note', 'bin/environment.py',
      '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
      '        pass'),
+    # review F8: the container path had no file-size limit and no core limit, where
+    # every jail carries prlimit --fsize --core=0 (arm D2f2 on the argv; the daemon's
+    # own answer is the first-level arm L12)
+    ('EN-fsize', 'bin/environment.py',
+     '            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",',
+     '            "--ulimit", "core=0",'),
+    ('EN-core', 'bin/environment.py',
+     '            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",',
+     '            "--ulimit", f"fsize={FSIZE}",'),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',

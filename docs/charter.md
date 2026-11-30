@@ -112,7 +112,7 @@ user = "1000:1000"                 # never root
 | `devices` | `gpu` binds the host's compute devices; a `/dev` path binds that device. Refused: the host's own memory, kernel log and console, anything under `/dev/net`, and whatever exists and is not a character device (a block device is the host's disk). A GPU is the owner's signed trust in the device: the NVIDIA runtime (`--gpus all`) is not a security boundary (`bin/environment.py --selftest`, arms V15b to V15f; rows `EN-device-net`, `EN-device-host`, `EN-device-kind`) |
 | `mounts` | host paths the environment may see, each `ro` or `rw`, at the same path inside |
 | `network` | `none`, or a reach profile (section 5) |
-| `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit (arm L4 of `bin/environment.py --first-level`, against a real daemon) |
+| `limits` | memory, CPUs, processes and wall clock. A runaway is killed by its memory limit (arm L4 of `bin/environment.py --first-level`, against a real daemon). Every run also carries the jail's own limits on disk: no file past 512 MiB, no core file (arm L12) |
 | `user` | `uid:gid`, both above zero, and the engine's own uid, so the files a run writes stay the engine's |
 | `rootfs` | read-only unless a path is declared writable |
 | `writable` | tmpfs mounts with a size, for scratch space |
@@ -136,8 +136,9 @@ Rules (`bin/environment.py`, built):
   arm L9; `bin/spawn.py --selftest`, arm H1b; rows `EN-ruled-base`,
   `EN-door-run-dir`, `EN-front-run`, `SP-verify-base`).
 - No network, a read-only rootfs, every capability dropped, no new privileges,
-  a size-capped log, and memory, CPU, process and wall limits. A runaway is
-  killed by its memory limit. The room suite proves the argv against the
+  a size-capped log, memory, CPU, process and wall limits, and the jail's own
+  file-size and core limits. A runaway is killed by its memory limit. The
+  room suite proves the argv against the
   shipped fixture, which isolates nothing (`--selftest`, arms D2 to D4); what
   the daemon does with it is arms L1 to L9 of `--first-level`, which CI's
   battery job runs through `scripts/run-first-level-selftests.sh` with
@@ -213,9 +214,16 @@ host path to a seat: when the runtime, or the engine's call log, refuses a
 run, the seat's answer is a fixed reason it can act on, and the component's
 own text, which can name host paths, stays in the engine's log
 (`--selftest`, arms F3k to F3m; rows `EN-daemon-text`, `EN-daemon-note`,
-`EN-log-text`, `EN-log-note`). Not yet carried into
-the container: the jail's file-size and core limits (review F8, not fixed
-here).
+`EN-log-text`, `EN-log-note`).
+- The container is not weaker than the jail it replaces, on disk: every run
+  carries `--ulimit fsize=<FSIZE> --ulimit core=0`, so a file a run writes
+  stops at 512 MiB and none is a core file (`--selftest`, arm D2f2 on the
+  argv; `--first-level`, arm L12: a write past the limit dies with SIGXFSZ
+  and the file holds exactly the limit; rows `EN-fsize`, `EN-core`). A
+  contract row's check carries the jail's overlays it lacked: the generated
+  `/etc` identifiers (`passwd`, `hosts`, `machine-id`, `hostname`) and the
+  program's installed tree at `/env`, read-only (`--selftest`, arm E2c;
+  `--first-level`, arm L7c; row `CT-env-overlays`).
 
 ## 5. Reach
 
