@@ -1268,7 +1268,7 @@ NEUTERS = [
      '        if am.get("review_turn") is not True:',
      '        if False:', "bin/review.py --first-level"),
     ("CT-label-sealed", CT,
-     '    if ev in EVIDENCE:\n'
+     '    if ev in EVIDENCE or ev == REVIEWED_ONLY:\n'
      '        return ev\n'
      '    if row["kind"] == "ruling":\n'
      '        return "human"\n'
