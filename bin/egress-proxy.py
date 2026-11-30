@@ -174,7 +174,11 @@ def connect(addrs, port):
 
 
 def sni(record):
-    """The host name in a TLS ClientHello record, or None."""
+    """The host name in a TLS ClientHello record, or None. The whole extension
+    list is read first: a ClientHello carrying the ECH extension (0xfe0d) is
+    refused by name wherever it sits, because it would hide the real name
+    behind an allowed front (review, open question 10)."""
+    name = None
     try:
         if record[0] != 0x16 or record[5] != 0x01:
             return None
@@ -187,26 +191,30 @@ def sni(record):
         while p + 4 <= end:
             etype = int.from_bytes(record[p:p + 2], "big")
             elen = int.from_bytes(record[p + 2:p + 4], "big")
-            if etype == 0:
+            if etype == 0xfe0d:
+                raise Refused("the ClientHello carries encrypted ClientHello (ECH): "
+                              "the name it shows is not the name it reaches")
+            if etype == 0 and name is None:
                 body = record[p + 4:p + 4 + elen]
                 if body[2] != 0:
                     return None
                 n = int.from_bytes(body[3:5], "big")
-                return body[5:5 + n].decode("ascii")
+                name = body[5:5 + n].decode("ascii")
             p += 4 + elen
     except (IndexError, UnicodeDecodeError):
         return None
-    return None
+    return name
 
 
-def hello(name):
-    """A TLS ClientHello record naming `name` (or no SNI when None)."""
+def hello(name, before=b"", after=b""):
+    """A TLS ClientHello record naming `name` (or no SNI when None), with
+    `before` and `after` as extensions around the SNI one."""
     ext = b""
     if name is not None:
         n = name.encode()
         entry = b"\x00" + len(n).to_bytes(2, "big") + n
         sni_body = len(entry).to_bytes(2, "big") + entry
-        ext = b"\x00\x00" + len(sni_body).to_bytes(2, "big") + sni_body
+        ext = before + b"\x00\x00" + len(sni_body).to_bytes(2, "big") + sni_body + after
     body = (b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
             + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext)
     hs = b"\x01" + len(body).to_bytes(3, "big") + body
@@ -653,6 +661,22 @@ def selftest():
           f"A a ClientHello naming another host: {v}")
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello(None))
     check(v[0] == "refused", f"A a ClientHello naming nothing: {v}")
+
+    # K encrypted ClientHello is refused (the review's open question 10): it
+    # would hide the real name behind an allowed front. Wherever the extension
+    # sits, and before anything reaches the upstream
+    ech = b"\xfe\x0d\x00\x02\x00\x00"
+    upstream_before = len(got)
+    v, rep = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello("ok.test", after=ech))
+    check(v[0] == "refused" and "encrypted ClientHello" in v[1] and not rep.endswith(b"PONG"),
+          f"K a ClientHello carrying ECH after its SNI: {v}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello("ok.test", before=ech))
+    check(v[0] == "refused" and "encrypted ClientHello" in v[1],
+          f"K a ClientHello carrying ECH before its SNI: {v}")
+    check(len(got) == upstream_before, "K neither reached the upstream")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + hello("ok.test", before=b"\x00\x17\x00\x02\x00\x00"))   # an ordinary extension
+    check(v[0] == "allowed", f"K an ordinary extension before the SNI changes nothing: {v}")
 
     # a credential shape in the request head refuses before anything connects:
     # a harvested or forged key riding a header or a query is never forwarded.

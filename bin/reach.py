@@ -7,16 +7,20 @@ and the declared rule: how many hosts may be declared for a while
 (declared_max) and for how long (declared_ttl). A seat asks for its share
 with `network = ["pypi.org", ...]` in team.toml, and the charter bounds it: a
 host the charter does not cover refuses where the team loads, `*` is the
-charter's whole reach and never more, and a deny beats every allow. Without a
-charter a program is closed: no seat has a network.
+charter's whole reach and never more, and a deny beats every allow: a plain
+name on the deny list denies that host and every subdomain of it, a leading
+dot the subdomains alone (denied(), the one law for validate, the policy
+writer and net.allow). Without a charter a program is closed: no seat has a
+network.
 
 `reach.py allow <program-dir> --seat <seat> --host <host>` is net.allow, the
 operator seat's verb (the manager inherits it): one host on 443 for one seat
 that already holds a network grant, for declared_ttl seconds while fewer than
-declared_max are live. Never a denied host, never a grant the seat lacks. The
-live declarations sit in <program>/runs/reach-declared.json, outside the
-signed closure; every one is a row in the call log; it rides the seat's next
-turn.
+declared_max are live. Never a denied host, never a grant the seat lacks.
+Every declaration is a row in the call log, and the log is the record: a
+live one is a `net-allow` row read back under today's charter and team, and
+rides the seat's next turn. <program>/runs/reach-declared.json is a cache of
+the live ones, outside the signed closure, that grants nothing of its own.
 
 `reach.py policy <program-dir> --seat <seat>` prints the egress policy the
 seat's jail runs. bin/egress-proxy.py re-reads the policy file on every
@@ -32,7 +36,9 @@ usage: reach.py policy <program-dir> --seat <seat>
        reach.py --selftest
 exit: 0 ok, 1 refused or a finding, 2 usage or VOID
 """
+import contextlib
 import datetime
+import fcntl
 import ipaddress
 import json
 import os
@@ -61,6 +67,7 @@ PROFILES = {"closed": (), "dev": ("registries", "docs", "vcs", "declared"),
 PROXY_PORT = 3129           # the egress face inside the jail
 DEFAULT_TTL = 3600          # a declaration's life when the charter names none
 DECLARED_FILE = os.path.join("runs", "reach-declared.json")   # outside the signed closure
+DECLARED_LOCK = os.path.join("runs", ".reach-declared.lock")   # the declarers' lock, beside it
 
 
 class Void(Exception):
@@ -89,6 +96,30 @@ def rule_matches(host, rule):
     return rule == "*" or host == rule or (rule.startswith(".") and host.endswith(rule))
 
 
+def denied(reach, host):
+    """Whether the charter's deny list covers this host. A plain name denies
+    that host and every subdomain of it; a leading dot (the proxy's own form)
+    denies the subdomains alone. The one law for validate, the policy writer
+    and net.allow: the engine's halves don't get to disagree about it."""
+    for d in reach["deny"]:
+        d = d.lstrip("!")
+        if rule_matches(host, d) or (not d.startswith(".") and rule_matches(host, "." + d)):
+            return True
+    return False
+
+
+def deny_lines(reach):
+    """The proxy's deny rules for the charter's list, in its own language: a
+    plain name is two rules, the host and its subdomains; a dot is one."""
+    lines = []
+    for d in reach["deny"]:
+        d = d.lstrip("!")
+        lines.append(f"!{d}")
+        if not d.startswith("."):
+            lines.append(f"!.{d}")
+    return lines
+
+
 def reach_of(prog):
     """The charter's [reach] with its defaults. A program without a charter is closed."""
     doc = env_mod.charter(prog)
@@ -115,7 +146,7 @@ def profile_hosts(reach):
 
 def covers(reach, host):
     """(covered, why): whether the charter's reach covers this host."""
-    if any(rule_matches(host, d.lstrip("!")) for d in reach["deny"]):
+    if denied(reach, host):
         return False, f"{host} is on the charter's deny list"
     if "web" in PROFILES.get(reach["profile"], ()):
         return True, ""
@@ -177,7 +208,7 @@ def policy(prog, hosts, seat=None):
     bare = seat_hosts(hosts)
     check_grant(prog, hosts)
     lines = ["# the boundary: the charter's reach, narrowed to this seat"]
-    lines += [f"!{d}" for d in reach["deny"]]
+    lines += deny_lines(reach)
     allowed = bare
     if "*" in bare:
         # the charter's whole reach: its categories and allow list, plus the
@@ -186,8 +217,7 @@ def policy(prog, hosts, seat=None):
         if "web" in PROFILES.get(reach["profile"], ()):
             allowed.append("*")
     # the text says what the proxy does: a denied host is never also an allow line
-    allowed = [h for h in allowed
-               if h == "*" or not any(rule_matches(h, d.lstrip("!")) for d in reach["deny"])]
+    allowed = [h for h in allowed if h == "*" or not denied(reach, h)]
     lines += allowed
     for d in (declared_of(prog) if seat else []):
         if d["seat"] == seat:
@@ -203,29 +233,92 @@ def stamp(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _epoch(text):
-    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=datetime.timezone.utc).timestamp()
+def _key_epoch(text):
+    """The epoch of a log key's stamp (2030-01-01T000000Z: the log's keys take no
+    colon), or None when it won't parse."""
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H%M%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def logged(label):
+    """The call log's rows of one label, oldest first: each row's keys, with the
+    row's id as `receipt`. The log is the engine's record; the chain itself is
+    `call-log.sh verify`'s to check."""
+    path = os.environ.get("CALL_LOG_FILE")
+    if not path:
+        import spawn as spawn_mod
+        try:
+            path = os.path.join(spawn_mod.operator_home(), "call-log.tsv")
+        except spawn_mod.Void:
+            return []
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                cols = ln.rstrip("\n").split("\t")
+                if len(cols) != 10 or cols[2] != label:
+                    continue
+                try:
+                    keys = dict(kv.split("=", 1) for kv in cols[3].split(",") if "=" in kv)
+                except ValueError:
+                    continue
+                out.append({**keys, "receipt": cols[1], "_ts": cols[0]})
+    except OSError:
+        return []
+    return out
+
+
+def _row_epoch(text):
+    """The epoch of a log row's own timestamp (2030-01-01T00:00:00Z), or None."""
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def declared_of(prog, now=None):
-    """The live declarations of a program, oldest first: host, seat, until, by
-    and at. An expired one leaves the list; it never leaves the call log,
-    where every one was a row."""
-    try:
-        with open(os.path.join(prog, DECLARED_FILE), encoding="utf-8") as f:
-            doc = json.load(f)
-    except (OSError, ValueError):
-        return []
+    """The live declarations of a program, oldest first: host, seat, until, by,
+    at and receipt. The call log is the record: every declaration is a
+    `net-allow` row, which allow() alone writes. Each row is read back under
+    today's charter and team before it is policy: a bare lower-case name that
+    is not denied, a seat that still holds a network grant, a profile that
+    still carries the declared rule, a lifetime no longer than today's ttl,
+    and today's number (the oldest stay). The store under runs/ is what
+    allow() wrote last and grants nothing of its own (review F14: a stray or
+    hand-written file was policy as read, a pin line included). An expired
+    declaration leaves the list; it never leaves the log."""
     now = time.time() if now is None else now
+    reach = reach_of(prog)
+    if reach["declared_max"] <= 0 or "declared" not in PROFILES.get(reach["profile"], ()):
+        return []
+    import team as team_mod
+    try:
+        _, seats, _ = team_mod.load(prog)
+    except (team_mod.Finding, team_mod.Void):
+        return []
     out = []
-    for d in (doc if isinstance(doc, list) else []):
-        try:
-            if isinstance(d, dict) and _epoch(d["until"]) > now:
-                out.append(d)
-        except (KeyError, TypeError, ValueError):
+    for d in logged("net-allow"):
+        host, seat = d.get("host"), d.get("seat")
+        at, until = _key_epoch(d.get("at")), _key_epoch(d.get("until"))
+        if at is None:   # a row from before the row carried `at` is dated by its own time
+            at = _row_epoch(d.get("_ts"))
+        if not (isinstance(host, str) and team_mod.HOST_RE.fullmatch(host) and ":" not in host
+                and host == host.lower() and not _is_address(host) and not denied(reach, host)):
             continue
-    return out
+        if not (seats.get(seat) or {}).get("network"):
+            continue
+        # liveness looks at `until` only: `at` need not be in the past. The wall
+        # clock can step back a second, and a row just written would drop out
+        # for that second (seen on a VM: three red runs in sixty)
+        if at is None or until is None or not now < until or until - at > reach["declared_ttl"]:
+            continue
+        out.append({"host": host, "seat": seat, "until": stamp(until), "by": d.get("by", "-"),
+                    "at": stamp(at), "receipt": d["receipt"]})
+    return out[:reach["declared_max"]]
 
 
 def _is_address(host):
@@ -234,6 +327,26 @@ def _is_address(host):
     except ValueError:
         return False
     return True
+
+
+def _declared_lock(prog):
+    """The declarers' lock (the review's open question 11): allow()'s
+    read-then-write is one held section, so two declarers at once can't each
+    see room for one more. It waits for the one before it, then reads what
+    that one wrote."""
+    path = os.path.join(prog, DECLARED_LOCK)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+# the assignment, not the decorator: a line reading "@" + "contextlib." is an
+# e-mail shape to the release lint's history step (bin/run.py does the same)
+declared_lock = contextlib.contextmanager(_declared_lock)
 
 
 def allow(prog, seat, host, by="cli"):
@@ -262,23 +375,23 @@ def allow(prog, seat, host, by="cli"):
                       "in [reach].pins, which the owner signs)")
     if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):
         raise Refused("who declares must be a short lower-case name (--by)")
-    ok, why = covers(reach, host)
-    if "deny list" in why:
+    if denied(reach, host):
         raise Refused(f"{host} is on the charter's deny list: net.allow never touches it")
-    if ok:
+    if covers(reach, host)[0]:
         raise Refused(f"{host} is already inside the charter's reach: nothing to declare")
-    live = declared_of(prog)
-    for d in live:
-        if d["seat"] == seat and d["host"] == host:
-            raise Refused(f"{host} is declared for seat {seat} until {d['until']}")
-    if len(live) >= reach["declared_max"]:
-        raise Refused(f"{len(live)} hosts are declared and the charter's declared_max is "
-                      f"{reach['declared_max']}: the first expires at "
-                      f"{min(d['until'] for d in live)}, or the owner raises declared_max")
-    now = time.time()
-    entry = {"host": host, "seat": seat, "until": stamp(now + reach["declared_ttl"]),
-             "by": by, "at": stamp(now)}
-    entry["receipt"] = _store(prog, live + [entry], entry)
+    with declared_lock(prog):
+        live = declared_of(prog)
+        for d in live:
+            if d["seat"] == seat and d["host"] == host:
+                raise Refused(f"{host} is declared for seat {seat} until {d['until']}")
+        if len(live) >= reach["declared_max"]:
+            raise Refused(f"{len(live)} hosts are declared and the charter's declared_max is "
+                          f"{reach['declared_max']}: the first expires at "
+                          f"{min(d['until'] for d in live)}, or the owner raises declared_max")
+        now = time.time()
+        entry = {"host": host, "seat": seat, "until": stamp(now + reach["declared_ttl"]),
+                 "by": by, "at": stamp(now)}
+        entry["receipt"] = _store(prog, live + [entry], entry)
     return entry
 
 
@@ -295,7 +408,8 @@ def _store(prog, entries, entry):
     os.replace(tmp, path)
     argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", "net-allow",
             "--key", f"host={entry['host']}", "--key", f"seat={entry['seat']}",
-            "--key", f"until={entry['until'].replace(':', '')}", "--key", f"by={entry['by']}",
+            "--key", f"until={entry['until'].replace(':', '')}", "--key", f"at={entry['at'].replace(':', '')}",
+            "--key", f"by={entry['by']}",
             "--", "cat", path]
     r = env_mod.sh(argv)
     if r.returncode == 0 and r.stdout.strip():
@@ -426,16 +540,47 @@ def selftest():
               "C an allow list covers its hosts and subdomains")
         refused(lambda: check_grant(prog, ["bad.example.org"]), "deny list",
                 "C a denied host is not covered")
+        # C1 a deny name denies the host and every subdomain of it; a host that
+        # merely ends the same way is not denied (review F5: the deny list held
+        # for exact names only, so www.bad.example.org was reachable)
+        refused(lambda: check_grant(prog, ["www.bad.example.org"]), "deny list",
+                "C1 a subdomain of a denied host is not covered either")
+        check("outside the charter's reach" in covers(reach_of(prog), "notbad.example.org")[1]
+              and "outside the charter's reach" in covers(reach_of(prog), "bad.example.org.evil.test")[1],
+              "C1 a host that merely contains a denied name is not denied")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org"]\n'
+                'deny = [".blocked.example"]\n')
+        check("deny list" in covers(reach_of(prog), "a.b.blocked.example")[1]
+              and "outside the charter's reach" in covers(reach_of(prog), "blocked.example")[1],
+              "C2 a leading dot on the deny list denies the subdomains alone, as the proxy reads it")
         # D `*` is the charter's reach and never more
         charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
                 'deny = ["github.com"]\n')
         lines = policy(prog, ["*"])
-        check("!github.com" in lines and "api.example.org" in lines and "pypi.org" in lines
-              and "*" not in lines and "github.com" not in lines,
-              f"D `*` becomes the charter's reach, deny first, never a star, a denied host dropped: {lines}")
+        check("!github.com" in lines and "!.github.com" in lines and "api.example.org" in lines
+              and "pypi.org" in lines and "*" not in lines and "github.com" not in lines,
+              f"D `*` becomes the charter's reach, deny first (the host and its subdomains), never a star, "
+              f"a denied host dropped: {lines}")
         check(policy(prog, ["api.example.org"]) == ["# the boundary: the charter's reach, narrowed to this seat",
-                                                    "!github.com", "api.example.org"],
+                                                    "!github.com", "!.github.com", "api.example.org"],
               "D a narrowed seat keeps the charter's deny lines")
+        # D1 the two halves agree (review F5: they didn't): what the engine
+        # writes as deny lines, the proxy's own law refuses, for the host and
+        # for every subdomain of it. A leading dot is one rule, subdomains alone
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("egress_proxy", os.path.join(ROOT, "bin", "egress-proxy.py"))
+        proxy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(proxy)
+        rules = [(ln, None) for ln in lines if ln.startswith("!")]
+        check(all(proxy.allowed(h, rules) == (False, "deny") for h in ("github.com", "git.github.com", "a.b.github.com")),
+              "D1 the proxy's own law refuses the denied host and its subdomains")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org"]\n'
+                'deny = [".blocked.example"]\n')
+        dotted = [(ln, None) for ln in policy(prog, ["api.example.org"]) if ln.startswith("!")]
+        check(dotted == [("!.blocked.example", None)]
+              and proxy.allowed("a.b.blocked.example", dotted) == (False, "deny")
+              and proxy.allowed("blocked.example", dotted) == (False, "not on the boundary"),
+              f"D2 a leading dot is written as one rule the proxy reads as subdomains alone: {dotted}")
         # E pins ride for allowed hosts only
         charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org", "other.example"]\n'
                 'pins = ["api.example.org=192.0.2.10:8443", "other.example=192.0.2.11:8443"]\n')
@@ -515,8 +660,15 @@ def selftest():
                     f"H {shape} isn't a bare host name")
         refused(lambda: allow(prog, "w", "bad.example.org"), "deny list",
                 "H a denied host is never declared")
+        # H a subdomain of a denied host is a denied host (review F5: this one
+        # was declared, and a row was in the call log for it)
+        refused(lambda: allow(prog, "w", "www.bad.example.org"), "deny list",
+                "H a subdomain of a denied host is never declared")
         refused(lambda: allow(prog, "w", "pypi.org"), "already inside",
                 "H a host the charter already covers is not declared again")
+        for bad_by in ("not a name!", "", "Ops", "x" * 33, "op\nwho", None):
+            refused(lambda b=bad_by: allow(prog, "w", "docs.example.net", by=b), "who declares must be",
+                    f"H who declares is a short lower-case name, not {bad_by!r}")
         check(not logged() and not os.path.exists(os.path.join(prog, DECLARED_FILE)),
               "H nothing refused left a row or a file")
         t0 = time.time()
@@ -524,16 +676,35 @@ def selftest():
         check(e1["until"] in (stamp(t0 + 3600), stamp(t0 + 3601)) and e1["by"] == "op"
               and e1["receipt"] and json.load(open(os.path.join(prog, DECLARED_FILE))) == [bare(e1)],
               f"H a declaration names its host, seat, expiry and receipt: {e1}")
-        check(logged() == [f"host=docs.example.net,seat=w,until={e1['until'].replace(':', '')},by=op"],
+        check(logged() == [f"host=docs.example.net,seat=w,until={e1['until'].replace(':', '')}"
+                           f",at={e1['at'].replace(':', '')},by=op"],
               f"H every declaration is a row in the call log: {logged()}")
         head = ["# the boundary: the charter's reach, narrowed to this seat", "!bad.example.org",
-                "api.example.org"]
+                "!.bad.example.org", "api.example.org"]
         check(policy(prog, ["api.example.org"], seat="w") == head + [f"docs.example.net until {e1['until']}"],
               f"H a live declaration rides its seat's policy, with its expiry: "
               f"{policy(prog, ['api.example.org'], seat='w')}")
         check(policy(prog, ["api.example.org"], seat="x") == head
               and policy(prog, ["api.example.org"]) == head,
               "H another seat's policy, and one asked without a seat, carry no declaration")
+        # H the declaration and its row land together or not at all: a call log
+        # that refuses the row leaves no declaration and the store as it was
+        store_path = os.path.join(prog, DECLARED_FILE)
+        store_before = open(store_path, encoding="utf-8").read()
+        rows_before = logged()
+        good_log = os.environ["CALL_LOG_FILE"]
+        os.environ["CALL_LOG_FILE"] = os.path.join(prog, "contract.toml", "call-log.tsv")   # under a file
+        try:
+            allow(prog, "w", "unlogged.example.net")
+            check(False, "H a declaration whose row the call log refused was made")
+        except Void as e:
+            check("nothing was declared" in str(e),
+                  f"H a call log that refuses the row declares nothing: {e}")
+        finally:
+            os.environ["CALL_LOG_FILE"] = good_log
+        check(open(store_path, encoding="utf-8").read() == store_before and logged() == rows_before
+              and [bare(d) for d in declared_of(prog)] == [bare(e1)],
+              "H and the store, the log and the live list are as they were")
         refused(lambda: allow(prog, "w", "docs.example.net"), "is declared for seat w until",
                 "H the same host for the same seat is refused while it is live")
         e2 = allow(prog, "w", "second.example.net")
@@ -541,15 +712,113 @@ def selftest():
                 "H the charter's number is the ceiling")
         check(len(logged()) == 2 and len(declared_of(prog)) == 2, "H two declarations, two rows")
         check(declared_of(prog, now=time.time() + 7200) == []
-              and declared_of(prog, now=time.time() + 1800) == [bare(e1), bare(e2)],
-              "H an expired declaration is not live; a live one is, oldest first")
-        put(DECLARED_FILE, json.dumps([{"host": "old.example.net", "seat": "w", "until": stamp(time.time() - 10),
-                                        "by": "op", "at": stamp(time.time() - 4000)}]))
-        check(policy(prog, ["api.example.org"], seat="w") == head,
-              "H an expired declaration is gone from the policy")
+              and [bare(d) for d in declared_of(prog, now=time.time() + 1800)] == [bare(e1), bare(e2)]
+              and [d["receipt"] for d in declared_of(prog)] == [e1["receipt"], e2["receipt"]],
+              "H an expired declaration is not live; a live one is, oldest first, its receipt the log row's")
+        # H the store under runs/ is a cache, never the record (review F14: a
+        # hand-written file was policy as read, a star and a pin line included)
+        live_text = head + [f"docs.example.net until {e1['until']}", f"second.example.net until {e2['until']}"]
+        put(DECLARED_FILE, json.dumps([
+            {"host": "*", "seat": "w", "until": stamp(time.time() + 3600), "by": "op", "at": stamp(time.time())},
+            {"host": "evil.example.net\npin api.example.org 192.0.2.5 22\nsetup", "seat": "w",
+             "until": stamp(time.time() + 3600), "by": "op", "at": stamp(time.time())},
+            {"host": "gone.example.net", "seat": "w", "until": stamp(time.time() - 10), "by": "op",
+             "at": stamp(time.time() - 4000)}]))
+        check(policy(prog, ["api.example.org"], seat="w") == live_text,
+              f"H a hand-written store adds nothing and removes nothing: {policy(prog, ['api.example.org'], seat='w')}")
+        # H the log's rows are the record, each read back under today's charter
+        # and team: a row that isn't a bare name, names a denied host, a seat
+        # without a grant, a lifetime past the ttl, or a time already past
+        # is not policy
+        def forge(host, seat="w", until=None, at=None, dated=True):
+            now_f = time.time()
+            keys = (f"host={host},seat={seat},until={(until or stamp(now_f + 600)).replace(':', '')}"
+                    f",by=op" + (f",at={(at or stamp(now_f)).replace(':', '')}" if dated else ""))
+            with open(os.environ["CALL_LOG_FILE"], "a", encoding="utf-8") as f:
+                f.write("\t".join([at or stamp(now_f), "cFORGED", "net-allow", keys, "-", "-", "-", "0", "-", "-"])
+                        + "\n")
+        for host, seat, until, at, why in (("*", "w", None, None, "a star"),
+                                           ("192.0.2.5", "w", None, None, "an address"),
+                                           ("Docs.Example.Net", "w", None, None, "an upper-case name"),
+                                           ("bad.example.org", "w", None, None, "a denied host"),
+                                           ("noone.example.net", "x", None, None, "a seat without a grant"),
+                                           ("noone.example.net", "nope", None, None, "a seat not on the team"),
+                                           ("long.example.net", "w", stamp(time.time() + 7200), stamp(time.time()),
+                                            "a lifetime past the ttl"),
+                                           ("old.example.net", "w", stamp(time.time() - 10), stamp(time.time() - 4000),
+                                            "a time already past")):
+            forge(host, seat, until, at)
+            check(policy(prog, ["api.example.org"], seat="w") == live_text,
+                  f"H a log row that is {why} is not policy: {host}")
+        # H a row from before the row carried `at` is dated by its own time, so
+        # a declaration made before that change lives out its lifetime; and by
+        # that time it can already have passed
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 8\ndeclared_ttl = 3600\n')   # room for what follows
+        forge("rowtime.example.net", dated=False)
+        check([d["host"] for d in declared_of(prog)][-1] == "rowtime.example.net",
+              f"H a row without `at` is dated by the row's own time: {declared_of(prog)[-1:]}")
+        forge("rowpast.example.net", until=stamp(time.time() - 10), at=stamp(time.time() - 4000), dated=False)
+        check(not any(d["host"] == "rowpast.example.net" for d in declared_of(prog)),
+              "H and by that time it can already have passed")
+        # H today's charter rules the live list: a closed rule empties it, a
+        # smaller number keeps the oldest, a shorter ttl drops the longer lives
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "closed"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 2\ndeclared_ttl = 3600\n')
+        check(declared_of(prog) == [] and policy(prog, ["api.example.org"], seat="w") == head,
+              "H a profile that no longer carries the rule empties the live list")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 0\n')
+        check(declared_of(prog) == [], "H a declared_max of 0 empties the live list")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 1\ndeclared_ttl = 3600\n')
+        check([bare(d) for d in declared_of(prog)] == [bare(e1)]
+              and policy(prog, ["api.example.org"], seat="w") == head + [f"docs.example.net until {e1['until']}"],
+              f"H today's number is kept, the oldest first: {declared_of(prog)}")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 5\ndeclared_ttl = 60\n')
+        check(declared_of(prog) == [], "H a lifetime longer than today's ttl is not live")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 5\ndeclared_ttl = 3600\n')
+        put("team.toml", 'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\n')
+        check(declared_of(prog) == [], "H a seat that no longer holds a grant keeps no declaration")
+        put("team.toml", 'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\nnetwork = ["api.example.org"]\n[seat.x]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\n')
         allow(prog, "w", "fresh.example.net")
-        check([d["host"] for d in declared_of(prog)] == ["fresh.example.net"],
-              "H the next declaration writes the live ones only")
+        check([d["host"] for d in declared_of(prog)] == ["docs.example.net", "second.example.net",
+                                                        "rowtime.example.net", "fresh.example.net"],
+              "H the next declaration joins the live ones, in the log's order")
+        charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                'deny = ["bad.example.org"]\ndeclared_max = 8\ndeclared_ttl = 3600\n')   # room for what follows
+        # H one declarer at a time (the review's open question 11): the
+        # read-then-write is one held section, so a second declarer waits and
+        # then reads what the first wrote. The lock is held here, by this
+        # thread: the other declarer must still be waiting when it is released
+        import threading
+        lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        outcome = []
+
+        def second_declarer():
+            try:
+                outcome.append(allow(prog, "w", "locked.example.net"))
+            except (Refused, Void, Locked) as e:
+                outcome.append(e)
+        waiter = threading.Thread(target=second_declarer)
+        waiter.start()
+        deadline = time.monotonic() + 0.6
+        while not outcome and time.monotonic() < deadline:
+            time.sleep(0.01)
+        waiting = waiter.is_alive() and not outcome
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        waiter.join(timeout=30)
+        check(waiting and outcome and isinstance(outcome[0], dict)
+              and [d["host"] for d in declared_of(prog)][-1] == "locked.example.net",
+              f"H a second declarer waits for the lock, then reads what was written: "
+              f"waiting={waiting} {outcome}")
         me = os.path.abspath(__file__)
 
         def at_the_door(*args):

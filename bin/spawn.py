@@ -275,36 +275,16 @@ def verify(prog, seat, run_name):
     newest = ruling_mod.newest(prog, "arm")
     if newest is None:
         raise Void("no arm ruling exists; nothing arms a run")
-    saved_cr = os.environ.get("CONTRACT_REPO")
-    saved_cp = os.environ.get("CONTRACT_PIN")
-    if not saved_cr and ((newest[1].get("closure") or {}).get("base")):
-        rd_v = run_dir_of(run_name)
-        par_v = os.path.join(rd_v, "parent")
-        rj_v = os.path.join(rd_v, "run.json")
-        if os.path.isdir(os.path.join(par_v, ".git")):
-            os.environ["CONTRACT_REPO"] = par_v
-            if not saved_cp and os.path.isfile(rj_v):
-                try:
-                    bc_v = json.load(open(rj_v, encoding="utf-8")).get("base_commit")
-                    if bc_v:
-                        os.environ["CONTRACT_PIN"] = str(bc_v)
-                except (OSError, ValueError):
-                    pass
+    # the base the ruling closed over comes from the run when the environment
+    # holds neither value: one law with the environment door (environment.ruled_base)
+    import environment as env_mod
     try:
-        ruling_mod.verify_one(prog, newest[0], newest[1])
+        with env_mod.ruled_base(newest[1], run_name=run_name):
+            ruling_mod.verify_one(prog, newest[0], newest[1])
     except ruling_mod.Void as e:
         raise Void(str(e))
     except ruling_mod.Refused as e:
         raise Refused(str(e))
-    finally:
-        if saved_cr is None:
-            os.environ.pop("CONTRACT_REPO", None)
-        else:
-            os.environ["CONTRACT_REPO"] = saved_cr
-        if saved_cp is None:
-            os.environ.pop("CONTRACT_PIN", None)
-        else:
-            os.environ["CONTRACT_PIN"] = saved_cp
     doc = newest[1]
     if doc.get("run") and doc["run"] != run_name:
         raise Refused(f"the arm ruling binds run {doc['run']!r}, not {run_name!r}; "
@@ -1583,7 +1563,10 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True):
 def env_door(attempt, meta):
     """The environment socket of a seat with env grants (docs/charter.md): started
     here, one request at a time, and closed by the caller when the turn ends.
-    None for a seat without grants. The seat's env_minutes budget bounds it."""
+    None for a seat without grants. The seat's env_minutes budget bounds it,
+    per turn: every attempt gets its own door with the budget whole (a
+    per-seat ceiling belongs to the purse, not here). A team that can't be
+    read refuses the door: it never opens unbounded by accident (review F15)."""
     grants = meta.get("env") or []
     if not grants:
         return None
@@ -1593,11 +1576,13 @@ def env_door(attempt, meta):
     if prog:
         try:
             _, seats_doc, _ = load_team(prog)
-            mins = ((seats_doc.get(meta["seat"]) or {}).get("budget") or {}).get("env_minutes")
-            if isinstance(mins, (int, float)) and not isinstance(mins, bool):
-                budget = float(mins) * 60
-        except (Void, OSError):
-            budget = None
+        except (Void, OSError) as e:
+            raise Refused(f"the seat's environment budget can't be read (the team doesn't load: {e}), "
+                          "so this turn gets no environment door: fix the team, and the next turn "
+                          "opens it")
+        mins = ((seats_doc.get(meta["seat"]) or {}).get("budget") or {}).get("env_minutes")
+        if isinstance(mins, (int, float)) and not isinstance(mins, bool):
+            budget = float(mins) * 60
     return env_mod.Door(attempt, prog, grants, budget_secs=budget).start()
 
 
@@ -1990,6 +1975,8 @@ def adapter_prepare(attempt, manifest, broker):
                           # would promise a law it does not keep. The engine's
                           # jail is what bounds a seat's commands, on every
                           # adapter; test/conformance.sh shell-allowed proves it
+                          # with the grant and, in its no-grant twin, without:
+                          # the key is a declaration, and changes nothing here
             },
             "hooks": {
                 "PreToolUse": [{"matcher": "*", "hooks": [{
@@ -3478,6 +3465,34 @@ def selftest():
                   f"S-env the brief says where the door is: {bse[-200:]!r}")
             door_se.close()
             check(not os.path.exists(sock_se), "S-env the door's socket goes with the turn")
+            # S-env the budget (review F15): env_minutes is per turn. Each door
+            # starts with it whole; with no env_minutes the door opens unbounded,
+            # as the team says; and a team that can't be read refuses the door
+            check(door_se.budget_secs is None, "S-env no env_minutes: the door opens unbounded, as the team says")
+            with open(os.path.join(prog_se, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                        'adapter = "stub"\nwrite = ["src/**"]\nenv = ["tests"]\n[seat.w.budget]\n'
+                        'env_minutes = 1.5\n')
+            door_b1 = env_door(adir_se, meta_load(adir_se))
+            door_b1.used = 80.0                      # a turn's spend
+            door_b1.close()
+            door_b2 = env_door(adir_se, meta_load(adir_se))
+            check(door_b1.budget_secs == 90.0 and door_b2.budget_secs == 90.0 and door_b2.used == 0.0,
+                  f"S-env env_minutes reaches the door as seconds, per turn: each door starts whole "
+                  f"({door_b1.budget_secs}, {door_b2.budget_secs}, used={door_b2.used})")
+            door_b2.close()
+            real_load_team = load_team
+            globals()["load_team"] = lambda _prog: (_ for _ in ()).throw(Void("the team won't load"))
+            try:
+                try:
+                    stray = env_door(adir_se, meta_load(adir_se))
+                    stray.close()
+                    check(False, "S-env a team that can't be read opened an unbounded door")
+                except Refused as e:
+                    check("budget can't be read" in str(e) and not os.path.exists(sock_se),
+                          f"S-env a team that can't be read refuses the door, never unbounded: {e}")
+            finally:
+                globals()["load_team"] = real_load_team
         finally:
             shutil.rmtree(adir_se, ignore_errors=True)
         # S-net a seat's reach (docs/charter.md): the grant rides the meta, the
@@ -3485,13 +3500,17 @@ def selftest():
         # side is the socket, the relay leg and the proxy variables
         prog_sn = _program(home, "p-net", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
                            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
-                           'network = ["api.example.org"]\n')
+                           'network = ["api.example.org"]\n[seat.x]\nrole = "roles/w.md"\n'
+                           'adapter = "stub"\nnetwork = ["api.example.org"]\n')
         with open(os.path.join(prog_sn, "charter.toml"), "w") as f:
-            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "closed"\n'
-                    'allow = ["api.example.org"]\ndeny = ["bad.example.org"]\n'
-                    'pins = ["api.example.org=192.0.2.10:8443"]\n')
+            # the dev profile carries the declared rule, so net.allow can declare
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n'
+                    'allow = ["api.example.org"]\ndeny = ["bad.example.org"]\ndeclared_max = 3\n'
+                    'declared_ttl = 600\npins = ["api.example.org=192.0.2.10:8443"]\n')
         rd_sn, _parent_sn, _ = _world(home, "w-net", {"src/a.py": "v=1\n"})
         adir_sn = build_attempt(rd_sn, "w", ["src/**"], "integration/R", "sn-1", "r1", prog_sn, ["w"])
+        old_sn_log = os.environ.get("CALL_LOG_FILE")
+        os.environ["CALL_LOG_FILE"] = os.path.join(prog_sn, "runs", "call-log.tsv")
         try:
             check(meta_load(adir_sn).get("network") == ["api.example.org"],
                   "S-net the seat's network grant rides the attempt's meta")
@@ -3499,27 +3518,23 @@ def selftest():
             pol_p, log_p = egress_plan(adir_sn, meta_load(adir_sn))
             pol_t = open(pol_p, encoding="ascii").read()
             check(pol_t.splitlines() == ["# the boundary: the charter's reach, narrowed to this seat",
-                                         "!bad.example.org", "api.example.org",
+                                         "!bad.example.org", "!.bad.example.org", "api.example.org",
                                          "pin api.example.org 192.0.2.10 8443"]
                   and log_p == os.path.join(adir_sn, "egress", "egress.log"),
                   f"S-net the policy under the attempt is the charter's reach, narrowed: {pol_t!r}")
             # a live declaration rides its own seat's policy, with its expiry,
             # and no other seat's (docs/charter.md, the declared rule)
             import reach as reach_mod
-            until_d = reach_mod.stamp(time.time() + 600)
-            dec_p = os.path.join(prog_sn, reach_mod.DECLARED_FILE)
-            os.makedirs(os.path.dirname(dec_p), exist_ok=True)
-            with open(dec_p, "w") as f:
-                json.dump([{"host": "declared.example.net", "seat": "w", "until": until_d,
-                            "by": "op", "at": reach_mod.stamp(time.time())},
-                           {"host": "other.example.net", "seat": "x", "until": until_d,
-                            "by": "op", "at": reach_mod.stamp(time.time())}], f)
+            # declared through the verb, so each is a row in the call log: the
+            # record the policy reads back (review F14)
+            until_d = reach_mod.allow(prog_sn, "w", "declared.example.net", by="op")["until"]
+            reach_mod.allow(prog_sn, "x", "other.example.net", by="op")
             pol_d, _ = egress_plan(adir_sn, meta_load(adir_sn))
             with open(pol_d, encoding="ascii") as f:
                 pol_d_t = f.read().splitlines()
             check(f"declared.example.net until {until_d}" in pol_d_t
                   and not any("other.example.net" in ln for ln in pol_d_t)
-                  and pol_d_t.index(f"declared.example.net until {until_d}") == 3,
+                  and pol_d_t.index(f"declared.example.net until {until_d}") == 4,
                   f"S-net a live declaration rides its own seat's policy with its expiry: {pol_d_t}")
             proc_n, sock_n, room_n = egress_start(pol_p, log_p)
             check(sock_n is not None and os.path.exists(sock_n) and len(sock_n.encode()) < 100,
@@ -3556,6 +3571,10 @@ def selftest():
             egress_stop(proc_n, room_n)
             check(not os.path.exists(room_n), "S-net the proxy's room goes with the turn")
         finally:
+            if old_sn_log is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = old_sn_log
             shutil.rmtree(adir_sn, ignore_errors=True)
         prog_s0 = _program(home, "p-plain")
         adir_s0 = build_attempt(rd_se, "w", ["src/**"], "integration/R", "s0-1", "r1", prog_s0, ["w"])
@@ -3924,6 +3943,25 @@ def selftest():
         check(r.returncode == 0, f"H sign: {r.stderr[:120]}")
         verify(prog, "w", "w7")
         check(True, "H verify passes")
+        # H1b the documented signing flow (docs/quickstart.md; review F3): signed
+        # with CONTRACT_REPO exported and no pin, the closure names a base. A
+        # tick's environment holds neither; verify takes both from the run (its
+        # parent clone and run.json's base_commit) for its own duration and
+        # leaves the environment as it was. One law with the environment door
+        with open(os.path.join(rd, "run.json"), "w") as f:
+            json.dump({"base_commit": base_sha}, f)
+        os.environ["CONTRACT_REPO"] = parent
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                            "sign", prog, "--kind", "arm", "--key", k],
+                           capture_output=True, text=True, env=dict(os.environ))
+        os.environ.pop("CONTRACT_REPO", None)
+        check(r.returncode == 0, f"H an arm ruling signs over a base: {r.stderr[:120]}")
+        try:
+            verify(prog, "w", "w7")
+            check(os.environ.get("CONTRACT_REPO") is None and os.environ.get("CONTRACT_PIN") is None,
+                  "H1b verify takes the ruled base from the run, and the environment is as it was")
+        except (Refused, Void) as e:
+            check(False, f"H1b a ruling signed over a base verifies in a tick's environment: {e}")
         with open(os.path.join(prog, "contract.toml"), "rb") as f:
             original = f.read()
         with open(os.path.join(prog, "contract.toml"), "a") as f:
@@ -4083,9 +4121,23 @@ def selftest():
                       "S-shell the seat's shell grant rides the attempt's meta")
                 with contextlib_redirect():
                     adapter_prepare(adir_sh, adapter_manifest("claude-code"), BROKER)
-                allow_sh = json.load(open(os.path.join(adir_sh, "compiled", "adapter-settings.json")))["permissions"]["allow"]
+                settings_sh = open(os.path.join(adir_sh, "compiled", "adapter-settings.json"),
+                                   encoding="utf-8").read()
+                allow_sh = json.loads(settings_sh)["permissions"]["allow"]
                 check(not any(a.startswith("Bash") for a in allow_sh),
                       f"S-shell no Bash rule promises a prefix law the CLI does not keep: {allow_sh[-3:]}")
+                # S-shell (declarative, review F9) the key is a declaration: the
+                # adapter is given the same bytes for a prefix, for `*` and for
+                # no key at all. Nothing in the engine reads it after the attempt
+                # is built; what the CLI then runs is the no-grant twin of the
+                # shell-allowed cell's to measure
+                for shell_sh in (["*"], []):
+                    _dump_meta(adir_sh, {**meta_load(adir_sh), "shell": shell_sh})
+                    with contextlib_redirect():
+                        adapter_prepare(adir_sh, adapter_manifest("claude-code"), BROKER)
+                    check(open(os.path.join(adir_sh, "compiled", "adapter-settings.json"),
+                               encoding="utf-8").read() == settings_sh,
+                          f"S-shell the adapter is given the same settings with shell = {shell_sh!r}")
             finally:
                 shutil.rmtree(adir_sh, ignore_errors=True)
             adir_sh = shell_attempt("", 2)
@@ -5783,6 +5835,83 @@ def first_level():
               "S-env the turn's end took the socket away")
         _mutant_leftovers(a_se)
         shutil.rmtree(a_se, ignore_errors=True)
+        # S-env (budget, first level) the seat's env_minutes reaches the door: a
+        # run is cut to it and the next ask is refused by name, from a real jail.
+        # The program is signed for this arm and the runtime is the shipped
+        # fixture, which isolates nothing (the live daemon is environment.py's
+        # own first-level suite): enough to watch the cut happen. The jailed
+        # client is read-only here, where a jail can try to write it
+        old_sb = {k: os.environ.get(k) for k in ("OPERATOR_SIGNERS", "RULING_CORE_GIT",
+                                                 "CALL_LOG_FILE", "FAKE_CONTAINER_DIR",
+                                                 "OPERATOR_CONTAINER_CLI", "CONTRACT_REPO",
+                                                 "CONTRACT_PIN")}
+        a_sb = None
+        try:
+            k_sb = os.path.join(base, "k-budget")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k_sb, "-C", "t"],
+                           capture_output=True)
+            signers_sb = os.path.join(base, "signers-budget", "allowed_signers")
+            os.makedirs(os.path.dirname(signers_sb))
+            with open(signers_sb, "w") as f:
+                f.write(f'owner@fixture namespaces="operator-ruling" '
+                        f'{open(k_sb + ".pub").read().strip()}\n')
+            os.chmod(signers_sb, 0o600)
+            core_sb = os.path.join(base, "core-budget")
+            os.makedirs(core_sb)
+            with open(os.path.join(core_sb, "V"), "w") as f:
+                f.write("0.1\n")
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
+                subprocess.run(["git", "-C", core_sb, *args], capture_output=True,
+                               env=engine_env(commit=True))
+            rec_sb = os.path.join(base, "records-budget")
+            os.makedirs(rec_sb)
+            os.environ.update({"OPERATOR_SIGNERS": signers_sb, "RULING_CORE_GIT": core_sb,
+                               "CALL_LOG_FILE": os.path.join(home, "call-log.tsv"),
+                               "FAKE_CONTAINER_DIR": rec_sb,
+                               "OPERATOR_CONTAINER_CLI": os.path.join(ROOT, "test", "lib", "fake-container.py")})
+            import environment as env_sb
+            env_sb.selftest_mode()      # this suite uses the fixture runtime, and says so
+            for key in ("CONTRACT_REPO", "CONTRACT_PIN"):
+                os.environ.pop(key, None)
+            prog_sb = _program(base, "fl-env-budget",
+                               team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                               '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                               'env = ["tests"]\n[seat.w.budget]\nenv_minutes = 0.01\n')
+            with open(os.path.join(prog_sb, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "b" * 64
+                        + f'"\nruntime = "docker"\nuser = "{os.getuid()}:{os.getgid()}"\n\n'
+                        '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                        '  wall = 300\n')
+            r_sb = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                                   "sign", prog_sb, "--kind", "arm", "--key", k_sb],
+                                  capture_output=True, text=True, env=dict(os.environ))
+            check(r_sb.returncode == 0, f"S-env (budget) the program signs: {r_sb.stderr[:120]}")
+            rd_sb, _p_sb, _ = _world(base, "fl-env-budget-run", {"src/a.py": "v=1\n"})
+            a_sb = build_attempt(rd_sb, "w", ["src/**"], "integration/R", "fl-sb-1", "t1", prog_sb, ["w"])
+            with contextlib_redirect():
+                cmd_worker(a_sb, 120, ["/bin/sh", "-c",
+                                       'test -f /engine/op-env.py && ! test -w /engine/op-env.py '
+                                       '&& echo CLIENT-RO; '
+                                       'python3 -I /engine/op-env.py --env tests -- sh -c "sleep 20"; '
+                                       'echo cut=$?; '
+                                       'python3 -I /engine/op-env.py --env tests -- true; echo spent=$?'])
+            t_sb = " ".join(out(a_sb).split())
+            e_sb = " ".join(open(os.path.join(a_sb, "transcript.err"), encoding="utf-8",
+                                 errors="replace").read().split())
+            check("CLIENT-RO" in t_sb and "cut=124" in t_sb and "spent=1" in t_sb
+                  and "environment budget is spent" in e_sb,
+                  f"S-env (budget) env_minutes reaches the door: a run is cut and the next ask "
+                  f"refused: out={t_sb[-160:]!r} err={e_sb[-200:]!r}")
+        finally:
+            for key, val in old_sb.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+            if a_sb:
+                _mutant_leftovers(a_sb)
+            if a_sb:
+                shutil.rmtree(a_sb, ignore_errors=True)
         # S-env (adapter) an adapter turn on a seat with grants gets the same
         # door: the client in the adapter's jail reaches the engine, and the
         # turn's end closes it
