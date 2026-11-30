@@ -571,7 +571,8 @@ def cmd_start(prog, run_name, autonomy, source=None):
               seats=sorted(seats), program=os.path.abspath(prog))
     # the derived baseline (docs/charter.md section 8): rows `derive` would find in
     # the tree, each run once at the base commit, so the digest can say which were
-    # red before the work began. Done then means no new red.
+    # red before the work began, for the digest to name: a known red is still a red
+    # at the gate, which reads results and never the baseline
     baseline = _known_red(prog, os.path.join(rd, "parent"), base_commit, contract[0])
     if baseline is not None:
         _save_run(rd, {**load_run(rd), **baseline})
@@ -580,7 +581,8 @@ def cmd_start(prog, run_name, autonomy, source=None):
     print(f"started {run_name} autonomy={autonomy} seats={len(seats)}")
     if baseline is not None and baseline.get("known_red"):
         print(f"baseline: {' '.join(baseline['known_red'])} already red at the base "
-              "(the known-red baseline; done means no new red)")
+              "(the known-red baseline: still a red at the gate until it is fixed, or the "
+              "owner takes the row out of the contract)")
 
 
 def _known_red(prog, parent, base_commit, rows):
@@ -2929,7 +2931,8 @@ def cmd_report(prog, run_name, as_json):
             if doc.get("closure"):
                 print(f"  not counted: {doc['closure']}")
             if doc["known_red"]:
-                print(f"  known red at the base (the derived baseline; done means no new red): "
+                print("  known red at the base (the derived baseline; each is still a red at "
+                      "the gate: fix it, or the owner takes the row out of the contract): "
                       f"{' '.join(doc['known_red'])}")
             for rid_u, why_u in sorted((doc.get("known_red_unmeasured") or {}).items()):
                 print(f"  baseline not measured: {rid_u} ({why_u})")
@@ -4881,7 +4884,7 @@ def first_level():
             doc_kr1 = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40,
                                  [{"id": "tests.unittest"}])
         finally:
-            _dv_mod.pin = real_pin_kr
+            _dv_kr.pin = real_pin_kr
         check(doc_kr1 == {"known_red_error": "git refused in /x", "derived_hollow": {}},
               f"FL2b3c a pin that could not run at all is held as an error and as an empty "
               f"record, never as an absent one: {doc_kr1}")

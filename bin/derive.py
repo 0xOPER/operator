@@ -27,8 +27,11 @@ name, a worker can change. The pin says whether the row can still fail.
 
 `derive.py pin <program-dir> <run-parent> --at <commit>` runs every derived row
 twice at the commit, through the same jail every check runs in: once on the
-tree, which says which rows are red there (the known-red baseline: done then
-means no new red), and once on a hollow twin of it, the same paths with every
+tree, which says which rows are red there (the known-red baseline: a known red
+is still a red; the gate reads each row's result and never the baseline, so a
+row red at the base and still red keeps its task open until it is fixed, or the
+owner takes the row out of the contract), and once on a hollow twin of it, the
+same paths with every
 file outside the row's oracle emptied. A row that stays green on the hollow
 twin cannot fail on wrong work by itself, and the pin prints that it does (a
 linter or a type check reads its one-line twin instead: nothing is wrong with

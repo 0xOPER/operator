@@ -507,8 +507,11 @@ More power to act needs stronger evidence law, not weaker.
 
 - **Derived baseline.** `operator derive <repo>` finds the runners, linters,
   type checks and build, and writes sealed rows over them. Rows already red at
-  the pin become the known-red baseline, shown in the digest; done means no
-  new red. Built (first slice): pytest, unittest, Makefile targets,
+  the pin become the known-red baseline, shown in the digest. A known red is
+  still a red: the gate decides on each row's result and never reads the
+  baseline, so any red keeps the goal open, a known red among them, and the two
+  honest ways out are to fix it or for the owner to take the row out of the
+  contract. Built (first slice): pytest, unittest, Makefile targets,
   package.json scripts, cargo and go are found and their rows sealed. The
   oracle is the suite for pytest and unittest; for the other four it is the
   manifest and the test paths the manifest names, so a worker can change the
@@ -525,9 +528,11 @@ More power to act needs stronger evidence law, not weaker.
   files nothing, and `run.py start` holds its record (`derived_hollow` in
   `run.json`), which the label below reads. `run.py start` measures the baseline
   once at the base commit for the rows a contract shares with `derive`, holds
-  it in `run.json`, and the digest names the known red. Not built: the gate's
-  reading of the known red (a row red at the base and still red at the
-  candidate blocks its task like any red row).
+  it in `run.json`, and the digest names the known red. The gate's law for a
+  known red is that of any red row: a row red at the base and still red at the
+  candidate blocks its task (`gate_task_green` reads the results and not the
+  baseline; `test/evidence-check.py`, arm R11). Until this package four
+  sentences said "done means no new red", which the gate never made true.
 - **Labels, not refusals, for weakness.** Every row the manager adds runs
   against two hollow twins of the candidate (same paths: every body emptied, and
   every body replaced by one line of text). A row that stays green on either is
@@ -659,7 +664,7 @@ More power to act needs stronger evidence law, not weaker.
   `bin/contract.py`).
 
 What remains of this section: a receipt beats a note, which is the manager's
-`evidence.attach` (M4); and the gate's reading of the known red.
+`evidence.attach` (M4).
 
 ## 9. Default charters
 
@@ -745,6 +750,7 @@ control is removed.
 | the sample is sized from the candidate's own run | the twins' time was counted with the candidate's, a slow suite's sample was one known mutant, and it read as a measured floor | rows `CT-mut-sample-min`, `CT-mut-own-time`, `CT-mut-sampled-line` (`test/evidence-check.py`, arm F8; `bin/contract.py --first-level`, arms N7d, N7f, N7g) |
 | the plan template runs on any repository | its rows' oracle named a `checks/` directory of the work repository that the rows never read, so on any repository without one every row was VOID, and the template ran nowhere but in its own arm | rows `FT-plan-oracle`, `FT-plan-control-anchor` (`bin/contract.py --first-level`, arm D9; `bin/init.py --selftest`, arm E2) |
 | a git row is `reviewed-only`, forbid or not | a dummy `forbid` let a git row read `author-reachable`, `evaluate` printed the shape's label for a row that had run, and `done`'s effective count counted labels, not rows | rows `CT-git-reviewed`, `CT-git-shape`, `CT-git-line`, `CT-done-effective` (`test/evidence-check.py`, arms T3b, N5) |
+| a known red keeps the goal open | the words said "done means no new red", as if a row red at the base could stay red; a gate that skipped the baseline's rows would have made them true | row `CT-gate-known-red` (`test/evidence-check.py`, arm R11) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
@@ -788,7 +794,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the two hollow twins (every body emptied, and every body one line of text) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the two hollow twins (every body emptied, and every body one line of text) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract). Open: a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

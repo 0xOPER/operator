@@ -2998,6 +2998,12 @@ NEUTERS = [
     ('CT-done-effective', CT,
      '          f"(effective: {label_line(effs)})")',
      '          f"(effective: {label_line(set(effs))})")', 'test/evidence-check.py'),
+    # a known red keeps the goal open (ruling 11): the gate decides on the result and never
+    # reads the baseline; the words used to promise "no new red"
+    ('CT-gate-known-red', CT,
+     '        elif hit[0] != 0:\n            failed.append(f"{row[\'id\']}(rc={hit[0]})")',
+     '        elif hit[0] != 0 and row["id"] not in (rdoc.get("known_red") or []):\n'
+     '            failed.append(f"{row[\'id\']}(rc={hit[0]})")', 'test/evidence-check.py'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

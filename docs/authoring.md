@@ -465,7 +465,8 @@ long: at the pin its hollow twin stays green too, so the label below makes it
 
 `derive pin <program-dir> <run-parent> --at <commit>` runs every derived row
 twice at the commit, through the check jail: on the tree, which says which
-rows are red there (the known-red baseline: done then means no new red), and
+rows are red there (the known-red baseline: a known red is still a red; see
+below), and
 on a hollow twin of it, the same paths with every file outside the row's
 oracle emptied. A row that stays green on the hollow twin cannot fail on
 wrong work by itself, and the pin prints `STAYS GREEN on a hollow twin` beside
@@ -498,8 +499,10 @@ A derived row is a starting point. One that needs what the jail does not have
 `derive`: each runs at the base commit through the check jail, nothing is filed
 as a check, and `run.json` holds the result (`known_red`). `run.py report`
 names the rows already red at the base. A program with no such row pays
-nothing. The gate does not yet read the baseline: a row red at the base and
-still red at the candidate blocks its task like any red row.
+nothing. The gate decides on each row's result and never reads the baseline:
+any red keeps the goal open, a known red among them, and the digest names it.
+The two honest ways out are to fix it, or for the owner to take the row out of
+the contract.
 
 ### The evidence mix
 

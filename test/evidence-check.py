@@ -670,6 +670,17 @@ def main():
         check(why8 is not None and "did not run at the pin for go.test" in why8
               and "cannot close on machine evidence that is all unknown" in why8 and why9 is None,
               f"N1g a task whose machine evidence is all unknown cannot promote, measured or not: {why8} | {why9}")
+        # R11 a known red is still a red at the gate (docs/charter.md section 8): a row the
+        # baseline found red, and red at the candidate too, measured, keeps its task open.
+        # The gate decides on the result and never reads the baseline
+        with open(os.path.join(gate_rd, "run.json"), "w") as f:
+            json.dump({"state": "running", "program": g7p, "arm_hash": "-", "base_commit": "b" * 40,
+                       "derived_hollow": {"go.test": {"hollow_green": False, "hollow_rc": 1}},
+                       "known_red": ["go.test"]}, f)
+        record("go.test", "d" * 40, "-", 1, rf4, g7["prog_key"], pin="b" * 40, marks=measured)
+        why10 = gate_task_green(gate_rd, gate_rd, "go.test", "d" * 40)
+        check(why10 is not None and "failed contract row(s) go.test(rc=1)" in why10,
+              f"R11 a known red is still a red at the gate: {why10}")
         for k, v in (("OPERATOR_HOME", old_home4), ("RULING_CORE_GIT", old_core4), ("CONTRACT_PIN", old_pin4)):
             if v is None:
                 os.environ.pop(k, None)
