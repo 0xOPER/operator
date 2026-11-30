@@ -423,8 +423,9 @@ E1 to E4 and K):
 So for make, npm, cargo and go the oracle is not the tests: a test the oracle
 does not name, a worker can rewrite or delete. A row that pins its manifest
 alone can be hollow by construction (a target that runs `true`), and it
-still loads as `sealed` and lints clean (arm H; the `reviewed-only` label
-that would say so is not built).
+still loads as `sealed` and lints clean (arm H). It does not stay `sealed`
+long: at the pin its hollow twin stays green too, so the label below makes it
+`reviewed-only`.
 
 `derive pin <program-dir> <run-parent> --at <commit>` runs every derived row
 twice at the commit, through the check jail: on the tree, which says which
@@ -436,6 +437,21 @@ it (`bin/derive.py --first-level`: arm L1b, a real suite goes red on the twin;
 arm L4, a suite that asserts nothing stays green; rows `DV-hollow-empty`,
 `DV-hollow-run`). The JSON carries `hollow_green` per row: true, false, or
 null when the twin could not run. The pin reports and files nothing.
+
+The label reads that record. `run.py start` holds it whole (`derived_hollow`
+in `run.json`), and from there a derived row whose twin stayed green is
+`reviewed-only` at most, before it ever runs: by its shape, by its result, in
+the task's mix and as the weakest link (`bin/contract.py`, `pin_twin`; rows
+`CT-pin-twin-label`, `CT-pin-twin-verdict`). A twin that did not run, or a
+record that disagrees with itself, is unknown and never clean: the row keeps
+its own label and is not promoted on it, and the line that shows the evidence
+says so: `1 sealed; the hollow twin did not run for make.lint (unknown, never
+clean)` on a task's line in `next` and in the digest, and one line naming the
+rows from `advance` and `done` (`contract.py done <program-dir> --run <name>`
+reads the run's record; without a run named, a row keeps the twin law of its
+own result alone). A twin that went red proves nothing either way. No row
+writes the verdict for itself: `hollow_green`, `hollow_rc` or `pin_twin` in a
+row refuses at validate, naming the law and the fix (row `CT-pin-twin-forged`).
 
 A derived row is a starting point. One that needs what the jail does not have
 (an installed tree, a toolchain) is red at the pin and says so.

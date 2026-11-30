@@ -3,8 +3,9 @@
 
 The hollow twin and the reviewed-only label, the exact and the measured lint
 against existence-class anchors, the mutation floor's law and its caps, the
-evidence mix: the arms that fail when one of those guards is neutered (the
-CT-* rows of test/neuters.py that name this script). They live here, not in
+evidence mix, and the pin's hollow twin that the label reads: the arms that fail
+when one of those guards is neutered (the CT-* rows of test/neuters.py that name
+this script). They live here, not in
 contract.py --selftest, on purpose: that suite starts 63 child interpreters
 and each compiles the whole file, so every line added to it is paid 63 times
 over (measured before the move: a second on the suite, which the ratchet then
@@ -14,6 +15,7 @@ fixtures are, in contract.py --first-level.
 usage: test/evidence-check.py            (by hand: python3 -I test/evidence-check.py)
 exit: 0 every arm holds, 1 one failed
 """
+import json
 import os
 import shutil
 import subprocess
@@ -436,6 +438,139 @@ def main():
               "tests.frozen"] == "sealed"
           and label_line([]) == "no rows",
           f"G2 the CLI's label mix wears the label each result earned: {lab7}")
+
+
+    # --- the pin's hollow twin: the label reads the record derive's pin wrote --------
+    # P1 the record's verdict: a green needs rc 0 and a red an rc that is not 0. A
+    # null, an absent field, or a record that disagrees with itself is a twin that
+    # did not run, and is never clean
+    def rec(g, r):
+        return {"hollow_green": g, "hollow_rc": r}
+
+    check(ct.pin_twin(rec(True, 0)) == TWIN_GREEN and ct.pin_twin(rec(False, 1)) == TWIN_RED
+          and ct.pin_twin(rec(False, 124)) == TWIN_RED
+          and ct.pin_twin(rec(None, None)) is None and ct.pin_twin(rec(True, 1)) is None
+          and ct.pin_twin(rec(True, None)) is None and ct.pin_twin(rec(False, 0)) is None
+          and ct.pin_twin({"id": "x"}) is None and ct.pin_twin(None) is None
+          and ct.pin_twin(rec("true", 0)) is None,
+          "P1 the pin's record is believed only whole: a green with rc 0, a red with another rc")
+    # P2 the label: a derived row whose twin stayed green at the pin is reviewed-only at
+    # most, by shape before it runs and by result after. A twin that went red, or did not
+    # run, leaves the row its own label; a row derive cannot name is never touched
+    p_body = ('schema = 2\n[[row]]\nid = "make.test"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+              'seat = "w"\nreviewer = "r"\ncmd = "make test"\noracle = ["Makefile"]\n'
+              '[[row]]\nid = "make.lint"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+              'reviewer = "r"\ncmd = "make lint"\noracle = ["Makefile"]\n'
+              '[[row]]\nid = "make.check"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+              'reviewer = "r"\ncmd = "make check"\noracle = ["Makefile"]\n'
+              '[[row]]\nid = "own"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+              'reviewer = "r"\ncmd = "make check"\noracle = ["Makefile"]\n')
+    p_rec = {"make.test": {"hollow_green": True, "hollow_rc": 0},
+             "make.lint": {"hollow_green": None, "hollow_rc": None, "hollow_why": "the jail refused"},
+             "make.check": rec(False, 1), "own": rec(True, 0)}
+    p2 = load(prog(p_body), hollow=p_rec)
+    b2 = p2["by_id"]
+    check(ct.label_of(b2["make.test"]) == REVIEWED_ONLY
+          and result_evidence(b2["make.test"], 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
+          and result_evidence(b2["make.test"], 1, {}) == REVIEWED_ONLY
+          and ct.label_of(b2["make.lint"]) == "sealed" and ct.label_of(b2["make.check"]) == "sealed"
+          and result_evidence(b2["make.check"], 0, {"twin": TWIN_RED}) == "sealed"
+          and ct.label_of(b2["own"]) == "sealed" and "pin_twin" not in b2["own"]
+          and b2["make.test"]["pin_twin"] == TWIN_GREEN and b2["make.lint"]["pin_twin"] is None,
+          "P2 a derived row whose twin stayed green at the pin is reviewed-only at most; "
+          "another twin, or a row derive cannot name, changes nothing")
+    check(effective_label_of(p2, "make.test") == REVIEWED_ONLY
+          and effective_label_of(p2, "make.check") == "sealed"
+          and label_line([ct.label_of(b2["make.test"]), ct.label_of(b2["make.lint"])])
+          == "1 reviewed-only, 1 sealed"
+          and result_labels(p2, "c" * 7, "-", {}, {})["make.test"] == REVIEWED_ONLY,
+          "P2b the weakest link, the label line and advance's labels count the pin's verdict")
+    p0 = load(prog(p_body))
+    check(ct.label_of(p0["by_id"]["make.test"]) == "sealed" and ct.unrun_rows(p0["rows"]) == [],
+          "P2c with no record held nothing is said: the rows keep their own labels")
+    p9 = load(prog(p_body), hollow=["not", "a", "record"])
+    check(ct.unrun_rows(p9["rows"]) == ["make.test", "make.lint", "make.check"]
+          and ct.label_of(p9["by_id"]["make.test"]) == "sealed",
+          "P2d a record that is not a record reads as a twin that did not run, for every derived row")
+    # P3 the line that shows the evidence says which row's hollow twin did not run, and
+    # the row is not promoted on it: its count stays under its own label
+    p3 = task_mix(p2["rows"], [])
+    check(p3[REVIEWED_ONLY] == 1 and p3["sealed"] == 3 and p3["reviewed_only_only"] is False
+          and p3["twin_unrun"] == ["make.lint"]
+          and format_mix(p3) == "1 reviewed-only, 3 sealed; the hollow twin did not run for "
+          "make.lint (unknown, never clean)"
+          and "twin_unrun" not in task_mix(p0["rows"])
+          and task_mix([b2["make.test"]])["reviewed_only_only"] is True
+          and format_mix(task_mix([b2["make.test"]])) == "1 reviewed-only",
+          f"P3 the line names the row whose hollow twin did not run: {format_mix(p3)}")
+    # P4 no row writes the pin's verdict for itself: neither field, nor the row's own key
+    for p_key in ("hollow_green = true", "hollow_rc = 0", 'pin_twin = "hollow-green"'):
+        try:
+            load(prog(p_body.replace('cmd = "make test"', f'cmd = "make test"\n{p_key}', 1)))
+            check(False, f"P4 a row cannot write {p_key} for itself")
+        except Finding as e:
+            check("unknown key" in str(e) and "no row writes hollow_green or hollow_rc for itself" in str(e)
+                  and "drop the key" in str(e),
+                  f"P4 a row that writes {p_key} for itself refuses, the law and the fix named: {e}")
+    # P5 the gate: a derived row's receipt carries the pin's verdict beside the label its
+    # result earned (run_check is scripted here, as in T6)
+    real_check5 = ct.run_check
+    ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"], {"twin": TWIN_RED})
+    try:
+        ok5, recs5, sum5 = evaluate_task_machine_rows(
+            p5p := prog(p_body), os.path.join(tempfile.gettempdir(), "norepo-p5"), "d" * 40,
+            "e" * 40, "p5", "make.test", call_log_path=os.path.join(tempfile.gettempdir(), "none-p5.tsv"),
+            hollow=p_rec)
+    finally:
+        ct.run_check = real_check5
+    r5 = {r["id"]: r for r in recs5}
+    check(ok5 and r5["make.test"]["evidence"] == REVIEWED_ONLY
+          and r5["make.test"]["pin_twin"] == TWIN_GREEN
+          and r5["make.lint"]["evidence"] == "sealed" and r5["make.lint"]["pin_twin"] is None
+          and r5["make.check"]["pin_twin"] == TWIN_RED and "pin_twin" not in r5["own"]
+          and "make.test=green[reviewed-only]" in sum5 and "make.lint=green[sealed]" in sum5,
+          f"P5 the gate's receipts carry the pin's verdict beside the earned label: {sum5}")
+    # P6 the run's record: advance and done read it from the run they are named with, a
+    # run without one holds none, and a bad name or a missing run refuses, the fix named
+    p6_home = tempfile.mkdtemp(prefix="ev-run.")
+    old_home = os.environ.get("OPERATOR_HOME")
+    os.environ["OPERATOR_HOME"] = p6_home
+    try:
+        for r6 in ("r6", "r0"):
+            os.makedirs(os.path.join(p6_home, "runs", r6))
+            with open(os.path.join(p6_home, "runs", r6, "run.json"), "w") as f:
+                json.dump({"state": "running", **({"derived_hollow": p_rec} if r6 == "r6" else {})}, f)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            ct._say_unrun(load(prog(p_body), hollow=ct.run_hollow("r6")))
+        check(ct.run_hollow("r6") == p_rec and ct.run_hollow(None) is None and ct.run_hollow("r0") is None
+              and said.getvalue() == "the hollow twin did not run for make.lint (unknown, never clean)\n",
+              f"P6 the run's record is read whole, a run without one holds none, and the line names "
+              f"the row: {said.getvalue()!r}")
+        for bad_run, needle in ((os.path.join("..", "x"), "must be"), ("nope", "start one: run.py start")):
+            try:
+                ct.run_hollow(bad_run)
+                check(False, f"P6b the run name {bad_run!r} refuses")
+            except ct.Void as e:
+                check(needle in str(e), f"P6b a bad run name or a missing run refuses, the fix named: {e}")
+        for argv6, needle in ((["contract.py", "done", prog(p_body), "--run"], "usage: contract.py done"),
+                              (["contract.py", "done", prog(p_body), "--run", "nope"],
+                               "start one: run.py start")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    ct.main(argv6)
+                    check(False, f"P6c {argv6[3:]} refuses before anything runs")
+                except SystemExit as e:
+                    check(e.code == 2 and needle in err.getvalue(),
+                          f"P6c {argv6[3:]} refuses before anything runs, the fix named: "
+                          f"{err.getvalue()[-110:]!r}")
+    finally:
+        if old_home is None:
+            os.environ.pop("OPERATOR_HOME", None)
+        else:
+            os.environ["OPERATOR_HOME"] = old_home
+        shutil.rmtree(p6_home, ignore_errors=True)
 
 
     print(f"evidence-check: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "evidence-check: FAIL")

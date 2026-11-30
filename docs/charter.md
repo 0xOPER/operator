@@ -467,11 +467,12 @@ More power to act needs stronger evidence law, not weaker.
   the config it reads. The pin runs every derived row twice, on the tree (the
   red ones are the known-red baseline) and on a hollow twin, and prints which
   rows stay green there (`bin/derive.py --first-level`, arms L1b and L4); it
-  files nothing and labels nothing. `run.py start` measures the baseline once at
-  the base commit for the rows a contract shares with `derive`, holds it in
-  `run.json`, and the digest names the known red. Not built: the gate's reading
-  of the known red (a row red at the base and still red at the candidate blocks
-  its task like any red row). Open: the label below.
+  files nothing, and `run.py start` holds its record (`derived_hollow` in
+  `run.json`), which the label below reads. `run.py start` measures the baseline
+  once at the base commit for the rows a contract shares with `derive`, holds
+  it in `run.json`, and the digest names the known red. Not built: the gate's
+  reading of the known red (a row red at the base and still red at the
+  candidate blocks its task like any red row).
 - **Labels, not refusals, for weakness.** Every row the manager adds runs once
   against a hollow twin of the candidate (same paths, emptied bodies). A row
   that stays green is labelled `reviewed-only`. Built: the twin is the row's own
@@ -486,7 +487,18 @@ More power to act needs stronger evidence law, not weaker.
   twin. No row writes the label: a `reviewed*` key is an unknown key, and
   `evidence = "reviewed-only"` refuses at validate. The label refuses nothing: a
   green stays green and promotes as the law already allows. A result filed
-  before the twin existed is not kept; the engine files it again.
+  before the twin existed is not kept; the engine files it again. A derived
+  row brings a twin measured earlier: `derive`'s pin runs it on a hollow twin
+  of the base commit (the same paths, every file outside its oracle emptied)
+  when a run starts, and a row that stayed green there is `reviewed-only` at
+  most, before it ever runs on a candidate: by its shape, by its result, in
+  the mix and as the weakest link (`pin_twin` in `bin/contract.py`; the verdict
+  rides the receipt). A twin that did not run, or a record that disagrees with
+  itself, is unknown and never clean: the row keeps its own label, is not
+  promoted on it, and `next`, the digest, `advance` and `done` say which row's
+  twin did not run. A twin that went red proves nothing either way. No row
+  writes the verdict: a `hollow*` key or `pin_twin` refuses at validate, naming
+  the law and the fix.
 - **Refusals for lies.** An existence-class command cannot claim
   `expect_base_fail`: it fails on base only because the file is new. It may
   anchor a row with a twin control, or carry the `reviewed-only` label. Built,
@@ -652,7 +664,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit and prints which stay green (the fact; the label does not yet read it). Open: the gate's reading of the known red, a receipt beats a note (M4) |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | open |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

@@ -31,8 +31,9 @@ tree, which says which rows are red there (the known-red baseline: done then
 means no new red), and once on a hollow twin of it, the same paths with every
 file outside the row's oracle emptied. A row that stays green on the hollow
 twin cannot fail on wrong work by itself, and the pin prints that it does. The
-pin reports and files nothing; the `reviewed-only` label (docs/charter.md
-section 8) is not built here and would read `hollow_green`.
+pin reports and files nothing; run.py start holds its record (run.json's
+derived_hollow), and there the `reviewed-only` label reads hollow_green
+(docs/charter.md section 8, bin/contract.py).
 
 A derived row is a starting point. One that needs what the jail does not have
 (an installed tree, a toolchain) is red at the pin and says so.
@@ -378,8 +379,9 @@ def hollow_of(row, prog, repo, commit):
     """What the row does on a hollow twin of the commit: the pin's oracle and
     runner configs over a tree whose every other file is empty. A row that
     stays green (`hollow_green`) cannot fail on wrong work by itself. The fact
-    only: the reviewed-only label (M3) reads it and is not built here. The
-    twin's clone is gone when this returns, and nothing is filed."""
+    only, in the record the pin returns: the reviewed-only label reads it where
+    run.py start holds that record (bin/contract.py, pin_twin). The twin's clone
+    is gone when this returns, and nothing is filed."""
     import contract as contract_mod
     room = None
     try:

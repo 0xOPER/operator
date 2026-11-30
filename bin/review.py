@@ -345,9 +345,10 @@ def pack(attempt):
             clines = [f"## contract receipts (ok={bool(cdoc.get('ok'))})"]
             if weak:
                 clines.append(f"{weak} row(s) below are reviewed-only: each stayed green on a "
-                              "hollow twin of the candidate (the same paths, every body "
-                              "emptied), so it proves nothing by itself and this review is "
-                              "its evidence")
+                              "hollow twin (of the candidate: the same paths, every body "
+                              "emptied; or of the base commit, where derive's pin ran the "
+                              "row before a run began), so it proves nothing by itself and "
+                              "this review is its evidence")
             for r in cdoc["receipts"][:32]:
                 if not isinstance(r, dict):
                     continue
@@ -360,6 +361,11 @@ def pack(attempt):
                 if r.get("evidence") == _ct_ro.REVIEWED_ONLY:
                     clines.append("  reviewed-only: proves nothing by itself; the review is "
                                   "its evidence")
+                if "pin_twin" in r and r["pin_twin"] is None:
+                    # the pin's hollow twin of this derived row did not run: unknown is
+                    # never clean, and the reviewer reads that beside the row
+                    clines.append("  the hollow twin did not run for this row at the base "
+                                  "(unknown, never clean)")
                 tail = str(r.get("tail") or "").strip()
                 if tail:
                     # strip ANSI CSI color sequences from passing runner tails
@@ -1079,7 +1085,9 @@ def selftest():
             json.dump({"ok": True, "receipts": [
                 {"id": "t1", "kind": "run", "evidence": "sealed", "rc": 0, "call_id": "c-rec"},
                 {"id": "docs", "kind": "run", "evidence": "reviewed-only", "rc": 0,
-                 "call_id": "c-doc"}]}, f)
+                 "call_id": "c-doc"},
+                {"id": "suite", "kind": "run", "evidence": "sealed", "rc": 0, "call_id": "c-suite",
+                 "pin_twin": None}]}, f)
         body_ro = open(pack(adir), encoding="utf-8").read()
         check("1 row(s) below are reviewed-only" in body_ro
               and "- docs [run/reviewed-only]: green call=c-doc" in body_ro
@@ -1087,6 +1095,14 @@ def selftest():
               and "- t1 [run/sealed]: green call=c-rec" in body_ro
               and body_ro.count("reviewed-only: proves nothing by itself") == 1,
               f"B1c a reviewed-only receipt says so beside its row: {body_ro[-400:]!r}")
+        # B1d a derived row whose hollow twin did not run at the pin says so beside its
+        # row too: the reviewer does not read its sealed label as a twin's clearance
+        check(body_ro.count("  the hollow twin did not run for this row at the base "
+                            "(unknown, never clean)") == 1
+              and "- suite [run/sealed]: green call=c-suite" in body_ro
+              and body_ro.index("- suite [run/sealed]") < body_ro.index("the hollow twin did not run"),
+              f"B1d a row whose hollow twin did not run at the base says so beside its row: "
+              f"{body_ro[-500:]!r}")
         os.unlink(os.path.join(adir, "contract.json"))
         # B2 the operator-evidence channel: <run>/evidence/<task>.md rides
         # the pack for ITS task, fenced and stated; another task's never

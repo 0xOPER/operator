@@ -585,9 +585,11 @@ def cmd_start(prog, run_name, autonomy, source=None):
 
 def _known_red(prog, parent, base_commit, rows):
     """The derived baseline at the base commit: the contract's rows that `derive`
-    finds in the tree, each run once through the check jail by derive.pin (which
-    files nothing). Returns what run.json holds for it, or None when there is no
-    such row or the host has no jail: then nothing runs and nothing is paid."""
+    finds in the tree, each run through the check jail by derive.pin on the tree and
+    on its hollow twin (which files nothing). Returns what run.json holds for it --
+    the known red, and the pin's record of each row's hollow twin (derived_hollow) --
+    or None when there is no such row or the host has no jail: then nothing runs and
+    nothing is paid."""
     import derive as _dv_mod
     if not ({r["id"] for r in rows} & _dv_mod.DERIVED_IDS) or shutil.which("bwrap") is None:
         return None
@@ -599,6 +601,12 @@ def _known_red(prog, parent, base_commit, rows):
     quiet = {r["id"]: r.get("why") for r in out if r.get("known_red") is None}
     if quiet:
         doc["known_red_unmeasured"] = quiet
+    # the pin's record of each row's hollow twin, as the pin wrote it: the evidence
+    # label reads hollow_green (contract.pin_twin). Held whole, empty when no twin
+    # ran: a row the record does not speak for is unknown, and the lines say so
+    doc["derived_hollow"] = {r["id"]: {k: r[k] for k in ("hollow_rc", "hollow_green", "hollow_why") if k in r}
+                             for r in out if isinstance(r, dict) and isinstance(r.get("id"), str)
+                             and "hollow_green" in r}
     return doc
 
 
@@ -1916,9 +1924,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
             pin_sha = rdoc_now.get("base_commit") or spawn_mod.egit(
                 parent, "rev-parse", f"{cand_sha}^1").strip()
             arm_h = rdoc_now.get("arm_hash") or "-"
-            ok_c, receipts_c, summary_c = contract_mod.evaluate_task_machine_rows(
-                prog, parent, cand_sha, pin_sha, arm_h, task,
-                call_log_path=os.path.join(rd, "call-log.tsv"))
+            ok_c, receipts_c, summary_c = _gate(prog, parent, cand_sha, pin_sha, arm_h, task,
+                                                rd, rdoc_now)
             with open(os.path.join(adir, "contract.json"), "w",
                       encoding="utf-8") as f:
                 json.dump({"ok": ok_c, "candidate": cand_sha, "pin": pin_sha,
@@ -2120,6 +2127,16 @@ def cmd_status(run_name, as_json):
         print(f"  work lands by: {doc['fetch']}")
 
 
+def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
+    """The contract's machine rows on a candidate, with the run's record of the derived
+    rows' hollow twins (run.json's derived_hollow, held at start): a receipt then carries
+    the pin's verdict beside the label its result earned (docs/charter.md section 8)."""
+    import contract as contract_mod
+    return contract_mod.evaluate_task_machine_rows(
+        prog, parent, cand_sha, pin_sha, arm_h, task,
+        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=run.get("derived_hollow"))
+
+
 def _receipts_of(rd, t):
     """The engine's receipts for a task's latest attempt (its contract.json), or []."""
     aid = latest_attempt(rd, t["seat"], t["task"])
@@ -2177,7 +2194,9 @@ def cmd_next(prog, run_name, as_json):
     rd = run_dir_of(run_name or _run_of_program(prog))
     load_run(rd)
     tasks = task_states(prog, rd)
-    ct = _ct_mod.load(prog)
+    # the pin's record of the derived rows' hollow twins rides the contract, so a
+    # line that shows the evidence carries what the twin did (or that it did not run)
+    ct = _ct_mod.load(prog, hollow=load_run(rd).get("derived_hollow"))
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
         # it ran, by its rows' shape until then
@@ -2725,7 +2744,8 @@ def cmd_report(prog, run_name, as_json):
             import team as _tm_mod
             import review as _rv_mod
             _, seats, _ = spawn_mod.load_team(prog)
-            ct = _ct_mod.load(prog)
+            # with the pin's record of the derived rows' hollow twins (see cmd_next)
+            ct = _ct_mod.load(prog, hollow=run.get("derived_hollow"))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
             # the evidence mix (docs/charter.md section 8): the label each row's
@@ -2751,6 +2771,10 @@ def cmd_report(prog, run_name, as_json):
             signed = _signed_rows(prog)
             done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)
             reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)
+            # a derived row the pin's hollow twin made reviewed-only is one before it runs
+            reviewed_only = sorted(set(reviewed_only) | {
+                crow["id"] for crow in ct["rows"] if crow["id"] not in labels
+                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})
             known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
                          "expect_base_fail": 0, "control": 0}
@@ -4448,6 +4472,80 @@ def first_level():
                   and ("already red at the base" in buf_kr.getvalue()) == (kr_run == "rkr"),
                   f"FL2b start measures the derived baseline and the digest carries it: "
                   f"{run_kr.get('known_red')} {rep_kr.get('known_red')} {buf_kr.getvalue()[-90:]!r}")
+            # FL2b2 the pin's record of each row's hollow twin rides run.json, and the
+            # label reads it (bin/contract.py, pin_twin): the suite that asserts nothing
+            # stayed green on its twin, so it is reviewed-only before it ever runs, and
+            # next and the digest say so; the red one's twin went red, and it keeps its
+            # own label
+            weak_kr = kr_run == "rkrg"
+            buf_txt, buf_nxt = _io.StringIO(), _io.StringIO()
+            with contextlib.redirect_stdout(buf_txt):
+                cmd_report(prog_kr, kr_run, False)
+            with contextlib.redirect_stdout(buf_nxt):
+                cmd_next(prog_kr, kr_run, False)
+            te_kr = (rep_kr.get("task_evidence") or {}).get("tests.unittest") or {}
+            # next's line carries the seat and the detail between the task and its evidence
+            line_kr = "-- evidence: 1 reviewed-only; closes on reviewed-only evidence only"
+            check(run_kr.get("derived_hollow") == {"tests.unittest": {"hollow_rc": 0 if weak_kr else 1,
+                                                                     "hollow_green": weak_kr}}
+                  and te_kr.get("reviewed-only") == (1 if weak_kr else 0)
+                  and te_kr.get("sealed") == (0 if weak_kr else 1)
+                  and rep_kr.get("reviewed_only_rows") == (["tests.unittest"] if weak_kr else [])
+                  and ((line_kr in buf_txt.getvalue()) is weak_kr)
+                  and ((line_kr in buf_nxt.getvalue()) is weak_kr)
+                  and "the hollow twin did not run" not in buf_txt.getvalue(),
+                  f"FL2b2 the pin's record of the hollow twin rides the run and the label reads "
+                  f"it: {run_kr.get('derived_hollow')} {te_kr} {buf_nxt.getvalue()[-160:]!r}")
+        # FL2b3 the record is the pin's, field for field, and only for a row the twin
+        # ran for: a row the pin could not speak for is absent, and reads as unknown.
+        # A pin no twin ran for at all is still held, empty: its silence is a record
+        import derive as _dv_kr
+        real_pin_kr = _dv_kr.pin
+        _dv_kr.pin = lambda *_a, **_k: [
+            {"id": "tests.unittest", "rc": 0, "known_red": False, "hollow_rc": 0, "hollow_green": True},
+            {"id": "make.lint", "rc": 0, "known_red": False, "hollow_rc": None, "hollow_green": None,
+             "hollow_why": "the twin's clone refused"},
+            {"id": "make.check", "rc": None, "known_red": None, "why": "the jail is not here"}]
+        try:
+            doc_kr = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40,
+                                [{"id": "tests.unittest"}, {"id": "make.lint"}, {"id": "make.check"}])
+        finally:
+            _dv_kr.pin = real_pin_kr
+        check(doc_kr is not None and doc_kr.get("derived_hollow") == {
+                  "tests.unittest": {"hollow_rc": 0, "hollow_green": True},
+                  "make.lint": {"hollow_rc": None, "hollow_green": None,
+                                "hollow_why": "the twin's clone refused"}}
+              and doc_kr.get("known_red") == [] and doc_kr.get("known_red_unmeasured") == {
+                  "make.check": "the jail is not here"}
+              and "make.check" not in doc_kr["derived_hollow"],
+              f"FL2b3 the run holds the pin's record field for field, and no record for a row "
+              f"the pin could not speak for: {doc_kr}")
+        _dv_kr.pin = lambda *_a, **_k: [{"id": "make.check", "rc": None, "known_red": None, "why": "void"}]
+        try:
+            doc_kr0 = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40, [{"id": "make.check"}])
+        finally:
+            _dv_kr.pin = real_pin_kr
+        check(doc_kr0 is not None and doc_kr0.get("derived_hollow") == {},
+              f"FL2b3b a pin no twin ran for is held as an empty record, never as none: {doc_kr0}")
+        # FL2b4 the gate hands the run's record to the contract's rows (the gate is
+        # scripted: no candidate is built here); a run without a record hands none
+        import contract as _ct_kr
+        real_gate_kr = _ct_kr.evaluate_task_machine_rows
+        seen_kr = []
+        _ct_kr.evaluate_task_machine_rows = (lambda *_a, **_k: (seen_kr.append(dict(_k)) or (True, [], "")))
+        try:
+            for run_kr_g in ({"derived_hollow": {"tests.unittest": {"hollow_green": True}}},
+                             {"state": "running"}):
+                _gate(prog_kr, os.path.join(base, "no-parent"), "c" * 40, "b" * 40, "-",
+                      "tests.unittest", os.path.join(base, "no-run"), run_kr_g)
+        finally:
+            _ct_kr.evaluate_task_machine_rows = real_gate_kr
+        check([k.get("hollow") for k in seen_kr]
+              == [{"tests.unittest": {"hollow_green": True}}, None]
+              and all(k.get("call_log_path") == os.path.join(base, "no-run", "call-log.tsv")
+                      for k in seen_kr),
+              f"FL2b4 the gate hands the contract the run's record, or none for a run without: "
+              f"{seen_kr}")
         kr_log = os.path.join(home, "call-log.tsv")
         with open(kr_log, encoding="utf-8") if os.path.isfile(kr_log) else open(os.devnull) as f:
             check("check:tests.unittest" not in f.read(),

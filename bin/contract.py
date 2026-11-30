@@ -34,9 +34,16 @@ that rests on the row; it refuses nothing and blocks no promotion. An
 expect_base_fail row that stays green on its twin fails on the base only because a
 path is new: it refuses, naming the two honest ways out. A row with a mutation
 floor (its own min_mutation_kill, or the charter's [evidence]) must then kill that
-share of the mutants of its changed source with its own tests.
+share of the mutants of its changed source with its own tests. A derived row (one
+derive names) brings a twin measured earlier: derive's pin runs it on a hollow twin
+of the base commit when a run starts (run.json's derived_hollow), and a row that
+stayed green there is reviewed-only at most, before it ever runs on a candidate. A
+twin that did not run is unknown, never clean: the row keeps its own label, and the
+lines that show the evidence say the twin did not run. No row writes hollow_green
+or hollow_rc for itself: at validate that refuses, naming the law.
 
 usage: contract.py <validate|lint|doctor|run|advance|done|setup|amend|forge> <program-dir> [row-id]
+       contract.py advance|done <program-dir> --run <name>  (the run whose pin's record is read)
        contract.py --selftest | --first-level
 env: CONTRACT_REPO the work repo (export source), CONTRACT_TIP the commit to evaluate
      (default HEAD), CONTRACT_ARM the arm ruling hash (default -), CALL_LOG_FILE,
@@ -419,9 +426,12 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
     return judge_mutants(floor, killed, len(picked), survived, timeouts, sampled)
 
 
-def load(prog):
+def load(prog, hollow=None):
     """Parse and whole-table-validate. Returns the contract dict. Finding = a refused
-    table (rc 1); Void = the shape of the world is wrong (rc 2)."""
+    table (rc 1); Void = the shape of the world is wrong (rc 2). `hollow` is the pin's
+    record of the derived rows' hollow twins (run.json's derived_hollow, empty when no
+    twin ran): when a caller brings it, each derived row holds its verdict
+    (_hold_pin_twin)."""
     path = os.path.join(prog, "contract.toml")
     if not os.path.isfile(path):
         raise Void(f"no contract.toml in {prog}")
@@ -497,6 +507,10 @@ def load(prog):
         if not isinstance(row, dict):
             raise Finding(f"row {i} isn't a table")
         for k in row:
+            if k not in ROW_KEYS and ("hollow" in k.lower() or k == "pin_twin"):
+                raise Finding(f"row {i} has unknown key {k!r}: the hollow twin's verdict at the pin "
+                              "is the engine's, measured by derive's pin and held by the run; "
+                              "drop the key: no row writes hollow_green or hollow_rc for itself")
             if k not in ROW_KEYS:
                 raise Finding(f"row {i} has unknown key {k!r}" + (
                     f": the {REVIEWED_ONLY} label is the engine's, computed from the "
@@ -771,6 +785,8 @@ def load(prog):
         tgroups.setdefault(gk, (row["id"], row.get("reviewer")))
     with open(path, "rb") as f:
         prog_key = hashlib.sha256(f.read()).hexdigest()[:16]
+    if hollow is not None:
+        _hold_pin_twin(by_id, hollow)
     return {"setup": setup, "rows": [by_id[r["id"]] for r in rows], "by_id": by_id, "prog_key": prog_key}
 
 
@@ -792,12 +808,59 @@ def tasks_of(contract):
 
 
 def label_of(row):
+    # a derived row whose hollow twin stayed green at the pin is reviewed-only at most:
+    # it cannot fail on wrong work by itself, whatever this result did (pin_twin)
+    if row.get("pin_twin") == TWIN_GREEN:
+        return REVIEWED_ONLY
     ev = row.get("evidence")
     if ev in EVIDENCE:
         return ev
     if row["kind"] == "ruling":
         return "human"
     return "sealed" if row.get("oracle") else "author-reachable"
+
+
+def pin_twin(record):
+    """What the pin's record of a derived row says its hollow twin did (bin/derive.py,
+    hollow_of: the base commit's paths, every file outside the row's oracle emptied):
+    TWIN_GREEN when the twin stayed green, TWIN_RED when it ran and the row failed on it,
+    None when it did not run or the record is not the engine's shape. A green needs rc 0
+    and a red an rc that is not 0: a record that disagrees with itself is not believed.
+    Unknown is never clean: the row keeps its own label and is not promoted on it."""
+    if not isinstance(record, dict):
+        return None
+    green, rc = record.get("hollow_green"), record.get("hollow_rc")
+    if green is True and type(rc) is int and rc == 0:
+        return TWIN_GREEN
+    if green is False and type(rc) is int and rc != 0:
+        return TWIN_RED
+    return None
+
+
+def _hold_pin_twin(by_id, hollow):
+    """The pin's record rides each derived row (docs/charter.md section 8). `hollow` is
+    what run.py start held from derive's pin (run.json's derived_hollow: per row id the
+    record the pin wrote, and empty when no twin ran). Only a row whose id derive
+    names takes one, and only the verdict pin_twin reads of it: the row holds
+    hollow-green, hollow-red or None. A row the record does not speak for, and a
+    record of another shape, read as a twin that did not run."""
+    import derive
+    hollow = hollow if isinstance(hollow, dict) else {}
+    for rid, row in by_id.items():
+        if rid in derive.DERIVED_IDS:
+            row["pin_twin"] = pin_twin(hollow.get(rid))
+
+
+def twin_unrun_line(ids):
+    """The sentence a line that shows the evidence carries when a derived row's hollow
+    twin did not run at the pin."""
+    return f"the hollow twin did not run for {' '.join(ids)} (unknown, never clean)"
+
+
+def unrun_rows(rows):
+    """The derived rows among `rows` whose hollow twin did not run at the pin, in table
+    order; empty when there is none, or when no pin's record was held."""
+    return [r["id"] for r in rows if "pin_twin" in r and r["pin_twin"] is None]
 
 
 _PROV_RANK = {REVIEWED_ONLY: -1, "author-reachable": 0, "human": 1, "sealed": 2}
@@ -1949,11 +2012,14 @@ def machine_rows_for(contract, task_id):
             if r["kind"] != "ruling" and r.get("driver") != "external"]
 
 
-def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_path=None):
+def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_path=None,
+                               hollow=None):
     """Run all machine-checkable contract rows for task_id against commit pinned
     at pin. Returns (all_green, receipts_list, summary_str). Runs BEFORE smart-head
-    review so broken candidates fast-fail without burning reviewer spend."""
-    contract = load(prog)
+    review so broken candidates fast-fail without burning reviewer spend. `hollow` is
+    the pin's record of the derived rows' hollow twins (run.json's derived_hollow):
+    a receipt of such a row carries its verdict beside the label the result earned."""
+    contract = load(prog, hollow=hollow)
     mrows = machine_rows_for(contract, task_id)
     if not mrows:
         return True, [], "no machine-checkable rows"
@@ -2072,6 +2138,9 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
         summary = "; ".join(
             f"{r['id']}={('green' if r['rc'] == 0 else 'red(rc=' + str(r['rc']) + ')')}[{r['evidence']}]"
             for r in receipts)
+        for rec in receipts:
+            if "pin_twin" in contract["by_id"].get(rec["id"], {}):
+                rec["pin_twin"] = contract["by_id"][rec["id"]]["pin_twin"]
         return all_ok, receipts, summary
     finally:
         for k, v in old_env.items():
@@ -2602,7 +2671,8 @@ def task_mix(rows, receipts=()):
     an environment, and whether the task closes on reviewed-only evidence only (it
     has machine rows, and every one of them is reviewed-only). A row with a receipt
     wears the label its result earned, computed again here from the row's shape and
-    the verdict the receipt was filed with; a row not run yet counts by its shape."""
+    the verdict the receipt was filed with; a row not run yet counts by its shape.
+    A derived row whose hollow twin did not run at the pin is named under `twin_unrun`."""
     got = {r.get("id"): r for r in receipts if isinstance(r, dict)}
     counts = {k: 0 for k in LABEL_ORDER}
     machine = weak = envs = 0
@@ -2614,8 +2684,14 @@ def task_mix(rows, receipts=()):
             machine += 1
             weak += ev == REVIEWED_ONLY
         envs += bool(rec and rec.get("env"))
-    return {**counts, "environment_receipts": envs,
-            "reviewed_only_only": machine > 0 and weak == machine}
+    mix = {**counts, "environment_receipts": envs,
+           "reviewed_only_only": machine > 0 and weak == machine}
+    unrun = unrun_rows(rows)
+    if unrun:
+        # a derived row whose hollow twin did not run at the pin: unknown, never clean,
+        # so the line that shows the evidence says so
+        mix["twin_unrun"] = unrun
+    return mix
 
 
 def format_mix(mix):
@@ -2625,11 +2701,14 @@ def format_mix(mix):
     if mix.get("environment_receipts"):
         parts.append(f"{mix['environment_receipts']} environment receipt"
                      + ("" if mix["environment_receipts"] == 1 else "s"))
-    return ", ".join(parts) or "no rows"
+    line = ", ".join(parts) or "no rows"
+    if mix.get("twin_unrun"):
+        line += "; " + twin_unrun_line(mix["twin_unrun"])
+    return line
 
 
-def cmd_advance(prog):
-    contract = load(prog)
+def cmd_advance(prog, run=None):
+    contract = load(prog, hollow=run_hollow(run))
     repo, commit = resolve()
     arm = tip_and_arm()[1]
     facts = {}
@@ -2644,17 +2723,19 @@ def cmd_advance(prog):
         labels = result_labels(contract, commit, arm, results, facts)
         print("advance: every stage is green on the tip")
         print("labels: " + label_line(labels.values()))
+        _say_unrun(contract)
         return
     rows = [r for r in contract["rows"] if r["stage"] == target]
     print(f"advance: stage {target}")
     red, lines = evaluate(contract, prog, repo, commit, arm, rows, results)
     print("\n".join(lines))
     print(f"advance: stage={target} red={red}")
+    _say_unrun(contract)
     sys.exit(1 if red else 0)
 
 
-def cmd_done(prog):
-    contract = load(prog)
+def cmd_done(prog, run=None):
+    contract = load(prog, hollow=run_hollow(run))
     repo, commit = resolve()
     arm = tip_and_arm()[1]
     facts = {}
@@ -2675,7 +2756,37 @@ def cmd_done(prog):
     reviewed = sum(1 for row in contract["rows"] if row.get("reviewer"))
     print(f"done: {label_line(labels.values())} ({reviewed} reviewed) "
           f"(effective: {label_line(eff_counts.keys())})")
+    _say_unrun(contract)
     sys.exit(1 if red else 0)
+
+
+def _say_unrun(contract):
+    """The line advance and done carry when a derived row's hollow twin did not run."""
+    unrun = unrun_rows(contract["rows"])
+    if unrun:
+        print(twin_unrun_line(unrun))
+
+
+def run_hollow(run):
+    """The pin's record a run holds: run.json's derived_hollow, written by run.py start
+    from derive's pin at the base commit. For advance and done named with --run; no run
+    named is no record, and the rows keep the twin law of their own results."""
+    if run is None:
+        return None
+    if not ID_RE.fullmatch(run):
+        raise Void(f"run name {run!r} must be [a-z0-9][a-z0-9._-]{{0,63}}")
+    path = os.path.join(os.environ.get("OPERATOR_HOME", os.path.join(ROOT, "state")),
+                        "runs", run, "run.json")
+    if not os.path.isfile(path):
+        raise Void(f"no run at {os.path.dirname(path)}; start one: run.py start <program-dir> "
+                   f"--run {run}")
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        raise Void(f"{path} can't be read; a run's record is run.py's to write")
+    hollow = rec.get("derived_hollow") if isinstance(rec, dict) else None
+    return hollow if isinstance(hollow, dict) else None
 
 
 def repo_for():
@@ -4392,7 +4503,8 @@ def first_level():
 
 
 USAGE = ("usage: contract.py <validate|lint|doctor|run|advance|done|setup|amend|forge> "
-         "<dir> [row-id] [--key K] [--out F] [--pin host=addr:port]")
+         "<dir> [row-id] [--key K] [--out F] [--pin host=addr:port] "
+         "[--run <name>: advance and done read the run's derived rows' hollow twins]")
 
 
 def _parse_setup_flags(extra_argv):
@@ -4432,7 +4544,12 @@ def main(argv):
                 die("usage: contract.py run <program-dir> <row-id>", 2)
             cmd_run(prog, argv[3])
         elif verb in ("advance", "done"):
-            with_lock(prog, lambda: (cmd_advance if verb == "advance" else cmd_done)(prog))
+            # --run names the run whose pin's record of the derived rows' hollow twins
+            # is read (docs/charter.md section 8)
+            run = flag(argv, "--run")
+            if "--run" in argv[3:] and run is None:
+                die(f"usage: contract.py {verb} <program-dir> [--run <name>]", 2)
+            with_lock(prog, lambda: (cmd_advance if verb == "advance" else cmd_done)(prog, run))
         elif verb == "amend":
             cmd_amend(prog, flag(argv, "--key"))
         elif verb == "forge":
