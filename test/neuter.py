@@ -342,15 +342,17 @@ def main():
         try:
             stmp = pathlib.Path(d0, "tmp")
             stmp.mkdir()
-            rc = run_test(copy_tree(d0), tool, cmd, tmpdir=stmp)[0]
-            return key, rc
+            rc, _, tail = run_test(copy_tree(d0), tool, cmd, tmpdir=stmp)
+            return key, rc, tail
         finally:
             _force_rmtree(d0)
 
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-        for key, rc in pool.map(_check_base, tests):
+        for key, rc, tail in pool.map(_check_base, tests):
             if rc != 0:
-                print(f"neuter: VOID, {key} is red before any neuter (rc={rc})", file=sys.stderr)
+                # what the suite said: a leg that is red before any neuter must name its arm
+                print(f"neuter: VOID, {key} is red before any neuter (rc={rc}); its last lines: {tail}",
+                      file=sys.stderr)
                 return 2
         for row, res in zip(rows, pool.map(run_row, rows)):
             id_, tool = row[:2]
