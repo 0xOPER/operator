@@ -49,9 +49,96 @@ usd = 2.0
 Shipped templates default to `adapter = "stub"` and omit `[seat.op]`. Starting a run with `--autonomy unattended` refuses unless `[seat.op]` is defined with an `adapter` (in `bin/run.py`, `cmd_operate` refuses with `no op seat on this team`).
 
 - **Empty repo grants:** `[seat.op]` carries no `write` grants; its attempts are never sealed, imported, or promoted into the repository.
-- **Adapter requirement:** `[seat.op]` delivers its directive JSON via `/w/repo/report-out.json`, so choose an adapter whose manifest defines `report_mount` (`claude-code`, `opencode`, or `zcode`; `codex` and `stub` do not mount it).
-- **Bounded effect:** The engine consumes only `report.json` from an operator turn and accepts at most 8 whitelisted directives per turn from 6 verbs: `retry`, `reply`, `resolve`, `cancel`, `stop`, and `net.allow` (`{"seat": "<seat>", "host": "<host>"}`: one host on 443 for a seat that already holds a network grant, inside the charter's `declared_max` and `declared_ttl`, never a denied host; `docs/charter.md`).
+- **Adapter requirement:** `[seat.op]` delivers its directive JSON via `/w/repo/report-out.json`, so choose an adapter whose manifest defines `report_mount` (`claude-code`, `opencode`, or `zcode`; `codex` and `stub` do not mount it). An adapter without it can still act, through the manager's door below: a turn that ran a verb through the door is not failed for leaving no report.
+- **Bounded effect:** The engine consumes only `report.json` from an operator turn and accepts at most 8 whitelisted directives per turn from 6 verbs: `retry`, `reply`, `resolve`, `cancel`, `stop`, and `net.allow` (`{"seat": "<seat>", "host": "<host>"}`: one host on 443 for a seat that already holds a network grant, inside the charter's `declared_max` and `declared_ttl`, never a denied host; `docs/charter.md`). The same six verbs go through the manager's door, below, by the same functions: one request at a time, each answered in JSON and logged.
 - **Evidence in the brief:** the brief lists the hosts the charter's proxy refused in the run's attempts, per seat with a count, fenced as untrusted, so `net.allow` answers on evidence. Host guards block `resolve` (and autonomous `retry` on `review_red`) for protected escalations (`halt`, `stop`, `security`, `ruling`, `gate_refused`, `retry_cap`, `review_red`) and enforce `MAX_TASK_RETRIES = 3`.
+
+### The manager's door (`operator ctl`)
+
+The seat that holds the operator role (today `[seat.op]` with an adapter) gets
+one more thing in its jail: the engine's door (`bin/ctl.py`;
+`docs/charter.md` section 6). Its turn's jail carries a socket,
+`/op-ctld.sock` (`OPERATOR_CTL_SOCKET`), served by the engine from outside it,
+and `operator` first on the PATH, so nothing in the CLI tree an operator names
+(`OPERATOR_CLI_DIR`) shadows it. No other seat's jail has either: a worker
+cannot reach the operator's socket, by its jail path or by its own.
+
+```sh
+operator ctl retry task=build
+operator ctl reply task=build note="the tests want a fixture; see src/t/"
+operator ctl net.allow seat=w host=docs.example.net
+operator ctl why E_RETRY_CAP     # any refusal's rule, bound and fix
+operator ctl help                # the verbs and what each takes
+```
+
+Every call prints one JSON object and nothing else. Exit 0: the verb ran. Exit
+1: the door refused; the JSON names the code and the fix. Exit 2: no door in
+this jail, a malformed ask (`E_USAGE`), no rendered table (`E_TABLE`), or the
+door could not answer or record (the JSON says whether the verb ran). `help`
+and `why` read the table the engine renders into the jail and send nothing.
+A value that holds spaces or newlines is one word to the shell:
+`note="$(cat note.md)"`; `--json FILE` (or `-` for stdin) carries the arguments
+as one JSON object beside, or instead of, `key=value`.
+
+A request carries the verb and its arguments; nothing else in it is trusted.
+The run, the seat and the attempt are the door's own, read from the attempt it
+serves. One request runs at a time per seat and the others wait in a bounded
+queue (8). A request is at most 512 KiB and one JSON object nested at most 64
+deep. A verb runs only when the call log can take its row: each request,
+refused or not, is then one hash-chained row with the label `ctl` (keys `run`,
+`seat`, `attempt`, `verb`, `args` -- the arguments' SHA-256, never the
+arguments --, `result`, `code`; the row's stdout hash is the answer's) and one
+`ctl` event in the run.
+
+The report directive (above) still works in a turn that holds the door: both
+transports call the same functions. A turn that ran a verb through the door may
+leave the report empty or write none. `stop` through the door ends the turn
+that asked: its row is written engine-side, and its answer may not reach the
+jail.
+
+| Verb | Takes | Bound | Never |
+|---|---|---|---|
+| `retry task=<id>` | `task` | the per-task retry ceiling (3; run.json's `max_retries` replaces it), and never over an active review_red | retry past a red review or the ceiling: a protected escalation stays |
+| `reply task=<id> [note=<text>]` | `task`, `note` (optional) | a note of 2000 characters, riding the task's next attempt as mail tagged advisory | instruct as an authority: the note is tagged advisory and alters no grant, contract or ruling |
+| `resolve file=<file>` | `file` | a live escalation of a resolvable kind, by its bare file name | resolve a protected escalation: halt, stop, security, ruling, gate_refused, retry_cap, review_red |
+| `cancel attempt=<id>` | `attempt` | one open reservation whose worker is provably dead | release a live worker's slot |
+| `stop [reason=<text>]` | `reason` (optional) | the whole run: every live jail dies and the STOP sentinel holds | resume: STOP is one-way for every model (the owner resumes) |
+| `net.allow seat=<id> host=<host>` | `seat`, `host` | the declared rule: one host on 443, for a seat that holds a network grant, inside declared_max for declared_ttl | touch the deny classes, or open a grant a seat does not hold |
+
+A refusal names its fix, and one code names one rule; `operator ctl why <code>`
+prints the rule, the bound and the fix:
+
+| Code | Rule | Bound | Fix |
+|---|---|---|---|
+| `E_SHAPE` | a request is one JSON object | UTF-8 JSON, one object, nested at most 64 deep | `operator ctl <verb> key=value ...` (`operator ctl help` lists the verbs and what each takes) |
+| `E_SIZE` | a request is bounded | 512 KiB (524288 bytes) | shorten the arguments: what a verb's own bound cannot carry belongs in a file the task reads |
+| `E_VERB` | only a verb of the table goes through the door | the table: `operator ctl help`, or `ctl.py verbs` | `operator ctl help` lists the verbs; the six reserved questions are the owner's and no verb reaches them |
+| `E_ARG` | every argument is one the verb takes, in its shape | the verb's own shape: `operator ctl help <verb>` | pass only the verb's arguments |
+| `E_PROTECTED` | a protected escalation is the owner's | halt, stop, security, ruling, gate_refused, retry_cap, review_red | resolve nothing and wait for the owner (`run.py resume <run>` after the owner's resolve); reply to the task naming what must happen |
+| `E_KIND` | an escalation of a kind the engine does not know fails closed | episode, needs_input, conflict, contract_red resolve; anything else does not | leave the file: a person reads it and names its kind |
+| `E_NO_ESCALATION` | resolve names a live escalation file | a bare `.md` name under `<run>/escalations/`, a regular file, no link | `operator ctl resolve file=<name>`; list them: `run.py status <run>` |
+| `E_UNREADABLE` | the escalation file must read | its first 2048 bytes | inspect the file under `<run>/escalations/` by hand |
+| `E_RETRY_CAP` | retries of one task are capped | 3 per task (`MAX_TASK_RETRIES`; run.json's `max_retries` replaces it) | reply to the task: the guidance rides its next dispatch. The owner reviews `attempts/.retired/` for the task, or raises the ceiling |
+| `E_REACH` | net.allow is the declared rule's verb | one host on 443, for a seat that holds a network grant, inside `declared_max` for `declared_ttl`, never a denied host | the engine's words in `result` name this refusal's fix; a host beyond the rule is the owner's (the charter's `[reach]`), so reply to the task |
+| `E_ENGINE` | the verb's own function refused | the verb's law (the operator seat, above) | the engine's own words are in `result` and `detail`: they say what to do |
+| `E_UNLOGGED` | a verb runs only when the call log can take its row | one row per request, through `bin/call-log.sh` | make the call log writable and unlocked (`CALL_LOG_FILE`, its directory), then ask again |
+| `E_CLOSED` | the door is open only for the seat's turn | the turn | ask again in the seat's next turn: the door opens with it |
+| `E_NOSOCKET` | only the seat that holds the operator role has a door | `[seat.op]` with an adapter in `team.toml` | the owner adds the seat (the operator seat, above) |
+| `E_VOID` | the door did not answer, or could not record its answer | one answer per request | ask again; if it stays silent, the run's events and the call log say why |
+
+A key no verb takes is `E_ARG`, and the refusal says which never it touched:
+`run` and `attempt` are the door's own; `reviewer`, `verdict`, `label`,
+`write`, `network`, `env`, `cmd`, `test_paths`, `ceiling`, `max_retries`,
+`usd` and `deny` are the owner's or the engine's.
+
+The other verbs of the charter's table (`plan.set`, `task.add`, `task.skip`,
+`task.defer`, `spawn`, `reassign`, `rebudget`, `env.run`, `review.request`,
+`evidence.attach`, `escalate.owner`) are not through the door yet: each is
+`E_VERB`. A verb that lands is one entry in `VERBS` (`bin/ctl.py`): its
+argument shape, its bound, its never and the function it calls. The door
+validates, bounds and logs it from the entry; the jail's brief and `help`
+render from it; and the plan's abuse table has an arm per row that demands the
+verb's never the day it lands (`ABUSE`, `bin/ctl.py --selftest`).
 
 Every seat key: `role`, `adapter`, `human`, `write`, `read`, `see`, `network`,
 `shell`, `mcp`, `memory`, `skills`, `budget`, `model`, `repo_context`, `gpu`,
