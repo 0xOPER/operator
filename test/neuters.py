@@ -2403,6 +2403,20 @@ NEUTERS = [
     ('EN-door-read-deadline-whole', 'bin/environment.py',
      '                        conn.settimeout(max(end - self.clock(), 0))\n',
      '                        conn.settimeout(DOOR_READ)\n'),
+    # the witness read never loses the witness to its own bound (the CI flake of arm L4, run
+    # 46509955089: the bound began before the client was started, and on a loaded runner the
+    # client took most of it to connect). The client's start has a bound of its own, the
+    # witness's begins at the stream's first byte, and --until lies past both, so the read's
+    # own bound ends it (arm D3e: two clients of the suite's own, in the runtime's shape)
+    ('EN-witness-bound', 'bin/environment.py',
+     '            left = WITNESS_CONNECT if began is None else WITNESS_WAIT - (time.monotonic() - began)\n',
+     '            left = WITNESS_WAIT if began is None else WITNESS_WAIT - (time.monotonic() - began)\n'),
+    ('EN-witness-begins', 'bin/environment.py',
+     '            if began is None:\n                began = time.monotonic()\n',
+     '            pass\n'),
+    ('EN-witness-until', 'bin/environment.py',
+     '    until = int(time.time()) + WITNESS_CONNECT + WITNESS_WAIT + 60\n',
+     '    until = int(time.time())\n'),
     ('RC-read-cover', 'bin/reach.py',
      '        if not any(p == r or p.startswith(r + "/") for r in listed):\n',
      '        if False:\n'),

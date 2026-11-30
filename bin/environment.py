@@ -126,7 +126,16 @@ LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
 KILL_GRACE = 30           # seconds a killed run gets to die before the door gives up on it
-WITNESS_WAIT = 2          # seconds the witness of a 137 reads the daemon's event stream for an `oom` logged late
+# the witness of a 137 the door did not cause (memory_kill): the daemon's client has
+# WITNESS_CONNECT seconds to show its stream, and the read has WITNESS_WAIT from the
+# stream's first byte. Measured on the VM's real daemon (2026-11-30: an OOM-killed
+# container, its exit seen as the door sees it): the `oom` action comes with the
+# stream's first bytes, at most 6 ms after them in 70 runs, 50 of them under 16 and
+# 64 busy loops; the first byte came 18 ms after the exit idle, 89 ms under 16 loops
+# and 240 ms under 64. On CI's loaded runner (run 46509955089) the client took most
+# of two seconds to connect, and the old bound had no more than that to give
+WITNESS_CONNECT = 10        # seconds the client has to show the daemon's stream (its start is the host's)
+WITNESS_WAIT = 2            # seconds the stream is read for an `oom` logged late: 300 times the measured need
 FAKE = os.path.join(ROOT, "test", "lib", "fake-container.py")
 # the worker's door: the environment socket a jail may carry when its seat holds env grants
 ENV_SOCK = "/op-envd.sock"        # the socket inside the jail
@@ -753,26 +762,32 @@ def memory_kill(cli, target, since):
     by its memory limit: an `oom` action for that container, read once after the
     exit, so it does not race with it. The daemon can publish the exit before it
     sets State.OOMKilled (CI run 46429382758: arm L4 read `exited 137 false`), so
-    the flag alone is not a cause. The read returns the moment the action is seen
-    and stops at WITNESS_WAIT seconds after it began, for an `oom` the daemon logs
-    after the `die`. A daemon that can't be asked says no: nothing is claimed
-    without a witness."""
-    until = time.time() + WITNESS_WAIT
+    the flag alone is not a cause. The read never loses the witness to its own
+    bound (CI run 46509955089: the bound began before the client was started, and
+    on a loaded runner the client took most of it to connect). The client has
+    WITNESS_CONNECT seconds to show the daemon's stream; from its first byte (a
+    container's `create` and `start` events are behind it) the read has
+    WITNESS_WAIT seconds for the `oom`, on the monotonic clock. `--until` lies a
+    minute past both, so the read's own bound ends it, never the daemon's. A
+    daemon that can't be asked says no: nothing is claimed without a witness."""
+    until = int(time.time()) + WITNESS_CONNECT + WITNESS_WAIT + 60
     try:
-        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(int(until)),
+        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(until),
                               "--filter", f"container={target}", "--format", "{{.Action}}"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
         return False
     try:
-        seen = b""
+        seen, began = b"", None   # began: the monotonic moment the stream's first byte came
         while True:
-            left = until - time.time()
+            left = WITNESS_CONNECT if began is None else WITNESS_WAIT - (time.monotonic() - began)
             if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
-                return False      # the bound passed: no `oom` came
+                return False      # the bound passed: no stream came, or no `oom` in it
             chunk = os.read(p.stdout.fileno(), 4096)
             if not chunk:
                 return False      # the daemon ended the stream
+            if began is None:
+                began = time.monotonic()
             seen += chunk
             if b"oom" in (b"\n" + seen).split(b"\n"):
                 return True
@@ -2050,6 +2065,38 @@ def selftest():
               and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
               f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
               f"{said.getvalue()[-120:]!r}")
+        # D3e the witness read never loses the witness to its own bound (the CI flake
+        # of arm L4, run 46509955089): the bound began before the client was started,
+        # and on a loaded host the client took most of it to connect. Two clients of
+        # the suite's own, in the runtime's shape: one connects slowly and then shows
+        # `oom`, which is a witness; one shows a stream that says no `oom` and ends
+        # when `--until` passes, as the daemon does, and the read ends by its own
+        # bound, which begins at the stream's first byte and is the witness's alone.
+        # The constants are the suite's own here, small
+        slow_cli = write(os.path.join(base, "slow-client"), f'#!/bin/sh\nsleep 0.35\nexec "{FAKE}" "$@"\n')
+        quiet_cli = write(os.path.join(base, "quiet-client"),
+                          '#!/bin/sh\nuntil_=$(expr "$*" : ".*--until \\([0-9]*\\).*")\nprintf "create\\nstart\\n"\n'
+                          'while [ "$(date +%s)" -lt "$until_" ]; do sleep 0.5; done\n')
+        for c in (slow_cli, quiet_cli):
+            os.chmod(c, 0o755)
+        real_wait, small_wait = WITNESS_WAIT, 0.2
+        globals()["WITNESS_WAIT"] = small_wait
+        try:
+            write(os.path.join(rec, "slowbox.oom"), "")
+            t0 = time.monotonic()
+            slow = memory_kill(slow_cli, "slowbox", time.time())
+            t_slow = time.monotonic() - t0
+            t0 = time.monotonic()
+            quiet = memory_kill(quiet_cli, "anybox", time.time())
+            t_quiet = time.monotonic() - t0
+        finally:
+            globals()["WITNESS_WAIT"] = real_wait
+            os.unlink(os.path.join(rec, "slowbox.oom"))
+        check(slow is True, f"D3e a client that connects slowly and then shows oom is a witness: {slow} "
+                            f"after {t_slow:.2f}s")
+        check(quiet is False and small_wait <= t_quiet < WITNESS_CONNECT,
+              f"D3e a stream that says no oom is read for the witness bound from its first byte, and no "
+              f"longer: {quiet} after {t_quiet:.2f}s")
         t0 = time.monotonic()
         (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
@@ -3007,11 +3054,13 @@ def first_level():
             unwitnessed = memory_kill(cli, plain_id, plain_since)
             t_un = time.monotonic() - t0b
             plain_state = sh([cli, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", plain_id])
-            check(witnessed is True and unwitnessed is False and t_un < WITNESS_WAIT + 10
+            check(witnessed is True and unwitnessed is False and WITNESS_WAIT <= t_un < WITNESS_CONNECT + WITNESS_WAIT + 5
                   and plain_state.returncode == 0 and plain_state.stdout.strip() == "137 false",
                   f"L4b the witness on the real daemon: the event stream says oom for a memory kill and "
-                  f"nothing for a 137 with no witness (took {t_wit:.1f}s and {t_un:.1f}s): {witnessed} "
-                  f"{unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
+                  f"nothing for a 137 with no witness, read for its whole bound and no longer (took "
+                  f"{t_wit:.1f}s and {t_un:.1f}s, the bound {WITNESS_WAIT} to "
+                  f"{WITNESS_CONNECT + WITNESS_WAIT + 5}s): {witnessed} {unwitnessed}, the unwitnessed run "
+                  f"reads {plain_state.stdout.strip()!r}")
         finally:
             for cid_ in (ran_id, plain_id):
                 if cid_:
