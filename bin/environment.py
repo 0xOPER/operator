@@ -194,11 +194,35 @@ def runtime_sh(argv, **kw):
                    f"within {RUNTIME_CALL} s")
 
 
+def room_roots():
+    """The directories the engine's own rooms may live in: the two candidates
+    of short_dir, /tmp and the temp dir, once each and never /. Each is the
+    engine's own, whole, on any host: every door's socket room (op-envd-,
+    op-ctld-, op-egress-) is a private directory of the engine's uid inside
+    one, and a jailed seat is that uid too (room_refusal)."""
+    return tuple(c for c in dict.fromkeys(("/tmp", tempfile.gettempdir())) if c != os.sep)
+
+
 def short_dir():
-    """Where an AF_UNIX socket may live: the shortest writable of /tmp and the
-    temp dir. A socket path is capped at 108 bytes; an attempt's is not short."""
-    return min((c for c in ("/tmp", tempfile.gettempdir())
+    """Where an AF_UNIX socket may live: the shortest writable of the room
+    roots. A socket path is capped at 108 bytes; an attempt's is not short."""
+    return min((c for c in room_roots()
                 if os.path.isdir(c) and os.access(c, os.W_OK)), key=len)
+
+
+def room_refusal(host):
+    """Why nothing mounts, reads or binds ro one of the engine's own room
+    roots (room_roots), or None when `host` is none of them. The literal and
+    its resolution are both asked, as every fence here asks them: a link to a
+    room root binds the rooms, and a root named through a link is the root. The
+    threat: a seat that could reach a root could reach every seat's socket
+    room (the door's review, question 4)."""
+    roots = room_roots()
+    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}
+    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:
+        return (f"{host!r} is the engine's own rooms, where its doors' sockets live: "
+                "name a directory of yours below it")
+    return None
 
 
 def extra_roots():
@@ -368,7 +392,7 @@ def mount_refusal(host, roots=()):
         return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
     if p in RESERVED or p.startswith("/w/"):
         return f"{host!r} is a path the door uses inside the environment"
-    return None
+    return room_refusal(host)
 
 
 def read_roots(prog=None):
@@ -1855,6 +1879,53 @@ def selftest():
         check(got[:1] == ["[standing] not_after has passed: the charter stood until "
                           "2000-01-01T00:00:00Z; the owner signs a new date"],
               f"V18f a charter past its not_after with a read list refuses at validate, the date first: {got}")
+        # V22 the engine's own rooms (the door's review, question 4): each
+        # directory the doors' socket rooms may live in (room_roots: /tmp and
+        # the temp dir) is the engine's own, whole, on any host -- nothing
+        # mounts it and nothing reads it, because every room inside it is the
+        # engine's uid's, as a jailed seat is; a directory below it is the
+        # program's to name. /tmp is a path the door uses inside the
+        # environment too, and hears that law first (V21). The roots are
+        # rebound to a directory of the suite's own, so the arm fires wherever
+        # the tree lives
+        rr, rlink = os.path.join(base, "rooms"), os.path.join(base, "rooms-link")
+        os.makedirs(os.path.join(rr, "mine"))
+        os.symlink(rr, rlink)
+        real_roots = room_roots
+        fix = "is the engine's own rooms, where its doors' sockets live: name a directory of yours below it"
+        globals()["room_roots"] = lambda: (rr,)
+        try:
+            got = mount_refusal(rr, read_roots(prog))
+            check(got is not None and fix in got, f"V22 a room root is refused, naming the fix: {got}")
+            validates("is the engine's own rooms", "V22 a mount of a room root is refused",
+                      charter_text(mounts=f'["{rr}:rw"]'))
+            rd(f'["{rr}"]', "is the engine's own rooms", "V22 a read of a room root is refused")
+            got = mount_refusal(rlink, read_roots(prog))
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22b a link to a room root is refused: {got}")
+            globals()["room_roots"] = lambda: (rlink,)
+            got = mount_refusal(rr, read_roots(prog))
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22b a room root named through a link is refused: {got}")
+            globals()["room_roots"] = lambda: (rr,)
+            check(mount_refusal(os.path.join(rr, "mine"), read_roots(prog)) is None
+                  and read_refusal(os.path.join(rr, "mine"), read_roots(prog)) is None,
+                  "V22c a directory below a room root is the program's to name")
+            clean(charter_text(mounts=f'["{rr}/mine:ro"]') + f'\n[reach]\nread = ["{rr}/mine"]\n',
+                  "V22c a mount and a read below a room root validate")
+        finally:
+            globals()["room_roots"] = real_roots
+            os.unlink(rlink)
+        # V22d the roots are /tmp and the temp dir, once each, and never /
+        real_tempdir = tempfile.tempdir
+        try:
+            check("/tmp" in real_roots() and tempfile.gettempdir() in real_roots()
+                  and len(set(real_roots())) == len(real_roots()) and os.sep not in real_roots(),
+                  f"V22d room_roots holds /tmp and the temp dir, once each: {real_roots()}")
+            tempfile.tempdir = os.sep
+            check(real_roots() == ("/tmp",), f"V22d a temp dir of / is no room root: {real_roots()}")
+        finally:
+            tempfile.tempdir = real_tempdir
 
         # C a contract row's laws
         import contract as contract_mod

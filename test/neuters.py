@@ -2383,6 +2383,20 @@ NEUTERS = [
     ('EN-read-charter', 'bin/environment.py',
      '            why = read_refusal(p, read_roots(prog))\n            if why:\n                out.append(f"[reach] read {why}")\n',
      '            pass\n'),
+    # the engine's own rooms (the door's review, question 4): each directory the
+    # doors' socket rooms may live in (/tmp and the temp dir) is the engine's,
+    # whole, on any host. The mount law asks it last, so no message that
+    # existed changes; the literal and its resolution both face it, as every
+    # fence does: a link to a room root binds the rooms, and a root named
+    # through a link is the root (arms V22, V22b)
+    ('EN-room-root', 'bin/environment.py',
+     '    return room_refusal(host)\n',
+     '    return None\n'),
+    ('EN-room-root-real', 'bin/environment.py',
+     '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
+     '    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:\n',
+     '    mine = {os.path.normpath(r) for r in roots}\n'
+     '    if os.path.normpath(host) in mine:\n'),
     ('RC-read-cover', 'bin/reach.py',
      '        if not any(p == r or p.startswith(r + "/") for r in listed):\n',
      '        if False:\n'),
@@ -2473,6 +2487,13 @@ NEUTERS = [
     ('TM-ro-two', 'bin/team.py',
      '    return [g for g in ("read", "ro") if seat.get(g)] if seat.get("network") else []\n',
      '    return [g for g in ("read",) if seat.get(g)] if seat.get("network") else []\n'),
+    # the engine's own rooms in the ro fence (the door's review, question 4): the
+    # load asks the rooms before the jail-owned mounts, so the arm fires under
+    # the room too, where every writable path is a jail-owned one (arm F1f; the
+    # refusal itself and its rows are bin/environment.py's, above)
+    ('TM-room-root', 'bin/team.py',
+     '                why = env_mod.room_refusal(v)\n',
+     '                why = None\n'),
 
     # --- the writable clone (M2): a shell seat's .git is its own to write, where
     # the jail is built and only there. Asked for by the ruled seat's shell grant
