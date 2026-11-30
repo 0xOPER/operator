@@ -380,9 +380,11 @@ checked the file's bytes.
 
 Two caps keep the cost bounded: at most 40 mutants run for one row, and their
 runs share a 600-second wall. The sample is sized from the candidate's own
-measured run time (the wall over twice that time, rounded up to a coarse rung)
-and taken evenly by position, so the same diff gives the same sample every
-time; the result row says `sampled=` when it sampled. A mutant left running to
+measured run time, taken before any hollow twin runs (the wall over twice
+that time, rounded up to a coarse rung), and taken evenly by position, so the
+same diff gives the same sample every time; the row's line says `sampled=`
+when it sampled. A sample under five is red, `the wall cannot measure this
+floor`: make the suite faster or split the change. A mutant left running to
 its own deadline (four times the candidate's run, at least 10 seconds) counts as
 killed and is reported as killed by timeout. A floor the wall cannot measure is
 red and says so: an unmeasured floor never reads as met.

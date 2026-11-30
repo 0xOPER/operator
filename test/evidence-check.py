@@ -799,6 +799,39 @@ def main():
           and judge_mutants(0.25, 1, 4, surv) == (0, b"", {"mutants": "4", "killed": "1"})
           and judge_mutants(0.0, 0, 4, surv)[0] == 0,
           "F5 a kill below the floor is red, naming the floor, the share and the survivors")
+    # F8 (the M3 review's) a sample under five is red: the wall sizes the sample from the
+    # candidate's own run time, and a suite too slow for five mutants measures nothing
+    real_source8, real_check8 = ct.changed_source, ct.run_check
+    ct.changed_source = lambda *_a, **_k: [("src/big.py", b"".join(f"v{i} = v{i - 1} > 0\n".encode()
+                                                                    for i in range(1, 201)))]
+    ct.run_check = lambda *_a, **_k: (0, None, "c", {})
+    try:
+        rc8, note8, facts8 = ct._mutation_floor(dict(sealed, mutation_floor=0.5, timeout=600), "/nope", "/nope",
+                                                "d" * 40, "-", {}, "p", "b" * 40, ([], []), 130.0)
+        rc8b, _note8b, _facts8b = ct._mutation_floor(dict(sealed, mutation_floor=0.5, timeout=600), "/nope", "/nope",
+                                                     "d" * 40, "-", {}, "p", "b" * 40, ([], []), 64.0)
+    finally:
+        ct.changed_source, ct.run_check = real_source8, real_check8
+    check(rc8 == 1 and b"the wall cannot measure this floor" in note8
+          and b"took 130 s, so the 600 s wall allows 1 mutant(s) of 400" in note8
+          and facts8 == {"unmeasured": "sample-too-small"} and rc8b == 1
+          and ct.mutant_budget(130) == (256, 1) and ct.mutant_budget(64) == (64, 4),
+          f"F8 a sample under five is red, and says what the wall allows: {note8!r}")
+    # F9 the wall itself: a floor whose mutant runs outlast the wall is red and says so
+    # (the clock is scripted: every reading 100,000 s later than the last)
+    real_mono = ct.time.monotonic
+    ticks9 = iter(range(0, 10 ** 9, 10 ** 5))
+    ct.time.monotonic = lambda: next(ticks9)
+    ct.run_check = lambda *_a, **_k: (0, None, "c", {})
+    ct.changed_source = lambda *_a, **_k: [("src/calc.py", b"def f(x):\n    return x > 1\n")]
+    try:
+        rc9, note9, facts9 = ct._mutation_floor(dict(sealed, mutation_floor=0.5, timeout=600), "/nope", "/nope",
+                                                "d" * 40, "-", {}, "p", "b" * 40, ([], []), 0.05)
+    finally:
+        ct.time.monotonic, ct.run_check, ct.changed_source = real_mono, real_check8, real_source8
+    check(rc9 == 1 and b"ran out of its wall budget (600 s) after 0 of 3 mutants (0 killed)" in note9
+          and facts9 == {"mutants": "0", "killed": "0"},
+          f"F9 a floor that runs out of its wall is red and says so: {note9!r}")
     # F6 a kept green with a floor is kept only when its mutants were counted
     frow = dict(sealed, mutation_floor=0.5)
     check(kept_result(frow, 0, {"twin": TWIN_RED, "line": LINE_RED}) is False

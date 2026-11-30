@@ -2961,6 +2961,17 @@ NEUTERS = [
     ('CT-mut-unmeasured-receipt', CT,
      '            elif rfacts.get("unmeasured") == "no-mutant":',
      '            elif False:', 'bin/contract.py --first-level'),
+    # the sample is sized from the candidate's own run, before any twin, and a sample
+    # under five is red (the M3 review's F8); the line says sampled=
+    ('CT-mut-sample-min', CT,
+     '    if n < MUTANT_SAMPLE_MIN:',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-mut-own-time', CT,
+     "        t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)",
+     "        t_c = (time.monotonic() - t_run) * 21", 'bin/contract.py --first-level'),
+    ('CT-mut-sampled-line', CT,
+     '                     + (f" sampled={rfacts[\'sampled\']}" if rfacts.get("sampled") else "")',
+     '                     + ""', 'bin/contract.py --first-level'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment

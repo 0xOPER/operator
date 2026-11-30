@@ -150,6 +150,8 @@ MUTANT_CAP = 40          # mutants one row runs, at most
 MUTATION_WALL = 600      # seconds of mutant runs one row spends, at most
 MUTANT_SLOW = 4          # a mutant's own deadline: this many times the candidate's rung
 MUTANT_TIMEOUT_MIN = 10  # ... and never fewer seconds
+MUTANT_SAMPLE_MIN = 5    # the fewest mutants the wall may size a sample to: under five
+                         # measures nothing (the author of a slow suite picks the mutant)
 RUNGS = (0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)   # coarse run times, in seconds
 TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|conftest\.py)$")
 
@@ -451,9 +453,11 @@ def _apply_mutant(export, mutate, row_id):
 def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep, t_c):
     """The row's own tests against the mutants of its changed source, each one a
     full run_check on the candidate's export with one span replaced and nothing
-    filed. Returns what judge_mutants returns. A floor the wall cap cannot measure,
-    or one on a source the generator makes no mutant of, is red and says so: an
-    unmeasured floor never reads as met."""
+    filed. `t_c` is the candidate's own run time, taken before any twin ran, and
+    it alone sizes the sample. Returns what judge_mutants returns. A floor the
+    wall cap cannot measure (a sample it sizes under MUTANT_SAMPLE_MIN, or one
+    that runs out of wall), or one on a source the generator makes no mutant
+    of, is red and says so: an unmeasured floor never reads as met."""
     muts = mutants_of(changed_source(repo, base, commit, keep))
     floor = row["mutation_floor"]
     if not muts:
@@ -466,6 +470,14 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
             return 1, note.encode("utf-8"), {"mutants": "0", "unmeasured": "no-mutant"}
         return 0, b"", {"mutants": "0"}
     rung, n = mutant_budget(t_c)
+    if n < MUTANT_SAMPLE_MIN:
+        # the wall cannot measure this floor (the M3 review's F8): a sample this small is
+        # the first mutants by position, known to whoever slows the suite
+        note = (f"\n[contract] the wall cannot measure this floor: the candidate's own run "
+                f"took {t_c:.0f} s, so the {MUTATION_WALL} s wall allows {n} mutant(s) of "
+                f"{len(muts)}, and a sample under {MUTANT_SAMPLE_MIN} measures nothing; make "
+                f"the suite faster or split the change; the floor is {floor:g}\n")
+        return 1, note.encode("utf-8"), {"unmeasured": "sample-too-small"}
     picked = sample_mutants(muts, n)
     sampled = f"{len(picked)}of{len(muts)}" if len(picked) < len(muts) else ""
     budget = mutant_deadline(row["timeout"], rung)
@@ -1905,6 +1917,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             if not g_ok:
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
+        t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)
         trc = lrc = None
         if twin and record_log and rc == 0 and twinnable(row):
             # a green row proves nothing until it has failed once: the same check
@@ -1920,7 +1933,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             kept = (kept + note)[-OUT_CAP:]
         if twin and record_log and rc == 0 and row.get("mutation_floor") is not None:
             rc_m, note_m, facts_m = _mutation_floor(row, prog, repo, commit, arm, results,
-                                                    prog_key, base, keep, time.monotonic() - t_run)
+                                                    prog_key, base, keep, t_c)
             facts.update(facts_m)
             if note_m:
                 rc, kept = rc or rc_m, (kept + note_m)[-OUT_CAP:]
@@ -2066,8 +2079,10 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
         if (rid, commit, arm) in done and kept_result(
                 row, done[(rid, commit, arm)][0], facts.get((rid, commit, arm), {})):
             rc = done[(rid, commit, arm)][0]
+            kfacts = facts.get((rid, commit, arm), {})
             lines.append(f"{'green' if rc == 0 else 'red':6} {rid} (kept: result key matches) "
-                         f"evidence={result_evidence(row, rc, facts.get((rid, commit, arm)))}")
+                         f"evidence={result_evidence(row, rc, kfacts)}"
+                         + (f" sampled={kfacts['sampled']}" if kfacts.get("sampled") else ""))
             red += rc != 0
             continue
         ev = row.get("evidence", "author-reachable")
@@ -2158,9 +2173,11 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
                                              contract["prog_key"], twin=True)
         done[(rid, commit, arm)] = (rc, cid)
         facts[(rid, commit, arm)] = rfacts
+        # the line that shows the evidence says when the floor sampled (M3 review, F8)
         lines.append(f"{'green' if rc == 0 else 'red':6} {rid} rc={rc} "
-                     f"evidence={result_evidence(row, rc, rfacts)} "
-                     f"{os.path.basename(runfile)} {cid}")
+                     f"evidence={result_evidence(row, rc, rfacts)}"
+                     + (f" sampled={rfacts['sampled']}" if rfacts.get("sampled") else "")
+                     + f" {os.path.basename(runfile)} {cid}")
         red += rc != 0
     return red, lines
 
@@ -2311,6 +2328,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                                       if rfacts.get("sampled") else ""))
             elif rfacts.get("unmeasured") == "no-mutant":
                 rec["mutation"] = "unmeasured: the generator makes no mutant of this source"
+            elif rfacts.get("unmeasured") == "sample-too-small":
+                rec["mutation"] = "unmeasured: the wall allows under five mutants"
             receipts.append(rec)
             if rc != 0:
                 all_ok = False
@@ -4907,14 +4926,66 @@ def first_level():
           and len(big_rows) == 1 and "sampled=5of177" in big_rows[0] and "mutants=5" in big_rows[0],
           f"N7c a row past the cap is sampled deterministically and the receipt says so: "
           f"{recs_mb[0].get('mutation')} {big_rows}")
+    # N7f the line that shows the evidence carries `sampled=` (the M3 review's F8): a
+    # measured result whose floor sampled, read as a row run fresh. The run is stubbed
+    # here, in-process: the sampling itself is N7c's, through the jail, and a second
+    # jailed run of the big commit would be paid by every row that names this suite
+    def _stub_run_check(row, _prog, _repo, _commit, _arm, _done, _key, **_kw):
+        return 0, "stub.out", "c7", {"twin": TWIN_RED, "line": LINE_RED, "killed": "5",
+                                     "mutants": "5", "sampled": "5of177"}
+
+    def _stub_base_fail(_row, _prog, _repo, _commit, _arm, _done, _key):
+        return True, "", "0" * 40
+
+    rc_was, bf_was, globals()["run_check"], globals()["_verify_expect_base_fail"] = (
+        run_check, _verify_expect_base_fail, _stub_run_check, _stub_base_fail)
+    try:
+        mf_c6 = load(mf_prog)
+        red_mf, lines_mf = evaluate(mf_c6, mf_prog, mf_repo, mf_big, "mf6",
+                                    [mf_c6["by_id"]["feat"]], {}, facts={})
+    finally:
+        globals()["run_check"], globals()["_verify_expect_base_fail"] = rc_was, bf_was
+    check(red_mf == 0 and len(lines_mf) == 1 and "rc=0" in lines_mf[0]
+          and "sampled=5of177" in lines_mf[0],
+          f"N7f the row's line says sampled= when the floor sampled: {lines_mf}")
+    # N7g (the M3 review's F8) the sample is sized from the candidate's own run, before
+    # any twin: the kept test file sleeps only on a hollow twin, so a floor sized from
+    # the twins' time too saw a slower suite than the candidate's. Under a wall that fits
+    # the candidate and not the twins, that floor refused; it is met
+    SLOW_TWIN = ("import os, sys, time, unittest\n"
+                 "if open('src/calc.py').read().strip() == '' or 'hollow twin' in open('src/calc.py').read():\n"
+                 "    time.sleep(1)   # a hollow twin: the candidate's own run never waits\n"
+                 "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+                 "from src.calc import add, clamp\n\n\n"
+                 "class T(unittest.TestCase):\n"
+                 + "".join(f"    def test_g{i}(self):\n        from src.gen{i} import g{i}\n"
+                           f"        self.assertEqual(g{i}(-5, 0, 10), 0)\n"
+                           f"        self.assertEqual(g{i}(15, 0, 10), 10)\n"
+                           f"        self.assertEqual(g{i}(5, 0, 10), 5)\n" for i in range(24)))
+    mf_slow = mf_commit(SLOW_TWIN)
+    # a 10 s wall sizes a sample of 5 or more from a run under a second, and of one
+    # from a run the two twins' seconds were added to (its rung is 4)
+    wall_was, globals()["MUTATION_WALL"] = MUTATION_WALL, 10
+    try:
+        ok_sg, recs_sg, sum_sg = mf_run(mf_slow, "mf7")
+    finally:
+        globals()["MUTATION_WALL"] = wall_was
+    _sg = re.fullmatch(r"(\d+) of (\d+) mutants killed \(sampled (\d+) of 177\)",
+                       recs_sg[0].get("mutation", "") if recs_sg else "")
+    check(ok_sg and recs_sg[0]["rc"] == 0 and _sg and _sg.group(2) == _sg.group(3)
+          and int(_sg.group(2)) >= MUTANT_SAMPLE_MIN,
+          f"N7g the sample is sized from the candidate's own run, never the twins': "
+          f"{recs_sg[0].get('mutation') if recs_sg else sum_sg} {recs_sg[0]['tail'][-160:] if recs_sg else ''}")
     wall_was, globals()["MUTATION_WALL"] = MUTATION_WALL, 0
     try:
         ok_mw2, recs_mw2, sum_mw2 = mf_run(mf_big, "mf4")
     finally:
         globals()["MUTATION_WALL"] = wall_was
     tail_mw2 = recs_mw2[0]["tail"] if recs_mw2 else ""
-    check(not ok_mw2 and recs_mw2[0]["rc"] == 1 and "ran out of its wall budget (0 s)" in tail_mw2,
-          f"N7d a floor the wall cannot measure is red and says so: {sum_mw2} {tail_mw2[-200:]}")
+    check(not ok_mw2 and recs_mw2[0]["rc"] == 1
+          and "the wall cannot measure this floor" in tail_mw2
+          and recs_mw2[0].get("mutation") == "unmeasured: the wall allows under five mutants",
+          f"N7d a floor the wall cannot size a sample for is red and says so: {sum_mw2} {tail_mw2[-200:]}")
     # N7e (the review's F2) no mutant is not a met floor: a commit whose source the
     # generator makes no mutant of (tests and a data file only) is red and says so
     git("reset", "-q", "--hard", mf_pin, cwd=mf_repo)

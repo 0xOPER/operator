@@ -600,9 +600,12 @@ More power to act needs stronger evidence law, not weaker.
   ask or the charter's `[evidence].min_mutation_kill`, which reaches every row
   with `test_paths`; a row may raise it, never lower it, and nothing runs
   without a charter. Caps: at most 40 mutants per row and a 600-second wall.
-  The sample is sized from the candidate's own measured run time and taken
-  evenly by position, so it is the same sample every time; the filed row says
-  `sampled=` when it sampled. A floor the wall cannot measure is red, never
+  The sample is sized from the candidate's own measured run time, taken
+  before any twin runs, and taken evenly by position, so it is the same
+  sample every time; the row's line in `advance` and `done` says `sampled=`
+  when it sampled. A sample the wall sizes under five is red (`the wall
+  cannot measure this floor`): one known mutant is no measurement, and a
+  suite slow enough let its author pick the mutant. A floor the wall cannot measure is red, never
   silently met, and so is a floor above zero on a source the generator makes no
   mutant of: no mutant is not a met floor, and the red says `unmeasured`. For
   the floor the generator also carries wide classes, arithmetic swaps, numeric
@@ -729,6 +732,7 @@ control is removed.
 | unknown is the weakest label | a derived row whose twin did not run kept `sealed` in the mix, a pin that failed left no record, and a task closed on rows nobody had measured | rows `CT-pin-twin-unrun-label`, `CT-gate-all-unknown`, `CT-promote-all-unknown`, `CT-held-record`, `RN-pin-twin-gate`, `RN-pin-error-record`, `RN-digest-unmeasured` (`test/evidence-check.py`, arms P2 to P6; the first levels of `run.py`, arms FL2b3c and FL2b4) |
 | a refused contract is not `none yet` | a digest that could not load the contract answered `none yet` and exit 0: no mix, no known red, no refusal | row `RN-report-refused` (`bin/run.py --selftest`, arm OP4k) |
 | `test_paths` is tests | a `test_paths` entry naming source was kept whole on the hollow twin and shielded from mutation, so a row whose tests never called the code passed the floor | rows `CT-test-paths-named`, `CT-twin-tests-named`, `CT-test-named-any` (`test/evidence-check.py`, arms F7, F7b) |
+| the sample is sized from the candidate's own run | the twins' time was counted with the candidate's, a slow suite's sample was one known mutant, and it read as a measured floor | rows `CT-mut-sample-min`, `CT-mut-own-time`, `CT-mut-sampled-line` (`test/evidence-check.py`, arm F8; `bin/contract.py --first-level`, arms N7d, N7f, N7g) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
