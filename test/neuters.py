@@ -3173,6 +3173,10 @@ NEUTERS = [
     ('RN-digest-unmeasured', RN,
      '            for rid_u, why_u in sorted((doc.get("known_red_unmeasured") or {}).items()):',
      '            for rid_u, why_u in ():'),
+    # a refused contract is not "none yet" (the M3 review's F6): named, and the digest exits 1
+    ('RN-report-refused', RN,
+     '            doc["claims"] = f"the contract no longer loads: {e}"',
+     '            raise'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),

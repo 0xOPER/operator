@@ -2776,7 +2776,7 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
 def cmd_report(prog, run_name, as_json):
     """The run's digest. Returns the exit code: 0, or 1 when the digest counts
     nothing under a label (the program no longer closes as armed) or cannot be
-    built (the contract no longer loads)."""
+    built (the contract no longer loads: named, never "none yet")."""
     rd = run_dir_of(run_name)
     run = load_run(rd)
     rows = read_ledger(rd)
@@ -2905,6 +2905,11 @@ def cmd_report(prog, run_name, as_json):
                 f"known_red={len(known_red)}"
                 + (f" unmeasured={len(run['known_red_unmeasured'])}" if run.get("known_red_unmeasured") else "")
                 + (f"; not counted: {closure}" if closure else ""))
+        except (_ct_mod.Finding, _ct_mod.Void) as e:
+            # a refused contract is not "none yet" (the M3 review's F6): the digest
+            # cannot be built, the refusal is named, and the verb exits 1
+            doc["claims"] = f"the contract no longer loads: {e}"
+            doc["contract"] = "refused"
         except Exception:
             doc["claims"] = "none yet; claims ride the contract's rows on the candidate"
     if as_json:
@@ -2930,7 +2935,7 @@ def cmd_report(prog, run_name, as_json):
                 print(f"  baseline not measured: {rid_u} ({why_u})")
             if doc.get("known_red_error"):
                 print(f"  the baseline could not be measured: {doc['known_red_error']}")
-    return 1 if doc.get("closure") else 0
+    return 1 if doc.get("closure") or doc.get("contract") == "refused" else 0
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -4494,6 +4499,22 @@ def selftest():
               and " unmeasured=1" in rep_unm["claims"] and rep_unm.get("known_red_error"),
               f"OP4j the digest names the rows whose baseline was not measured and the error: "
               f"{out_unm[-300:]!r} {rep_unm.get('claims')}")
+        # OP4k (the M3 review's F6) a contract that no longer loads is named, and the
+        # digest exits 1: a forged label appended after the pass used to read
+        # "none yet; claims ride the contract's rows on the candidate", rc 0
+        with open(os.path.join(p_add, "contract.toml"), "a") as f:
+            f.write('\n[[row]]\nid = "forged"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ncmd = "true"\noracle = ["README.md"]\nevidence = "reviewed-only"\n')
+        buf_ref, rc_ref = _io.StringIO(), []
+        with contextlib.redirect_stdout(buf_ref):
+            rc_ref.append(cmd_report(p_add, "dgadd", False))
+        out_ref = buf_ref.getvalue()
+        rep_ref = digest_of(p_add, "add", True)
+        check(rc_ref == [1] and "  the contract no longer loads: row forged: evidence must be one of "
+              in out_ref and "none yet" not in out_ref
+              and rep_ref.get("contract") == "refused" and rep_ref["claims"].startswith("the contract no longer loads: ")
+              and "done" not in rep_ref and "evidence" not in rep_ref,
+              f"OP4k a contract that no longer loads is named, never none yet: {out_ref[-200:]!r} {rep_ref.get('claims')}")
         check(rep_add.get("done", {}).get("sealed") == 2 and te_add.get("suite", {}).get("sealed") == 2
               and te_add.get("suite", {}).get("no_receipt") == ["added-later"]
               and "sealed_rows=2" in rep_add["claims"]
