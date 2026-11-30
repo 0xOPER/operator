@@ -1275,7 +1275,7 @@ class Door:
     is verified on every run, the seat's grants and budget bound it, and the
     turn's end is the door's end: a run in flight is killed, nothing new runs."""
 
-    def __init__(self, attempt, prog, grants, budget_secs=None):
+    def __init__(self, attempt, prog, grants, budget_secs=None, clock=time.monotonic):
         self.dir = os.path.join(attempt, "envd")
         self.work = os.path.join(self.dir, "work")
         self.record = os.path.join(self.dir, "sock")   # where the socket is, for the jail's binds
@@ -1286,6 +1286,7 @@ class Door:
         self.prog = prog
         self.grants = sorted(set(grants or ()))
         self.budget_secs = budget_secs
+        self.clock = clock   # the read's one deadline is measured on it (the selftest brings a faster one)
         self.abort = threading.Event()
         self.used = 0.0
         self._srv = None
@@ -1342,14 +1343,22 @@ class Door:
                 break
             with conn:
                 data = b""
+                # one deadline for the whole read (the door's review, P3): the
+                # timeout is per recv, so a connection that dribbled a byte at a
+                # time held the one serving slot for as long as it liked. Every
+                # recv after the first waits for what is left of the bound, and
+                # at the bound it no longer waits: the request is cut
+                end = self.clock() + DOOR_READ
                 try:
                     while len(data) <= DOOR_IN:
                         chunk = conn.recv(65536)
                         if not chunk:
                             break
                         data += chunk
+                        conn.settimeout(max(end - self.clock(), 0))
                 except OSError:
                     data = b""
+                conn.settimeout(DOOR_READ)   # the answer leaves under the whole bound, as it did
                 try:
                     req = json.loads(data.decode("utf-8") or b"null")
                 except (ValueError, UnicodeDecodeError):
@@ -2618,6 +2627,47 @@ def selftest():
             check(cut, f"F3i a connection that sends nothing doesn't hold the door: the next ask is served: {r}")
         finally:
             held.close()
+            globals()["DOOR_READ"] = real_read
+        # F3n one deadline for the whole read (the door's review, P3): the
+        # timeout is per recv, so a connection that dribbled a byte at a time
+        # kept the one serving slot for as long as it liked. This door's clock
+        # runs ten times as fast, so the bound costs a tenth of the time: a byte
+        # every few milliseconds, for longer than any bound, and the well-formed
+        # ask behind it is answered inside the bound and a margin. The dribbler
+        # is a thread of the suite's own: it stops on an event the arm sets in
+        # its finally, before the door is closed
+        globals()["DOOR_READ"] = 1.0
+        real_mono = time.monotonic
+        door_n = Door(adir_f, prog, ["t"], clock=lambda: real_mono() * 10).start()
+        drip_stop = threading.Event()
+        drip = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        drip.settimeout(10)   # a bound on failure only
+        drip.connect(door_n.sock)
+
+        def dribble():
+            while not drip_stop.wait(0.005):
+                try:
+                    drip.send(b" ")
+                except OSError:
+                    return
+
+        dripper = threading.Thread(target=dribble, daemon=True)
+        dripper.start()
+        try:
+            t0 = real_mono()
+            try:
+                r = raw(door_n.sock, {"env": "nope", "argv": ["true"]}, timeout=5)
+                answered = "refused" in r and "isn't granted to this seat" in r["refused"]
+            except OSError:
+                answered, r = False, "no answer in 5 s"
+            took = real_mono() - t0
+            check(answered and took < 2, f"F3n a connection that dribbles a byte at a time doesn't hold the "
+                  f"door: the ask behind it is answered inside the bound and a margin ({took:.2f}s): {r}")
+        finally:
+            drip_stop.set()
+            dripper.join(timeout=5)
+            drip.close()
+            door_n.close()
             globals()["DOOR_READ"] = real_read
         # F3j every call to the runtime has one too: a daemon that hangs is VOID
         globals()["RUNTIME_CALL"] = 0.3

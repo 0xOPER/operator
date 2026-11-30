@@ -2397,6 +2397,12 @@ NEUTERS = [
      '    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:\n',
      '    mine = {os.path.normpath(r) for r in roots}\n'
      '    if os.path.normpath(host) in mine:\n'),
+    # the door's review, P3: one deadline for the whole read. The timeout is per recv, so a
+    # connection that dribbled a byte at a time held the one serving slot for as long as it
+    # liked; every recv now waits for what is left of the bound (arm F3n)
+    ('EN-door-read-deadline-whole', 'bin/environment.py',
+     '                        conn.settimeout(max(end - self.clock(), 0))\n',
+     '                        conn.settimeout(DOOR_READ)\n'),
     ('RC-read-cover', 'bin/reach.py',
      '        if not any(p == r or p.startswith(r + "/") for r in listed):\n',
      '        if False:\n'),
