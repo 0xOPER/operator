@@ -125,6 +125,8 @@ prints the rule, the bound and the fix:
 | `E_CLOSED` | the door is open only for the seat's turn | the turn | ask again in the seat's next turn: the door opens with it |
 | `E_NOSOCKET` | only the seat that holds the operator role has a door | `[seat.op]` with an adapter in `team.toml` | the owner adds the seat (the operator seat, above) |
 | `E_VOID` | the door did not answer, or could not record its answer | one answer per request | ask again; if it stays silent, the run's events and the call log say why |
+| `E_USAGE` | the client sends one verb and the arguments it takes | `operator ctl <verb> [key=value ...] [--json FILE]`; `operator ctl why <code>`; `operator ctl help [<verb>]` | `operator ctl help` lists the verbs and what each takes |
+| `E_TABLE` | `help` and `why` read the table the engine renders into the jail | `/engine/ctl-table.json`, written when the door opens | ask inside the operator's turn; if the table stays missing, say so in the report |
 
 A key no verb takes is `E_ARG`, and the refusal says which never it touched:
 `run` and `attempt` are the door's own; `reviewer`, `verdict`, `label`,

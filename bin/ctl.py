@@ -279,6 +279,13 @@ CODES = {
                    "the owner adds the seat (docs/authoring.md, the operator seat)"),
     "E_VOID": ("the door did not answer, or could not record its answer",
                "one answer per request", "ask again; if it stays silent, the run's events and the call log say why"),
+    # the client's own two: it answers them before any door is asked, and `why` reads this table
+    "E_USAGE": ("the client sends one verb and the arguments it takes",
+                "operator ctl <verb> [key=value ...] [--json FILE]; operator ctl why <code>; operator ctl help [<verb>]",
+                "operator ctl help lists the verbs and what each takes"),
+    "E_TABLE": ("help and why read the table the engine renders into the jail",
+                "/engine/ctl-table.json, written when the door opens",
+                "ask inside the operator's turn; if the table stays missing, say so in the report"),
 }
 
 
@@ -859,6 +866,10 @@ def selftest():
         check(why_doc("E_PROTECTED")["rule"] == CODES["E_PROTECTED"][0]
               and why_doc("E_NOPE")["known"] is False and "E_PROTECTED" in why_doc("E_NOPE")["codes"],
               "A why answers a known code and refuses an unknown one by name")
+        with open(os.path.join(ROOT, "bin", "lib", "op-ctl.py"), encoding="utf-8") as f:
+            client = set(re.findall(r'_fail\("(E_[A-Z_]+)"', f.read()))
+        check(client and client <= set(CODES) and all(why_doc(c)["known"] is True for c in client),
+              f"A every code the client can answer is one ctl why explains: {sorted(client)}")
         check(table["verbs"]["reply"] == {"args": {"task": "id", "note": "text"}, "optional": ["note"],
                                           "usage": "reply task=<id> [note=<text>]", "bound": VERBS["reply"].bound,
                                           "never": VERBS["reply"].never},

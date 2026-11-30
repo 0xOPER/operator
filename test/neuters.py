@@ -2983,6 +2983,10 @@ NEUTERS = [
     ('CD-stop-abort', CD,
      '            self.abort.set()   # a stop ends the turn that asked: the door closes with it, and answers nothing more\n',
      '            pass\n'),
+    # ...and every code the client can answer is one ctl why explains
+    ('CD-why-usage', CD,
+     '    "E_USAGE": ("the client sends one verb and the arguments it takes",',
+     '    "E_USAG_": ("the client sends one verb and the arguments it takes",'),
     ('CD-size', CD,
      '    if len(data) > IN:\n        return None, "E_SIZE"',
      '    if False:\n        return None, "E_SIZE"'),
