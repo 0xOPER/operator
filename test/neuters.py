@@ -437,6 +437,12 @@ NEUTERS = [
      '    pass  # dump dropped',
      "bin/fixtures.py --first-level"),
     ('EP-ech', EP, '            if etype == 0xfe0d:', '            if False:'),
+    # review F13: a boundary that won't load answered with its cause, which can name
+    # the policy file, a host path, to a jailed client. The reply is the fixed reason
+    # now and the log row keeps the cause (proxy arm I5)
+    ('EP-load-path', EP,
+     '        reply(conn, b"403 Forbidden", "the boundary won\'t load; the operator\'s proxy log says why")',
+     '        reply(conn, b"403 Forbidden", reason)'),
     ("EP-pin", EP, "addrs = [pinned[0]] if pinned else public_addrs(host, conn.port, resolve_fn,",
      "addrs = public_addrs(host, conn.port, resolve_fn,"),
     # demo.py: the three refusals and the missing sandbox
@@ -1947,6 +1953,21 @@ NEUTERS = [
     ('RN-env-reap-start', 'bin/run.py',
      '    env_mod.reap(prog)\n',
      '    pass\n'),
+    # review F13: host paths reached the jailed seat through the runtime's error
+    # text, and through the call log's on the same channel. A seat gets a fixed
+    # reason it can act on; the text stays in the engine's own log (arms F3k to F3m)
+    ('EN-daemon-text', 'bin/environment.py',
+     '        raise Void(RUN_REFUSED)',
+     '        raise Void(f"the runtime refused the run: {(r.stderr or r.stdout).strip()[:300]}")'),
+    ('EN-daemon-note', 'bin/environment.py',
+     '        note(f"{spec[\'runtime\']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")',
+     '        pass'),
+    ('EN-log-text', 'bin/environment.py',
+     '        raise Void(LOG_REFUSED)',
+     '        raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
+    ('EN-log-note', 'bin/environment.py',
+     '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '        pass'),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',

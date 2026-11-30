@@ -199,7 +199,12 @@ Another program's container, a live engine's, a run of an older engine that
 names no program or launcher, and a launcher of another boot are never touched
 (`bin/environment.py --selftest`, arms G0 to G4, against the shipped fixture;
 `bin/run.py --selftest`, arm D_reap; `--first-level`, arms L11 to L11e, on a
-real daemon; rows `EN-reap-*`, `RN-env-reap-start`). Not yet carried into
+real daemon; rows `EN-reap-*`, `RN-env-reap-start`). A refusal carries no
+host path to a seat: when the runtime, or the engine's call log, refuses a
+run, the seat's answer is a fixed reason it can act on, and the component's
+own text, which can name host paths, stays in the engine's log
+(`--selftest`, arms F3k to F3m; rows `EN-daemon-text`, `EN-daemon-note`,
+`EN-log-text`, `EN-log-note`). Not yet carried into
 the container: the jail's file-size and core limits (review F8, not fixed
 here).
 
@@ -235,6 +240,10 @@ only).
 The proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`),
 wherever it sits: encrypted ClientHello would hide the real name behind an
 allowed front (`bin/egress-proxy.py --selftest`, arms K; row `EP-ech`).
+A boundary that won't load answers a jailed client with a fixed reason: the
+cause, which can name the policy file's host path, stays in the connection's
+log row, flattened as every reason there is (`--selftest`, arm I5; row
+`EP-load-path`).
 
 "Fetch only" holds by construction: no worker or manager holds a credential,
 and the broker stays the only door that has one.

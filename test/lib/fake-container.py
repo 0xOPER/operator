@@ -12,6 +12,7 @@ that a container held. bin/environment.py --first-level proves the real daemon.
 
 records: $FAKE_CONTAINER_DIR (the caller names it; without it nothing runs)
 special command text: __fake_oom__ marks the run as killed by its memory limit
+special env: FAKE_RUN_REFUSAL, when set, is printed by `run` as a daemon's refusal (rc 125)
 """
 import json
 import os
@@ -114,6 +115,9 @@ def main(argv):
                 if all(any(kv == w or kv.partition("=")[0] == w for kv in labels) for w in wanted):
                     out(n[:-len(".argv.json")])
         return 0
+    if argv[1] == "run" and os.environ.get("FAKE_RUN_REFUSAL"):
+        out(os.environ["FAKE_RUN_REFUSAL"], file=sys.stderr)   # refused as a daemon does
+        return 125
     if argv[1] == "run":
         d = parse_run(argv[2:])
         name = d["--name"]

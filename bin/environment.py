@@ -23,6 +23,9 @@ configs mounted read-only over the export exactly as the jail binds them.
 A seat with env = ["<name>"] gets the door inside its jail as a socket
 (Door here, bin/lib/op-env.py there): the engine serves it, one request at a
 time, grants and budget checked on this side. The turn's end is the run's end.
+When the runtime, or the call log, refuses a run, the seat gets a fixed reason
+it can act on; the component's own text, which can name host paths, stays in
+the engine's log (its stderr), where nobody jailed reads it (review F13).
 
 Every run is labelled with what it is: the environment, the program, the run and
 the attempt it belongs to, and the engine process that launched it. No run
@@ -139,6 +142,13 @@ L_ENV, L_PROGRAM, L_RUN, L_ATTEMPT, L_LAUNCH = ("operator.env", "operator.progra
 LAUNCH_RE = re.compile(r"^([0-9a-f-]{0,36}):([0-9]{1,10}):([0-9]{1,20})$")
 REAP_FORMAT = "{{.Id}} {{.Name}} {{.State.Status}} {{json .Config.Labels}}"   # one line per container
 KEY_RE = re.compile(r"[^A-Za-z0-9._-]")   # what a call-log key's value may hold
+# what a seat is told when an engine component's own error text would otherwise
+# reach it (review F13): the text can name host paths, and stays in the engine's log
+RUN_REFUSED = ("the runtime refused to start the run. The daemon's message is in the engine's "
+               "log, where nobody jailed reads it: ask again, and if it is refused twice, "
+               "tell the operator to look")
+LOG_REFUSED = ("the engine's call log refused this run's receipt, so the run leaves no record and "
+               "nothing unrecorded counts. The operator's log says why: tell the operator")
 
 
 class Void(Exception):
@@ -765,7 +775,10 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     t0 = time.monotonic()
     r = runtime_sh(argv)
     if r.returncode != 0:
-        raise Void(f"{spec['runtime']} run refused: {(r.stderr or r.stdout).strip()[:300]}")
+        # the daemon's text names host paths (the mount source it was creating): it
+        # goes to the engine's log, and a seat gets a reason it can act on (review F13)
+        note(f"{spec['runtime']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")
+        raise Void(RUN_REFUSED)
     timed_out, aborted, oom, gave_up, rc, out = False, False, False, False, None, b""
     floor = int(os.environ.get("OPERATOR_DISK_FLOOR") or 512 * 1024 * 1024)
     try:
@@ -893,7 +906,8 @@ def receipt(name, meta, runfile):
     if r.returncode == 3:
         raise Locked("the call log is locked")
     if r.returncode != 0 or not r.stdout.strip():
-        raise Void(f"the call log refused the environment receipt: {r.stderr.strip()}")
+        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")
+        raise Void(LOG_REFUSED)
     return r.stdout.strip()
 
 
@@ -2211,6 +2225,40 @@ def selftest():
                     "F3j a runtime call that doesn't answer in time is VOID, not a thread held", void=True)
         finally:
             globals()["RUNTIME_CALL"] = real_call
+        # F3k a refusal whose daemon text names a host path reaches the seat without
+        # it (review F13): the fixture refuses as a daemon does, naming the seat's own
+        # staged directory on the host; the seat's answer is the fixed reason, and the
+        # daemon's text is in the engine's own log. The call log's refusal is the same
+        # channel: its stderr can name the log's path
+        os.environ["FAKE_RUN_REFUSAL"] = ("Error response from daemon: error while creating mount source "
+                                          f"path '{door.work}': mkdir /tmp: read-only file system")
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                r = raw(door.sock, {"env": "t", "argv": ["true"]})
+                a = ask(door.sock, "--env", "t", "--", "true")
+                fr = "the front door ran"
+                try:
+                    cmd_run([prog, "--env", "t", "--run", "w1", "--work", work, "--", "true"])
+                except Void as e:
+                    fr = str(e)
+        finally:
+            os.environ.pop("FAKE_RUN_REFUSAL", None)
+        check("void" in r and r["void"] == RUN_REFUSED and door.work not in r["void"]
+              and a.returncode == 2 and "op-env: VOID: the runtime refused to start the run" in a.stderr
+              and door.work not in a.stderr and f"path '{door.work}'" in said.getvalue(),
+              f"F3k a refusal that names a host path in its daemon text reaches the seat without it: "
+              f"{r} err={a.stderr[-120:]!r} log={said.getvalue()[-160:]!r}")
+        check(fr == RUN_REFUSED, f"F3m the front door answers the same fixed reason: {fr}")
+        os.environ["CALL_LOG_FILE"] = os.path.join(write(os.path.join(base, "blocked-log"), ""), "call-log.tsv")
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                r = raw(door.sock, {"env": "t", "argv": ["true"]})
+        finally:
+            os.environ["CALL_LOG_FILE"] = log
+        check("void" in r and r["void"] == LOG_REFUSED and "blocked-log" not in r["void"]
+              and "blocked-log" in said.getvalue(),
+              f"F3l the call log's own refusal reaches the seat without the log's path: {r} "
+              f"log={said.getvalue()[-160:]!r}")
         a = ask(os.path.join(adir_f, "no.sock"), "--env", "t", "--", "true")
         check(a.returncode == 2 and "no environment socket" in a.stderr,
               "F3d a jail without the socket says so")
