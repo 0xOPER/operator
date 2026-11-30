@@ -43,6 +43,7 @@ jobs:
           test/cleanroom.sh test/topology-drill.sh --selftest
           test/cleanroom.sh test/fence-placement.sh --selftest
           test/cleanroom.sh test/planted-hook-walk.sh --selftest
+          test/cleanroom.sh test/neuter.py --selftest
       - name: First-level selftests, hollow-battery, and sealed probes (outside the room)
         run: |
           cd "$RUNNER_TEMP/clone"
