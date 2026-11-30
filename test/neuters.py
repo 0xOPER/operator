@@ -1912,6 +1912,41 @@ NEUTERS = [
     ('EN-runtime-deadline', 'bin/environment.py',
      '        return sh(argv, timeout=RUNTIME_CALL, **kw)',
      '        return sh(argv, **kw)'),
+    # review F6: a container run outlived its turn when the engine died, and nothing
+    # reaped it. Runs are labelled with what they are, and the next door of the
+    # program (and every tick) removes what a dead engine left, by id, with one row
+    # in the call log; what is not provably this engine's is never touched (several
+    # programs share one daemon). The listing is the daemon's own, by the program's
+    # label, and the decision is made again on every candidate. Each mutant here
+    # removes nothing but the suite's own fixture runs, or nothing at all (arms G1
+    # to G4; run.py's D_reap)
+    ('EN-reap-door', 'bin/environment.py',
+     '        reap(self.prog)   # what an engine of this program that died left running goes before the door',
+     '        pass'),
+    ('EN-reap-filter', 'bin/environment.py',
+     '"--filter", f"label={L_PROGRAM}={mine}"])',
+     '"--filter", f"label={L_ENV}"])'),
+    ('EN-reap-scope', 'bin/environment.py',
+     '    if not isinstance(labels, dict) or labels.get(L_PROGRAM) != mine:',
+     '    if not isinstance(labels, dict):'),
+    ('EN-reap-nolaunch', 'bin/environment.py',
+     '    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None\n    if not m:\n        return False',
+     '    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None\n    if not m:\n        return True'),
+    ('EN-reap-other-boot', 'bin/environment.py',
+     '    if lboot != (boot_id() if boot is None else boot):\n        return False',
+     '    if False:\n        return False'),
+    ('EN-reap-live', 'bin/environment.py',
+     '    return now is not None and now != started',
+     '    return True'),
+    ('EN-reap-unreadable', 'bin/environment.py',
+     '    except OSError:\n        return False      # /proc can\'t say: alive, as far as this engine knows',
+     '    except OSError:\n        return True'),
+    ('EN-reap-row', 'bin/environment.py',
+     '            reap_row(labels, mine, cid, name.lstrip("/"), state)',
+     '            pass'),
+    ('RN-env-reap-start', 'bin/run.py',
+     '    env_mod.reap(prog)\n',
+     '    pass\n'),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',

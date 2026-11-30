@@ -144,7 +144,7 @@ Rules (`bin/environment.py`, built):
   `OPERATOR_REQUIRE_LIVE=1`, where a skip is exit 2 and never a green suite
   (arms S1 to S1c, rows `EN-require-live`, `EN-scratch-build-fails`). Those
   arms have run green on one host, the Linux VM the review-fixes work used
-  (`first-level: OK (18 checks, live container arms)`, and under the
+  (`first-level: OK (23 checks, live container arms)`, and under the
   runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
   CI's first run with the switch has not happened as this is written.
 - A spec that mounts the host root, a container socket, a system directory, the
@@ -188,8 +188,20 @@ request that never arrives whole is cut, and a call to the runtime that never
 answers is `void` (arms F3i, F3j; rows `EN-door-read-deadline`,
 `EN-runtime-deadline`). The output a run returns is read as a stream and cut
 at its cap, whatever the runtime's log holds (arms D5, D5b; rows `EN-cap`,
-`EN-log-stream`). Not yet carried into the container: the jail's file-size
-and core limits (review F8, not fixed here).
+`EN-log-stream`). A run is labelled with what it is (the environment, the
+program, the run, the attempt and the engine process that launched it), and
+no run outlives its engine: at the start of every tick and before a door
+opens, the engine removes what a dead engine of the same program left in the
+daemon, by id, with one call-log row `env-reap:<name>` per removal. It removes
+only what it can prove its own and unowned: the same program by label, and a
+launcher that is gone (no such pid, or a pid that started at another time).
+Another program's container, a live engine's, a run of an older engine that
+names no program or launcher, and a launcher of another boot are never touched
+(`bin/environment.py --selftest`, arms G0 to G4, against the shipped fixture;
+`bin/run.py --selftest`, arm D_reap; `--first-level`, arms L11 to L11e, on a
+real daemon; rows `EN-reap-*`, `RN-env-reap-start`). Not yet carried into
+the container: the jail's file-size and core limits (review F8, not fixed
+here).
 
 ## 5. Reach
 

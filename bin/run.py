@@ -1586,6 +1586,9 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
 
 
 def _tick(prog, run_name, rd, run):
+    # what an engine of this program that died mid-run left in the daemon goes first (review F6)
+    import environment as env_mod
+    env_mod.reap(prog)
     if run.get("state") == "done":
         return {"settled": 0, "tasks": task_states(prog, rd), "dispatched": [],
                 "state": "done"}
@@ -3056,6 +3059,61 @@ def selftest():
         # would mint real rows inside fixtures. The L arm re-opens real
         # manifests and drives the whole ladder through the tick door.
         os.environ["OPERATOR_ADAPTERS"] = empty_adapters
+        # D_reap the tick's first act (review F6): what an engine of this program
+        # that died mid-run left in the daemon is removed, one row in the call log,
+        # and a container of another program is left alone. The program declares an
+        # environment and the runtime is the shipped fixture, which isolates nothing.
+        # A fabricated run drives _tick under the no-manifests pin, without a start
+        import environment as env_rp
+        old_rp = {k: os.environ.get(k) for k in ("OPERATOR_CONTAINER_CLI", "FAKE_CONTAINER_DIR")}
+        prog_rp = spawn_mod._program(home, "p-reap")
+        with open(os.path.join(prog_rp, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "c" * 64
+                    + f'"\nruntime = "docker"\nuser = "{os.getuid()}:{os.getgid()}"\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 300\n')
+        rec_rp, rd_rp = os.path.join(base, "records-reap"), os.path.join(home, "runs", "rreap")
+        os.makedirs(rec_rp)
+        fake_rp = os.path.join(ROOT, "test", "lib", "fake-container.py")
+        os.environ.update({"OPERATOR_CONTAINER_CLI": fake_rp, "FAKE_CONTAINER_DIR": rec_rp})
+        env_rp.selftest_mode()      # this suite uses the fixture runtime, and says so
+        own, other = "op-env-reap-own", "op-env-reap-other"
+
+        def alive_rp(cname):
+            try:
+                with open(os.path.join(rec_rp, cname + ".pid")) as f:
+                    return env_rp.running(int(f.read()))
+            except OSError:
+                return False   # no record left: the run was removed
+        try:
+            was = subprocess.Popen(["/bin/sh", "-c", "exec sleep 0.5"])
+            launch = f"{env_rp.boot_id()}:{was.pid}:{env_rp._proc_start(was.pid)}"
+            was.wait()               # the engine that launched both runs is gone
+            for cname, owner in ((own, env_rp.program_id(prog_rp)), (other, "0" * 16)):
+                subprocess.run([fake_rp, "run", "-d", "--name", cname, "--label", "operator.env=tests",
+                                "--label", f"operator.program={owner}",
+                                "--label", f"operator.launcher={launch}", "--",
+                                "sha256:" + "c" * 64, "/bin/sh", "-c", "sleep 300"], capture_output=True)
+            check(alive_rp(own) and alive_rp(other), "D_reap two dead engines' runs are alive before the tick")
+            os.makedirs(rd_rp, exist_ok=True)
+            out_rp = _tick(prog_rp, "rreap", rd_rp, {"state": "running"})
+            rp_log = os.path.join(home, "call-log.tsv")
+            with open(rp_log, encoding="utf-8") if os.path.exists(rp_log) else contextlib.nullcontext("") as f:
+                rp_rows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
+                           for ln in f.read().splitlines() if ln.split("\t")[2:3] == ["env-reap:tests"]]
+            check(out_rp["dispatched"] is None and not alive_rp(own) and alive_rp(other)
+                  and [r.get("container") for r in rp_rows] == [own] and rp_rows[0].get("run") == "-",
+                  f"D_reap the tick's first act removes what a dead engine of this program left, and "
+                  f"nothing of another program's: {rp_rows}")
+        finally:
+            for cname in (own, other):
+                subprocess.run([fake_rp, "rm", "-f", cname], capture_output=True)
+            for key, val in old_rp.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+            shutil.rmtree(rd_rp, ignore_errors=True)
+            shutil.rmtree(rec_rp, ignore_errors=True)
 
         # D2 the episode counter: three consecutive non-clean ticks
         # notify ONCE, status turns red, a clean tick re-arms, and the pager
