@@ -8,19 +8,29 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1
 
-RUN apt-get update -qq && \
-    apt-get install -y --no-install-recommends \
-      bash \
-      bubblewrap \
-      ca-certificates \
-      coreutils \
-      curl \
-      git \
-      openssh-client \
-      python3 \
-      python3-pytest \
-      python3-venv \
-      util-linux && \
+# The archive is not always whole when a runner asks for it (2026-12-01: an index file
+# mid-sync, then five minutes of refused connections). apt-get update answers 0 with a
+# warning and the install fails for want of a package list, so the pair is tried three
+# times; the build fails when the third try is no better.
+RUN ok=0; for attempt in 1 2 3; do \
+      apt-get update -qq && \
+      apt-get install -y --no-install-recommends \
+        bash \
+        bubblewrap \
+        ca-certificates \
+        coreutils \
+        curl \
+        git \
+        openssh-client \
+        python3 \
+        python3-pytest \
+        python3-venv \
+        util-linux && ok=1 && break; \
+      echo "apt-get: attempt $attempt of 3 left the index incomplete (a mirror mid-sync, or a connection refused)"; \
+      rm -rf /var/lib/apt/lists/*; \
+      sleep 20; \
+    done; \
+    [ "$ok" = 1 ] && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -o -g "${USER_GID}" runner && \
     useradd -l -o -m -u "${USER_UID}" -g "${USER_GID}" -s /bin/bash runner && \
