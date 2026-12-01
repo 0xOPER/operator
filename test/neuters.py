@@ -3854,4 +3854,21 @@ NEUTERS = [
     ('RC-declared-rc', RC,
      '        if d.get("_rc") != "0":\n',
      '        if False:\n'),
+    # M2-F15: declarations are scoped to their program key, dated within AT_SKEW
+    # of the row stamp and never in the future, and serialized by one lock beside the log
+    ('RC-declared-prog', RC,
+     '        if d.get("prog") != mine:\n',
+     '        if False:\n'),
+    ('RC-declared-skew-early', RC,
+     '            if row_ts is None or at < row_ts - AT_SKEW or at > row_ts + AT_SKEW:\n',
+     '            if row_ts is None or at > row_ts + AT_SKEW:\n'),
+    ('RC-declared-skew-late', RC,
+     '            if row_ts is None or at < row_ts - AT_SKEW or at > row_ts + AT_SKEW:\n',
+     '            if row_ts is None or at < row_ts - AT_SKEW:\n'),
+    ('RC-declared-skew-future', RC,
+     '            elif at > now + AT_SKEW:\n',
+     '            elif False:\n'),
+    ('RC-allow-lock-shared', RC,
+     '    path = _declared_lock_path()\n',
+     '    path = os.path.join(prog, "runs", DECLARED_LOCK)\n'),
 ]
