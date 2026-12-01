@@ -5455,6 +5455,11 @@ def selftest():
         check(not any(x.startswith("--ro-bind-fd") for x in
                       (r_jail if isinstance(r_jail, list) else [])),
               "R-fd and nothing is bound for it")
+        # (the charter goes back to the clean list before the arms below: the
+        # FIFO root was the walk's, and load_team reads the charter again)
+        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                    f'read = ["{rd_x}"]\n')
         # R-fd the grant is today's, twice (M2-F7): a team that dropped the
         # seat's read grant binds none, and an adapter whose manifest no longer
         # claims the class binds none, whatever attempt.json says
@@ -5478,9 +5483,6 @@ def selftest():
               f"R-fd an adapter whose manifest lost the read class binds none: {str(r_jail)[:200]}")
         with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
             f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "read"]\nargv = ["true"]\n')
-        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
-            f.write('schema = 1\nname = "st"\n\n[reach]\n'
-                    f'read = ["{rd_x}"]\n')
         # R-env (M2 beside the review's F15): a read seat beside network that
         # also holds env is asked its waiver first, before the environment
         # door's binds; the budget that door opens with is the turn's own
