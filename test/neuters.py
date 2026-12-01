@@ -2581,6 +2581,18 @@ NEUTERS = [
     ('SP-read-charter', 'bin/spawn.py',
      '        reach_mod.check_read(prog, paths)\n',
      '        pass\n'),
+    # what a read root HOLDS (M2-F4, M2-F5): the bind is recursive, and a stream
+    # socket or a FIFO inside the root crosses it whatever the mount flags say,
+    # so the root is walked by descriptor, lstat only, before anything is bound,
+    # and mountinfo is read. Two decisions, two rows (arms V20k, L11)
+    ('SP-read-no-fifo', 'bin/environment.py',
+     '    if stat.S_ISFIFO(st.st_mode):\n        return f"holds a FIFO ({name})"\n',
+     ''),
+    ('SP-read-no-mount', 'bin/environment.py',
+     '        elif point.startswith(real.rstrip("/") + "/"):\n'
+     '            return (f"holds a mount of another tree below it ({point}): the bind is recursive "\n',
+     '        elif False:\n'
+     '            return (f"holds a mount of another tree below it ({point}): the bind is recursive "\n'),
     ('SP-read-waiver', 'bin/spawn.py',
      '    if not ok:\n        raise Refused(\n',
      '    if False:\n        raise Refused(\n'),
