@@ -152,23 +152,30 @@ def engine_roots():
 
 
 def ro_refusal(v):
-    """Why a seat's ro path is no data path this engine binds, or None when it is.
-    ONE law, asked at validate (load) and again where the jail is built
-    (bin/spawn.py's ro_binds, M2-F7): the engine's own rooms first (their refusal
-    names the rooms, not a jail mount), then the jail's own mounts, literal and
-    resolved, then the engine's tree and state in either direction. The threat:
-    an attempt.json whose ro path was swapped for a link after the build bound
-    the engine's own state."""
+    """Why a seat's ro path is no data path this engine binds, or None when it is:
+    what can MOVE under it after the build. ONE law, asked at validate (load,
+    which also asks the jail's own mounts there, JAIL_OWNED: those are the jail's
+    fixed layout, not something a later swap changes) and again where the jail is
+    built (bin/spawn.py's ro_binds, M2-F7): the engine's own rooms, then the
+    engine's tree and state in either direction, on the literal and the resolved
+    path, then a link anywhere on the path. The threat: an attempt.json whose ro
+    path was swapped for a link to the engine's own state between the build and
+    the bind bound it."""
     import environment as env_mod
     why = env_mod.room_refusal(v)
     if why:
         return why
-    for p in (v, os.path.realpath(v)):
-        if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
-            return f"{v!r} sits on one of the jail's own mounts; bind a data path instead"
+    for p in (os.path.normpath(v), os.path.realpath(v)):
         if p == os.sep or crosses_engine(p):
             return (f"{v!r} touches the engine's own tree or state (or names an ancestor of "
                     "it); bind a data path instead")
+    parts = os.path.normpath(v).split("/")[1:]
+    for i in range(1, len(parts) + 1):
+        cur = "/".join([""] + parts[:i])
+        if os.path.islink(cur):
+            return f"{v!r} has a link on its path ({cur!r}): name the real directory"
+        if not os.path.lexists(cur):
+            break
     return None
 
 

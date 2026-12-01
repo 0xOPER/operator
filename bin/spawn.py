@@ -1511,6 +1511,11 @@ def env_rule_of_two(attempt, meta):
         rule_of_two(attempt, meta, team_mod.RULE_OF_TWO_TERMS["env"])
 
 
+# the read class's descriptor seam (M2-F7): a list the selftest hands in to see
+# which descriptors the walk saw and which the bind named. None in production.
+READ_WALK_SEAM = None
+
+
 def open_read_root(path):
     """The read class's descriptor handoff (M2-F7): one read root opened for the
     bind, component by component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW and never
@@ -1568,29 +1573,55 @@ def read_binds(attempt, meta, fds=None):
     except (Void, ValueError) as e:
         raise Refused(f"the seat's read grant can't be read from the ruled team, so no "
                       f"read is bound: {e}")
-    for p in paths:
-        why = env_mod.read_refusal(p, env_mod.read_roots(prog)) if isinstance(p, str) \
-            else f"{p!r} is not a path"
-        if why is None and not os.path.isdir(p):
-            why = f"{p!r} isn't a directory on this host"
-        if why:
-            raise Refused(f"the seat's read grant names no directory this engine binds: {why}")
+    out, opened = [], []
+    read_walked = []
     try:
-        reach_mod.check_read(prog, paths)
-    except (reach_mod.Finding, env_mod.Finding) as e:
-        raise Refused(f"the seat's read grant isn't inside the charter's directories: {e}")
-    if meta.get("network"):
-        rule_of_two(attempt, meta, "a read grant")
-    out = []
-    for p in paths:
+        for p in paths:
+            if not isinstance(p, str):
+                raise Refused(f"the seat's read grant names no directory this engine binds: "
+                              f"{p!r} is not a path")
+            # ONE open for every question (M2-F7): the descriptor the bind uses
+            # is the descriptor the path law and the walk saw, so what
+            # --ro-bind-fd mounts is what was checked
+            try:
+                fd = open_read_root(p)
+            except OSError as e:
+                raise Refused(f"the seat's read grant names no directory this engine binds: "
+                              f"{p!r} can't be opened for the bind ({e.strerror or e})")
+            opened.append(fd)
+            why = env_mod.read_refusal(p, env_mod.read_roots(prog), walk=False)
+            if why is None and not stat.S_ISDIR(os.fstat(fd).st_mode):
+                why = f"{p!r} isn't a directory on this host"
+            if why is None:
+                why = env_mod.read_root_refusal(p, fd)
+                read_walked.append(fd)   # the arm's seam: which descriptor the walk saw
+            if why:
+                raise Refused(f"the seat's read grant names no directory this engine binds: "
+                              f"{why}")
+            out += ["--ro-bind-fd", str(fd), p]
         try:
-            fd = open_read_root(p)
-        except OSError as e:
-            raise Refused(f"the seat's read grant names no directory this engine binds: "
-                          f"{p!r} can't be opened for the bind ({e.strerror or e})")
-        if fds is not None:
-            fds.append(fd)
-        out += ["--ro-bind-fd", str(fd), p]
+            reach_mod.check_read(prog, paths)
+        except (reach_mod.Finding, env_mod.Finding) as e:
+            raise Refused(f"the seat's read grant isn't inside the charter's directories: {e}")
+        if meta.get("network"):
+            rule_of_two(attempt, meta, "a read grant")
+    except Exception:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if fds is not None:
+        fds.extend(opened)
+    else:
+        for fd in opened:
+            os.close(fd)
+    # the arm's seam (M2-F7): the descriptors the walk saw and the ones the road
+    # to the jail bound are the same numbers, because there was one open
+    if READ_WALK_SEAM is not None:
+        bound = [int(out[i]) for i in range(1, len(out), 3)]
+        READ_WALK_SEAM.append((list(read_walked), bound))
     return out
 
 

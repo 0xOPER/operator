@@ -545,7 +545,7 @@ def _read_root_reason(name, st):
     return None
 
 
-def read_root_refusal(host):
+def read_root_refusal(host, fd=None):
     """Why a seat may not bind this host directory as a read root, or None when it
     may: what the root HOLDS is part of the law (M2-F4, M2-F5). Walked by
     descriptor, lstat only (nothing under the root is opened for reading, so a
@@ -555,15 +555,23 @@ def read_root_refusal(host):
     inside its budget (a root the engine cannot see whole is not bound half).
     On Linux /proc/self/mountinfo is read too: a mount point below the root, or
     a root whose covering mount is a bind into another tree, refuses it (the
-    bind is recursive and would carry the foreign tree in)."""
-    try:
-        fd = os.open(host, OPEN_DIR)
-    except OSError as e:
-        return f"can't be opened to see what it holds ({e.strerror or e})"
+    bind is recursive and would carry the foreign tree in).
+
+    `fd` is the descriptor the CALLER opened (bin/spawn.py's open_read_root,
+    which is also what --ro-bind-fd binds): then the inode walked here IS the
+    inode bound, one open for both questions. Without it the root is opened,
+    walked and closed, which is what validate asks (no bind follows)."""
+    own = fd is None
+    if own:
+        try:
+            fd = os.open(host, OPEN_DIR)
+        except OSError as e:
+            return f"can't be opened to see what it holds ({e.strerror or e})"
     try:
         seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES])
     finally:
-        os.close(fd)
+        if own:
+            os.close(fd)
     if seen is not None:
         return seen
     if stop == "budget":
