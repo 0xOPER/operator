@@ -1448,6 +1448,16 @@ NEUTERS = [
     ("SP-wire-notes-fence", SP,
      '    if os.path.isdir(wndir):',
      '    if False:'),
+    # the hook instance quotes both paths, and a control character in the log path
+    # refuses (WP-P, the second review's M3-F22)
+    ("IN-hook-quote", "bin/init.py",
+     'f.write(HOOK_TEMPLATE.format(log=shlex.quote(hook_log), core=shlex.quote(core)))',
+     'f.write(HOOK_TEMPLATE.format(log=hook_log, core=core))',
+     "bin/init.py --selftest"),
+    ("IN-hook-ctl", "bin/init.py",
+     '        if any(ord(c) < 0x20 or ord(c) == 0x7f for c in hook_log):',
+     '        if False:',
+     "bin/init.py --selftest"),
     ("IN-tpl-traversal", "bin/init.py",
      '        if not _re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", template):',
      '        if False:'),
@@ -3341,6 +3351,10 @@ NEUTERS = [
      'cmd = "python3 -I checks/citations.py --structure-only reports/report.md"',
      'cmd = "python3 -I $PROG/checks/citations.py --structure-only reports/report.md"',
      'bin/init.py --selftest'),
+    ('FT-docs-row', 'profiles/templates/feature/contract.toml',
+     'cmd = "python3 -I \\"$PROG/checks/docs_check.py\\" docs/feature.md"',
+     "cmd = \"grep -q '^# ..*' docs/feature.md\"",
+     'bin/contract.py --first-level'),
     # Retexted 2026-12-01 (WP-P, the second review's M3-F23): the fence is remembered
     # (its marker and its length), the in-code branch reads it. Same law, same test.
     # the fence is remembered (its marker and its length); only the same marker closes

@@ -16,6 +16,7 @@ exit: 0 done, 1 refused (each names its fix), 2 usage or VOID
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,15 @@ NAMESPACE = "operator-ruling,operator-review"
 HOOK_TEMPLATE = """#!/bin/sh
 OPERATOR_HOOK_LOG={log} exec {core} "$@"
 """
+# a template whose rows read checks/ of the work repository says so where the
+# author will see it (the second review's M3-F21: the oracle pins the work
+# repository's checks/ at the base commit, and the rows run the pinned copy)
+TEMPLATE_NOTES = {
+    "research": ("checks/ must be committed in the work repository before the base "
+                 "commit the contract pin names: the rows' oracle pins it there, and "
+                 "every row runs the pinned copy (python3 -I checks/...), never the "
+                 "program's own $PROG/checks"),
+}
 
 
 class Void(Exception):
@@ -100,18 +110,26 @@ def cmd_init(directory, template, key, hook_log):
         registered = True
     rendered = None
     if hook_log:
+        if any(ord(c) < 0x20 or ord(c) == 0x7f for c in hook_log):
+            # the instance is a shell script: a newline or a control character in the
+            # log's name is not a path, it is a second command waiting to run
+            raise Refused(f"the log path carries a control character or newline "
+                          f"({hook_log!r}); name a plain path")
         core = os.path.join(ROOT, "bin", "audit-hook.py")
         rendered = os.path.join(directory, "hook-instance.sh")
         if os.path.exists(rendered):
             raise Refused(f"hook-instance.sh already exists in {directory}; an "
                           "edited instance is yours -- move it aside or delete "
                           "it to re-render")
+        # both paths quoted: a log path with a space, a ; or a $() is one word,
+        # never a command the hook runs (the second review's M3-F22)
         with open(rendered, "w") as f:
-            f.write(HOOK_TEMPLATE.format(log=hook_log, core=core))
+            f.write(HOOK_TEMPLATE.format(log=shlex.quote(hook_log), core=shlex.quote(core)))
         os.chmod(rendered, 0o755)
         wrote.append("hook-instance.sh")
     return {"schema": JSON_SCHEMA, "dir": directory, "template": template,
-            "wrote": wrote, "signer_registered": registered, "hook": rendered}
+            "wrote": wrote, "signer_registered": registered, "hook": rendered,
+            "notes": [TEMPLATE_NOTES[template]] if template in TEMPLATE_NOTES else []}
 
 
 def shutil_copytree(src, dst):
@@ -268,6 +286,33 @@ def selftest():
               os.path.exists(os.path.join(base, "p2", "run.log")),
               f"D the instance execs the tracked hook: {r.stderr[:80]}")
 
+        # D2 a log path with a space renders a WORKING hook (the second review's
+        # M3-F22: the paths used to be interpolated raw, and the instance died on
+        # the space with `with: command not found`); a ; or a $() in the path is
+        # one word, never a command; a control character refuses
+        spaced = os.path.join(base, "dir with space")
+        os.makedirs(spaced)
+        doc4s = cmd_init(os.path.join(base, "p2s"), None, None, os.path.join(spaced, "hook.log"))
+        r = subprocess.run(["/bin/sh", doc4s["hook"], "post_tool_use"], input="{}",
+                           capture_output=True, text=True,
+                           env={**os.environ, "OPERATOR_HOOK_LOG": os.path.join(spaced, "hook.log")})
+        check(r.returncode == 0 and os.path.exists(os.path.join(spaced, "hook.log")),
+              f"D2 a space in the log path renders a working hook: rc={r.returncode} {r.stderr[:80]}")
+        sneaky = os.path.join(base, "p2x")
+        pwned = os.path.join(base, "pwned")
+        doc4x = cmd_init(sneaky, None, None, f"{base}/evil.log; touch {pwned}")
+        body4x = open(doc4x["hook"]).read()
+        r = subprocess.run(["/bin/sh", doc4x["hook"], "post_tool_use"], input="{}",
+                           capture_output=True, text=True,
+                           env={**os.environ, "OPERATOR_HOOK_LOG": f"{base}/evil.log"})
+        check(r.returncode == 0 and not os.path.exists(pwned) and "touch" in body4x,
+              f"D2 a ; in the log path is one word, not a command: {body4x!r}")
+        try:
+            cmd_init(os.path.join(base, "p2n"), None, None, f"{base}/new\nline.log")
+            check(False, "D2 a newline in the log path refuses")
+        except Refused as e:
+            check("control character" in str(e), f"D2 the refusal names the law: {e}")
+
         # F a second --hook refuses rather than clobber the rendered instance
         try:
             cmd_init(os.path.join(base, "p2"), None, None,
@@ -287,7 +332,7 @@ def selftest():
                 check("pick feature" in str(e), f"E names the choice ({bad_tpl}): {e}")
         for tpl in ("plan", "research"):
             dt = os.path.join(base, f"tpl-{tpl}")
-            cmd_init(dt, tpl, None, None)
+            doc_t = cmd_init(dt, tpl, None, None)
             team_mod.load(dt)
             ct_t = contract_mod.load(dt)
             rl_t = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "contract.py"), "lint", dt],
@@ -298,15 +343,55 @@ def selftest():
                 # E3 the plan template runs on any repository (the M3 review's F9): its
                 # rows carry no oracle (one named a checks/ of the work repository that
                 # they never read, and every row was VOID on a repository without one),
-                # they read author-reachable, and the control the other two name is
-                # anchored by expect_base_fail. The rows running green on such a
+                # they read author-reachable, the rows that read plan.md are anchored by
+                # expect_base_fail (red until a plan exists), and their control is the
+                # two tools over the control plan the program ships -- green exactly
+                # when the tools run, never a goal's check passing before its goal is
+                # met (the second review's M3-F16). The rows running green on such a
                 # repository is the first level's (contract.py, arm D9)
+                ctl3 = ct_t["by_id"]
                 check(not any(r["oracle"] or r.get("oracle_from") for r in ct_t["rows"])
                       and all(r["evidence"] == "author-reachable" for r in ct_t["rows"])
-                      and ct_t["by_id"]["goals.control"].get("expect_base_fail") is True,
+                      and ctl3["goals.lint"].get("expect_base_fail") is True
+                      and ctl3["goals.forge"].get("expect_base_fail") is True
+                      and not ctl3["goals.control"].get("expect_base_fail")
+                      and ctl3["goals.lint"].get("control") == "goals.control"
+                      and ctl3["goals.forge"].get("control") == "goals.control",
                       "E3 the plan template's rows carry no oracle, read author-reachable, "
-                      "and their control is anchored: "
-                      f"{[(r['id'], r['oracle'], r['evidence']) for r in ct_t['rows']]}")
+                      "the plan's readers are anchored, and their control is the tools "
+                      "over the shipped fixture: "
+                      f"{[(r['id'], r['oracle'], r.get('expect_base_fail')) for r in ct_t['rows']]}")
+                check(os.path.isfile(os.path.join(ROOT, "profiles", "templates", "plan",
+                                                  "checks", "control-plan.md")),
+                      "E3 the control plan the program holds beside the tools exists")
+            if tpl == "research":
+                # E4 the research template is consistent about where checks/ lives (the
+                # second review's M3-F21): the rows pin the work repository's checks/ at
+                # the base commit and run the pinned copy, init's output says to commit
+                # it, and lint names a repository without one with the fix (a VOID at
+                # run time before). The rows running green on an honest candidate is
+                # the first level's (contract.py, arm D8)
+                check(doc_t["notes"] and "before the base commit" in doc_t["notes"][0]
+                      and "pinned copy" in doc_t["notes"][0],
+                      f"E4 init's output says where checks/ lives: {doc_t['notes']}")
+                repo4 = os.path.join(base, "repo4")
+                os.makedirs(os.path.join(repo4, "docs"))
+                subprocess.run(["git", "-C", repo4, "init", "-q"], capture_output=True)
+                os.makedirs(os.path.join(repo4, ".git", "info"))
+                with open(os.path.join(repo4, ".git", "info", "attributes"), "w") as f:
+                    f.write(contract_mod.ATTRIBUTES + "\n")
+                subprocess.run(["git", "-C", repo4, "add", "-A"], capture_output=True)
+                subprocess.run(["git", "-C", repo4, "commit", "-qm", "base"], capture_output=True)
+                pin4 = subprocess.run(["git", "-C", repo4, "rev-parse", "HEAD"],
+                                      capture_output=True, text=True).stdout.strip()
+                env4 = {**os.environ, "CONTRACT_REPO": repo4, "CONTRACT_PIN": pin4,
+                        "CONTRACT_TIP": pin4}
+                rl4 = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "contract.py"),
+                                      "lint", dt], capture_output=True, text=True, env=env4)
+                check(rl4.returncode == 1 and "isn't a directory at the pin" in rl4.stdout
+                      and "the fix:" in rl4.stdout,
+                      f"E4 lint names the missing checks/ at the pin with the fix: "
+                      f"{rl4.stdout}{rl4.stderr}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
