@@ -6727,6 +6727,41 @@ def first_level():
         check(egit(parent, "rev-list", "--count", f"{start}..refs/attempts/e-resume").strip()
               == "1", "E exactly one commit")
 
+        # E9 the seal trusts no file of the worker's clone (M2-F9), the real
+        # SEAL_SCRIPT this time: the reviewer's two runs and the link. A
+        # writable clone owns .git/info/exclude; these plants are made host-side,
+        # exactly the writes that clone's worker can make.
+        a = spawn_attempt("e9-append", ["src/**"])
+        worker(a, ["/bin/sh", "-c", "echo leak > src/leak.secret"])
+        with open(os.path.join(a, "repo", ".git", "info", "exclude"), "a") as f:
+            f.write("*.secret\n")
+        s = seal(a)
+        check(s == "sealed" and import_gate(a)[0] == "OK" and
+              egit(parent, "show", "refs/attempts/e9-append:src/leak.secret").strip() == "leak",
+              f"E9 a clone's exclude pattern hides none of its work (delivered, not no-diff): {s}")
+        a = spawn_attempt("e9-clear", ["src/**"])
+        worker(a, ["/bin/sh", "-c",
+                   "echo v=8 > src/a.py; mkdir -p src/__pycache__; echo c > src/__pycache__/x.pyc"])
+        with open(os.path.join(a, "repo", ".git", "info", "exclude"), "w") as f:
+            pass
+        s = seal(a)
+        check(s == "sealed" and import_gate(a)[0] == "OK",
+              f"E9 a cleared clone exclude stages no droppings: {s}")
+        tree9 = egit(parent, "ls-tree", "-r", "--name-only", "refs/attempts/e9-clear").split()
+        check("src/__pycache__/x.pyc" not in tree9 and "src/a.py" in tree9,
+              f"E9 and the delivered tree holds the work and no dropper: {tree9}")
+        a = spawn_attempt("e9-link", ["src/**"])
+        worker(a, ["/bin/sh", "-c", "echo v=9 > src/a.py"])
+        lpath = os.path.join(a, "repo", ".git", "info", "exclude")
+        os.unlink(lpath)
+        os.symlink("/dev/zero", lpath)
+        s = seal(a)
+        check(s in ("sealed", "no-diff", "seal-partial"),
+              f"E9 a link at the clone's exclude neither fills nor stalls the seal: {s}")
+        check(not os.path.exists(os.path.join(a, "seal", ".swork")),
+              "E9 and the seal leaves its work dir unbounded by a fill")
+        check(import_gate(a)[0] == "OK", "E9 and the attempt gates")
+
         # F the collector: regular files only, caps, seats
         a = spawn_attempt("f-col", ["src/**"])
         outd = os.path.join(a, "out")
