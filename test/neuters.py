@@ -2737,12 +2737,8 @@ NEUTERS = [
     # M2-F12: the seal jail starts in /seal (the worker's tree only once GIT_DIR
     # names where git looks), and repo_binds never binds a .git that is a link
     ('SP-seal-start-dir', 'bin/spawn.py',
-     '                bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +\n'
-     '                ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",\n'
-     '                 "/bin/sh", "-c", SEAL_SCRIPT,',
-     '                bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +\n'
-     '                ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",\n'
-     '                 "/bin/sh", "-c", SEAL_SCRIPT,',
+     '            bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +\n',
+     '            bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +\n',
      SPF),
     ('SP-seal-cd-order', 'bin/spawn.py',
      'cd /w/repo || { echo seal-failed; exit 0; }\n',
