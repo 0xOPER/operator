@@ -507,7 +507,7 @@ NEUTERS = [
      "                if False:"),
     # review M2-F24: the boundary's own spellings (proxy arm L4)
     ("EP-policy-name", EP,
-     "                if not NAME.fullmatch(line.lstrip(\".\")) or len(line) > 253:",
+     "                if not NAME.fullmatch(bare) or len(bare) > 253:",
      "                if False:"),
     ("EP-policy-strip", EP, "            line = line.strip()",
      "            line = line"),
@@ -545,7 +545,7 @@ NEUTERS = [
      "    return 1 <= len(parts) <= 4 and all(ADDR_PART.fullmatch(p) for p in parts)",
      "    return False and all(ADDR_PART.fullmatch(p) for p in parts)"),
     ("EP-policy-address", EP,
-     "                if is_address_form(line):",
+     "                if is_address_form(bare):",
      "                if False:"),
     # the doors the selftest proves and no row named yet
     ("EP-hostname", EP, "    if len(host) > 253 or not NAME.fullmatch(host):", "    if False:"),
