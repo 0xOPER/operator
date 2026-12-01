@@ -394,20 +394,22 @@ only where git runs with that repository's config, and after the build that
 is the worker's own jail and nowhere else (no engine git runs in the attempt:
 `GIT_FUNCTIONS`). The seal stages the work tree into a git directory of its
 own (`SEAL_SCRIPT`'s `GIT_DIR`), so it consults neither the clone's config
-nor its hooks, and git matches no path inside a work tree's `.git`, even
-under the grant that names it (measured): `.git` is never delivered, and a
-side branch's commit and blob stay out of the parent. Host-side code never
-opens a file under `.git`. No jail binds `.git` on its own any more, so a
-worker cannot aim a bind through it. Delivery is what it was: the main work
-tree's files, under the seat's grants, through the git-object gate; a
-worktree the worker adds is the worker's own and delivers nothing. The
-contract's own fence says the same where `contract.py run`, `advance` and
-`done` stand on it alone (a sealed row's candidate diff): the seat's grants
-on every path, a list; a seat with no grant, or one the team does not name,
-writes nothing, and a candidate that touched anything outside the oracle is
-refused path by path (`outside seat write grants`); a team file that does not
-load refuses the row by name (`the team no longer loads`). Before, each of
-those answered `None`, which switched the fence off.
+nor its hooks, nor any file of the clone's `.git`: the droppings list it
+trusts is the engine's own, written into the attempt before any worker exists
+and bound into the seal jail read-only. git matches no path inside a work
+tree's `.git`, even under the grant that names it (measured): `.git` is never
+delivered, and a side branch's commit and blob stay out of the parent.
+Host-side code never opens a file under `.git`. No jail binds `.git` on its
+own any more, so a worker cannot aim a bind through it. Delivery is what it
+was: the main work tree's files, under the seat's grants, through the
+git-object gate; a worktree the worker adds is the worker's own and delivers
+nothing. The contract's own fence says the same where `contract.py run`,
+`advance` and `done` stand on it alone (a sealed row's candidate diff): the
+seat's grants on every path, a list; a seat with no grant, or one the team
+does not name, writes nothing, and a candidate that touched anything outside
+the oracle is refused path by path (`outside seat write grants`); a team file
+that does not load refuses the row by name (`the team no longer loads`).
+Before, each of those answered `None`, which switched the fence off.
 
 The seam the walk had was closed first (measured before and after: a planted
 `core.fsmonitor` fired on the host, then did not). `adapter_prepare`
