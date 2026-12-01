@@ -2073,13 +2073,13 @@ def selftest():
         # when `--until` passes, as the daemon does, and the read ends by its own
         # bound, which begins at the stream's first byte and is the witness's alone.
         # The constants are the suite's own here, small
-        slow_cli = write(os.path.join(base, "slow-client"), f'#!/bin/sh\nsleep 0.35\nexec "{FAKE}" "$@"\n')
+        slow_cli = write(os.path.join(base, "slow-client"), f'#!/bin/sh\nsleep 0.2\nexec "{FAKE}" "$@"\n')
         quiet_cli = write(os.path.join(base, "quiet-client"),
                           '#!/bin/sh\nuntil_=$(expr "$*" : ".*--until \\([0-9]*\\).*")\nprintf "create\\nstart\\n"\n'
                           'while [ "$(date +%s)" -lt "$until_" ]; do sleep 0.5; done\n')
         for c in (slow_cli, quiet_cli):
             os.chmod(c, 0o755)
-        real_wait, small_wait = WITNESS_WAIT, 0.2
+        real_wait, small_wait = WITNESS_WAIT, 0.1
         globals()["WITNESS_WAIT"] = small_wait
         try:
             write(os.path.join(rec, "slowbox.oom"), "")
@@ -2678,14 +2678,15 @@ def selftest():
         # F3n one deadline for the whole read (the door's review, P3): the
         # timeout is per recv, so a connection that dribbled a byte at a time
         # kept the one serving slot for as long as it liked. This door's clock
-        # runs ten times as fast, so the bound costs a tenth of the time: a byte
-        # every few milliseconds, for longer than any bound, and the well-formed
-        # ask behind it is answered inside the bound and a margin. The dribbler
+        # runs twenty times as fast, so the bound costs a twentieth of the
+        # time: a byte every few milliseconds, for longer than any bound, and
+        # the well-formed ask behind it is answered inside the bound and a
+        # margin. The dribbler
         # is a thread of the suite's own: it stops on an event the arm sets in
         # its finally, before the door is closed
         globals()["DOOR_READ"] = 1.0
         real_mono = time.monotonic
-        door_n = Door(adir_f, prog, ["t"], clock=lambda: real_mono() * 10).start()
+        door_n = Door(adir_f, prog, ["t"], clock=lambda: real_mono() * 20).start()
         drip_stop = threading.Event()
         drip = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         drip.settimeout(10)   # a bound on failure only

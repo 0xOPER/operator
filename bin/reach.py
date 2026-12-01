@@ -861,7 +861,7 @@ def selftest():
         lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         real_wait, rows_held, store_held = DECLARED_WAIT, logged(), open(store_path, encoding="utf-8").read()
-        globals()["DECLARED_WAIT"] = 0.3
+        globals()["DECLARED_WAIT"] = 0.1
         try:
             t_held = time.monotonic()
             try:
@@ -873,7 +873,7 @@ def selftest():
             globals()["DECLARED_WAIT"] = real_wait
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
-        check(isinstance(held, Refused) and "was not free in 0.3 s: nothing was declared. Ask again" in str(held)
+        check(isinstance(held, Refused) and "was not free in 0.1 s: nothing was declared. Ask again" in str(held)
               and time.monotonic() - t_held < 5,
               f"H a declarer that waits past the bound is refused, naming it and the fix: {held!r} "
               f"after {time.monotonic() - t_held:.1f}s")
