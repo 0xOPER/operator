@@ -1895,6 +1895,17 @@ def selftest():
         # V20e a device is a system path to the read class: the mount law refuses
         # it before any device rule, which is an environment's `devices` law
         rd('["/dev/null"]', "is a system path", "V20e a read path on a device refuses as a system path")
+        # V20f an entry of [reach].read that is not one clean absolute host
+        # directory refuses by name (M2-F1 part 3): the empty entry made
+        # `p.startswith(r + "/")` true for every absolute path in
+        # bin/reach.py's check_read, so every absolute path read covered
+        for text, needle, label in (
+                ('[""]', "is not an absolute host path", "V20f the empty entry"),
+                ('["relative/dir"]', "is not an absolute host path", "V20f a relative entry"),
+                (f'["{base}/datasets/"]', "one clean absolute path", "V20f a trailing slash"),
+                (f'["{base}//datasets"]', "one clean absolute path", "V20f a doubled slash"),
+                (f'["{base}/x/../datasets"]', "one clean absolute path", "V20f a `..` segment")):
+            rd(text, needle, f"{label} is no clean absolute host directory")
         # V18f a charter past its not_after that also lists read directories:
         # the date is the first finding, so the list neither hides nor delays it
         write(cpath, charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
