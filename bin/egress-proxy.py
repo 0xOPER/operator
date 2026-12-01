@@ -4,14 +4,16 @@
 `serve` binds a Unix socket (basename bound after chdir: a socket path lives or
 dies by AF_UNIX's 107 bytes) and answers one request per connection, the P box
 proxy's law intact: CONNECT is for port 443 and the TLS ClientHello must name
-the host it asked for; plain HTTP is setup-only on port 80; the host must be on
-the boundary's list; resolution happens here, proxy-side, and every address the
-host resolves to must be global (ipaddress decides -- no range literals in this
-tree) and not one this machine holds. A deny rule beats any allow, a rule with
-` until <UTC>` stops matching the moment it passes, and each connection writes
-exactly one log row, its reason stripped of control characters. A full log
-refuses everything. `relay` is the in-jail leg: CLIs speak HTTP(S)_PROXY over
-TCP to a lonely loopback, and the relay pumps each connection to the socket.
+the host it asked for (it is read whole, over as many handshake records as the
+message takes under HEAD_MAX, and every bound inside it is checked); plain HTTP
+is setup-only on port 80; the host must be on the boundary's list; resolution
+happens here, proxy-side, and every address the host resolves to must be global
+(ipaddress decides -- no range literals in this tree) and not one this machine
+holds. A deny rule beats any allow, a rule with ` until <UTC>` stops matching
+the moment it passes, and each connection writes exactly one log row, its
+reason stripped of control characters. A full log refuses everything. `relay`
+is the in-jail leg: CLIs speak HTTP(S)_PROXY over TCP to a lonely loopback, and
+the relay pumps each connection to the socket.
 
 usage: egress-proxy.py serve <sock-dir> <policy> <log> [--name NAME]   default name proxy.sock
        egress-proxy.py relay <sock-path> [--port N]                    default port 3128
@@ -173,33 +175,109 @@ def connect(addrs, port):
     raise err
 
 
-def sni(record):
-    """The host name in a TLS ClientHello record, or None. The whole extension
-    list is read first: a ClientHello carrying the ECH extension (0xfe0d) is
-    refused by name wherever it sits, because it would hide the real name
-    behind an allowed front (review, open question 10)."""
+def read_hello(conn):
+    """The client's first flight to the end of its ClientHello: every byte of
+    every TLS record read, unchanged and in order, and the handshake message
+    alone.
+
+    A ClientHello may be split over several handshake records (RFC 8446
+    section 4.1.2). The first record is read as it always was; when it opens a
+    ClientHello, records are read on until the message is as long as it says,
+    and not one further: a one-record ClientHello waits for nothing more. A
+    record of another type, a message past HEAD_MAX and a client that closes
+    first are refused by name before the upstream is reached."""
+    hdr = conn.read_exact(5)
+    if hdr is None:
+        raise Refused("no TLS record")
+    body = conn.read_exact(int.from_bytes(hdr[3:5], "big"))
+    if body is None:
+        raise Refused("short TLS record")
+    wire, hs = hdr + body, body
+    if hdr[0] != 0x16 or not body or body[0] != 0x01:
+        return wire, None
+    while True:
+        if len(hs) >= 4:
+            want = 4 + int.from_bytes(hs[1:4], "big")
+            if want > HEAD_MAX:
+                raise Refused(f"the ClientHello is longer than HEAD_MAX ({want} bytes)")
+            if len(hs) >= want:
+                return wire, hs
+        nxt = conn.read_exact(5)
+        if nxt is None:
+            raise Refused("the client closed before its ClientHello was complete")
+        if nxt[0] != 0x16:
+            raise Refused("a record that is not a handshake record arrives "
+                          "before the ClientHello is complete")
+        more = conn.read_exact(int.from_bytes(nxt[3:5], "big"))
+        if more is None:
+            raise Refused("short TLS record")
+        # a record that carries no handshake byte moves the message nowhere:
+        # a client sending them has stalled, and the loop ends rather than turn
+        if not more:
+            raise Refused("the client stalled before its ClientHello was complete: "
+                          "a handshake record carried nothing")
+        wire += nxt + more
+        hs += more
+
+
+def sni(msg):
+    """The host name in a TLS ClientHello handshake message, or None. The
+    whole extension list is read first: a ClientHello carrying the ECH
+    extension (0xfe0d) is refused by name wherever it sits, because it would
+    hide the real name behind an allowed front (review, open question 10).
+    Every bound inside the message is checked; one that fails is refused by
+    name (a ClientHello that says more than it carries), never walked past."""
     name = None
     try:
-        if record[0] != 0x16 or record[5] != 0x01:
+        if msg is None or msg[0] != 0x01:
             return None
-        p = 5 + 4 + 2 + 32
-        p += 1 + record[p]
-        p += 2 + int.from_bytes(record[p:p + 2], "big")
-        p += 1 + record[p]
-        end = p + 2 + int.from_bytes(record[p:p + 2], "big")
+        end_of_message = 4 + int.from_bytes(msg[1:4], "big")
+        if end_of_message > len(msg):
+            raise Refused("a ClientHello that says more than it carries: "
+                          "its length runs past the message")
+        body = msg[4:end_of_message]
+        p = 2 + 32
+        if p + 1 > len(body):
+            raise Refused("a ClientHello that says more than it carries: "
+                          "no room for a session id")
+        p += 1 + body[p]
+        if p + 2 > len(body):
+            raise Refused("a ClientHello that says more than it carries: "
+                          "no room for its cipher suites")
+        p += 2 + int.from_bytes(body[p:p + 2], "big")
+        if p + 1 > len(body):
+            raise Refused("a ClientHello that says more than it carries: "
+                          "no room for its compression methods")
+        p += 1 + body[p]
+        if p + 2 > len(body):
+            raise Refused("a ClientHello that says more than it carries: "
+                          "no room for its extensions length")
+        end = p + 2 + int.from_bytes(body[p:p + 2], "big")
         p += 2
+        if end > len(body):
+            raise Refused("a ClientHello that says more than it carries: "
+                          "its extensions run past its body")
         while p + 4 <= end:
-            etype = int.from_bytes(record[p:p + 2], "big")
-            elen = int.from_bytes(record[p + 2:p + 4], "big")
+            etype = int.from_bytes(body[p:p + 2], "big")
+            elen = int.from_bytes(body[p + 2:p + 4], "big")
+            if p + 4 + elen > end:
+                raise Refused("a ClientHello that says more than it carries: "
+                              "an extension runs past the extension list")
             if etype == 0xfe0d:
                 raise Refused("the ClientHello carries encrypted ClientHello (ECH): "
                               "the name it shows is not the name it reaches")
             if etype == 0 and name is None:
-                body = record[p + 4:p + 4 + elen]
-                if body[2] != 0:
+                ext = body[p + 4:p + 4 + elen]
+                if len(ext) < 5:
+                    raise Refused("a ClientHello that says more than it carries: "
+                                  "its server name extension is too short")
+                if ext[2] != 0:
                     return None
-                n = int.from_bytes(body[3:5], "big")
-                name = body[5:5 + n].decode("ascii")
+                n = int.from_bytes(ext[3:5], "big")
+                if 5 + n > len(ext):
+                    raise Refused("a ClientHello that says more than it carries: "
+                                  "its server name runs past the extension")
+                name = ext[5:5 + n].decode("ascii")
             p += 4 + elen
     except (IndexError, UnicodeDecodeError):
         return None
@@ -219,6 +297,20 @@ def hello(name, before=b"", after=b""):
             + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext)
     hs = b"\x01" + len(body).to_bytes(3, "big") + body
     return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+
+
+def flight(record, *cuts):
+    """`hello`'s record fragmented into TLS records at the given offsets of its
+    handshake bytes: what a client may legally send when the ClientHello is
+    split over several records (RFC 8446 section 4.1.2)."""
+    hs = record[5:]
+    out, at = b"", 0
+    for cut in (*cuts, len(hs)):
+        part = hs[at:cut]
+        if part:
+            out += b"\x16\x03\x01" + len(part).to_bytes(2, "big") + part
+        at = cut
+    return out
 
 
 def safe(s):
@@ -342,14 +434,8 @@ def handle(conn, policy, resolve_fn, connect_fn, local):
     if method == "CONNECT":
         conn.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         conn.tunnel = True
-        hdr = conn.read_exact(5)
-        if hdr is None:
-            raise Refused("no TLS record")
-        body = conn.read_exact(int.from_bytes(hdr[3:5], "big"))
-        if body is None:
-            raise Refused("short TLS record")
-        first = hdr + body
-        name = sni(first)
+        first, msg = read_hello(conn)
+        name = sni(msg)
         if name is None or name.lower().rstrip(".") != host:
             raise Refused(f"TLS names {safe(name or 'nothing')}")
         up = connect_fn([addrs[0]], pinned[1] if pinned else conn.port)
@@ -679,6 +765,148 @@ def selftest():
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
                + hello("ok.test", before=b"\x00\x17\x00\x02\x00\x00"))   # an ordinary extension
     check(v[0] == "allowed", f"K an ordinary extension before the SNI changes nothing: {v}")
+
+    # K2 the ClientHello is read whole (review M2-F17): a first flight split
+    # over several handshake records (RFC 8446 section 4.1.2). The parser reads
+    # the handshake message alone, every byte of every record read goes
+    # upstream unchanged, and a one-record ClientHello is never asked to wait
+    # for a record that may not come.
+    body_at = 5 + 4          # the record's handshake type and length, then the body
+    extlen_at = body_at + 41  # version, random, session id, cipher suites, compression
+
+    def sni_span(record):
+        """Where hello()'s SNI extension sits in the record: (start, end)."""
+        at = extlen_at + 2
+        while at + 4 <= len(record):
+            etype = int.from_bytes(record[at:at + 2], "big")
+            elen = int.from_bytes(record[at + 2:at + 4], "big")
+            if etype == 0:
+                return at, at + 4 + elen
+            at += 4 + elen
+        raise AssertionError("hello() carries no SNI extension")
+
+    one = hello("ok.test")
+    lo, hi = (x - 5 for x in sni_span(one))   # the same span in handshake bytes
+    v, rep = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + flight(one, lo + 6))
+    check(v[0] == "allowed" and rep.endswith(b"PONG"),
+          f"K2 a split inside the SNI extension is allowed: {v}")
+    check(got and got[-1] == flight(one, lo + 6),
+          "K2 the upstream receives every record read, unchanged and in order")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + flight(one, 2))
+    check(v[0] == "allowed", f"K2 a split inside the handshake header is allowed: {v}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + flight(one, 1, 3, hi))
+    check(v[0] == "allowed", f"K2 a ClientHello split over four records is allowed: {v}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + flight(one, *(n for n in range(4, len(one) - 5, 4))))
+    check(v[0] == "allowed", f"K2 a ClientHello split over forty records is allowed: {v}")
+
+    # the reviewer's shape: SNI in record one, ECH in record two. Neither the
+    # records nor the name may reach the upstream
+    upstream_before = len(got)
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + flight(hello("ok.test", after=ech), hi))
+    check(v[0] == "refused" and "encrypted ClientHello" in v[1],
+          f"K2 ECH in the second record is refused by name: {v}")
+    check(len(got) == upstream_before, "K2 the split ClientHello never reached the upstream")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + flight(hello("ok.test", after=ech), hi + 3))
+    check(v[0] == "refused" and "encrypted ClientHello" in v[1],
+          f"K2 an ECH extension cut in two is refused by name: {v}")
+
+    # the three stops, each refused by name
+    cut = hi - 10   # a first record that ends inside the extension list
+    partial = b"\x16\x03\x01" + cut.to_bytes(2, "big") + one[5:5 + cut]
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + partial
+               + b"\x17\x03\x03\x00\x01\x00")
+    check(v[0] == "refused" and "not a handshake record" in v[1],
+          f"K2 a record of another type mid-flight is refused: {v}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + partial)
+    check(v[0] == "refused" and "before its ClientHello was complete" in v[1],
+          f"K2 a client that closes before the message is complete: {v}")
+    long_msg = b"\x16\x03\x01\x00\x04\x01" + HEAD_MAX.to_bytes(3, "big")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + long_msg)
+    check(v[0] == "refused" and "HEAD_MAX" in v[1],
+          f"K2 a ClientHello over HEAD_MAX is refused: {v}")
+
+    class Scripted:
+        """Bytes as a Conn hands them over, and how many reads it took."""
+        def __init__(self, data):
+            self.data, self.calls, self.at = data, 0, 0
+
+        def read_exact(self, n):
+            self.calls += 1
+            out = self.data[self.at:self.at + n]
+            self.at += len(out)
+            return out if len(out) == n else None
+
+    # a client that neither completes its message nor closes is refused where it
+    # stalls, instead of holding this proxy's thread without end: an empty
+    # handshake record moves the message nowhere, and every other record does
+    stalled = Scripted(b"\x16\x03\x01\x00\x01\x01" + b"\x16\x03\x01\x00\x00" * 3)
+    try:
+        read_hello(stalled)
+        check(False, "K2 a client that sends an empty record is refused as stalled")
+    except Refused as e:
+        check("stalled" in str(e) and stalled.at < len(stalled.data),
+              f"K2 a client that sends an empty record is refused as stalled, more to read: {e}")
+    # and the performance law: a one-record ClientHello takes the record's five
+    # bytes and its body, never a read more, and what follows stays unread
+    quiet = Scripted(one + b"TAIL")
+    wire, msg = read_hello(quiet)
+    check(wire == one and msg == one[5:] and quiet.data[quiet.at:] == b"TAIL"
+          and quiet.calls == 2,
+          f"K2 a one-record ClientHello costs two reads and waits for nothing: "
+          f"calls={quiet.calls} rest={quiet.data[quiet.at:]!r}")
+
+    # every bound in the message is checked, each with its own sentence
+    def bumped(rec, at, n, width=2):
+        out = bytearray(rec)
+        out[at:at + width] = (int.from_bytes(out[at:at + width], "big") + n).to_bytes(width, "big")
+        return bytes(out)
+
+    for label, rec, want in (
+            ("an extensions block past the message", bumped(one, extlen_at, 4),
+             "past its body"),
+            ("an extension past the extension list",
+             bumped(one, sni_span(one)[0] + 2, 4), "past the extension list"),
+            ("a server name past its extension",
+             bumped(one, sni_span(one)[0] + 7, 0x40), "server name runs past")):
+        v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + rec)
+        check(v[0] == "refused" and "says more than it carries" in v[1] and want in v[1],
+              f"K2 {label} is refused: {v}")
+
+    def msg_of(body):
+        return b"\x01" + len(body).to_bytes(3, "big") + body
+
+    def msg_of_ext(ext):
+        return msg_of(b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                      + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext)
+
+    head = b"\x03\x03" + b"\x00" * 32
+    for label, msg, want in (
+            ("no room for a session id", msg_of(head), "no room for a session id"),
+            ("no room for its cipher suites", msg_of(head + b"\x00"),
+             "no room for its cipher suites"),
+            ("no room for its compression methods",
+             msg_of(head + b"\x00" + b"\x00\x02\x13\x01"), "no room for its compression methods"),
+            ("no room for its extensions length",
+             msg_of(head + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00"),
+             "no room for its extensions length"),
+            ("an extensions length past its body",
+             msg_of(head + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + b"\x00\x05"),
+             "past its body"),
+            ("a server name extension too short",
+             msg_of_ext(b"\x00\x00\x00\x02\x00\x00"), "too short")):
+        v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + b"\x16\x03\x01"
+                   + len(msg).to_bytes(2, "big") + msg)
+        check(v[0] == "refused" and "says more than it carries" in v[1] and want in v[1],
+              f"K2 a ClientHello with {label} is refused: {v}")
+    try:
+        sni(b"\x01" + (100).to_bytes(3, "big") + b"\x03\x03" + b"\x00" * 40)
+        check(False, "K2 a message length past what arrived is refused")
+    except Refused as e:
+        check("runs past the message" in str(e),
+              f"K2 a message length past what arrived is refused: {e}")
 
     # a credential shape in the request head refuses before anything connects:
     # a harvested or forged key riding a header or a query is never forwarded.
