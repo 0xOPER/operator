@@ -1428,12 +1428,18 @@ def seat_gpu_binds(meta):
     return [x for n in nodes for x in ("--dev-bind", n, n)]
 
 
-def _attempt_run_name(attempt):
-    """The run whose attempt this is, when the attempt sits where the engine puts it
-    (<run>/attempts/<id>), else None: the ruling's run binding is asked wherever the
-    run is known, as every verifier asks it (ruling.verify_one)."""
+def _attempt_run(attempt):
+    """The (run name, run directory) an attempt belongs to, when the attempt sits
+    where the engine puts it (<run>/attempts/<id>), else (None, None). The door
+    takes both from the attempt's own path, never from a lookup by name
+    (bin/environment.py's Door.__init__ builds run_dir the same way): a run
+    restored or moved outside operator_home()/runs is the same run, and two
+    derivations of one fact are two laws."""
     d = os.path.dirname(os.path.abspath(attempt))
-    return os.path.basename(os.path.dirname(d)) if os.path.basename(d) == "attempts" else None
+    if os.path.basename(d) != "attempts":
+        return None, None
+    run_dir = os.path.dirname(d)
+    return os.path.basename(run_dir), run_dir
 
 
 def rule_of_two(attempt, meta, holds):
@@ -1453,9 +1459,9 @@ def rule_of_two(attempt, meta, holds):
     arm = ruling_mod.newest(prog, "arm") if prog else None
     why, ok = "no arm ruling exists for this program: sign it first", False
     if arm is not None:
-        run_name = _attempt_run_name(attempt)
+        run_name, run_dir = _attempt_run(attempt)
         try:
-            with env_mod.ruled_base(arm[1], run_name=run_name):
+            with env_mod.ruled_base(arm[1], run_name, run_dir):
                 ruling_mod.verify_one(prog, arm[0], arm[1], run_name=run_name)
         except (ruling_mod.Refused, ruling_mod.Void) as e:
             why = f"the newest arm ruling doesn't verify ({e}), so it carries no waiver"
@@ -5362,6 +5368,31 @@ def selftest():
         door_two_b.close()
         check(door_two_b is not None,
               "R-two an environment that mounts nothing owes no waiver, as team validate says")
+        # R-two-b the run the attempt belongs to is the one its own path names,
+        # never a lookup by name: a run directory restored or moved outside
+        # operator_home()/runs is the same run, and the environment door and the
+        # seat's door must read the ruling's base the same way (the door takes
+        # run_dir from the attempt's path; so does rule_of_two)
+        moved = os.path.join(base, "moved-runs", "run-moved")
+        os.makedirs(os.path.dirname(moved), exist_ok=True)
+        rd_moved, _pm, _ = _world(home, "w-moved", {"src/a.py": "v=1\n"})
+        os.makedirs(moved, exist_ok=True)
+        for n in os.listdir(rd_moved):
+            shutil.move(os.path.join(rd_moved, n), os.path.join(moved, n))
+        shutil.rmtree(rd_moved, ignore_errors=True)
+        adir_moved = build_attempt(moved, "w", ["src/**"], "integration/R", "moved-1",
+                                   "r1", prog_two, ["w"])
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k, waivers=["rule-of-two"])
+        door_moved = env_door(adir_moved, {"id": "moved-1", "seat": "w", "prog": prog_two,
+                                           "env": ["tests"], "network": ["pypi.org"],
+                                           "grants": ["src/**"]})
+        door_moved.close()
+        check(door_moved is not None,
+              "R-two-b a run outside operator_home()/runs reads its ruling's base from its "
+              "own path: the signed waiver opens the door there too")
+        check(not moved.startswith(os.path.join(operator_home(), "runs") + os.sep),
+              f"R-two-b the moved run really is outside operator_home()/runs: {moved}")
         shutil.rmtree(rd_ds, ignore_errors=True)
 
         # S-clone the writable clone (M2): asked for by the seat's shell grant and
