@@ -544,6 +544,16 @@ NEUTERS = [
      "    def read_exact(self, n, deadline=None):\n"
      "        if deadline is not None:\n"
      "            self.deadline = deadline"),
+    # review M2-F26: one leading dot stripped into bare, bare checked (proxy arm L6)
+    ("EP-policy-onedot", EP,
+     "                bare = line[1:] if line.startswith(\".\") else line",
+     "                bare = line.lstrip(\".\")"),
+    ("EP-policy-dot-address", EP,
+     "                if is_address_form(bare):",
+     "                if is_address_form(line):"),
+    ("EP-policy-bare-name", EP,
+     "                if not NAME.fullmatch(bare) or len(bare) > 253:",
+     "                if not NAME.fullmatch(line.lstrip(\".\")) or len(line) > 253:"),
     ("EP-hello-max", EP, "            if want > HEAD_MAX:",
      "            if False:"),
     ("EP-hello-message", EP, "        if end_of_message > len(msg):",
