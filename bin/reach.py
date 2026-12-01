@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -68,6 +69,8 @@ PROXY_PORT = 3129           # the egress face inside the jail
 DEFAULT_TTL = 3600          # a declaration's life when the charter names none
 DECLARED_FILE = os.path.join("runs", "reach-declared.json")   # outside the signed closure
 DECLARED_LOCK = os.path.join("runs", ".reach-declared.lock")   # the declarers' lock, beside it
+DECLARED_WAIT = 10            # seconds a declarer waits for the one before it: inside the 60 s the
+                              # door's client waits for an answer, and past it a refusal names the fix
 
 
 class Void(Exception):
@@ -333,15 +336,47 @@ def _declared_lock(prog):
     """The declarers' lock (the review's open question 11): allow()'s
     read-then-write is one held section, so two declarers at once can't each
     see room for one more. It waits for the one before it, then reads what
-    that one wrote."""
+    that one wrote, and no longer than DECLARED_WAIT (the door's review, P3:
+    with no bound, the doors serving the request waited while the client
+    timed out). The blocking call is a thread's own; the caller waits on the
+    event of its return, never on a clock asked again and again. A caller
+    that ran out of the bound is refused, naming it and the fix, and the
+    thread closes the descriptor when its call returns, so a lock that comes
+    late is never held for nobody."""
     path = os.path.join(prog, DECLARED_LOCK)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    got = threading.Condition()
+    # took: None while the call waits, then True or the OSError it raised; gone: the caller left
+    state = {"took": None, "gone": False}
+
+    def take():
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            state["took"] = True
+        except OSError as e:
+            state["took"] = e
+        with got:
+            if state["gone"]:
+                os.close(fd)
+            got.notify_all()
+
+    threading.Thread(target=take, daemon=True).start()
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        with got:
+            got.wait_for(lambda: state["took"] is not None, DECLARED_WAIT)
+            took = state["took"]
+            if took is None:
+                state["gone"] = True
+                raise Refused(f"another declarer holds the program's reach lock ({DECLARED_LOCK}) and it "
+                              f"was not free in {DECLARED_WAIT} s: nothing was declared. Ask again in a "
+                              "moment; if it stays held, the operator looks at who holds it")
+        if took is not True:
+            raise took   # the lock could not be asked: VOID, as it was
         yield
     finally:
-        os.close(fd)
+        if not state["gone"]:
+            os.close(fd)
 
 
 # the assignment, not the decorator: a line reading "@" + "contextlib." is an
@@ -796,7 +831,6 @@ def selftest():
         # read-then-write is one held section, so a second declarer waits and
         # then reads what the first wrote. The lock is held here, by this
         # thread: the other declarer must still be waiting when it is released
-        import threading
         lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         outcome = []
@@ -819,6 +853,35 @@ def selftest():
               and [d["host"] for d in declared_of(prog)][-1] == "locked.example.net",
               f"H a second declarer waits for the lock, then reads what was written: "
               f"waiting={waiting} {outcome}")
+        # H the wait is bounded (the door's review, P3): with the lock held, a
+        # declarer waits the named bound and no longer, and is refused naming
+        # it and the fix, with no row and no change to the store. The bound is
+        # the suite's own here; then, the lock free again, the declaration
+        # goes through: the late take of the wait that gave up released it
+        lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        real_wait, rows_held, store_held = DECLARED_WAIT, logged(), open(store_path, encoding="utf-8").read()
+        globals()["DECLARED_WAIT"] = 0.1
+        try:
+            t_held = time.monotonic()
+            try:
+                allow(prog, "w", "held.example.net")
+                held = "declared while the lock was held"
+            except Exception as e:
+                held = e
+        finally:
+            globals()["DECLARED_WAIT"] = real_wait
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        check(isinstance(held, Refused) and "was not free in 0.1 s: nothing was declared. Ask again" in str(held)
+              and time.monotonic() - t_held < 5,
+              f"H a declarer that waits past the bound is refused, naming it and the fix: {held!r} "
+              f"after {time.monotonic() - t_held:.1f}s")
+        check(logged() == rows_held and open(store_path, encoding="utf-8").read() == store_held,
+              "H and it left no row and changed no store")
+        e_held = allow(prog, "w", "held.example.net")
+        check(isinstance(e_held, dict) and [d["host"] for d in declared_of(prog)][-1] == "held.example.net",
+              f"H once the lock is free the declaration goes through: {e_held}")
         me = os.path.abspath(__file__)
 
         def at_the_door(*args):

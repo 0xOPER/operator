@@ -126,7 +126,16 @@ LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
 KILL_GRACE = 30           # seconds a killed run gets to die before the door gives up on it
-WITNESS_WAIT = 2          # seconds the witness of a 137 reads the daemon's event stream for an `oom` logged late
+# the witness of a 137 the door did not cause (memory_kill): the daemon's client has
+# WITNESS_CONNECT seconds to show its stream, and the read has WITNESS_WAIT from the
+# stream's first byte. Measured on the VM's real daemon (2026-11-30: an OOM-killed
+# container, its exit seen as the door sees it): the `oom` action comes with the
+# stream's first bytes, at most 6 ms after them in 70 runs, 50 of them under 16 and
+# 64 busy loops; the first byte came 18 ms after the exit idle, 89 ms under 16 loops
+# and 240 ms under 64. On CI's loaded runner (run 46509955089) the client took most
+# of two seconds to connect, and the old bound had no more than that to give
+WITNESS_CONNECT = 10        # seconds the client has to show the daemon's stream (its start is the host's)
+WITNESS_WAIT = 2            # seconds the stream is read for an `oom` logged late: 300 times the measured need
 FAKE = os.path.join(ROOT, "test", "lib", "fake-container.py")
 # the worker's door: the environment socket a jail may carry when its seat holds env grants
 ENV_SOCK = "/op-envd.sock"        # the socket inside the jail
@@ -194,11 +203,35 @@ def runtime_sh(argv, **kw):
                    f"within {RUNTIME_CALL} s")
 
 
+def room_roots():
+    """The directories the engine's own rooms may live in: the two candidates
+    of short_dir, /tmp and the temp dir, once each and never /. Each is the
+    engine's own, whole, on any host: every door's socket room (op-envd-,
+    op-ctld-, op-egress-) is a private directory of the engine's uid inside
+    one, and a jailed seat is that uid too (room_refusal)."""
+    return tuple(c for c in dict.fromkeys(("/tmp", tempfile.gettempdir())) if c != os.sep)
+
+
 def short_dir():
-    """Where an AF_UNIX socket may live: the shortest writable of /tmp and the
-    temp dir. A socket path is capped at 108 bytes; an attempt's is not short."""
-    return min((c for c in ("/tmp", tempfile.gettempdir())
+    """Where an AF_UNIX socket may live: the shortest writable of the room
+    roots. A socket path is capped at 108 bytes; an attempt's is not short."""
+    return min((c for c in room_roots()
                 if os.path.isdir(c) and os.access(c, os.W_OK)), key=len)
+
+
+def room_refusal(host):
+    """Why nothing mounts, reads or binds ro one of the engine's own room
+    roots (room_roots), or None when `host` is none of them. The literal and
+    its resolution are both asked, as every fence here asks them: a link to a
+    room root binds the rooms, and a root named through a link is the root. The
+    threat: a seat that could reach a root could reach every seat's socket
+    room (the door's review, question 4)."""
+    roots = room_roots()
+    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}
+    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:
+        return (f"{host!r} is the engine's own rooms, where its doors' sockets live: "
+                "name a directory of yours below it")
+    return None
 
 
 def extra_roots():
@@ -368,7 +401,7 @@ def mount_refusal(host, roots=()):
         return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
     if p in RESERVED or p.startswith("/w/"):
         return f"{host!r} is a path the door uses inside the environment"
-    return None
+    return room_refusal(host)
 
 
 def read_roots(prog=None):
@@ -729,26 +762,32 @@ def memory_kill(cli, target, since):
     by its memory limit: an `oom` action for that container, read once after the
     exit, so it does not race with it. The daemon can publish the exit before it
     sets State.OOMKilled (CI run 46429382758: arm L4 read `exited 137 false`), so
-    the flag alone is not a cause. The read returns the moment the action is seen
-    and stops at WITNESS_WAIT seconds after it began, for an `oom` the daemon logs
-    after the `die`. A daemon that can't be asked says no: nothing is claimed
-    without a witness."""
-    until = time.time() + WITNESS_WAIT
+    the flag alone is not a cause. The read never loses the witness to its own
+    bound (CI run 46509955089: the bound began before the client was started, and
+    on a loaded runner the client took most of it to connect). The client has
+    WITNESS_CONNECT seconds to show the daemon's stream; from its first byte (a
+    container's `create` and `start` events are behind it) the read has
+    WITNESS_WAIT seconds for the `oom`, on the monotonic clock. `--until` lies a
+    minute past both, so the read's own bound ends it, never the daemon's. A
+    daemon that can't be asked says no: nothing is claimed without a witness."""
+    until = int(time.time()) + WITNESS_CONNECT + WITNESS_WAIT + 60
     try:
-        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(int(until)),
+        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(until),
                               "--filter", f"container={target}", "--format", "{{.Action}}"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
         return False
     try:
-        seen = b""
+        seen, began = b"", None   # began: the monotonic moment the stream's first byte came
         while True:
-            left = until - time.time()
+            left = WITNESS_CONNECT if began is None else WITNESS_WAIT - (time.monotonic() - began)
             if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
-                return False      # the bound passed: no `oom` came
+                return False      # the bound passed: no stream came, or no `oom` in it
             chunk = os.read(p.stdout.fileno(), 4096)
             if not chunk:
                 return False      # the daemon ended the stream
+            if began is None:
+                began = time.monotonic()
             seen += chunk
             if b"oom" in (b"\n" + seen).split(b"\n"):
                 return True
@@ -1251,7 +1290,7 @@ class Door:
     is verified on every run, the seat's grants and budget bound it, and the
     turn's end is the door's end: a run in flight is killed, nothing new runs."""
 
-    def __init__(self, attempt, prog, grants, budget_secs=None):
+    def __init__(self, attempt, prog, grants, budget_secs=None, clock=time.monotonic):
         self.dir = os.path.join(attempt, "envd")
         self.work = os.path.join(self.dir, "work")
         self.record = os.path.join(self.dir, "sock")   # where the socket is, for the jail's binds
@@ -1262,6 +1301,7 @@ class Door:
         self.prog = prog
         self.grants = sorted(set(grants or ()))
         self.budget_secs = budget_secs
+        self.clock = clock   # the read's one deadline is measured on it (the selftest brings a faster one)
         self.abort = threading.Event()
         self.used = 0.0
         self._srv = None
@@ -1318,14 +1358,22 @@ class Door:
                 break
             with conn:
                 data = b""
+                # one deadline for the whole read (the door's review, P3): the
+                # timeout is per recv, so a connection that dribbled a byte at a
+                # time held the one serving slot for as long as it liked. Every
+                # recv after the first waits for what is left of the bound, and
+                # at the bound it no longer waits: the request is cut
+                end = self.clock() + DOOR_READ
                 try:
                     while len(data) <= DOOR_IN:
                         chunk = conn.recv(65536)
                         if not chunk:
                             break
                         data += chunk
+                        conn.settimeout(max(end - self.clock(), 0))
                 except OSError:
                     data = b""
+                conn.settimeout(DOOR_READ)   # the answer leaves under the whole bound, as it did
                 try:
                     req = json.loads(data.decode("utf-8") or b"null")
                 except (ValueError, UnicodeDecodeError):
@@ -1855,6 +1903,53 @@ def selftest():
         check(got[:1] == ["[standing] not_after has passed: the charter stood until "
                           "2000-01-01T00:00:00Z; the owner signs a new date"],
               f"V18f a charter past its not_after with a read list refuses at validate, the date first: {got}")
+        # V22 the engine's own rooms (the door's review, question 4): each
+        # directory the doors' socket rooms may live in (room_roots: /tmp and
+        # the temp dir) is the engine's own, whole, on any host -- nothing
+        # mounts it and nothing reads it, because every room inside it is the
+        # engine's uid's, as a jailed seat is; a directory below it is the
+        # program's to name. /tmp is a path the door uses inside the
+        # environment too, and hears that law first (V21). The roots are
+        # rebound to a directory of the suite's own, so the arm fires wherever
+        # the tree lives
+        rr, rlink = os.path.join(base, "rooms"), os.path.join(base, "rooms-link")
+        os.makedirs(os.path.join(rr, "mine"))
+        os.symlink(rr, rlink)
+        real_roots = room_roots
+        fix = "is the engine's own rooms, where its doors' sockets live: name a directory of yours below it"
+        globals()["room_roots"] = lambda: (rr,)
+        try:
+            got = mount_refusal(rr, read_roots(prog))
+            check(got is not None and fix in got, f"V22 a room root is refused, naming the fix: {got}")
+            validates("is the engine's own rooms", "V22 a mount of a room root is refused",
+                      charter_text(mounts=f'["{rr}:rw"]'))
+            rd(f'["{rr}"]', "is the engine's own rooms", "V22 a read of a room root is refused")
+            got = mount_refusal(rlink, read_roots(prog))
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22b a link to a room root is refused: {got}")
+            globals()["room_roots"] = lambda: (rlink,)
+            got = mount_refusal(rr, read_roots(prog))
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22b a room root named through a link is refused: {got}")
+            globals()["room_roots"] = lambda: (rr,)
+            check(mount_refusal(os.path.join(rr, "mine"), read_roots(prog)) is None
+                  and read_refusal(os.path.join(rr, "mine"), read_roots(prog)) is None,
+                  "V22c a directory below a room root is the program's to name")
+            clean(charter_text(mounts=f'["{rr}/mine:ro"]') + f'\n[reach]\nread = ["{rr}/mine"]\n',
+                  "V22c a mount and a read below a room root validate")
+        finally:
+            globals()["room_roots"] = real_roots
+            os.unlink(rlink)
+        # V22d the roots are /tmp and the temp dir, once each, and never /
+        real_tempdir = tempfile.tempdir
+        try:
+            check("/tmp" in real_roots() and tempfile.gettempdir() in real_roots()
+                  and len(set(real_roots())) == len(real_roots()) and os.sep not in real_roots(),
+                  f"V22d room_roots holds /tmp and the temp dir, once each: {real_roots()}")
+            tempfile.tempdir = os.sep
+            check(real_roots() == ("/tmp",), f"V22d a temp dir of / is no room root: {real_roots()}")
+        finally:
+            tempfile.tempdir = real_tempdir
 
         # C a contract row's laws
         import contract as contract_mod
@@ -1970,6 +2065,38 @@ def selftest():
               and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
               f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
               f"{said.getvalue()[-120:]!r}")
+        # D3e the witness read never loses the witness to its own bound (the CI flake
+        # of arm L4, run 46509955089): the bound began before the client was started,
+        # and on a loaded host the client took most of it to connect. Two clients of
+        # the suite's own, in the runtime's shape: one connects slowly and then shows
+        # `oom`, which is a witness; one shows a stream that says no `oom` and ends
+        # when `--until` passes, as the daemon does, and the read ends by its own
+        # bound, which begins at the stream's first byte and is the witness's alone.
+        # The constants are the suite's own here, small
+        slow_cli = write(os.path.join(base, "slow-client"), f'#!/bin/sh\nsleep 0.2\nexec "{FAKE}" "$@"\n')
+        quiet_cli = write(os.path.join(base, "quiet-client"),
+                          '#!/bin/sh\nuntil_=$(expr "$*" : ".*--until \\([0-9]*\\).*")\nprintf "create\\nstart\\n"\n'
+                          'while [ "$(date +%s)" -lt "$until_" ]; do sleep 0.5; done\n')
+        for c in (slow_cli, quiet_cli):
+            os.chmod(c, 0o755)
+        real_wait, small_wait = WITNESS_WAIT, 0.1
+        globals()["WITNESS_WAIT"] = small_wait
+        try:
+            write(os.path.join(rec, "slowbox.oom"), "")
+            t0 = time.monotonic()
+            slow = memory_kill(slow_cli, "slowbox", time.time())
+            t_slow = time.monotonic() - t0
+            t0 = time.monotonic()
+            quiet = memory_kill(quiet_cli, "anybox", time.time())
+            t_quiet = time.monotonic() - t0
+        finally:
+            globals()["WITNESS_WAIT"] = real_wait
+            os.unlink(os.path.join(rec, "slowbox.oom"))
+        check(slow is True, f"D3e a client that connects slowly and then shows oom is a witness: {slow} "
+                            f"after {t_slow:.2f}s")
+        check(quiet is False and small_wait <= t_quiet < WITNESS_CONNECT,
+              f"D3e a stream that says no oom is read for the witness bound from its first byte, and no "
+              f"longer: {quiet} after {t_quiet:.2f}s")
         t0 = time.monotonic()
         (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
@@ -2548,6 +2675,48 @@ def selftest():
         finally:
             held.close()
             globals()["DOOR_READ"] = real_read
+        # F3n one deadline for the whole read (the door's review, P3): the
+        # timeout is per recv, so a connection that dribbled a byte at a time
+        # kept the one serving slot for as long as it liked. This door's clock
+        # runs twenty times as fast, so the bound costs a twentieth of the
+        # time: a byte every few milliseconds, for longer than any bound, and
+        # the well-formed ask behind it is answered inside the bound and a
+        # margin. The dribbler
+        # is a thread of the suite's own: it stops on an event the arm sets in
+        # its finally, before the door is closed
+        globals()["DOOR_READ"] = 1.0
+        real_mono = time.monotonic
+        door_n = Door(adir_f, prog, ["t"], clock=lambda: real_mono() * 20).start()
+        drip_stop = threading.Event()
+        drip = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        drip.settimeout(10)   # a bound on failure only
+        drip.connect(door_n.sock)
+
+        def dribble():
+            while not drip_stop.wait(0.005):
+                try:
+                    drip.send(b" ")
+                except OSError:
+                    return
+
+        dripper = threading.Thread(target=dribble, daemon=True)
+        dripper.start()
+        try:
+            t0 = real_mono()
+            try:
+                r = raw(door_n.sock, {"env": "nope", "argv": ["true"]}, timeout=5)
+                answered = "refused" in r and "isn't granted to this seat" in r["refused"]
+            except OSError:
+                answered, r = False, "no answer in 5 s"
+            took = real_mono() - t0
+            check(answered and took < 2, f"F3n a connection that dribbles a byte at a time doesn't hold the "
+                  f"door: the ask behind it is answered inside the bound and a margin ({took:.2f}s): {r}")
+        finally:
+            drip_stop.set()
+            dripper.join(timeout=5)
+            drip.close()
+            door_n.close()
+            globals()["DOOR_READ"] = real_read
         # F3j every call to the runtime has one too: a daemon that hangs is VOID
         globals()["RUNTIME_CALL"] = 0.3
         try:
@@ -2886,11 +3055,13 @@ def first_level():
             unwitnessed = memory_kill(cli, plain_id, plain_since)
             t_un = time.monotonic() - t0b
             plain_state = sh([cli, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", plain_id])
-            check(witnessed is True and unwitnessed is False and t_un < WITNESS_WAIT + 10
+            check(witnessed is True and unwitnessed is False and WITNESS_WAIT <= t_un < WITNESS_CONNECT + WITNESS_WAIT + 5
                   and plain_state.returncode == 0 and plain_state.stdout.strip() == "137 false",
                   f"L4b the witness on the real daemon: the event stream says oom for a memory kill and "
-                  f"nothing for a 137 with no witness (took {t_wit:.1f}s and {t_un:.1f}s): {witnessed} "
-                  f"{unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
+                  f"nothing for a 137 with no witness, read for its whole bound and no longer (took "
+                  f"{t_wit:.1f}s and {t_un:.1f}s, the bound {WITNESS_WAIT} to "
+                  f"{WITNESS_CONNECT + WITNESS_WAIT + 5}s): {witnessed} {unwitnessed}, the unwitnessed run "
+                  f"reads {plain_state.stdout.strip()!r}")
         finally:
             for cid_ in (ran_id, plain_id):
                 if cid_:

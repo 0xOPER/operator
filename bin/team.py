@@ -244,6 +244,14 @@ def load(prog):
                 if real == os.sep or os.path.normpath(v) == os.sep:
                     raise Finding(f"seat {sname}: ro {v!r} resolves to the host "
                                   f"root; name the data path itself")
+                # each directory the engine's own rooms may live in is the
+                # engine's, whole, whatever else it is on this host (the temp
+                # dir is a jail-owned mount too): asked first, so the reason
+                # given is the rooms (bin/environment.py, room_refusal)
+                import environment as env_mod
+                why = env_mod.room_refusal(v)
+                if why:
+                    raise Finding(f"seat {sname}: ro {why}")
                 for p in (v, real):
                     if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
                         raise Finding(f"seat {sname}: ro {v!r} sits on one of the jail's "
@@ -1101,6 +1109,57 @@ human = true
             os.environ.pop("XDG_STATE_HOME", None)
         else:
             os.environ["XDG_STATE_HOME"] = _xdg
+    # F1f the engine's own rooms (the door's review, question 4;
+    # bin/environment.py, room_refusal): a directory the doors' socket rooms
+    # may live in is the engine's own, whole, so no seat binds it ro or reads
+    # it, and a directory below it is the program's to name. The roots are
+    # rebound to a directory of the suite's own and the team validates in this
+    # process, so the arm fires wherever the tree lives (load asks the rooms
+    # before the jail-owned mounts: under the room, everything writable is a
+    # jail-owned path). The ro leg below the root needs a legal writable dir,
+    # as the green leg of F1c does
+    import environment as env_mod
+    _rr = tempfile.mkdtemp(prefix="tm-rooms.")
+    os.makedirs(os.path.join(_rr, "mine"))
+    _real_roots = env_mod.room_roots
+    _fix = "is the engine's own rooms, where its doors' sockets live: name a directory of yours below it"
+    env_mod.room_roots = lambda: (_rr,)
+    try:
+        d = prog(BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                              f'adapter = "claude-code"\nro = ["{_rr}"]\n[seat.rev]', 1),
+                 roles=("worker.md", "reviewer.md"))
+        rc, out, err = inproc(d, env=with_manifests("write"))
+        check(rc == 1 and f"seat worker: ro '{_rr}' {_fix}" in err,
+              f"F1f ro of a room root refuses, naming the fix: rc={rc} {err[:200]}")
+        d = chartered(prog(read_team(f'["{_rr}"]'), roles=("worker.md", "reviewer.md")),
+                      f'read = ["{_rr}"]\n')
+        rc, out, err = inproc(d, env=with_manifests("read"))   # the class is earned again: F1c rewrote the manifest
+        check(rc == 1 and "read path" in err and _fix in err,
+              f"F1f a read of a room root refuses, naming the fix: rc={rc} {err[:200]}")
+        # below it is the program's to name, in the charter's list as in the grant
+        d = chartered(prog(read_team(f'["{_rr}/mine"]'), roles=("worker.md", "reviewer.md")),
+                      f'read = ["{_rr}/mine"]\n')
+        rc, out, err = inproc(d, env=with_manifests("read"))
+        check(rc == 0 and "seats=3" in out,
+              f"F1f a read of a directory below a room root validates: rc={rc} {out}{err[:160]}")
+        if _legal:
+            _rrl = tempfile.mkdtemp(prefix="tm-rooms.", dir=_legal_home)
+            os.makedirs(os.path.join(_rrl, "mine"))
+            env_mod.room_roots = lambda: (_rrl,)
+            try:
+                d = prog(BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                                      f'adapter = "claude-code"\nro = ["{_rrl}/mine"]\n[seat.rev]', 1),
+                         roles=("worker.md", "reviewer.md"))
+                rc, out, err = inproc(d, env=with_manifests("write"))
+                check(rc == 0, f"F1f ro of a directory below a room root validates where the room "
+                               f"has a legal path: rc={rc} {err[:160]}")
+            finally:
+                shutil.rmtree(_rrl, ignore_errors=True)
+        else:
+            print("skipped: F1f ro leg below the root (no legal writable dir on this host)")
+    finally:
+        env_mod.room_roots = _real_roots
+        shutil.rmtree(_rr, ignore_errors=True)
     # F1d a seat's environments: a list of names, each one declared in the
     # charter the owner signs; env_minutes is what the seat may spend inside them
     def env_team(extra, budget=""):

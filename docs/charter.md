@@ -153,6 +153,13 @@ Rules (`bin/environment.py`, built):
   `ro` paths keep), or anything outside its own list refuses at validate
   (`bin/environment.py --selftest`, arms V3 to V7d; rows `EN-engine-tree`,
   `EN-mount-default-state`, `TM-engine-ancestor`, `TM-engine-default-state`).
+  Each directory the engine's own rooms may live in (`/tmp` and the temp
+  dir, `room_roots` in `bin/environment.py`) is the engine's own, whole, on
+  any host: no spec mounts it and no seat reads it or binds it `ro`, because
+  every door's socket room is inside it, while a directory below it is the
+  program's to name (`bin/environment.py --selftest`, arm V22; `bin/team.py
+  --selftest`, arm F1f; rows `EN-room-root`, `EN-room-root-real`,
+  `TM-room-root`).
 - Every run writes a receipt into the hash-chained call log: environment, image
   digest, argv hash, exit code, duration, runtime, and a fingerprint of what
   the run left in its work directory: every regular file's path and bytes,
@@ -349,7 +356,9 @@ the stated exfiltration path with no waiver at all (measured: one turn read a
 host directory with the proxy in the same jail). So beside a `network` grant
 the door now asks for the same signed `rule-of-two` waiver, with the same
 named fix: the jail is not built without it. What `ro` binds on its own does
-not change.
+not change. Each directory the engine's own rooms may live in (`/tmp` and the
+temp dir) is never read or bound `ro` whole, on any host: every door's socket
+room is inside it, and a directory below it is the program's to name.
 
 The writable clone is built (M2). A seat that holds `shell` gets a real
 clone: in its jail the repository binds read-write, `.git` with it, so the

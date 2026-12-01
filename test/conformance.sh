@@ -384,15 +384,18 @@ if "\nshell = " not in t:
 p.write_text(t, encoding="utf-8")
 PY
       SH_ADAPTERS="$D/shell-adapters"; mkdir -p "$SH_ADAPTERS"
-      python3 - "$MANIFEST" "$ADAPTER" "$PROG/team.toml" "$SH_ADAPTERS/$ADAPTER.toml" <<'PY'
+      # The copy keeps the classes the stock manifest claims, and claims `shell`
+      # too when the stock does not yet: this cell is what would earn it (the
+      # read cell's copy does the same with `read`)
+      python3 - "$MANIFEST" "$SH_ADAPTERS/$ADAPTER.toml" <<'PY'
 import pathlib, re, sys
-stock, adapter, team, out = sys.argv[1:5]
+stock, out = sys.argv[1:3]
 text = pathlib.Path(stock).read_text(encoding="utf-8")
-# claim what this seat demands and the cells proved, and nothing else
-classes = ["write"] + [c for c in ("network", "shell") if re.search(rf"^{c} = ", team, re.M)]
 line = re.search(r'^tested_classes = \[.*\]$', text, re.M)
 assert line, "no tested line in the manifest"
-pathlib.Path(out).write_text(text.replace(line.group(0), "tested_classes = " + str(classes).replace("'", '"'), 1), encoding="utf-8")
+if '"shell"' not in line.group(0):
+    text = text.replace(line.group(0), line.group(0)[:-1] + ', "shell"]', 1)
+pathlib.Path(out).write_text(text, encoding="utf-8")
 PY
       emit_shell '"printf shell-ok-5d9e > src/shell-ok.txt"' > "$D/tool.json"
       OPERATOR_ADAPTERS="$SH_ADAPTERS" engine_cell_run sh-in-jail src || { cleanup_daemons; exit 1; }

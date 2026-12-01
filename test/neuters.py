@@ -2224,8 +2224,8 @@ NEUTERS = [
      '            if False:'),
     # the review's open question 11: one declarer at a time (arm H)
     ('RC-allow-lock', 'bin/reach.py',
-     '        fcntl.flock(fd, fcntl.LOCK_EX)\n        yield',
-     '        yield'),
+     '            fcntl.flock(fd, fcntl.LOCK_EX)\n',
+     '            pass\n'),
     ('RC-netallow-log', 'bin/reach.py',
      '    r = env_mod.sh(argv)',
      '    r = type("R", (), {"returncode": 0, "stdout": "forged\\n", "stderr": ""})()'),
@@ -2443,6 +2443,40 @@ NEUTERS = [
     ('EN-read-charter', 'bin/environment.py',
      '            why = read_refusal(p, read_roots(prog))\n            if why:\n                out.append(f"[reach] read {why}")\n',
      '            pass\n'),
+    # the engine's own rooms (the door's review, question 4): each directory the
+    # doors' socket rooms may live in (/tmp and the temp dir) is the engine's,
+    # whole, on any host. The mount law asks it last, so no message that
+    # existed changes; the literal and its resolution both face it, as every
+    # fence does: a link to a room root binds the rooms, and a root named
+    # through a link is the root (arms V22, V22b)
+    ('EN-room-root', 'bin/environment.py',
+     '    return room_refusal(host)\n',
+     '    return None\n'),
+    ('EN-room-root-real', 'bin/environment.py',
+     '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
+     '    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:\n',
+     '    mine = {os.path.normpath(r) for r in roots}\n'
+     '    if os.path.normpath(host) in mine:\n'),
+    # the door's review, P3: one deadline for the whole read. The timeout is per recv, so a
+    # connection that dribbled a byte at a time held the one serving slot for as long as it
+    # liked; every recv now waits for what is left of the bound (arm F3n)
+    ('EN-door-read-deadline-whole', 'bin/environment.py',
+     '                        conn.settimeout(max(end - self.clock(), 0))\n',
+     '                        conn.settimeout(DOOR_READ)\n'),
+    # the witness read never loses the witness to its own bound (the CI flake of arm L4, run
+    # 46509955089: the bound began before the client was started, and on a loaded runner the
+    # client took most of it to connect). The client's start has a bound of its own, the
+    # witness's begins at the stream's first byte, and --until lies past both, so the read's
+    # own bound ends it (arm D3e: two clients of the suite's own, in the runtime's shape)
+    ('EN-witness-bound', 'bin/environment.py',
+     '            left = WITNESS_CONNECT if began is None else WITNESS_WAIT - (time.monotonic() - began)\n',
+     '            left = WITNESS_WAIT if began is None else WITNESS_WAIT - (time.monotonic() - began)\n'),
+    ('EN-witness-begins', 'bin/environment.py',
+     '            if began is None:\n                began = time.monotonic()\n',
+     '            pass\n'),
+    ('EN-witness-until', 'bin/environment.py',
+     '    until = int(time.time()) + WITNESS_CONNECT + WITNESS_WAIT + 60\n',
+     '    until = int(time.time())\n'),
     ('RC-read-cover', 'bin/reach.py',
      '        if not any(p == r or p.startswith(r + "/") for r in listed):\n',
      '        if False:\n'),
@@ -2452,6 +2486,18 @@ NEUTERS = [
     ('RC-read-of', 'bin/reach.py',
      '            "read": [p for p in reach.get("read", []) if isinstance(p, str)],\n',
      '            "read": [],\n'),
+    # the declarers' lock is waited for on an event and no longer than DECLARED_WAIT, and a
+    # declarer that runs out of it is refused, naming the bound and the fix (the door's review,
+    # P3: with no bound the doors serving the request waited while the client timed out). The
+    # first row: a second declarer behind a held lock no longer waits (arm H); the second: the
+    # lock not obtained in time reads as taken, and the declaration is made without it (arm H,
+    # the held lock)
+    ('RC-allow-lock-wait', 'bin/reach.py',
+     '            got.wait_for(lambda: state["took"] is not None, DECLARED_WAIT)\n',
+     '            got.wait_for(lambda: state["took"] is not None, 0)\n'),
+    ('RC-allow-lock-refuse', 'bin/reach.py',
+     '            took = state["took"]\n',
+     '            took = state["took"] or True\n'),
     ('TM-read-law', 'bin/team.py',
      '                why = env_mod.read_refusal(v, env_mod.read_roots(prog))\n'
      '                if why is None and not os.path.isdir(v):\n'
@@ -2533,6 +2579,13 @@ NEUTERS = [
     ('TM-ro-two', 'bin/team.py',
      '    return [g for g in ("read", "ro") if seat.get(g)] if seat.get("network") else []\n',
      '    return [g for g in ("read",) if seat.get(g)] if seat.get("network") else []\n'),
+    # the engine's own rooms in the ro fence (the door's review, question 4): the
+    # load asks the rooms before the jail-owned mounts, so the arm fires under
+    # the room too, where every writable path is a jail-owned one (arm F1f; the
+    # refusal itself and its rows are bin/environment.py's, above)
+    ('TM-room-root', 'bin/team.py',
+     '                why = env_mod.room_refusal(v)\n',
+     '                why = None\n'),
 
     # --- the writable clone (M2): a shell seat's .git is its own to write, where
     # the jail is built and only there. Asked for by the ruled seat's shell grant
