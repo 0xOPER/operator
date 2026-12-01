@@ -3377,6 +3377,52 @@ def first_level():
         check("not a character device" in (device_refusal(os.path.join("/dev", blocks[0])) or ""),
               f"L10 the host's block device /dev/{blocks[0]} is refused")
     check(device_refusal("/dev/null") is None, "L10b a character device binds")
+    # L11 what a read root HOLDS, by mount (M2-F4): /proc/self/mountinfo is per
+    # namespace, so this arm makes its own bind mount under a scratch directory
+    # of its own and removes it in a finally. A mount point below the root
+    # refuses the root (the bind is recursive); so does a root that IS a bind of
+    # another tree. The arm owns both mounts; `sudo -n` is the VM's and CI's
+    # runner's own privilege, and with neither the arm skips and says so
+    mi_base = tempfile.mkdtemp(prefix="environment-mi.")
+    try:
+        mi_root = os.path.join(mi_base, "ds")
+        os.makedirs(os.path.join(mi_root, "below"))
+        mi_src = os.path.join(mi_base, "src")
+        os.makedirs(mi_src)
+        with open(os.path.join(mi_src, "t"), "w") as f:
+            f.write("t\n")
+        check(read_root_refusal(mi_root) is None,
+              "L11 a clean root with no mount reads whole")
+        can_mount = shutil.which("sudo") is not None and \
+            subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+        if can_mount:
+            r_b = subprocess.run(["sudo", "-n", "mount", "--bind", mi_src,
+                                  os.path.join(mi_root, "below")], capture_output=True)
+            try:
+                got_b = read_root_refusal(mi_root) if r_b.returncode == 0 else None
+                check(r_b.returncode != 0 or (got_b is not None and "mount of another tree" in got_b),
+                      f"L11 a mount below a read root refuses it: {got_b}")
+            finally:
+                if r_b.returncode == 0:
+                    subprocess.run(["sudo", "-n", "umount", os.path.join(mi_root, "below")],
+                                   capture_output=True)
+            mi_at = os.path.join(mi_base, "at")
+            os.makedirs(mi_at)
+            r_a = subprocess.run(["sudo", "-n", "mount", "--bind", mi_src, mi_at],
+                                 capture_output=True)
+            try:
+                got_a = read_root_refusal(mi_at) if r_a.returncode == 0 else None
+                check(r_a.returncode != 0 or (got_a is not None and "is itself a bind" in got_a),
+                      f"L11 a root that is itself a bind of another tree refuses: {got_a}")
+            finally:
+                if r_a.returncode == 0:
+                    subprocess.run(["sudo", "-n", "umount", mi_at], capture_output=True)
+            check(read_root_refusal(mi_root) is None,
+                  "L11 after the arm's own umount the root reads whole again")
+        else:
+            print("skipped: L11's mount arms (no non-interactive sudo on this host)")
+    finally:
+        shutil.rmtree(mi_base, ignore_errors=True)
     real_fsize = FSIZE
     cli = shutil.which("docker")
     if not cli:
