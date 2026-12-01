@@ -3507,6 +3507,32 @@ def selftest():
         check(os.path.isfile(os.path.join(repo, ".git", "info", "attributes"))
               and ATTRIBUTES in open(os.path.join(repo, ".git", "info", "attributes")).read(),
               "E attempt repo pins .git/info/attributes")
+        # E8 the engine's droppings list is engine-owned (M2-F9): the attempt's
+        # compiled/ (ro-bound into the worker jail), never the clone's
+        # .git/info/exclude, which a writable clone makes the worker's to write
+        excl_e = os.path.join(adir, "compiled", "exclude")
+        repo_e = os.path.join(repo, ".git", "info", "exclude")
+        check(os.path.isfile(excl_e) and "__pycache__/" in open(excl_e).read(),
+              "E8 the droppings list is the engine's own file under compiled/")
+        check(not os.path.isfile(repo_e) or "__pycache__/" not in open(repo_e).read(),
+              "E8 and the clone's .git/info/exclude carries none of it")
+        # E8b the room-safe seal twin stages what the ENGINE's list says: a worker
+        # that appends a pattern to its own exclude does not make its work
+        # invisible (the real SEAL_SCRIPT's arms are first-level's)
+        rd_rt, _p_rt, _ = _world(home, "w2excl", {"src/a.py": "v=1\n"})
+        a_rt = build_attempt(rd_rt, "w", ["src/**"], "integration/R", "e8excl", None, None, [])
+        with open(os.path.join(a_rt, "repo", ".git", "info", "exclude"), "a") as f:
+            f.write("*.secret\n")
+        with open(os.path.join(a_rt, "repo", "src", "leak.secret"), "w") as f:
+            f.write("LEAK-8891\n")
+        with contextlib_redirect():
+            b_rt = _seal_room(a_rt)
+        subprocess.run(["git", "-C", parent_of(a_rt), "fetch", "-q", "-f", b_rt,
+                        "HEAD:refs/attempts/e8excl"], check=True, env=engine_env())
+        names_rt = egit(parent_of(a_rt), "ls-tree", "-r", "--name-only",
+                        "refs/attempts/e8excl").split()
+        check("src/leak.secret" in names_rt,
+              f"E8b a worker's exclude pattern hides none of its work: {names_rt}")
         check(egit(repo, "rev-list", "--count", "HEAD").strip() == "1",
               "E attempt repo is a 1-commit rootless repo")
         check(sorted(json.load(open(os.path.join(adir, "hidden.json")))) ==
