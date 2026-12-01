@@ -516,10 +516,53 @@ NEUTERS = [
      "                if False:"),
     # review M2-F24: the boundary's own spellings (proxy arm L4)
     ("EP-policy-name", EP,
-     "                if not NAME.fullmatch(line.lstrip(\".\")) or len(line) > 253:",
+     "                if not NAME.fullmatch(bare) or len(bare) > 253:",
      "                if False:"),
     ("EP-policy-strip", EP, "            line = line.strip()",
      "            line = line"),
+    # review M2-F25: real Conn stops past its deadline and clears it on None (proxy arm L5)
+    ("EP-conn-until-stop", EP,
+     "            if len(self.buf) > limit:\n"
+     "                return None\n"
+     "            left = self.wait()\n"
+     "            if left <= 0:\n"
+     "                return None",
+     "            if len(self.buf) > limit:\n"
+     "                return None\n"
+     "            left = self.wait()\n"
+     "            if False:\n"
+     "                return None"),
+    ("EP-conn-exact-stop", EP,
+     "        while len(self.buf) < n:\n"
+     "            left = self.wait()\n"
+     "            if left <= 0:\n"
+     "                return None",
+     "        while len(self.buf) < n:\n"
+     "            left = self.wait()\n"
+     "            if False:\n"
+     "                return None"),
+    ("EP-conn-until-reset", EP,
+     "    def read_until(self, mark, limit, deadline=None):\n"
+     "        self.deadline = deadline",
+     "    def read_until(self, mark, limit, deadline=None):\n"
+     "        if deadline is not None:\n"
+     "            self.deadline = deadline"),
+    ("EP-conn-exact-reset", EP,
+     "    def read_exact(self, n, deadline=None):\n"
+     "        self.deadline = deadline",
+     "    def read_exact(self, n, deadline=None):\n"
+     "        if deadline is not None:\n"
+     "            self.deadline = deadline"),
+    # review M2-F26: one leading dot stripped into bare, bare checked (proxy arm L6)
+    ("EP-policy-onedot", EP,
+     "                bare = line[1:] if line.startswith(\".\") else line",
+     "                bare = line.lstrip(\".\")"),
+    ("EP-policy-dot-address", EP,
+     "                if is_address_form(bare):",
+     "                if is_address_form(line):"),
+    ("EP-policy-bare-name", EP,
+     "                if not NAME.fullmatch(bare) or len(bare) > 253:",
+     "                if not NAME.fullmatch(line.lstrip(\".\")) or len(line) > 253:"),
     ("EP-hello-max", EP, "            if want > HEAD_MAX:",
      "            if False:"),
     ("EP-hello-message", EP, "        if end_of_message > len(msg):",
@@ -554,7 +597,7 @@ NEUTERS = [
      "    return 1 <= len(parts) <= 4 and all(ADDR_PART.fullmatch(p) for p in parts)",
      "    return False and all(ADDR_PART.fullmatch(p) for p in parts)"),
     ("EP-policy-address", EP,
-     "                if is_address_form(line):",
+     "                if is_address_form(bare):",
      "                if False:"),
     # the doors the selftest proves and no row named yet
     ("EP-hostname", EP, "    if len(host) > 253 or not NAME.fullmatch(host):", "    if False:"),

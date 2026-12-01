@@ -135,10 +135,11 @@ def load_policy(path):
                 # literal), a stray space or a trailing dot is a pin's business,
                 # which the owner signs. A deny rule is left as it is
                 line = line.rstrip(".")
-                if is_address_form(line):
+                bare = line[1:] if line.startswith(".") else line
+                if is_address_form(bare):
                     raise Void(f"an allow rule is an address form, and an address is a "
                                f"pin which the owner signs: {line!r}")
-                if not NAME.fullmatch(line.lstrip(".")) or len(line) > 253:
+                if not NAME.fullmatch(bare) or len(bare) > 253:
                     raise Void(f"an allow rule isn't a host name: {line!r}")
             rules.append((line, until))
     return rules, pins, setup
@@ -412,12 +413,14 @@ class Conn:
         return max(0.0, self.deadline - self.clock())
 
     def read_until(self, mark, limit, deadline=None):
-        if deadline is not None:
-            self.deadline = deadline
+        self.deadline = deadline
         while mark not in self.buf:
             if len(self.buf) > limit:
                 return None
-            if not select.select([self.sock], [], [], self.wait())[0]:
+            left = self.wait()
+            if left <= 0:
+                return None
+            if not select.select([self.sock], [], [], left)[0]:
                 return None
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -427,10 +430,12 @@ class Conn:
         return head
 
     def read_exact(self, n, deadline=None):
-        if deadline is not None:
-            self.deadline = deadline
+        self.deadline = deadline
         while len(self.buf) < n:
-            if not select.select([self.sock], [], [], self.wait())[0]:
+            left = self.wait()
+            if left <= 0:
+                return None
+            if not select.select([self.sock], [], [], left)[0]:
                 return None
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -1093,6 +1098,120 @@ def selftest():
               f"L2 a head dribbled past the deadline is refused at the head: {e} "
               f"recvs={slow.recvs} of {-(-len(head) // 4)}")
 
+    # L5 real Conn stops when its deadline has passed (M2-F25): select with a
+    # zero timeout is a non-blocking poll and still reports a readable socket
+    # while bytes are queued, so both readers must stop before select when
+    # wait() is not positive, and deadline=None restores the per-wait clock
+    class SlowSock:
+        """A real socket that hands over at most `step` bytes per recv and moves
+        the arm's clock by `dt`: select still watches the real fd, no sleeping."""
+
+        def __init__(self, sock, step, dt, now):
+            self._s, self._step, self._dt, self._now = sock, step, dt, now
+
+        def fileno(self):
+            return self._s.fileno()
+
+        def recv(self, n):
+            chunk = self._s.recv(min(n, self._step))
+            if chunk:
+                self._now[0] += self._dt
+            return chunk
+
+    # queued bytes on a real socketpair when the clock is already past deadline
+    a, b = socket.socketpair()
+    try:
+        b.sendall(head)
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_until(b"\r\n\r\n", HEAD_MAX, 50.0) is None,
+              "L5 real Conn read_until returns None past deadline with bytes queued")
+    finally:
+        a.close()
+        b.close()
+    a, b = socket.socketpair()
+    try:
+        b.sendall(b"HELLO")
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_exact(5, 50.0) is None,
+              "L5 real Conn read_exact returns None past deadline with bytes queued")
+    finally:
+        a.close()
+        b.close()
+
+    # the reviewer's REAL_CONN_HEAD_DRIP and REAL_CONN_HELLO_DRIP shapes:
+    # 4 bytes per 5 s over a real socketpair stops at WAIT (30 s), not 65/85 s
+    a, b = socket.socketpair()
+    try:
+        b.sendall(head)
+        b.shutdown(socket.SHUT_WR)
+        now = [0.0]
+        c = Conn(SlowSock(a, 4, 5.0, now))
+        c.clock = lambda: now[0]
+        got_head = c.read_until(b"\r\n\r\n", HEAD_MAX, c.clock() + WAIT)
+        check(got_head is None and now[0] == WAIT,
+              f"L5 real Conn stops a head drip at WAIT: head={got_head is not None} now={now[0]}")
+    finally:
+        a.close()
+        b.close()
+    a, b = socket.socketpair()
+    try:
+        b.sendall(one)
+        b.shutdown(socket.SHUT_WR)
+        now = [0.0]
+        c = Conn(SlowSock(a, 4, 5.0, now))
+        c.clock = lambda: now[0]
+        try:
+            read_hello(c)
+            check(False, "L5 real Conn stops a ClientHello drip at WAIT")
+        except Refused as e:
+            check("stalled" in str(e) and now[0] == WAIT,
+                  f"L5 real Conn stops a ClientHello drip at WAIT: {e} now={now[0]}")
+    finally:
+        a.close()
+        b.close()
+
+    # a later call with deadline=None clears an expired deadline and waits again
+    a, b = socket.socketpair()
+    try:
+        b.sendall(b"AB\r\n")
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_until(b"\r\n", HEAD_MAX, 50.0) is None
+              and c.read_until(b"\r\n", HEAD_MAX) == b"AB"
+              and c.deadline is None and c.wait() == WAIT,
+              f"L5 read_until with deadline=None restores the per-wait clock: "
+              f"deadline={c.deadline} wait={c.wait()}")
+    finally:
+        a.close()
+        b.close()
+    a, b = socket.socketpair()
+    try:
+        b.sendall(b"CD")
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_exact(2, 50.0) is None
+              and c.read_exact(2) == b"CD"
+              and c.deadline is None and c.wait() == WAIT,
+              f"L5 read_exact with deadline=None restores the per-wait clock: "
+              f"deadline={c.deadline} wait={c.wait()}")
+    finally:
+        a.close()
+        b.close()
+
+    # bytes already buffered are still returned without waiting, even past deadline
+    buf_conn = Conn(None)
+    buf_conn.buf = b"AB\r\nCD"
+    buf_conn.clock = lambda: 100.0
+    check(buf_conn.read_until(b"\r\n", HEAD_MAX, 50.0) == b"AB"
+          and buf_conn.read_exact(2, 50.0) == b"CD",
+          "L5 bytes already in the buffer return past deadline without waiting")
+
     # a client that neither completes its message nor closes is refused where it
     # stalls, instead of holding this proxy's thread without end: an empty
     # handshake record moves the message nowhere, and every other record does
@@ -1320,6 +1439,27 @@ def selftest():
                             (f"!{quad}.", None)],
               f"L4 a name and a leading-dot rule still load, a deny rule is left as "
               f"it is: {got_rules}")
+        # L6 a leading dot is stripped once, and the bare name is the one
+        # checked (M2-F26): an address form under a dot and a doubled dot are
+        # Void, each naming its law, while a single leading-dot rule still loads
+        for rule_line, want in ((f".{quad}", "address form"),
+                                (".0x%08x" % 0x01010101, "address form"),
+                                ("." + ".".join(("1",) * 3), "address form"),
+                                ("..example.com", "isn't a host name")):
+            with open(pol_addr, "w") as f:
+                f.write("ok.test\n" + rule_line + "\n")
+            try:
+                load_policy(pol_addr)
+                check(False, f"L6 a leading-dot spelling that is not a host name is Void: "
+                             f"{rule_line!r}")
+            except Void as e:
+                check(want in str(e),
+                      f"L6 a leading-dot spelling that is not a host name is Void, naming "
+                      f"the law: {rule_line!r}: {e}")
+        with open(pol_addr, "w") as f:
+            f.write(".ok.test\n")
+        check(load_policy(pol_addr)[0] == [(".ok.test", None)],
+              "L6 a single leading-dot rule loads as before")
     finally:
         _sh.rmtree(addr_dir, ignore_errors=True)
 
