@@ -561,7 +561,7 @@ def read_root_refusal(host):
     except OSError as e:
         return f"can't be opened to see what it holds ({e.strerror or e})"
     try:
-        seen, capped = _read_walk(fd, host, 0, [0])
+        seen, capped = _read_walk(fd, host, 0, [READ_ENTRIES])
     finally:
         os.close(fd)
     if seen is not None:
