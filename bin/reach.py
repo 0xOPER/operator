@@ -206,18 +206,12 @@ def check_grant(prog, hosts):
 def check_read(prog, paths):
     """Refuses a read grant the charter doesn't cover (docs/charter.md, the read
     class): each directory is one the charter lists in [reach].read, or one inside
-    it. Finding names the fix. An entry that is not one clean absolute path is
-    refused by name before it is compared: an empty entry made `p.startswith(r + "/")`
-    true for every absolute path (M2-F1 part 3), and a trailing slash, a `//` or a
-    `.`/`..` segment reads as a different directory than the one the bind names."""
+    it. Finding names the fix. An entry of that list is one clean absolute host
+    directory or the charter is no law here: read_refusal says so (an empty entry
+    made `p.startswith(r + "/")` true for every absolute path, M2-F1 part 3), and
+    reach_of asks the charter's findings before this reads the list, so the one
+    law has one home. A second loop here would be unreachable through every door."""
     listed = reach_of(prog)["read"]
-    for r in listed:
-        if not (isinstance(r, str) and r.startswith("/") and r != "/"
-                and os.path.normpath(r) == r and "//" not in r):
-            raise Finding(f"read: [reach].read entry {r!r} is not one clean absolute host "
-                          "directory (an empty entry, a relative one, a trailing slash, `..` or "
-                          "a doubled slash): write the directory as this host spells it (the "
-                          "owner signs)")
     for p in paths:
         if not any(p == r or p.startswith(r + "/") for r in listed):
             raise Finding(f"read: {p!r} is outside the charter's read directories (listed: "
@@ -686,18 +680,23 @@ def selftest():
         refused(lambda: check_read(prog, ["/opt/datasets/x"]), "not_after has passed",
                 "R-standing and so does the read door")
         # R-read-empty an entry that is not one clean absolute path refuses by
-        # name: the empty entry made every absolute path covered (M2-F1 part 3)
+        # name, before any grant is compared: the empty entry made every
+        # absolute path covered (M2-F1 part 3). The law lives in read_refusal,
+        # which the charter's findings ask of every entry, and reach_of raises
+        # the first finding, so the refusal reaches every door
         for entry, why, label in [
-            ('""', "not one clean absolute host directory", "R-read-empty the empty entry"),
-            ('"relative/dir"', "not one clean absolute host directory", "R-read-empty a relative entry"),
-            ('"/opt/datasets/x/"', "not one clean absolute host directory", "R-read-empty a trailing slash"),
-            ('"/opt/datasets//x"', "not one clean absolute host directory", "R-read-empty a doubled slash"),
-            ('"/opt/datasets/x/../y"', "not one clean absolute host directory", "R-read-empty a `..` segment"),
-            ('"/"', "not one clean absolute host directory", "R-read-empty the host root"),
+            ('""', "is not an absolute host path", "R-read-empty the empty entry"),
+            ('"relative/dir"', "is not an absolute host path", "R-read-empty a relative entry"),
+            ('"/opt/datasets/x/"', "one clean absolute path", "R-read-empty a trailing slash"),
+            ('"/opt/datasets//x"', "one clean absolute path", "R-read-empty a doubled slash"),
+            ('"/opt/datasets/x/../y"', "one clean absolute path", "R-read-empty a `..` segment"),
+            ('"/"', "is the host's own /", "R-read-empty the host root"),
         ]:
             charter(f'schema = 1\nname = "st"\n[reach]\nread = [{entry}]\n')
             refused(lambda: check_read(prog, ["/any/path"]), why,
                     f"{label} refuses, and names the shape")
+            refused(lambda: policy(prog, ["pypi.org"]), why,
+                    f"{label} refuses the policy writer too")
         # H the declared rule (docs/charter.md): net.allow widens a grant the
         # seat already holds, inside the charter's number and lifetime; every
         # one is a row in the call log; a denied host, an address, a port and
