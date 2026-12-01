@@ -412,12 +412,14 @@ class Conn:
         return max(0.0, self.deadline - self.clock())
 
     def read_until(self, mark, limit, deadline=None):
-        if deadline is not None:
-            self.deadline = deadline
+        self.deadline = deadline
         while mark not in self.buf:
             if len(self.buf) > limit:
                 return None
-            if not select.select([self.sock], [], [], self.wait())[0]:
+            left = self.wait()
+            if left <= 0:
+                return None
+            if not select.select([self.sock], [], [], left)[0]:
                 return None
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -427,10 +429,12 @@ class Conn:
         return head
 
     def read_exact(self, n, deadline=None):
-        if deadline is not None:
-            self.deadline = deadline
+        self.deadline = deadline
         while len(self.buf) < n:
-            if not select.select([self.sock], [], [], self.wait())[0]:
+            left = self.wait()
+            if left <= 0:
+                return None
+            if not select.select([self.sock], [], [], left)[0]:
                 return None
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -1092,6 +1096,120 @@ def selftest():
         check("no request head" in str(e) and slow.recvs < -(-len(head) // 4),
               f"L2 a head dribbled past the deadline is refused at the head: {e} "
               f"recvs={slow.recvs} of {-(-len(head) // 4)}")
+
+    # L5 real Conn stops when its deadline has passed (M2-F25): select with a
+    # zero timeout is a non-blocking poll and still reports a readable socket
+    # while bytes are queued, so both readers must stop before select when
+    # wait() is not positive, and deadline=None restores the per-wait clock
+    class SlowSock:
+        """A real socket that hands over at most `step` bytes per recv and moves
+        the arm's clock by `dt`: select still watches the real fd, no sleeping."""
+
+        def __init__(self, sock, step, dt, now):
+            self._s, self._step, self._dt, self._now = sock, step, dt, now
+
+        def fileno(self):
+            return self._s.fileno()
+
+        def recv(self, n):
+            chunk = self._s.recv(min(n, self._step))
+            if chunk:
+                self._now[0] += self._dt
+            return chunk
+
+    # queued bytes on a real socketpair when the clock is already past deadline
+    a, b = socket.socketpair()
+    try:
+        b.sendall(head)
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_until(b"\r\n\r\n", HEAD_MAX, 50.0) is None,
+              "L5 real Conn read_until returns None past deadline with bytes queued")
+    finally:
+        a.close()
+        b.close()
+    a, b = socket.socketpair()
+    try:
+        b.sendall(b"HELLO")
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_exact(5, 50.0) is None,
+              "L5 real Conn read_exact returns None past deadline with bytes queued")
+    finally:
+        a.close()
+        b.close()
+
+    # the reviewer's REAL_CONN_HEAD_DRIP and REAL_CONN_HELLO_DRIP shapes:
+    # 4 bytes per 5 s over a real socketpair stops at WAIT (30 s), not 65/85 s
+    a, b = socket.socketpair()
+    try:
+        b.sendall(head)
+        b.shutdown(socket.SHUT_WR)
+        now = [0.0]
+        c = Conn(SlowSock(a, 4, 5.0, now))
+        c.clock = lambda: now[0]
+        got_head = c.read_until(b"\r\n\r\n", HEAD_MAX, c.clock() + WAIT)
+        check(got_head is None and now[0] == WAIT,
+              f"L5 real Conn stops a head drip at WAIT: head={got_head is not None} now={now[0]}")
+    finally:
+        a.close()
+        b.close()
+    a, b = socket.socketpair()
+    try:
+        b.sendall(one)
+        b.shutdown(socket.SHUT_WR)
+        now = [0.0]
+        c = Conn(SlowSock(a, 4, 5.0, now))
+        c.clock = lambda: now[0]
+        try:
+            read_hello(c)
+            check(False, "L5 real Conn stops a ClientHello drip at WAIT")
+        except Refused as e:
+            check("stalled" in str(e) and now[0] == WAIT,
+                  f"L5 real Conn stops a ClientHello drip at WAIT: {e} now={now[0]}")
+    finally:
+        a.close()
+        b.close()
+
+    # a later call with deadline=None clears an expired deadline and waits again
+    a, b = socket.socketpair()
+    try:
+        b.sendall(b"AB\r\n")
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_until(b"\r\n", HEAD_MAX, 50.0) is None
+              and c.read_until(b"\r\n", HEAD_MAX) == b"AB"
+              and c.deadline is None and c.wait() == WAIT,
+              f"L5 read_until with deadline=None restores the per-wait clock: "
+              f"deadline={c.deadline} wait={c.wait()}")
+    finally:
+        a.close()
+        b.close()
+    a, b = socket.socketpair()
+    try:
+        b.sendall(b"CD")
+        b.shutdown(socket.SHUT_WR)
+        c = Conn(a)
+        c.clock = lambda: 100.0
+        check(c.read_exact(2, 50.0) is None
+              and c.read_exact(2) == b"CD"
+              and c.deadline is None and c.wait() == WAIT,
+              f"L5 read_exact with deadline=None restores the per-wait clock: "
+              f"deadline={c.deadline} wait={c.wait()}")
+    finally:
+        a.close()
+        b.close()
+
+    # bytes already buffered are still returned without waiting, even past deadline
+    buf_conn = Conn(None)
+    buf_conn.buf = b"AB\r\nCD"
+    buf_conn.clock = lambda: 100.0
+    check(buf_conn.read_until(b"\r\n", HEAD_MAX, 50.0) == b"AB"
+          and buf_conn.read_exact(2, 50.0) == b"CD",
+          "L5 bytes already in the buffer return past deadline without waiting")
 
     # a client that neither completes its message nor closes is refused where it
     # stalls, instead of holding this proxy's thread without end: an empty
