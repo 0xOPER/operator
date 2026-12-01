@@ -124,8 +124,19 @@ def deny_lines(reach):
 
 
 def reach_of(prog):
-    """The charter's [reach] with its defaults. A program without a charter is closed."""
+    """The charter's [reach] with its defaults. A program without a charter is closed.
+    The charter is law only while it stands and parses (M2-F1 part 3): a charter with
+    any finding -- past [standing].not_after, a malformed [reach].read entry, an
+    unknown key -- refuses here, naming the first, so every door that reads the
+    charter through this one (check_grant, check_read, policy, allow, declared_of)
+    refuses with it. Without this, a charter whose date had passed still bound read
+    directories and opened egress."""
     doc = env_mod.charter(prog)
+    if doc is not None:
+        bad = env_mod.charter_findings(doc, prog)
+        if bad:
+            raise Finding(f"{prog}/charter.toml: {bad[0]}"
+                          + (f" (and {len(bad) - 1} more)" if len(bad) > 1 else ""))
     reach = doc.get("reach") if doc is not None and isinstance(doc.get("reach"), dict) else {}
     max_, ttl = reach.get("declared_max", 0), reach.get("declared_ttl", DEFAULT_TTL)
     return {"profile": reach.get("profile", "closed"),
@@ -195,8 +206,18 @@ def check_grant(prog, hosts):
 def check_read(prog, paths):
     """Refuses a read grant the charter doesn't cover (docs/charter.md, the read
     class): each directory is one the charter lists in [reach].read, or one inside
-    it. Finding names the fix."""
+    it. Finding names the fix. An entry that is not one clean absolute path is
+    refused by name before it is compared: an empty entry made `p.startswith(r + "/")`
+    true for every absolute path (M2-F1 part 3), and a trailing slash, a `//` or a
+    `.`/`..` segment reads as a different directory than the one the bind names."""
     listed = reach_of(prog)["read"]
+    for r in listed:
+        if not (isinstance(r, str) and r.startswith("/") and r != "/"
+                and os.path.normpath(r) == r and "//" not in r):
+            raise Finding(f"read: [reach].read entry {r!r} is not one clean absolute host "
+                          "directory (an empty entry, a relative one, a trailing slash, `..` or "
+                          "a doubled slash): write the directory as this host spells it (the "
+                          "owner signs)")
     for p in paths:
         if not any(p == r or p.startswith(r + "/") for r in listed):
             raise Finding(f"read: {p!r} is outside the charter's read directories (listed: "
