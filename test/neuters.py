@@ -486,12 +486,10 @@ NEUTERS = [
      "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
      "                          \"no room for its extensions length\")",
      "        if False:\n            pass"),
-    ("EP-hello-extbody", EP, "        if end > len(body):",
+    ("EP-hello-extbody", EP, "        if end != len(body):",
      "        if False:"),
     ("EP-hello-extend", EP, "            if p + 4 + elen > end:",
      "            if False:"),
-    ("EP-hello-sni", EP, "                if 5 + n > len(ext):",
-     "                if False:"),
     ("EP-hello-snilen", EP, "                if len(ext) < 5:",
      "                if False:"),
     ("EP-hello-named", EP, "        if name is None or name.lower().rstrip(\".\") != host:",

@@ -304,9 +304,9 @@ def sni(msg):
                           "no room for its extensions length")
         end = p + 2 + int.from_bytes(body[p:p + 2], "big")
         p += 2
-        if end > len(body):
+        if end != len(body):
             raise Refused("a ClientHello that says more than it carries: "
-                          "its extensions run past its body")
+                          "its extensions do not end where its body does")
         while p + 4 <= end:
             etype = int.from_bytes(body[p:p + 2], "big")
             elen = int.from_bytes(body[p + 2:p + 4], "big")
@@ -316,19 +316,29 @@ def sni(msg):
             if etype == 0xfe0d:
                 raise Refused("the ClientHello carries encrypted ClientHello (ECH): "
                               "the name it shows is not the name it reaches")
-            if etype == 0 and name is None:
+            if etype == 0:
+                if name is not None:
+                    raise Refused("a ClientHello that says more than it carries: "
+                                  "it carries more than one server name")
                 ext = body[p + 4:p + 4 + elen]
                 if len(ext) < 5:
                     raise Refused("a ClientHello that says more than it carries: "
                                   "its server name extension is too short")
+                list_len = int.from_bytes(ext[0:2], "big")
+                if 2 + list_len != len(ext):
+                    raise Refused("a ClientHello that says more than it carries: "
+                                  "its server name list does not fill its extension")
                 if ext[2] != 0:
                     return None
                 n = int.from_bytes(ext[3:5], "big")
-                if 5 + n > len(ext):
+                if list_len != 3 + n:
                     raise Refused("a ClientHello that says more than it carries: "
-                                  "its server name runs past the extension")
+                                  "its server name list holds more than one entry")
                 name = ext[5:5 + n].decode("ascii")
             p += 4 + elen
+        if p != end:
+            raise Refused("a ClientHello that says more than it carries: "
+                          "its extension list has trailing bytes")
     except (IndexError, UnicodeDecodeError):
         return None
     return name
@@ -1115,11 +1125,11 @@ def selftest():
 
     for label, rec, want in (
             ("an extensions block past the message", bumped(one, extlen_at, 4),
-             "past its body"),
+             "do not end where its body does"),
             ("an extension past the extension list",
              bumped(one, sni_span(one)[0] + 2, 4), "past the extension list"),
-            ("a server name past its extension",
-             bumped(one, sni_span(one)[0] + 7, 0x40), "server name runs past")):
+            ("a server name list longer than its extension",
+             bumped(one, sni_span(one)[0] + 4, 0x40), "server name list does not fill")):
         v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + rec)
         check(v[0] == "refused" and "says more than it carries" in v[1] and want in v[1],
               f"K2 {label} is refused: {v}")
@@ -1143,7 +1153,7 @@ def selftest():
              "no room for its extensions length"),
             ("an extensions length past its body",
              msg_of(head + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + b"\x00\x05"),
-             "past its body"),
+             "do not end where its body does"),
             ("a server name extension too short",
              msg_of_ext(b"\x00\x00\x00\x02\x00\x00"), "too short")):
         v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + b"\x16\x03\x01"
@@ -1156,6 +1166,69 @@ def selftest():
     except Refused as e:
         check("runs past the message" in str(e),
               f"K2 a message length past what arrived is refused: {e}")
+
+    # L3 the parser's last questions (M2-F23): the reviewer's C1 to C4 and C6.
+    # Every shape is refused by name, before anything is resolved or connected
+    def sni_ext(name, list_len=None, ntype=0):
+        """A server name extension body: list_len | type | name_len | name."""
+        entry = bytes([ntype]) + len(name).to_bytes(2, "big") + name
+        n = len(entry) if list_len is None else list_len
+        return n.to_bytes(2, "big") + entry
+
+    def with_exts(*exts):
+        block = b"".join(t.to_bytes(2, "big") + len(b).to_bytes(2, "big") + b
+                         for t, b in exts)
+        return msg_of(b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                      + b"\x01\x00" + len(block).to_bytes(2, "big") + block)
+
+    for label, m, want in (
+            # PROBE_C1: list_len 0, then the entry
+            ("C1 a server name list of length 0 then an entry",
+             with_exts((0, sni_ext(b"ok.test", list_len=0))),
+             "server name list does not fill its extension"),
+            # PROBE_C2: two entries in one extension
+            ("C2 two server names in one extension",
+             with_exts((0, (3 + len(b"ok.test") + 3 + len(b"no.test")).to_bytes(2, "big")
+                        + b"\x00" + len(b"ok.test").to_bytes(2, "big") + b"ok.test"
+                        + b"\x00" + len(b"no.test").to_bytes(2, "big") + b"no.test")),
+             "server name list holds more than one entry"),
+            # PROBE_C3: two SNI extensions
+            ("C3 two server name extensions",
+             with_exts((0, sni_ext(b"ok.test")), (0, sni_ext(b"no.test"))),
+             "more than one server name"),
+            # PROBE_C4: list_len past the extension
+            ("C4 a server name list longer than its extension",
+             with_exts((0, sni_ext(b"ok.test", list_len=3 + 7 + 40))),
+             "server name list does not fill its extension"),
+            # a name entry whose type is not a host name reads as no name, as
+            # before: it is not a name this proxy may match against the host
+            ("an entry that is not a host name",
+             with_exts((0, sni_ext(b"ok.test", ntype=1))), "no name")):
+        if want == "no name":
+            check(sni(m) is None, f"K2 {label} reads as no name")
+            continue
+        try:
+            read = sni(m)
+            check(False, f"K2 {label} is refused: read {read!r}")
+        except Refused as e:
+            check("says more than it carries" in str(e) and want in str(e),
+                  f"K2 {label} is refused: {e}")
+
+    # PROBE_C6: one to three bytes left over after a valid SNI extension are
+    # refused by name, not walked past
+    for left in (b"\x00", b"\x00\x00", b"\x00\x00\x00"):
+        block = (0).to_bytes(2, "big") + len(sni_ext(b"ok.test")).to_bytes(2, "big") \
+            + sni_ext(b"ok.test")
+        m = msg_of(b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                   + b"\x01\x00" + (len(block) + len(left)).to_bytes(2, "big")
+                   + block + left)
+        try:
+            read = sni(m)
+            check(False, f"K2 {len(left)} bytes left over in the extension list are "
+                         f"refused: read {read!r}")
+        except Refused as e:
+            check("trailing bytes" in str(e),
+                  f"K2 {len(left)} bytes left over in the extension list are refused: {e}")
 
     # L an address is never a host name (review M2-F16): a resolver reads these
     # as IPv4 addresses, so under `*` a deny rule for the name it stands for
