@@ -2659,9 +2659,11 @@ NEUTERS = [
      '        if fn.name in parent_only:\n'
      '            out += [(fn.name, ln) for ln in _parent_rebindings(fn)]\n',
      '        pass\n'),
+    # the seal's own git lines are a closed list: a subcommand added to
+    # SEAL_SCRIPT must fail the suite, so this row adds one (M2-F10)
     ('SP-git-seal-list', 'bin/spawn.py',
-     '            check(seal_cmds == SEAL_GIT_COMMANDS,\n',
-     '            check(True,\n'),
+     '  git read-tree "$s" 2>/dev/null || { echo seal-failed; exit 0; }\n',
+     '  git push --force "$s" 2>/dev/null || { echo seal-failed; exit 0; }\n'),
 
     # --- the rule of two for the older seat key ro (M2): beside a network grant its
     # door (ro_binds) is the same exfiltration path a read grant is, so it asks for
