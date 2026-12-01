@@ -74,7 +74,9 @@ fire_control() {  # <repo>: git run in this repository on the host, every catego
   # the smart transport's proxy: git runs the script itself
   git -C "$R" ls-remote git://plant.test/x >/dev/null 2>&1 || true
   # the pager, which git runs only with a terminal: a pty of the control's own
-  script -q /dev/null git -C "$R" --paginate log -1 >/dev/null 2>&1 || true
+  # (`script -c` gives the command the pty as its stdin; the bare form does not,
+  # measured -- git then sees no terminal and never pages)
+  script -q /dev/null -c "git -C '$R' --paginate log -1" >/dev/null 2>&1 || true
   # the process filter last: git runs it and the add fails after it fires
   if [ -n "$proc" ]; then
     git -C "$R" config filter.evil.process "$proc"
