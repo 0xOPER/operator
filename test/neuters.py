@@ -2682,6 +2682,19 @@ NEUTERS = [
      'git -C /w/repo status --short >/dev/null 2>&1\ntouch /seal/SEAL-GIT-RAN\n',
      'test/planted-hook-walk.sh'),
 
+    # M2-F18: the egress grant is today's, read from the ruled team for the
+    # seat, and only for an adapter that proves the network class -- clone_for's
+    # law, line for line; attempt.json opens nothing by itself
+    ('SP-egress-today-team', 'bin/spawn.py',
+     '        if not seat.get("network"):\n            return None\n'
+     '        if "network" not in (adapter_manifest(seat.get("adapter") or "stub")\n',
+     '        if False:\n            return None\n'
+     '        if "network" not in (adapter_manifest(seat.get("adapter") or "stub")\n'),
+    ('SP-egress-today-class', 'bin/spawn.py',
+     '        if "network" not in (adapter_manifest(seat.get("adapter") or "stub")\n'
+     '                             .get("tested_classes") or []):\n',
+     '        if False:\n'),
+
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
     # (tracked.json without the hidden names) instead of asking the attempt's
