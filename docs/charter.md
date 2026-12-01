@@ -377,9 +377,17 @@ legs. It plants what a writable `.git` could plant after a real turn and runs
 the real delivery chain (seal, gate, collect, candidate); it drives the
 turned attempt again through the engine's own verb (`spawn.py adapter`); and
 in a clone it lets the worker's own turn plant from inside the jail, then
-runs the chain again. Nothing may fire on the host. A control shows the
-plants are live, and `--sabotage` shows that each leg can fail. A static half
-backs the walk: `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
+runs the chain again, collect and the re-drive included. Nothing may fire on
+the host. A control shows the plants are live, and it shows every one of them
+fire: the default `.git/hooks` set and a relative `core.hooksPath` set, the
+fsmonitor, pager, ssh command, git proxy, credential helper, the include and
+the includeIf, an alias, `url.*.insteadOf`, and the clean, smudge and process
+filters with the diff command. `--sabotage` shows that each leg can fail: the
+collector, the re-drive's prepare, the gate, the candidate, the seal of a
+clone, and a seal jail that runs git inside itself -- the last by the mark it
+leaves in the one mount that jail can write, since the walk's marker directory
+is not mounted there. A static half backs the walk: `GIT_FUNCTIONS` and
+`GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
 say where engine git lives (the helpers, the build's own repositories, and
 after the build the run's parent only), and the selftest refuses a git call
 anywhere else in the module. It sees every road to git: a call through a
