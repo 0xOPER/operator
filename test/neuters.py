@@ -3357,9 +3357,19 @@ NEUTERS = [
      'bin/contract.py --first-level'),
     # Retexted 2026-12-01 (WP-P, the second review's M3-F23): the fence is remembered
     # (its marker and its length), the in-code branch reads it. Same law, same test.
+    ('FT-docs-code', FT,
+     '        if fence is not None:\n            closed = stripped.rstrip()',
+     '        if False:\n            closed = stripped.rstrip()',
+     'bin/init.py --selftest'),
     # the fence is remembered (its marker and its length); only the same marker closes
     # the block (the second review's M3-F23)
+    ('FT-docs-fence', FT,
+     '        m = FENCE.match(stripped)',
+     '        m = None', 'bin/init.py --selftest'),
     # the placeholder scan reads the prose and the headings, never the code
+    ('FT-docs-prose', FT,
+     '    hit = PLACEHOLDERS.search(prose)',
+     '    hit = PLACEHOLDERS.search(text)', 'bin/init.py --selftest'),
     # the two guards the second reviewer's step 8 found without rows (M3-F34 part 2)
     ('FT-docs-title', FT,
      '    if not titles:',

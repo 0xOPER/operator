@@ -235,6 +235,22 @@ def selftest():
               and rc_none == 1 and "empty" in err_none,
               f"A2 a placeholder, a heading that is only code, and nothing at all are red: "
               f"{err_todo} {err_code} {err_none}")
+        # A2b the fence law (the second review's M3-F23): a document with no prose
+        # cannot pass on its code's headings and words -- the ~~~ inside a ``` block
+        # used to end the code, and the code's words counted; and a placeholder in a
+        # code example is not one left in the text: the scan reads the prose and the
+        # headings, never the code
+        rc_fence, err_fence = docs_rc(
+            "# The feature\n\n## What it does\n\n```python\n"
+            "def f():\n    ~~~\n    these words are the code's own and the toggle counts "
+            "them as prose, one two three four five six seven eight nine ten eleven "
+            "twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
+            "twentyone twentytwo twentythree twentyfour twentyfive twentysix\n    ~~~\n```\n")
+        rc_codeph, err_codeph = docs_rc(real_doc + "\n```python\n# the old name is kept "
+                                        "as an alias: xxx_old_name(a, b)\n```\n")
+        check(rc_fence == 1 and "words of prose" in err_fence and rc_codeph == 0,
+              f"A2b a fence-bypass document reds and a placeholder in code greens: "
+              f"{err_fence} rc_codeph={rc_codeph} {err_codeph}")
 
         # B a second init over the same dir writes nothing, loses nothing
         doc2 = cmd_init(d, "feature", None, None)
