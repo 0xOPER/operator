@@ -673,6 +673,31 @@ def selftest():
         check(reach_of(prog)["read"] == [], "R a charter with no read list covers nothing")
         refused(lambda: check_read(prog, ["/opt/datasets/x"]), "outside the charter's read directories",
                 "R a profile alone opens no read")
+        # R-standing the charter is law only while it stands and parses
+        # (M2-F1 part 3): every door reads it through reach_of, so a charter
+        # with a finding refuses there, naming it -- past [standing].not_after
+        # the doors bound read directories and opened egress before this
+        charter('schema = 1\nname = "st"\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+                '[reach]\nprofile = "dev"\nread = ["/opt/datasets/x"]\n')
+        refused(lambda: reach_of(prog), "not_after has passed",
+                "R-standing a charter past its not_after refuses at the door that reads it")
+        refused(lambda: policy(prog, ["pypi.org"]), "not_after has passed",
+                "R-standing the policy writer refuses too: no egress under an expired charter")
+        refused(lambda: check_read(prog, ["/opt/datasets/x"]), "not_after has passed",
+                "R-standing and so does the read door")
+        # R-read-empty an entry that is not one clean absolute path refuses by
+        # name: the empty entry made every absolute path covered (M2-F1 part 3)
+        for entry, why, label in [
+            ('""', "not one clean absolute host directory", "R-read-empty the empty entry"),
+            ('"relative/dir"', "not one clean absolute host directory", "R-read-empty a relative entry"),
+            ('"/opt/datasets/x/"', "not one clean absolute host directory", "R-read-empty a trailing slash"),
+            ('"/opt/datasets//x"', "not one clean absolute host directory", "R-read-empty a doubled slash"),
+            ('"/opt/datasets/x/../y"', "not one clean absolute host directory", "R-read-empty a `..` segment"),
+            ('"/"', "not one clean absolute host directory", "R-read-empty the host root"),
+        ]:
+            charter(f'schema = 1\nname = "st"\n[reach]\nread = [{entry}]\n')
+            refused(lambda: check_read(prog, ["/any/path"]), why,
+                    f"{label} refuses, and names the shape")
         # H the declared rule (docs/charter.md): net.allow widens a grant the
         # seat already holds, inside the charter's number and lifetime; every
         # one is a row in the call log; a denied host, an address, a port and
