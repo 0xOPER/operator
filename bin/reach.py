@@ -41,6 +41,7 @@ import datetime
 import fcntl
 import hashlib
 import hmac
+import importlib.util
 import io
 import ipaddress
 import json
@@ -394,7 +395,26 @@ def declared_of(prog, now=None):
     return out[:reach["declared_max"]]
 
 
+_PROXY = None
+
+
+def _proxy_mod():
+    """Load bin/egress-proxy.py once so reach and the proxy share one address-form law."""
+    global _PROXY
+    if _PROXY is None:
+        spec = importlib.util.spec_from_file_location(
+            "egress_proxy", os.path.join(ROOT, "bin", "egress-proxy.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PROXY = mod
+    return _PROXY
+
+
 def _is_address(host):
+    """True when `host` is an IPv4 address form (through egress-proxy.py's
+    structural test: dotted, octal, hex or short integer) or an IP literal."""
+    if _proxy_mod().is_address_form(host):
+        return True
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -1276,6 +1296,31 @@ def selftest():
             e_b2 = allow(prog_b, "w", "cross-lock.example", by="op")
             check(e_b2["host"] == "cross-lock.example",
                   f"D4 once prog A releases the shared lock, prog B declares: {e_b2}")
+            # A address forms at allow() and declared_of() (M2-F16, reach half):
+            # _is_address shares egress-proxy.py's is_address_form so alternate
+            # IPv4 notations are refused at both doors as not a bare host name.
+            # Spell them from parts: this tree carries no public IP literals.
+            alog = os.path.join(vdir, "addr.tsv")
+            os.environ["CALL_LOG_FILE"] = alog
+            addr_shapes = (".".join(("1",) * 4), "0x%08x" % 0x01010101, str(0x01010101),
+                           ".".join(("1", "1")), ".".join(("0177", "0", "0", "1")))
+            for cand in addr_shapes:
+                check(_is_address(cand) and _proxy_mod().is_address_form(cand),
+                      f"A _is_address agrees with egress-proxy.is_address_form on {cand}")
+                refused(lambda h=cand: allow(prog, "w", h),
+                        "isn't a bare host name: no port, no address",
+                        f"A allow() refuses address form {cand}")
+                forge(cand)
+            check(not _is_address("ok-addr.example") and not _proxy_mod().is_address_form("ok-addr.example"),
+                  "A ordinary host name is not an address form")
+            check(declared_of(prog) == []
+                  and not any(any(c in ln for c in addr_shapes)
+                              for ln in policy(prog, ["api.example.org"], seat="w")),
+                  f"A declared_of() refuses every address form: {declared_of(prog)}")
+            e_ok = allow(prog, "w", "ok-addr.example", by="op")
+            check([d["host"] for d in declared_of(prog)] == ["ok-addr.example"]
+                  and e_ok["host"] == "ok-addr.example",
+                  f"A ordinary host name still declares and stays live: {e_ok}")
         finally:
             if old_tok is None:
                 os.environ.pop("CALL_LOG_TOKEN", None)
