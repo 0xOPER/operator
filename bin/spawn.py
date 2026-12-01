@@ -5340,8 +5340,10 @@ def selftest():
               f"R the seat's read grant rides the attempt's meta: {meta_load(a_rd).get('read')}")
         rd_argv = worker_argv(a_rd, ["/bin/sh", "-c", "true"], "/no-etc")
         rd_i = rd_argv.index(rd_x) if rd_x in rd_argv else -1
-        check(rd_argv.count(rd_x) == 1 and rd_i > 0 and rd_argv[rd_i - 1] == "--ro-bind-fd"
-              and rd_argv[rd_i + 1] == rd_x,
+        # rd_i is the flag's own ordinal, not the path's: the pair is
+        # "--ro-bind-fd <fd> <path>", so the path follows the fd
+        check(rd_argv.count(rd_x) == 1 and rd_i > 1 and rd_argv[rd_i - 2] == "--ro-bind-fd"
+              and rd_argv[rd_i - 1].isdigit(),
               f"R the jail carries each read directory read-only, through the descriptor the "
               f"check opened, at its own path: {[a for a in rd_argv if 'spawn-read.' in a]}")
 
