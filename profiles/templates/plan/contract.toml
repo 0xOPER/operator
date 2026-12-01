@@ -8,6 +8,14 @@
 # program's (checks/ of the program, outside what the planner seat may write).
 # An oracle here once named a `checks/` directory of the WORK repository that
 # the rows never read, so on any repository without one every row was VOID.
+#
+# Red until a plan exists: the lint and the forge rows read plan.md, so each
+# is anchored by expect_base_fail (their base probe is red on the base commit,
+# where no plan has been written yet). Their control, goals.control, runs the
+# two tools themselves over the control plan the program holds beside them
+# (checks/control-plan.md): it is green exactly when the tools run, reads no
+# goal of the work's plan, and never requires a goal's check to pass before
+# its goal is met -- an honest plan's checks fail until the work is done.
 schema = 2
 
 [[row]]
@@ -17,21 +25,20 @@ desc = "every goal is a row with a check that can FAIL: no trivial cmds, no scaf
 kind = "run"
 seat = "planner"
 reviewer = "auditor"
-cmd = "python3 -I $PROG/checks/goals_lint.py plan.md"
+cmd = "python3 -I \"$PROG/checks/goals_lint.py\" plan.md"
 evidence = "author-reachable"
+expect_base_fail = true
 control = "goals.control"
 
 [[row]]
 id = "goals.control"
 stage = "plan"
-desc = "the honest plan passes its own goal checks (the twin: a forge row whose control can't pass proves nothing)"
+desc = "both tools hold over the control plan the program ships (the twin: a forge row whose control can't pass proves nothing)"
 kind = "run"
 seat = "planner"
 reviewer = "auditor"
-cmd = "python3 -I $PROG/checks/goals_forge.py plan.md --control"
+cmd = "python3 -I \"$PROG/checks/goals_forge.py\" --control"
 evidence = "author-reachable"
-# red until a plan exists: the anchor the control of the rows above and below needs
-expect_base_fail = true
 
 [[row]]
 id = "goals.forge"
@@ -40,6 +47,7 @@ desc = "the auditor's forge test: a known-hollow goal planted in the plan must f
 kind = "run"
 seat = "planner"
 reviewer = "auditor"
-cmd = "python3 -I $PROG/checks/goals_forge.py plan.md --plant-forge"
+cmd = "python3 -I \"$PROG/checks/goals_forge.py\" plan.md --plant-forge"
 evidence = "author-reachable"
+expect_base_fail = true
 control = "goals.control"

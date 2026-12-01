@@ -23,5 +23,5 @@ kind = "run"
 seat = "reviewer"
 reviewer = "writer"
 deps = ["impl"]
-cmd = "python3 -I $PROG/checks/docs_check.py docs/feature.md"
+cmd = "python3 -I \"$PROG/checks/docs_check.py\" docs/feature.md"
 expect_base_fail = true

@@ -609,14 +609,30 @@ More power to act needs stronger evidence law, not weaker.
   are runner configs. A green run row runs once more against each. A green that stays green on either
   wears `reviewed-only` on its filed result (`twin=hollow-green` or
   `line=line-green` in the call log), in the task's receipts, beside the row in
-  the reviewer's pack, and as the weakest link of every task that rests on the
-  row. So `sealed` promises this much: the check went red on both hollow twins
+  the reviewer's pack, and as the weakest link of every task that rests on
+  the row. So `sealed` promises this much: the check went red on both hollow twins
   before it was green on the candidate. A check that needs one byte, one line,
   or any letter or digit of a file the seal does not pin is caught; one that
   needs a specific word of a file is not, and that weakness rides the review.
-  One class runs the one-line twin alone: a linter or a type check (the derived
-  `lint.*`, `type.*`, `vet.go`), because nothing is wrong with an empty file
-  and its empty twin stayed green whatever it measured. A `git` row is its
+  On a row with an oracle, a sealed green runs once more against a third twin,
+  the candidate's export with every oracle body one line of text and the
+  candidate's own bodies untouched: a green that stays green there never read
+  what the seal pins, and the pin decided nothing, so the row is
+  `reviewed-only` with the twin named (`oracle=oracle-green`).
+  `sealed` means the check was shown to read the pinned oracle; measured, never
+  by a list of shapes (the second review's M3-F17). A twin that timed out
+  (rc 124 to 127) is a third verdict, named (`hollow-timeout`, `line-timeout`,
+  `oracle-timeout`), never a red -- a timed-out mutant is not a kill is the M3
+  review's N6, and the same ruling holds for a twin -- and an unmeasured twin
+  is never clean: the row reads `reviewed-only` and its line names the twin. A
+  kept green of a row with an oracle carries the third mark, or the engine
+  files the result again; a row with no oracle runs no oracle twin and files
+  no mark for it.
+  One class runs the one-line twin in place of the empty one: a linter or a type
+  check (the derived `lint.*`, `type.*`, `vet.go`), because nothing is wrong
+  with an empty file and its empty twin stayed green whatever it measured; one
+  of them that pins an oracle runs the oracle twin too, as any row with an
+  oracle does (the second review's M3-F17). A `git` row is its
   own hollow twin, `forbid` or not: its check reads the diff's paths, the same
   whatever the bodies hold, so it is `reviewed-only` by its shape and on its
   result (before, a dummy `forbid` read `author-reachable`, and `evaluate`
@@ -753,16 +769,50 @@ More power to act needs stronger evidence law, not weaker.
   on a four-byte file. Built: it now reads the document
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
   least 40 words of prose, no placeholder), so four bytes with a heading are
-  red. The plan template's lint refuses a goal check that only asks that a
-  path exists or holds a byte, its forge plants those hollows beside the
-  always-true one, and its sample goals run tests. The plan template's rows
+  red; the fence that opened a code block is remembered (its marker and its
+  length) and only the same marker, at least as long, closes it -- a `~~~`
+  inside a ``` block ends nothing -- and the placeholder scan reads the prose
+  and the headings, never the code (the second review's M3-F23). The plan
+  template's lint refuses a goal check that only asks that a path exists or
+  holds a byte, and measures what it cannot read: a goal's check is measured
+  twice, in an empty tree (the paths it names exist with no body) and in a
+  one-line tree (the engine's own one-line twin, a glob matched with two names
+  per `*`); green on either is refused, a chain separator that throws a
+  failing command's rc away before a trivial or echoing command is refused by
+  shape, and a check that did not finish is refused as not measured -- an
+  unmeasured check is never passed. The lint's and the forge's limits are said
+  where they are written: a check that reads a file which already exists and
+  will not change passes every measurement, and a check that needs exactly N
+  lines passes for an N the trees do not plant. A plan's commands run only
+  inside the check jail (a UTS namespace named `engine-jail`): reading a plan
+  and refusing it by shape stays possible anywhere, and both tools refuse the
+  rest, naming how to run them (through `contract.py`, or the room a suite
+  builds). The plan template's forge plants every known hollow into EVERY
+  goal's check, spliced inside the goal's own span by offsets, and re-lints
+  each; its control runs the two tools themselves over a control plan the
+  program ships (`checks/control-plan.md`, outside what the planner seat may
+  write), green exactly when the tools run -- nothing in the template requires
+  a goal's check to pass before its goal is met (the second review's M3-F16;
+  red until a plan exists is `expect_base_fail` on the rows that read
+  `plan.md`). The plan template's rows
   carry no oracle and read `author-reachable`: what they read of the work is
   the author's own plan, and the lint and the forge are the program's. Their
   oracle used to name a `checks/` directory of the work repository that the
   rows never read, so on any repository without one every row was VOID (the
-  M3 review's F9); the control is anchored by `expect_base_fail` instead, red
-  until a plan exists. The research template's citation row is red on
-  a report with nothing to verify. Every shipped template's rows go red on
+  M3 review's F9). The research template's citation row is red on
+  a report with nothing to verify, and a blockquote is one unit: its marker
+  verifies every line of the block, a fabricated line whose marker sits on
+  another line is red with the line named, an indented honest quote verifies
+  like any other, and the manifest is a set of (body hash, URL) pairs written
+  one way and read the same way -- a manifest whose columns are not the
+  writer's refuses rather than guessing, and a `#fragment` is stripped before
+  a URL is matched (the second review's M3-F20). The research template is
+  consistent about where `checks/` lives: its rows pin the work repository's
+  `checks/` at the base commit and run the pinned copy from the export
+  (`python3 -I checks/...`), never the program's own `$PROG/checks`; `init`
+  says to commit `checks/` before the base commit, and `contract.py lint`
+  names a repository without one as a finding with that fix, where it used to
+  be a VOID when a row ran (the second review's M3-F21). Every shipped template's rows go red on
   the hollow twin of an honest candidate, the plan template's on a repository
   with no `checks/` directory (the first-level arms D8, D9, D10 of
   `bin/contract.py`).
@@ -840,6 +890,16 @@ control is removed.
 |---|---|---|
 | credential broker | a prompt-injected worker exfiltrates the key | the canary walk, the topology drill, the broker selftest |
 | the one-line twin | a check that needs one byte, one line or any letter of a file the seal does not pin (`test -s`, `grep -q .`, `wc -c`, a one-liner counting bytes) went red on the empty twin and read `sealed` on any file with a body; the plan template's lint blessed it | rows `CT-line-body`, `CT-line-build`, `CT-line-run`, `CT-line-verdict`, `CT-line-label`, `CT-line-refuse`, `CT-line-kept`, `CT-line-receipt`, `CT-line-receipt-kept`, `PL-one-byte-shapes`, `PL-one-byte-measure`, `PL-forge-onebyte` (`test/evidence-check.py`, `test/plan-template-check.sh`, the first levels of `contract.py`, `run.py` and `derive.py`) |
+| sealed means the check was shown to read its pinned oracle | a check that read anything but the oracle went red on both hollow twins and earned `sealed` (a wrong file, a glob that names no pinned path, a stat of `$PROG`); a twin that timed out read as a red; a pinned FILE oracle was never hollowed, so a check that read it stayed green; a derived linter with an oracle ran no oracle twin; and an oracle twin that emptied the candidate's own bodies too let a check that read the work keep `sealed` without ever reading the pin | rows `CT-oracle-twin-build`, `-cand`, `-blob`, `-run`, `-verdict`, `-label`, `-kept`, `CT-lint-twin`, `-run`, `CT-twin-timeout`, `-label` (`test/evidence-check.py`, arms OC1 to OC6; `bin/contract.py --first-level`, arm N4g) |
+| a goal's check is measured twice, and an unmeasured check never passes | the plan template's lint measured one tree only, so a check green where the work is absent passed, a check it could not measure printed a note and passed, and a glob named nothing in the synthetic trees | rows `PL-empty-tree`, `PL-not-measured`, `PL-glob-match`, `PL-trivial-tail`, `PL-trivial-head2` (`test/plan-template-check.sh`) |
+| a plan's commands run only inside the check jail | the plan template's lint and forge ran a model-written plan's commands bare on the host, and no environment variable could say `jailed` | rows `PL-jail-lint`, `PL-jail-forge` (`test/plan-template-check.sh`) |
+| the plan template's control is the tools over the fixture the program ships | the control ran every goal's check where the plan lives, the shipped plan failed its own control, and a plan passed only by carrying checks that already pass | rows `FT-plan-control-wired`, `FT-plan-control-fixture`, `FT-plan-first-level-control` (`bin/init.py --selftest`; `bin/contract.py --first-level`, arm D9; `test/plan-template-check.sh` runs the control and a sabotage of it) |
+| the forge hollows every goal, inside its own span, and leaves no scratch | `--plant-forge` hollowed `goals[0]` alone, rewrote the first textual match in the whole file (prose included), and leaked `/tmp/forge.*` | rows `FT-plan-second-goal`, `PL-forge-span`, `PL-forge-tmpdir` (`test/plan-template-check.sh`) |
+| every line of a blockquote is verified; the manifest is pairs, written one way and read the same way | a fabricated quote whose `[n]` sat on another line passed, an indented honest quote was refused as unparseable, the second run of the fetch swapped the manifest's columns and reded every saved citation, and two anchors of one page overwrote each other | rows `RT-quote-block`, `RT-quote-verbatim`, `RT-unparseable`, `RT-manifest-seal`, `RT-manifest-pairs`, `RT-fragment`, `RT-numbered-map`, `RT-unfetched` (`bin/contract.py --first-level`, arm D8; `test/citation-seal-check.sh`) |
+| a template is consistent about where `checks/` lives | the research template pinned a `checks/` of the work repository its rows never read and ran the program's own copy; on any repository without one every row was VOID at run time | rows `FT-plan-oracle`, `FT-research-pinned`, `FT-research-first-level-oracle`, `CT-lint-oracle-pin` (`bin/init.py --selftest`, arms E3, E4; `bin/contract.py --first-level`, arm D8); `contract.py lint` names a missing oracle at the pin with the fix |
+| the wildcard's fetcher is the shipped one -- the copy that actually runs | the wildcard's guard hashed the program's copy while the inputs staged the work repository's, and the fetch command read `$PROG/checks` while the staged copy was what the guard read, so a candidate could fetch anything at the tip | rows `CT-wildcard`, `CT-wildcard-fs-hash`, `CT-wildcard-landed` (`bin/contract.py --first-level`, arm N3b) |
+| the hook instance quotes its paths | a log path with a space rendered a hook that died (`with: command not found`), and a `;` or a `$()` in the path ran a command on the host | rows `IN-hook-quote`, `IN-hook-ctl` (`bin/init.py --selftest`) |
+| the fence is remembered, and the placeholder scan reads the prose | a `~~~` inside a ``` block ended the code, a document with no prose passed on its code's headings and words, and a placeholder in an example refused valid documentation | rows `FT-docs-fence`, `FT-docs-prose`, `FT-docs-title`, `FT-docs-placeholder` (`bin/init.py --selftest`) |
 | the measured result: a control runs measured as the row it is, and the promote gate reads a measured result only | a control re-run bare files a green that overwrites the control's own verdict in the call log, a reviewed-only or a refused one, and the gate accepted it | rows `CT-control-measured`, `-reuse`, `-probe`, `-refused`, `CT-gate-measured`, `CT-gate-control-measured` (`test/evidence-check.py`) |
 | a row a verdict closes is never sealed: it pins nothing and writes no label | an external row claims an oracle it never runs and reads `sealed` | rows `CT-external-oracle`, `-label`, `-class`, `CT-label-reviewed`, `RV-human-verdict` |
 | no mutant is not a met floor | a floor above zero on a source the generator made no mutant of read green with nothing measured; the generator had no arithmetic, constant, loop or return to mutate | rows `CT-mut-no-mutant`, `CT-mut-wide`, `CT-mut-unmeasured-receipt`, `AM-wide-opt-in`, `AM-wide-arith`, `AM-wide-aug`, `AM-wide-const`, `AM-wide-loop`, `AM-wide-ret`, `AM-wide-kill` (`test/evidence-check.py`, arms F4b, F7, F2b; `scripts/ast-mutants.py --selftest`) |
@@ -915,7 +975,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the two hollow twins (every body emptied, and every body one line of text) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract). Open: a receipt beats a note (M4) |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twins (every body emptied, every body one line of text, and on a row with an oracle the oracle bodies one line of text: a green that stays green there never read what the seal pins, so `sealed` means the check was shown to read the pinned oracle) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract). Open: a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | in progress, first stage: the door is built. The seat that holds the operator role has `operator ctl` in its jail, six verbs go through it with their guards and one row of the call log per request, every refusal carries a stable code and its fix, and the plan's abuse table is written as arms (section 6). Open: the other eleven verbs, the stop law, the purse, the cell, the goal, the exit programs |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

@@ -20,15 +20,16 @@ import urllib.request
 
 CAP = 2 * 1024 * 1024      # a source past 2 MiB isn't a citable page
 URL_RE = re.compile(r"https?://[^\s\)\]\"']+")
+MANIFEST_SHAPE = re.compile(r"[0-9a-f]{16}")
 
 
 def urls_of(report):
     seen = []
     for m in URL_RE.finditer(open(report, encoding="utf-8",
                                   errors="replace").read()):
-        u = m.group(0).rstrip(".,;")
-        if u not in seen:
-            seen.append(u)
+        u = m.group(0).rstrip(".,;").split("#", 1)[0]   # a #fragment never goes
+        if u not in seen:                               # to the wire: one page,
+            seen.append(u)                              # one fetch, one saved body
     return seen
 
 
@@ -119,18 +120,31 @@ def main(argv):
         os.chmod(url_p, 0o600)
         os.chmod(body_p, 0o600)
         manifest.append((u, hashlib.sha256(body).hexdigest()[:16]))
-    # the manifest is the seal: only bodies it names are citable truth
+    # the manifest is the seal: only bodies it names are citable truth. It is a SET of
+    # (body hash, URL) pairs, written one way and read the same way; a manifest whose
+    # columns are not the writer's refuses rather than guessing (the second review's
+    # M3-F20: the reader used to take the columns whichever way they came, and the
+    # second run swapped every pair, reding every saved citation)
     mp = os.path.join(out, "sources.manifest")
-    known = {}
+    known = set()
+    foreign = False
     if os.path.isfile(mp):
         for ln in open(mp, encoding="utf-8"):
             parts = ln.strip().split("\t")
-            if len(parts) == 2:
-                known[parts[1]] = parts[0]
+            if len(parts) != 2 or not MANIFEST_SHAPE.fullmatch(parts[0]) \
+                    or not parts[1].startswith(("http://", "https://")):
+                print(f"fetch_sources: sources.manifest is not the fetcher's "
+                      f"({ln.strip()[:60]!r} is not <body-hash>\\t<url>); delete it "
+                      "and refetch", file=sys.stderr)
+                foreign = True
+                continue
+            known.add((parts[0], parts[1]))
+    if foreign:
+        return 1
+    for u, h in manifest:
+        known.add((h, u))   # a refetch of changed bytes re-pins the manifest
     with open(mp, "w", encoding="utf-8") as f:
-        for u, h in manifest:
-            known[h] = u  # a refetch of changed bytes re-pins the manifest
-        for h, u in sorted(known.items()):
+        for h, u in sorted(known):
             f.write(f"{h}\t{u}\n")
     return 1 if bad else 0
 
