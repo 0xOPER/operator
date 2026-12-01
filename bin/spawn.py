@@ -6953,6 +6953,48 @@ def first_level():
         check(egit(parent, "rev-list", "--count", f"{start}..refs/attempts/e-resume").strip()
               == "1", "E exactly one commit")
 
+        # E10 the seal jail stands in /seal, never in the worker's tree, and its
+        # script enters /w/repo only after GIT_DIR and GIT_WORK_TREE are set
+        # (M2-F12): a real jail, its cwd read out of the seal's own transcript
+        a = spawn_attempt("e10-cwd", ["src/**"])
+        worker(a, ["/bin/sh", "-c", "echo v=10 > src/a.py"])
+        script_cwd = SEAL_SCRIPT.replace(
+            "s=$1; shift", "s=$1; shift\nprintf 'cwd=%s\\n' \"$(pwd)\"")
+        script_cwd = script_cwd.replace(
+            'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n',
+            'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n'
+            'printf "after=%s\\n" "$(pwd)"\n')
+        seal_dir = os.path.join(a, "seal")
+        real_tmp = tempfile.mkdtemp(prefix="spawn-etc.")
+        try:
+            etc = generated_etc(real_tmp)
+            binds = ["--ro-bind", parent_of(a), "/parent",
+                     "--ro-bind", os.path.join(a, "repo"), "/w/repo",
+                     "--ro-bind", os.path.join(a, "compiled", "exclude"), "/seal-exclude",
+                     "--bind", seal_dir, "/seal"]
+            for f in ("passwd", "hosts", "machine-id", "hostname"):
+                binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
+            setenvs = tuple(GIT_IDENTITY) + (("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"),
+                                             ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                                             ("GIT_CONFIG_NOSYSTEM", "1"))
+            argv = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
+                    bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +
+                    ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
+                     "/bin/sh", "-c", script_cwd, "seal",
+                     meta_load(a)["start"], *meta_load(a)["grants"]])
+            supervise(argv, SEAL_T, os.path.join(a, "seal10.out"),
+                      os.path.join(a, "seal10.err"))
+        finally:
+            shutil.rmtree(real_tmp, ignore_errors=True)
+        cwd10 = [l for l in open(os.path.join(a, "seal10.out"), encoding="utf-8",
+                                 errors="replace").read().splitlines() if l.startswith(("cwd=", "after="))]
+        check(cwd10[:2] == ["cwd=/seal", "after=/seal"],
+              f"E10 the seal jail stands in /seal from its first line through the "
+              f"GIT_DIR export: {cwd10[:3]}")
+        check("cd /w/repo" in SEAL_SCRIPT and
+              SEAL_SCRIPT.index("export GIT_DIR") < SEAL_SCRIPT.index("cd /w/repo"),
+              "E10 and the script enters /w/repo only after GIT_DIR and GIT_WORK_TREE are set")
+
         # E9 the seal trusts no file of the worker's clone (M2-F9), the real
         # SEAL_SCRIPT this time: the reviewer's two runs and the link. A
         # writable clone owns .git/info/exclude; these plants are made host-side,
