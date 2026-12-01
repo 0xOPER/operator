@@ -183,7 +183,7 @@ def trivial_tail(cmd):
     return None
 
 
-EMBEDDED = re.compile(r"[\w./-*?]+")   # the path-like pieces inside a word (a one-liner's
+EMBEDDED = re.compile(r"[\w./*?-]+")   # the path-like pieces inside a word (a one-liner's
 PATH_LIKE = re.compile(r"\w+\.\w+$")   # code), the globs among them
 
 
@@ -231,7 +231,7 @@ def hollow_tree(cmd, work, body):
 
 def hollow_green(cmd, work, body):
     """Whether the check is green in a tree where every path it names holds `body`
-    (b"" for the empty tree, HOLLOW_LINE for the one-line one). None when it did
+    ("" for the empty tree, HOLLOW_LINE for the one-line one). None when it did
     not finish in time: not measured."""
     hollow_tree(cmd, work, body)
     try:
@@ -307,7 +307,7 @@ def main(argv):
                 # the measurement runs the plan's command: inside the check jail only
                 needs_jail = True
                 continue
-            for tree_name, body in (("empty", b""), ("one-line", HOLLOW_LINE)):
+            for tree_name, body in (("empty", ""), ("one-line", HOLLOW_LINE)):
                 tree = os.path.join(work, f"g{i}.{tree_name}")
                 os.makedirs(tree, exist_ok=True)
                 measured = hollow_green(cmd, tree, body)
