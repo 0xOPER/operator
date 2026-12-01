@@ -1838,6 +1838,13 @@ def selftest():
         for m in ("/w/export:ro", "/prog:ro", "/engine:rw"):
             validates("path the door uses", f"V21 a mount onto the door's own {m} is refused",
                       charter_text(mounts=f'["{m}"]'))
+        # V21b a mount meets the SAME roots a read does, the program among them
+        # (M2-F6): mounts = ["<prog>:rw"] let a container overwrite the program's
+        # signed files on the host; the program's parent is an ancestor of it
+        validates("engine's own tree", "V21b a mount of the program itself is refused",
+                  charter_text(mounts=f'["{prog}:rw"]'))
+        validates("engine's own tree", "V21b and so is a mount of the program's parent",
+                  charter_text(mounts=f'["{os.path.dirname(prog)}:rw"]'))
         validates("never root", "V8 root is refused", charter_text(user='"0:0"'))
         validates("limits names memory", "V9 a missing memory limit is refused",
                   charter_text(limits="cpus = 1\n  pids = 16\n  wall = 30"))
