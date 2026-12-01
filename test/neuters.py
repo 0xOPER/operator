@@ -113,6 +113,14 @@ NEUTERS = [
   if [ -s "$LOG" ] && [ -n "$(x)" ]; then'''),
     ("CL-trap-signals", CL,
      """  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP""", "  :"),
+    # review M2-F29: fd 9 closed on failure returns and fast pre-check before command (arm L)
+    ("CL-close-fd9", CL,
+     'exec 9>&-; return 3; fi',
+     'return 3; fi'),
+    ("CL-unterm-precheck", CL,
+     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\
+    && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }''',
+     '  :'),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
     ("CL-verifyfile", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] ||', '[ -r "$LOG" ] ||'),
     ("CL-ctrl", CL, 'case "$label" in *[[:cntrl:]]*)', 'case "$label" in nomatch)'),
