@@ -2486,6 +2486,21 @@ NEUTERS = [
     ('RC-read-of', 'bin/reach.py',
      '            "read": [p for p in reach.get("read", []) if isinstance(p, str)],\n',
      '            "read": [],\n'),
+    # the charter is law only while it stands and parses (M2-F1 part 3): every
+    # door reads it through reach_of, and reach_of now raises the charter's
+    # first finding -- past [standing].not_after nothing of it is law, and an
+    # entry of [reach].read that is not one clean absolute path refuses by name
+    # (the empty entry made every absolute path covered: arm R-read-empty)
+    ('RC-standing-door', 'bin/reach.py',
+     '        bad = env_mod.charter_findings(doc, prog)\n'
+     '        if bad:\n'
+     '            raise Finding(f"{prog}/charter.toml: {bad[0]}"\n',
+     '        bad = []\n'
+     '        if bad:\n'
+     '            raise Finding(f"{prog}/charter.toml: {bad[0]}"\n'),
+    ('RC-read-empty', 'bin/environment.py',
+     '            why = read_refusal(p, read_roots(prog))\n',
+     '            why = None if not p else read_refusal(p, read_roots(prog))\n'),
     # the declarers' lock is waited for on an event and no longer than DECLARED_WAIT, and a
     # declarer that runs out of it is refused, naming the bound and the fix (the door's review,
     # P3: with no bound the doors serving the request waited while the client timed out). The
