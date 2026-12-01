@@ -1773,6 +1773,172 @@ def main():
         shutil.rmtree(p6_home, ignore_errors=True)
 
 
+    # OC the oracle twin (the second review's M3-F17): sealed means the check was shown
+    # to read the pinned oracle. A sealed row's green runs once more against the
+    # candidate's export with every oracle body one line of text; a green that stays
+    # green there never read its oracle and is reviewed-only, its line naming the twin
+    # (oracle=oracle-green). A twin that timed out is a third verdict, named, never a
+    # red; an unmeasured twin is never clean. run_check runs whole here, under a
+    # scripted jail that reads each export it is handed (a jailed run of this shape is
+    # four runs a green; the arms live here, not in the first level, so the suite the
+    # ratchet runs stays flat)
+    oc_base = tempfile.mkdtemp(prefix="oc.")
+    oc_repo = os.path.join(oc_base, "repo")
+    os.makedirs(os.path.join(oc_repo, "src"))
+    os.makedirs(os.path.join(oc_repo, "tests"))
+    oc_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                  GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def oc_git(*a):
+        subprocess.run(["git", "-C", oc_repo, *a], check=True, capture_output=True, env=oc_env,
+                       stdin=subprocess.DEVNULL)
+
+    oc_git("init", "-q")
+    os.makedirs(os.path.join(oc_repo, ".git", "info"), exist_ok=True)
+    with open(os.path.join(oc_repo, ".git", "info", "attributes"), "w") as f:
+        f.write(ct.ATTRIBUTES + "\n")
+    with open(os.path.join(oc_repo, "src", "app.py"), "w") as f:
+        f.write("v = 1\n")
+    with open(os.path.join(oc_repo, "tests", "test_a.py"), "w") as f:
+        f.write("def test_a():\n    raise AssertionError('the pinned suite fails')\n")
+    oc_git("add", "-A")
+    oc_git("commit", "-qm", "base")
+    oc_pin = subprocess.run(["git", "-C", oc_repo, "rev-parse", "HEAD"], capture_output=True,
+                            text=True, check=True).stdout.strip()
+    with open(os.path.join(oc_repo, "src", "app.py"), "w") as f:
+        f.write("v = 2\nv = 3\nv = 4\n")
+    oc_git("add", "-A")
+    oc_git("commit", "-qm", "cand")
+    oc_tip = subprocess.run(["git", "-C", oc_repo, "rev-parse", "HEAD"], capture_output=True,
+                            text=True, check=True).stdout.strip()
+    oc_prog = os.path.join(oc_base, "prog")
+    os.makedirs(os.path.join(oc_prog, "roles"))
+    # the seat-write fence reads the team on every path (N13): this harness measures
+    # labels, not grants, so its seat writes all
+    with open(os.path.join(oc_prog, "team.toml"), "w") as f:
+        f.write('schema = 1\nname = "oc"\n[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                'write = ["src/**", "tests/**"]\n[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
+    for who in ("w", "r"):
+        with open(os.path.join(oc_prog, "roles", who + ".md"), "w") as f:
+            f.write(f"You are the {who} seat.\n")
+    with open(os.path.join(oc_prog, "contract.toml"), "w") as f:
+        f.write('schema = 2\n'
+                '[[row]]\nid = "r.wrongfile"\nstage = "s"\ndesc = "reads src, never the oracle"\n'
+                'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                'cmd = "sed -n 2p src/app.py | grep -q ."\noracle = ["tests"]\n'
+                '[[row]]\nid = "r.glob"\nstage = "s"\ndesc = "names no literal path"\n'
+                'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                'cmd = "cat src/* | wc -l | grep -qv \'^0$\'"\noracle = ["tests"]\n'
+                '[[row]]\nid = "r.progstat"\nstage = "s"\ndesc = "stats the program dir"\n'
+                'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                'cmd = "test -f $PROG/contract.toml"\noracle = ["tests"]\n'
+                '[[row]]\nid = "honest.check"\nstage = "s"\ndesc = "reads the work and its tests"\n'
+                'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                'cmd = "grep -q \'def test_a\' tests/test_a.py && grep -qx \'v = 2\' src/app.py"\n'
+                'oracle = ["tests"]\n'
+                '[[row]]\nid = "bare.check"\nstage = "s"\ndesc = "no oracle: no oracle twin"\n'
+                'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                'cmd = "cat src/app.py"\n')
+    oc_keys = ("CONTRACT_REPO", "CONTRACT_TIP", "CONTRACT_PIN", "CONTRACT_ARM", "CALL_LOG_FILE")
+    oc_old = {k: os.environ.get(k) for k in oc_keys}
+    os.environ.update(CONTRACT_REPO=oc_repo, CONTRACT_TIP=oc_tip, CONTRACT_PIN=oc_pin,
+                      CONTRACT_ARM="oc", CALL_LOG_FILE=os.path.join(oc_base, "cl.tsv"))
+    oc_seen = []
+
+    def oc_jail(argv, _timeout, _cap):
+        # the export this run was about to run in, and the command: the verdicts the
+        # checks themselves would answer (the pinned suite fails, so a check that ran
+        # it could not be green)
+        src_dir = argv[argv.index("/w/export") - 1]
+        cmd = argv[-1]
+
+        def rd(rel):
+            p = os.path.join(src_dir, rel)
+            return open(p, "rb").read() if os.path.isfile(p) else None
+        app, tests = rd("src/app.py"), rd("tests/test_a.py")
+        if tests == ct.HOLLOW_LINE:
+            oc_seen.append(("oracle", app[:9], tests[:9]))
+            # the oracle twin: red only for a check that reads the oracle
+            return (0 if "tests/test_a.py" not in cmd else 1), b""
+        if app is not None and app.startswith(b"v = 2"):
+            oc_seen.append(("cand", app[:9], tests[:9]))
+            return 0, b""
+        if app == ct.HOLLOW_LINE:
+            oc_seen.append(("line", app[:9], tests[:9]))
+        else:
+            oc_seen.append(("empty", app[:9], tests[:9]))
+        # the twins: the work gone (every body emptied) or one line of text -- a check
+        # that counts a glob over src answers by the tree's shape, a check that stats
+        # $PROG answers green whatever the bodies hold, the rest go red
+        if "src/*" in cmd:
+            return (0 if app == ct.HOLLOW_LINE else 1), b""
+        if "$PROG" in cmd:
+            return 0, b""
+        return 1, b""
+
+    oc_real = ct.run_capped, ct.run_check
+    ct.run_capped = oc_jail
+    try:
+        rows = load(oc_prog)
+        r = ct.run_check(rows["by_id"]["r.wrongfile"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
+                         twin=True)
+        check(r[0] == 0 and r[3].get("twin") == TWIN_RED and r[3].get("line") == LINE_RED
+              and r[3].get("oracle") == ct.ORACLE_GREEN
+              and result_evidence(rows["by_id"]["r.wrongfile"], 0, r[3]) == REVIEWED_ONLY,
+              f"OC1 a sealed row whose check never reads its oracle is reviewed-only, its "
+              f"line naming the twin: {r[3]}")
+        check([k for k, *_ in oc_seen if k == "oracle"] == ["oracle"]
+              and oc_seen[-1][2] == ct.HOLLOW_LINE[:9],
+              f"OC1b the oracle twin's export holds the oracle one line: {oc_seen}")
+        oc_seen.clear()
+        r = ct.run_check(rows["by_id"]["honest.check"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
+                         twin=True)
+        check(r[0] == 0 and r[3].get("twin") == TWIN_RED and r[3].get("line") == LINE_RED
+              and r[3].get("oracle") == ct.ORACLE_RED
+              and result_evidence(rows["by_id"]["honest.check"], 0, r[3]) == "sealed",
+              f"OC2 an honest sealed row (a check that reads its tests) still reads sealed: "
+              f"{r[3]}")
+        oc_seen.clear()
+        r = ct.run_check(rows["by_id"]["r.progstat"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
+                         twin=True)
+        check(r[0] == 0 and r[3].get("twin") == TWIN_GREEN and r[3].get("line") == LINE_GREEN
+              and r[3].get("oracle") == ct.ORACLE_GREEN,
+              f"OC3 a row that stats $PROG stays green on every twin: {r[3]}")
+        oc_seen.clear()
+        r = ct.run_check(rows["by_id"]["bare.check"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
+                         twin=True)
+        check(len(oc_seen) == 3 and "oracle" not in r[3] and "oracle" not in ct.twin_marks(
+                  rows["by_id"]["bare.check"]),
+              f"OC4 a row with no oracle runs no oracle twin and files no mark for it: "
+              f"{len(oc_seen)} runs, {r[3]}")
+        wf = rows["by_id"]["r.wrongfile"]
+        check(ct.twin_marks(wf) == ("twin", "line", "oracle")
+              and not ct.kept_result(wf, 0, {"twin": TWIN_RED, "line": LINE_RED})
+              and ct.kept_result(wf, 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                         "oracle": ct.ORACLE_GREEN}),
+              f"OC5 a kept green of a sealed row carries the third mark, or it is filed "
+              f"again: {ct.twin_marks(wf)}")
+        t = {"id": "suite", "kind": "run", "oracle": ["tests"], "evidence": "sealed"}
+        check(ct.judge_twin(t, 0, 124, None)[1].get("twin") == ct.TWIN_TIMEOUT
+              and ct.judge_twin(t, 0, 127, None)[1].get("twin") == ct.TWIN_TIMEOUT
+              and ct.judge_twin(t, 0, 1, None)[1].get("twin") == TWIN_RED
+              and ct.judge_twin(t, 0, None, 125)[1].get("line") == ct.LINE_TIMEOUT
+              and ct.judge_twin(t, 0, None, None, 124)[1].get("oracle") == ct.ORACLE_TIMEOUT
+              and result_evidence(t, 0, {"twin": ct.TWIN_TIMEOUT}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"oracle": ct.ORACLE_TIMEOUT}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                         "oracle": ct.ORACLE_RED}) == "sealed",
+              f"OC6 a twin that timed out is a third verdict, named, never a red, and an "
+              f"unmeasured twin is never clean")
+    finally:
+        ct.run_capped, ct.run_check = oc_real
+        for k, v in oc_old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(oc_base, ignore_errors=True)
+
     print(f"evidence-check: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "evidence-check: FAIL")
     return 0 if ok[0] and not bad[0] else 1
 

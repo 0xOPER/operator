@@ -131,6 +131,15 @@ TWIN_GREEN, TWIN_RED = "hollow-green", "hollow-red"   # what the hollow twin did
 # the one-line twin (the review's F1): the same twin with every body one line of text, so a
 # check that needs one byte of a file, and not its empty absence, is caught too
 LINE_GREEN, LINE_RED = "line-green", "line-red"       # what the one-line twin did; rides the row
+# the oracle twin (the second review's M3-F17): the candidate's export with every oracle body
+# one line of text, so a green that stays green there never read what the seal pins, and the
+# pin decided nothing; `sealed` means the check was shown to read the pinned oracle
+ORACLE_GREEN, ORACLE_RED = "oracle-green", "oracle-red"   # what the oracle twin did; rides the row
+# a twin that timed out (rc 124 to 127) is a third verdict, named, never a red: a timed-out
+# mutant is not a kill is the M3 review's N6, and the same ruling holds for a twin (the second
+# review's step 4). An unmeasured twin is never clean: the row reads reviewed-only and the line
+# names the twin
+TWIN_TIMEOUT, LINE_TIMEOUT, ORACLE_TIMEOUT = "hollow-timeout", "line-timeout", "oracle-timeout"
 # one line of prose with every lower-case letter and digit in it, and no parser's code: a
 # check that needs a byte, a line, a letter or a digit of an unpinned file is green on it
 HOLLOW_LINE = b"hollow twin 0123456789 the quick brown fox jumps over the lazy dog\n"
@@ -1024,9 +1033,14 @@ def result_evidence(row, rc, facts=None):
         return label_of(row)
     if row["kind"] == "git":
         return REVIEWED_ONLY
-    if (facts or {}).get("twin") == TWIN_GREEN:
+    marks = facts or {}
+    # a green is reviewed-only when any twin it runs stayed green -- and when any twin
+    # timed out: an unmeasured twin is never clean (the twin's own verdict names it)
+    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):
         return REVIEWED_ONLY
-    if (facts or {}).get("line") == LINE_GREEN:
+    if marks.get("line") in (LINE_GREEN, LINE_TIMEOUT):
+        return REVIEWED_ONLY
+    if marks.get("oracle") in (ORACLE_GREEN, ORACLE_TIMEOUT):
         return REVIEWED_ONLY
     return label_of(row)
 
@@ -1040,27 +1054,39 @@ def twinnable(row):
 def twin_marks(row):
     """The marks a green of this row is filed with: the verdict of each twin it runs.
     A linter or a type check (LINT_IDS) runs the one-line twin only: nothing is wrong
-    with an empty file, so its empty twin would stay green whatever the row measures."""
+    with an empty file, so its empty twin would stay green whatever the row measures.
+    A row with an oracle runs the oracle twin too (the second review's M3-F17): the
+    candidate's export with every oracle body one line of text, and a green that stays
+    green there never read what the seal pins. A row with no oracle runs no oracle twin
+    and files no mark for it."""
     if row["id"] in LINT_IDS:
         return ("line",)
+    if row.get("oracle"):
+        return TWIN_MARKS + ("oracle",)
     return TWIN_MARKS
 
 
-def judge_twin(row, rc, trc, lrc=None):
+def judge_twin(row, rc, trc, lrc=None, orc=None):
     """What a check's exit and its hollow twins' exits mean for the row: (rc, facts, note).
     A red candidate is never twinned and keeps its own rc. A green whose twin stayed
     green wears that twin's verdict (twin= for the empty twin, line= for the one-line
-    one); when the row claims expect_base_fail that is the lie the claim would tell (it
-    fails on the base only because a path is new, or a file has no body), so the row
-    refuses, and the note names the two honest ways out. Any other such row carries the
-    reviewed-only label and stays green."""
+    one, oracle= for the oracle twin, whose every oracle body is one line of text); when
+    the row claims expect_base_fail that is the lie the claim would tell (it fails on
+    the base only because a path is new, or a file has no body), so the row refuses, and
+    the note names the two honest ways out. Any other such row carries the reviewed-only
+    label and stays green. A twin that timed out (rc 124 to 127) is a third verdict,
+    named (hollow-timeout, line-timeout, oracle-timeout), never hollow-red: it measured
+    nothing, and an unmeasured twin is never clean."""
     facts, note = {}, b""
-    if rc != 0 or (trc is None and lrc is None):
+    if rc != 0 or (trc is None and lrc is None and orc is None):
         return rc, facts, note
     if trc is not None:
-        facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED
+        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if trc in NOT_A_KILL else TWIN_RED)
     if lrc is not None:
-        facts["line"] = LINE_GREEN if lrc == 0 else LINE_RED
+        facts["line"] = LINE_GREEN if lrc == 0 else (LINE_TIMEOUT if lrc in NOT_A_KILL else LINE_RED)
+    if orc is not None:
+        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL
+                                                         else ORACLE_RED)
     if trc == 0 and row.get("expect_base_fail"):
         rc, note = 1, f"\n[contract] {EXIST_CLASS}\n".encode("utf-8")
     elif lrc == 0 and row.get("expect_base_fail"):
@@ -1702,17 +1728,22 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
     the same way (pin first, the diff outside the oracle, runner configs pinned) and
     then every body the seal does not pin is emptied, so the twin cannot read an
     oracle the candidate could not; hollow="line" is the one-line twin, every body
-    replaced by one line of text instead. A row runs the twins twin_marks names
-    (a linter the one-line one only): asked for another, this returns None, it did
-    not run. mutate is one mutant of the candidate's
+    replaced by one line of text instead; hollow="oracle" is the oracle twin, the
+    candidate's export with every oracle body one line of text (the second review's
+    M3-F17: a green that stays green there never read what the seal pins). A row runs
+    the twins twin_marks names (a linter the one-line one only; an oracle twin only a
+    row with an oracle): asked for another, this returns None, it did not run.
+    mutate is one mutant of the candidate's
     source, (path, start, end, replacement), laid over the export instead. twin=True
     runs a green row once against each twin (a row that stays green on either
     carries the reviewed-only label, an expect_base_fail one refuses) and then, for
     a row with a mutation floor, its own tests against the mutants of its changed
     source."""
     if hollow and (hollow is True and "twin" not in twin_marks(row)
-                   or hollow == "line" and "line" not in twin_marks(row)):
-        # the twin this row does not run (a linter's empty twin): it did not run
+                   or hollow == "line" and "line" not in twin_marks(row)
+                   or hollow == "oracle" and "oracle" not in twin_marks(row)):
+        # the twin this row does not run (a linter's empty twin, a row with no oracle's
+        # oracle twin): it did not run
         return None, None, "twin-not-run", {}
     raw_pin = os.environ.get("CONTRACT_PIN")
     if row["oracle"] and not raw_pin:
@@ -1791,6 +1822,18 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             arch.stdout.close()
             if untar.wait() != 0 or arch.wait() != 0:
                 raise Void(f"row {row['id']}: oracle {o_path!r} didn't export from the pin")
+            if hollow == "oracle":
+                # the oracle twin: the pin's copy keeps its paths and loses its bodies
+                # (one line each), everything else of the candidate stays
+                for root_o, _dirs_o, fns_o in os.walk(os.path.join(od, o_path)):
+                    for fn_o in fns_o:
+                        fp_o = os.path.join(root_o, fn_o)
+                        if os.path.islink(fp_o) or not os.path.isfile(fp_o):
+                            continue
+                        fd_o = os.open(fp_o, os.O_WRONLY | os.O_TRUNC
+                                       | getattr(os, "O_NOFOLLOW", 0))
+                        os.write(fd_o, HOLLOW_LINE)
+                        os.close(fd_o)
             gone = os.path.join(export, o_path)
             if binds_ok:
                 if o_typ == "tree" and (os.path.islink(gone) or os.path.isfile(gone)):
@@ -1970,7 +2013,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
         t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)
-        trc = lrc = None
+        trc = lrc = orc = None
         if twin and record_log and rc == 0 and twinnable(row):
             # a green row proves nothing until it has failed once: the same check
             # against the hollow twin, built by this same function one call deeper
@@ -1980,7 +2023,13 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             # the seal does not pin is red on the empty twin and green on this one
             lrc = run_check(row, prog, repo, commit, arm, results, prog_key,
                             record_log=False, hollow="line")[0]
-        rc, facts, note = judge_twin(row, rc, trc, lrc)
+            # ... and, on a row with an oracle, against the oracle twin: the candidate's
+            # export with every oracle body one line of text -- a green that stays green
+            # there never read what the seal pins (the second review's M3-F17)
+            if "oracle" in twin_marks(row):
+                orc = run_check(row, prog, repo, commit, arm, results, prog_key,
+                                record_log=False, hollow="oracle")[0]
+        rc, facts, note = judge_twin(row, rc, trc, lrc, orc)
         if note:
             kept = (kept + note)[-OUT_CAP:]
         if twin and record_log and rc == 0 and row.get("mutation_floor") is not None:
@@ -2443,7 +2492,7 @@ def measured_receipt(rec, facts):
     and lost the mutation line whenever a result was kept)."""
     if facts.get("env"):
         rec["env"] = facts["env"]
-    for mark in TWIN_MARKS:
+    for mark in TWIN_MARKS + ("oracle",):
         if mark in facts:
             rec[mark] = facts[mark]
     if "killed" in facts:

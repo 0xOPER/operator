@@ -2722,7 +2722,7 @@ NEUTERS = [
      '            if _kept(rel, *keep):\n                continue',
      '            if False:\n                continue', 'test/evidence-check.py'),
     ('CT-twin-label', CT,
-     '    if (facts or {}).get("twin") == TWIN_GREEN:\n        return REVIEWED_ONLY',
+     '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
      '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-twin-forged-key', CT,
      '                    if "reviewed" in k.lower() else ""))',
@@ -2779,10 +2779,10 @@ NEUTERS = [
      '            lrc = None',
      'test/evidence-check.py'),
     ('CT-line-verdict', CT,
-     '        facts["line"] = LINE_GREEN if lrc == 0 else LINE_RED',
+     '        facts["line"] = LINE_GREEN if lrc == 0 else (LINE_TIMEOUT if lrc in NOT_A_KILL else LINE_RED)',
      '        facts["line"] = LINE_RED', 'test/evidence-check.py'),
     ('CT-line-label', CT,
-     '    if (facts or {}).get("line") == LINE_GREEN:\n        return REVIEWED_ONLY',
+     '    if marks.get("line") in (LINE_GREEN, LINE_TIMEOUT):\n        return REVIEWED_ONLY',
      '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-line-refuse', CT,
      '    elif lrc == 0 and row.get("expect_base_fail"):',
@@ -2791,8 +2791,8 @@ NEUTERS = [
      'all(m in keys for m in twin_marks(row))',
      '"twin" in keys', 'test/evidence-check.py'),
     ('CT-line-receipt', CT,
-     '    for mark in TWIN_MARKS:\n        if mark in facts:\n            rec[mark] = facts[mark]',
-     '    for mark in TWIN_MARKS:\n        if mark == "twin" and mark in facts:\n'
+     '    for mark in TWIN_MARKS + ("oracle",):\n        if mark in facts:\n            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS + ("oracle",):\n        if mark == "twin" and mark in facts:\n'
      '            rec[mark] = facts[mark]', 'test/evidence-check.py'),
     ('CT-line-receipt-kept', CT,
      '                kept_rec = measured_receipt({',
@@ -2858,7 +2858,8 @@ NEUTERS = [
      '    if False:\n        return ("line",)', 'test/evidence-check.py'),
     ('CT-lint-twin-run', CT,
      '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
-     '                   or hollow == "line" and "line" not in twin_marks(row)):',
+     '                   or hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
      '    if False:', 'test/evidence-check.py'),
     ('CT-config-linters', CT,
      '    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",\n'
@@ -2918,7 +2919,7 @@ NEUTERS = [
      '    for rid in unanchored:\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "',
      '    for rid in ():\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "', 'test/evidence-check.py'),
     ('CT-exist-wired', CT,
-     '        rc, facts, note = judge_twin(row, rc, trc, lrc)',
+     '        rc, facts, note = judge_twin(row, rc, trc, lrc, orc)',
      '        rc, facts, note = rc, ({"twin": TWIN_RED} if trc == 0 else {}), b""',
      'bin/contract.py --first-level'),
 
@@ -3023,22 +3024,25 @@ NEUTERS = [
     # the plan template runs on any repository (the M3 review's F9): its rows carry no
     # oracle and read author-reachable; one named a checks/ of the work repository that
     # the rows never read, so on a repository without one every row was VOID
+    # Retexted 2026-12-01 (WP-P, item 8): the template's cmds quote $PROG/checks, so
+    # the needle follows the quoted line. Same law, same test.
     ('FT-plan-oracle', 'profiles/templates/plan/contract.toml',
-     'goals_lint.py plan.md"\nevidence = "author-reachable"\n',
-     'goals_lint.py plan.md"\noracle = ["checks"]\n', 'bin/init.py --selftest'),
-    ('FT-plan-control-anchor', 'profiles/templates/plan/contract.toml',
-     'expect_base_fail = true', 'expect_base_fail = false', 'bin/init.py --selftest'),
+     'plan.md"\nevidence = "author-reachable"\n',
+     'plan.md"\noracle = ["checks"]\n', 'bin/init.py --selftest'),
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F16): the anchor moved from
+    # goals.control (whose control greens exactly when the tools run, never red on the
+    # base) to the rows that read plan.md, so the needle names goals.lint's own.
     # a git row is reviewed-only, forbid or not (the M3 review's N5): a dummy forbid used to
     # read author-reachable, evaluate printed the shape's label for a require-only row, and
     # `done`'s effective count counted distinct labels, not rows
     ('CT-git-reviewed', CT,
-     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    if (facts or {}).get("twin")',
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    marks = facts or {}',
      '    if row["kind"] == "git":\n'
      '        return row.get("evidence")\n'
-     '    if (facts or {}).get("twin")', 'test/evidence-check.py'),
+     '    marks = facts or {}', 'test/evidence-check.py'),
     ('CT-git-shape', CT,
-     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
-     '    if False:\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    marks = facts or {}',
+     '    if False:\n        return REVIEWED_ONLY\n    marks = facts or {}',
      'test/evidence-check.py'),
     ('CT-git-line', CT,
      '            lines.append(f"{\'green\' if rc == 0 else \'red\':6} {rid} git evidence={result_evidence(row, rc)} "',
@@ -3133,7 +3137,7 @@ NEUTERS = [
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]',
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k) and k != REVIEWED_ONLY]', 'test/evidence-check.py'),
     ('CT-mix-receipt-twin', CT,
-     '    for mark in TWIN_MARKS:\n        if mark in facts:\n            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS + ("oracle",):\n        if mark in facts:\n            rec[mark] = facts[mark]',
      '    for mark in ():\n        if mark in facts:\n            rec[mark] = facts[mark]', 'test/evidence-check.py'),
     ('DV-derived-ids', DV,
      'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
@@ -3407,6 +3411,34 @@ NEUTERS = [
      '    if TEST_FILE_RE.search(entry):\n        return True\n    import derive\n    name = entry.rsplit("/", 1)[-1]',
      '    if True:\n        return True\n    import derive\n    name = entry.rsplit("/", 1)[-1]',
      'test/evidence-check.py'),
+
+    # --- the oracle twin (WP-P, the second review's M3-F17): sealed means the check was
+    # shown to read the pinned oracle -- a sealed row's green runs once more against the
+    # candidate's export with every oracle body one line of text, a green that stays
+    # green there is reviewed-only with the twin named, and a twin that timed out is a
+    # third verdict, never a red ---
+    ('CT-oracle-twin-build', CT,
+     '            if hollow == "oracle":\n                # the oracle twin: the pin\'s copy keeps its paths and loses its bodies',
+     '            if False:\n                # the oracle twin: the pin\'s copy keeps its paths and loses its bodies',
+     'test/evidence-check.py'),
+    ('CT-oracle-twin-run', CT,
+     '                orc = run_check(row, prog, repo, commit, arm, results, prog_key,\n                                record_log=False, hollow="oracle")[0]',
+     '                orc = None', 'test/evidence-check.py'),
+    ('CT-oracle-twin-verdict', CT,
+     '    if orc is not None:\n        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-oracle-twin-label', CT,
+     '    if marks.get("oracle") in (ORACLE_GREEN, ORACLE_TIMEOUT):\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    ('CT-oracle-twin-kept', CT,
+     '    if row.get("oracle"):\n        return TWIN_MARKS + ("oracle",)',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-twin-timeout', CT,
+     '        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if trc in NOT_A_KILL else TWIN_RED)',
+     '        facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED', 'test/evidence-check.py'),
+    ('CT-twin-timeout-label', CT,
+     '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
+     '    if marks.get("twin") in (TWIN_GREEN,):\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),
