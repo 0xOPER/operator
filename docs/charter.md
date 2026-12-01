@@ -574,9 +574,10 @@ More power to act needs stronger evidence law, not weaker.
   or any letter or digit of a file the seal does not pin is caught; one that
   needs a specific word of a file is not, and that weakness rides the review.
   On a row with an oracle, a sealed green runs once more against a third twin,
-  the candidate's export with every oracle body one line of text: a green that
-  stays green there never read what the seal pins, and the pin decided nothing,
-  so the row is `reviewed-only` with the twin named (`oracle=oracle-green`).
+  the candidate's export with every oracle body one line of text and the
+  candidate's own bodies untouched: a green that stays green there never read
+  what the seal pins, and the pin decided nothing, so the row is
+  `reviewed-only` with the twin named (`oracle=oracle-green`).
   `sealed` means the check was shown to read the pinned oracle; measured, never
   by a list of shapes (the second review's M3-F17). A twin that timed out
   (rc 124 to 127) is a third verdict, named (`hollow-timeout`, `line-timeout`,
@@ -848,7 +849,7 @@ control is removed.
 |---|---|---|
 | credential broker | a prompt-injected worker exfiltrates the key | the canary walk, the topology drill, the broker selftest |
 | the one-line twin | a check that needs one byte, one line or any letter of a file the seal does not pin (`test -s`, `grep -q .`, `wc -c`, a one-liner counting bytes) went red on the empty twin and read `sealed` on any file with a body; the plan template's lint blessed it | rows `CT-line-body`, `CT-line-build`, `CT-line-run`, `CT-line-verdict`, `CT-line-label`, `CT-line-refuse`, `CT-line-kept`, `CT-line-receipt`, `CT-line-receipt-kept`, `PL-one-byte-shapes`, `PL-one-byte-measure`, `PL-forge-onebyte` (`test/evidence-check.py`, `test/plan-template-check.sh`, the first levels of `contract.py`, `run.py` and `derive.py`) |
-| sealed means the check was shown to read its pinned oracle | a check that read anything but the oracle went red on both hollow twins and earned `sealed` (a wrong file, a glob that names no pinned path, a stat of `$PROG`); a twin that timed out read as a red; a pinned FILE oracle was never hollowed, so a check that read it stayed green; a derived linter with an oracle ran no oracle twin | rows `CT-oracle-twin-build`, `-blob`, `-run`, `-verdict`, `-label`, `-kept`, `CT-lint-twin`, `-run`, `CT-twin-timeout`, `-label` (`test/evidence-check.py`, arms OC1 to OC6; `bin/contract.py --first-level`, arm N4g) |
+| sealed means the check was shown to read its pinned oracle | a check that read anything but the oracle went red on both hollow twins and earned `sealed` (a wrong file, a glob that names no pinned path, a stat of `$PROG`); a twin that timed out read as a red; a pinned FILE oracle was never hollowed, so a check that read it stayed green; a derived linter with an oracle ran no oracle twin; and an oracle twin that emptied the candidate's own bodies too let a check that read the work keep `sealed` without ever reading the pin | rows `CT-oracle-twin-build`, `-cand`, `-blob`, `-run`, `-verdict`, `-label`, `-kept`, `CT-lint-twin`, `-run`, `CT-twin-timeout`, `-label` (`test/evidence-check.py`, arms OC1 to OC6; `bin/contract.py --first-level`, arm N4g) |
 | a goal's check is measured twice, and an unmeasured check never passes | the plan template's lint measured one tree only, so a check green where the work is absent passed, a check it could not measure printed a note and passed, and a glob named nothing in the synthetic trees | rows `PL-empty-tree`, `PL-not-measured`, `PL-glob-match`, `PL-trivial-tail`, `PL-trivial-head2` (`test/plan-template-check.sh`) |
 | a plan's commands run only inside the check jail | the plan template's lint and forge ran a model-written plan's commands bare on the host, and no environment variable could say `jailed` | rows `PL-jail-lint`, `PL-jail-forge` (`test/plan-template-check.sh`) |
 | the plan template's control is the tools over the fixture the program ships | the control ran every goal's check where the plan lives, the shipped plan failed its own control, and a plan passed only by carrying checks that already pass | rows `FT-plan-control-wired`, `FT-plan-control-fixture`, `FT-plan-first-level-control` (`bin/init.py --selftest`; `bin/contract.py --first-level`, arm D9; `test/plan-template-check.sh` runs the control and a sabotage of it) |

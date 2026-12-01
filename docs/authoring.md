@@ -416,7 +416,8 @@ The default derives from the shape, and an explicit label that lies refuses:
   again with every body replaced by one line of text (the oracle, the runner
   configs and the row's own `test_paths` stay, on every row). A row with an
   oracle runs a third twin, the candidate's export with every oracle body one
-  line of text: a green that stays green there never read what the seal pins,
+  line of text and the candidate's own bodies untouched: a green that stays
+  green there never read what the seal pins,
   and `sealed` means the check was shown to read the pinned oracle -- measured,
   never by a list of shapes (the second review's M3-F17). A twin that timed
   out (rc 124 to 127) is a third verdict, named (`hollow-timeout`,
