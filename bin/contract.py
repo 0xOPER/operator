@@ -586,7 +586,7 @@ def load(prog, hollow=None):
         # command is an unbounded hand (the review ran curl past it)
         if h == "*":
             if not str(setup.get("cmd", "")).startswith(
-                    "python3 -I $PROG/checks/fetch_sources.py "):
+                    'python3 -I "$PROG/checks/fetch_sources.py" '):
                 raise Finding("[setup] network '*' rides the research "
                               "template's fetch_sources command only -- any "
                               "other setup names its hosts")
@@ -2742,6 +2742,31 @@ def _is_unexercised_oracle_stat(cmd_s, oracle_list):
     return True
 
 
+def _oracle_pin_findings(contract):
+    """A missing oracle at the pin, named at lint with the fix (the second review's
+    M3-F21: a template whose rows pin a `checks/` directory of the work repository
+    was VOID only when a row ran, on any repository without one). Lint reads the
+    work repo from the environment, as run does (CONTRACT_REPO, and the pin from
+    CONTRACT_PIN else CONTRACT_TIP); without one there is nothing to check."""
+    repo = os.environ.get("CONTRACT_REPO")
+    if not repo or not os.path.isdir(os.path.join(repo, ".git")):
+        return []
+    pin = _cli_pin(repo)
+    commit = pin or (os.environ.get("CONTRACT_TIP") or "HEAD")
+    out = []
+    for row in contract["rows"]:
+        if not row["oracle"] or row.get("driver") == "external":
+            continue
+        try:
+            _resolve_oracle_at_pin(repo, commit, row["oracle"], row["id"])
+        except Void as e:
+            out.append(f"{e}; the fix: commit {row['oracle']} in the work repository "
+                       "before the base commit the contract pin names -- a template's "
+                       "rows run the pinned copy (python3 -I checks/...), never "
+                       "$PROG/checks")
+    return out
+
+
 def cmd_lint(prog):
     contract = load(prog)
     bad = []
@@ -2892,15 +2917,6 @@ def cmd_setup(prog, pins=None):
         raise Void("this contract has no [setup]")
     net_hosts = list(setup.get("network") or [])
     parsed_pins = _parse_setup_pins(pins, net_hosts)
-    if "*" in net_hosts and os.environ.get("OPERATOR_ALLOW_CUSTOM_FETCH_SOURCES") != "1":
-        prog_fs = os.path.join(prog, "checks", "fetch_sources.py")
-        canon_fs = os.path.join(ROOT, "profiles", "templates", "research", "checks", "fetch_sources.py")
-        if os.path.islink(prog_fs) or not os.path.isfile(prog_fs) or not os.path.isfile(canon_fs):
-            raise Void("[setup] network '*' requires an unmodified regular checks/fetch_sources.py")
-        fd_p = os.open(prog_fs, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd_p, "rb") as fp, open(canon_fs, "rb") as fc:
-            if hashlib.sha256(fp.read()).digest() != hashlib.sha256(fc.read()).digest():
-                raise Void("[setup] network '*' refused: checks/fetch_sources.py differs from shipped template")
     if shutil.which("bwrap") is None:
         raise Void("bubblewrap (bwrap) is missing; [setup] runs only inside a jail")
     repo, commit = resolve()
@@ -2935,6 +2951,26 @@ def cmd_setup(prog, pins=None):
             fd_in = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(fd_in, "rb") as f_in, open(dst, "wb") as f_out:
                 f_out.write(f_in.read())
+        if "*" in net_hosts and os.environ.get("OPERATOR_ALLOW_CUSTOM_FETCH_SOURCES") != "1":
+            # the wildcard rides the fetch command only, and the copy that runs is the
+            # one the inputs staged (the work repository's when it carries one, else
+            # the program's): hash THAT copy against the shipped template, or a
+            # candidate could fetch anything at the tip (the second review's M3-F21
+            # made the work repository's checks/ the ones that run)
+            canon_fs = os.path.join(ROOT, "profiles", "templates", "research", "checks",
+                                    "fetch_sources.py")
+            landed = os.path.join(work_export, "checks", "fetch_sources.py")
+            if os.path.islink(landed) or not os.path.isfile(landed):
+                raise Void("[setup] network '*' refused: no checks/fetch_sources.py is "
+                           "staged to run (the work repository and the program both lack "
+                           "one, or it is a link)")
+            fd_l = os.open(landed, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd_c = os.open(canon_fs, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd_l, "rb") as fl, os.fdopen(fd_c, "rb") as fc:
+                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():
+                    raise Void("[setup] network '*' refused: the checks/fetch_sources.py "
+                               "that would run (staged from CONTRACT_REPO, else the "
+                               "program) differs from the shipped template")
         stage_env = os.path.join(tmp, "env")
         os.mkdir(stage_env)
         etc = generated_etc(tmp)
@@ -3739,7 +3775,7 @@ deps = ["tests.frozen"]
     r = run_verb("validate", prog(doc))
     check(r.returncode == 0, f"K setup validates: {r.stderr}")
     r = run_verb("validate", prog(doc.replace(
-        'cmd = "pip install"', 'cmd = "python3 -I $PROG/checks/fetch_sources.py '
+        'cmd = "pip install"', 'cmd = "python3 -I \\"$PROG/checks/fetch_sources.py\\" '
         'reports/report.md /env/sources"').replace(
         'network = ["pypi.org"]', 'network = ["*"]')))
     check(r.returncode == 0, "K the open-web wildcard validates on the fetch "
@@ -4701,6 +4737,53 @@ def first_level():
     finally:
         srv_s.shutdown()
         srv_s.server_close()
+
+    # N3b the open-web wildcard rides the fetch command only, and the copy that runs
+    # is the one the inputs staged -- the work repository's when it carries one (the
+    # second review's M3-F21 made the repository's checks/ the ones the rows run): a
+    # candidate's modified copy refuses before anything is fetched, the shipped one
+    # passes the guard and fails only on the network
+    with open(os.path.join(repo, "reports", "report.md"), "w") as f:
+        f.write("R\n\n1. https://example.com/a\n")
+    os.makedirs(os.path.join(repo, "checks"), exist_ok=True)
+    with open(os.path.join(repo, "checks", "fetch_sources.py"), "w") as f:
+        f.write("# a candidate's fetcher: not the shipped template's\nraise SystemExit(0)\n")
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "a modified fetcher", cwd=repo)
+    with open(os.path.join(prog, "contract.toml"), "w") as f:
+        f.write(
+            'schema = 2\n'
+            '[setup]\n'
+            'cmd = "python3 -I \\"$PROG/checks/fetch_sources.py\\" reports/report.md /env/sources"\n'
+            'inputs = ["checks/fetch_sources.py", "reports/report.md"]\n'
+            'network = ["*"]\n'
+            '[[row]]\nid = "a.check"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+            'seat = "w"\nreviewer = "r"\ncmd = "test -f /env/sources"\n'
+        )
+    r_wild = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "setup", prog],
+        capture_output=True, text=True,
+        env={**os.environ, "CONTRACT_REPO": repo, "CONTRACT_TIP": "HEAD",
+             "CONTRACT_ARM": "setup2", "CALL_LOG_FILE": logf},
+        stdin=subprocess.DEVNULL)
+    check(r_wild.returncode == 2 and "differs from the shipped template" in r_wild.stderr,
+          f"N3b a modified fetcher refuses the wildcard before anything is fetched: "
+          f"{r_wild.stdout}{r_wild.stderr}")
+    shutil.copyfile(os.path.join(ROOT, "profiles", "templates", "research", "checks",
+                                 "fetch_sources.py"),
+                    os.path.join(repo, "checks", "fetch_sources.py"))
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "the shipped fetcher", cwd=repo)
+    r_wild2 = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "setup", prog],
+        capture_output=True, text=True,
+        env={**os.environ, "CONTRACT_REPO": repo, "CONTRACT_TIP": "HEAD",
+             "CONTRACT_ARM": "setup2", "CALL_LOG_FILE": logf},
+        stdin=subprocess.DEVNULL)
+    check(r_wild2.returncode == 1 and "fetch_sources" in r_wild2.stdout
+          and "refused" in r_wild2.stdout,
+          f"N3b the shipped fetcher passes the guard and fails only on the network: "
+          f"{r_wild2.stdout}{r_wild2.stderr}")
 
     # N4 live expect_base_fail: a check that passes on the base is vacuous and reds;
     # a real differential (content a new file carries) greens, its hollow twin red

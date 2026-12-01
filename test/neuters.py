@@ -682,6 +682,9 @@ NEUTERS = [
     # setup.network may name the open-web wildcard
     # Retexted 2026-12-01 (WP-P, item 8): the wildcard's command shape is the quoted
     # one, so a host path with a space does not split. Same law.
+    ("CT-wildcard", CT,
+     '            if not str(setup.get("cmd", "")).startswith(\n                    \'python3 -I "$PROG/checks/fetch_sources.py" \'):',
+     '            if False:'),
 
     # --- the C3 review round's folds ---
     # a skill ROOT may not be a link (bytes are the target's at copy time)
@@ -1477,9 +1480,12 @@ NEUTERS = [
     ("CT-lint-shortcircuit", CT,
      '        elif re.search(r"\\|\\|\\s*(?:true|:|exit\\s+0)\\s*$", cmd_s) or re.match(r"^(?:true|:)\\s*\\|\\|", cmd_s):',
      '        elif False:'),
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F21): the wildcard's hash guard
+    # follows the copy that actually runs -- the one the inputs staged (the work
+    # repository's when it carries one). Its arm is the first level's N3b.
     ("CT-wildcard-fs-hash", CT,
-     '            if hashlib.sha256(fp.read()).digest() != hashlib.sha256(fc.read()).digest():',
-     '            if False:'),
+     '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
+     '                if False:', 'bin/contract.py --first-level'),
     ("SP-cred-live-key", SP,
      '        if re.match(r"^(?:sk-(?:ant|proj|live)-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{20,}"',
      '        if False and re.match(r"^(?:sk-(?:ant|proj|live)-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{20,}"'),
@@ -3515,6 +3521,9 @@ NEUTERS = [
     ('CT-twin-timeout-label', CT,
      '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
      '    if marks.get("twin") in (TWIN_GREEN,):\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    ('CT-wildcard-landed', CT,
+     '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
+     '                if False:', 'bin/contract.py --first-level'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),
