@@ -2696,6 +2696,27 @@ if [ $bad -eq 1 ]; then echo seal-partial; else echo sealed; fi
 '''
 
 
+def seal_argv(attempt, etc):
+    """The seal jail's argv, built here so the arm that holds its start directory
+    (M2-F12) runs the production builder, not a copy of it: every bind, the
+    engine's identity, and /seal as the directory the script stands in until
+    GIT_DIR names where git looks."""
+    meta = meta_load(attempt)
+    binds = ["--ro-bind", parent_of(attempt), "/parent",
+             "--ro-bind", os.path.join(attempt, "repo"), "/w/repo",
+             "--ro-bind", os.path.join(attempt, "compiled", "exclude"), "/seal-exclude",
+             "--bind", os.path.join(attempt, "seal"), "/seal"]
+    for f in ("passwd", "hosts", "machine-id", "hostname"):
+        binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
+    setenvs = tuple(GIT_IDENTITY) + (("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"),
+                                     ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                                     ("GIT_CONFIG_NOSYSTEM", "1"))
+    return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
+            bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +
+            ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
+             "/bin/sh", "-c", SEAL_SCRIPT, "seal", meta["start"], *meta["grants"]])
+
+
 def seal(attempt):
     """The seal jail: parent and repo ro-bound, seal/ rw-bound, no network, an engine
     identity. Stages each grant onto the start commit in /seal/.swork and bundles only
@@ -2713,19 +2734,7 @@ def seal(attempt):
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
         etc = generated_etc(tmp)
-        binds = ["--ro-bind", parent_of(attempt), "/parent",
-                 "--ro-bind", os.path.join(attempt, "repo"), "/w/repo",
-                 "--ro-bind", exclude, "/seal-exclude",
-                 "--bind", seal_dir, "/seal"]
-        for f in ("passwd", "hosts", "machine-id", "hostname"):
-            binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
-        setenvs = tuple(GIT_IDENTITY) + (("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"),
-                                         ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                                         ("GIT_CONFIG_NOSYSTEM", "1"))
-        argv = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
-                bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +
-                ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
-                 "/bin/sh", "-c", SEAL_SCRIPT, "seal", meta["start"], *meta["grants"]])
+        argv = seal_argv(attempt, etc)
         state = supervise(argv, SEAL_T, os.path.join(attempt, "seal.out"),
                           os.path.join(attempt, "seal.err"))
         last = ""
@@ -6976,24 +6985,13 @@ def first_level():
             'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n',
             'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n'
             'printf "after=%s\\n" "$(pwd)"\n')
-        seal_dir = os.path.join(a, "seal")
         real_tmp = tempfile.mkdtemp(prefix="spawn-etc.")
         try:
-            etc = generated_etc(real_tmp)
-            binds = ["--ro-bind", parent_of(a), "/parent",
-                     "--ro-bind", os.path.join(a, "repo"), "/w/repo",
-                     "--ro-bind", os.path.join(a, "compiled", "exclude"), "/seal-exclude",
-                     "--bind", seal_dir, "/seal"]
-            for f in ("passwd", "hosts", "machine-id", "hostname"):
-                binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
-            setenvs = tuple(GIT_IDENTITY) + (("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"),
-                                             ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                                             ("GIT_CONFIG_NOSYSTEM", "1"))
-            argv = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
-                    bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +
-                    ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
-                     "/bin/sh", "-c", script_cwd, "seal",
-                     meta_load(a)["start"], *meta_load(a)["grants"]])
+            # the production builder: every bind and the start directory are the
+            # seal's own, with only the script's two printf lines added
+            argv = seal_argv(a, generated_etc(real_tmp))
+            at_script = argv.index(SEAL_SCRIPT)
+            argv[at_script] = script_cwd
             supervise(argv, SEAL_T, os.path.join(a, "seal10.out"),
                       os.path.join(a, "seal10.err"))
         finally:
