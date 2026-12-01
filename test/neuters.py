@@ -105,11 +105,11 @@ NEUTERS = [
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
     ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
     ("CL-newline-under-lock", CL,
-     '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+     '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
   if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
      '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
     :; fi
-  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
   if [ -s "$LOG" ] && [ -n "$(x)" ]; then'''),
     ("CL-trap-signals", CL,
      """  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP""", "  :"),
@@ -119,8 +119,8 @@ NEUTERS = [
     ("CL-usage", CL, '[ $# -ge 2 ] && [ "$1" = "--" ] || {', "true || {"),
     ("CL-idusage", CL, '[ $# -ge 2 ] || { echo "usage: call-log.sh $1 <call_id>" >&2; exit 2; };', ""),
     ("CL-writefail", CL,
-     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }',
-     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 && { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }'),
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }',
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 && { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }'),
     ("FE-markclose", FE, "{neutralise(text)}", "{text}"),
     ("FE-tail", FE, '+ re.sub(r"<(?=[/!?A-Za-z])", "&lt;", text[cut:])', "+ text[cut:]"),
     ("FE-tailall", FE, 're.sub(r"<(?=[/!?A-Za-z])", "&lt;", text[cut:])', 're.sub(r"<", "&lt;", text[cut:])'),
