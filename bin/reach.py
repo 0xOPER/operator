@@ -70,8 +70,9 @@ PROFILES = {"closed": (), "dev": ("registries", "docs", "vcs", "declared"),
             "research": ("registries", "docs", "vcs", "web", "declared")}
 PROXY_PORT = 3129           # the egress face inside the jail
 DEFAULT_TTL = 3600          # a declaration's life when the charter names none
+AT_SKEW = 60                # seconds a row's `at` may differ from its stamp, or sit in the future
 DECLARED_FILE = os.path.join("runs", "reach-declared.json")   # outside the signed closure
-DECLARED_LOCK = os.path.join("runs", ".reach-declared.lock")   # the declarers' lock, beside it
+DECLARED_LOCK = ".reach-declared.lock"                        # the declarers' lock, beside the log
 DECLARED_WAIT = 10            # seconds a declarer waits for the one before it: inside the 60 s the
                               # door's client waits for an answer, and past it a refusal names the fix
 
@@ -355,11 +356,15 @@ def declared_of(prog, now=None):
         _, seats, _ = team_mod.load(prog)
     except (team_mod.Finding, team_mod.Void):
         return []
-    out = []
+    mine = env_mod.program_id(prog)
+    out, skew_noted = [], False
     for d in logged("net-allow"):
         if d.get("_rc") != "0":
             continue
+        if d.get("prog") != mine:
+            continue
         host, seat = d.get("host"), d.get("seat")
+        row_ts = _row_epoch(d.get("_ts"))
         at, until = _key_epoch(d.get("at")), _key_epoch(d.get("until"))
         if at is None:   # a row from before the row carried `at` is dated by its own time
             at = _row_epoch(d.get("_ts"))
@@ -368,9 +373,20 @@ def declared_of(prog, now=None):
             continue
         if not (seats.get(seat) or {}).get("network"):
             continue
-        # liveness looks at `until` only: `at` need not be in the past. The wall
-        # clock can step back a second, and a row just written would drop out
-        # for that second (seen on a VM: three red runs in sixty)
+        # `at` is bounded against the row's own stamp and against `now`, within
+        # AT_SKEW so a 1 s wall-clock step-back never drops a fresh row while a
+        # future-dated `at` (e.g. 2099) cannot defeat declared_ttl
+        if at is not None:
+            skew_why = None
+            if row_ts is None or at < row_ts - AT_SKEW or at > row_ts + AT_SKEW:
+                skew_why = f"at is more than {AT_SKEW} s from the row's stamp"
+            elif at > now + AT_SKEW:
+                skew_why = f"at is more than {AT_SKEW} s in the future"
+            if skew_why:
+                if not skew_noted:
+                    print(f"reach: ignoring net-allow row {d['receipt']}: {skew_why}", file=sys.stderr)
+                    skew_noted = True
+                continue
         if at is None or until is None or not now < until or until - at > reach["declared_ttl"]:
             continue
         out.append({"host": host, "seat": seat, "until": stamp(until), "by": d.get("by", "-"),
@@ -386,20 +402,33 @@ def _is_address(host):
     return True
 
 
-def _declared_lock(prog):
-    """The declarers' lock (the review's open question 11): allow()'s
-    read-then-write is one held section, so two declarers at once can't each
-    see room for one more. It waits for the one before it, then reads what
-    that one wrote, and no longer than DECLARED_WAIT (the door's review, P3:
-    with no bound, the doors serving the request waited while the client
-    timed out). The blocking call is a thread's own; the caller waits on the
-    event of its return, never on a clock asked again and again. A caller
-    that ran out of the bound is refused, naming it and the fix, and the
-    thread closes the descriptor when its call returns, so a lock that comes
-    late is never held for nobody."""
-    path = os.path.join(prog, DECLARED_LOCK)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+def _declared_lock_path():
+    """The declarers' lock path beside the call log, both resolved, so every
+    program that shares a log holds one lock."""
+    log = _call_log_path()
+    if not log:
+        raise Void("the call log path could not be resolved, so nothing was declared")
+    log_dir = os.path.realpath(os.path.dirname(os.path.realpath(log)))
+    return os.path.realpath(os.path.join(log_dir, DECLARED_LOCK))
+
+
+def _declared_lock(prog=None):
+    """The declarers' lock (the review's open question 11, moved beside the
+    shared call log in M2-F15): allow()'s read-then-write is one held section
+    across every program sharing the log, so two declarers at once can't race.
+    It waits for the one before it, then reads what that one wrote, and no
+    longer than DECLARED_WAIT (the door's review, P3: with no bound, the doors
+    serving the request waited while the client timed out). The blocking call
+    is a thread's own; the caller waits on the event of its return, never on a
+    clock asked again and again. A caller that ran out of the bound is refused,
+    naming it and the fix, and the thread closes the descriptor when its call
+    returns, so a lock that comes late is never held for nobody."""
+    path = _declared_lock_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as e:
+        raise Void(f"the reach lock ({path}) could not be opened, so nothing was declared: {e}")
     got = threading.Condition()
     # took: None while the call waits, then True or the OSError it raised; gone: the caller left
     state = {"took": None, "gone": False}
@@ -422,7 +451,7 @@ def _declared_lock(prog):
             took = state["took"]
             if took is None:
                 state["gone"] = True
-                raise Refused(f"another declarer holds the program's reach lock ({DECLARED_LOCK}) and it "
+                raise Refused(f"another declarer holds the reach lock ({DECLARED_LOCK}) and it "
                               f"was not free in {DECLARED_WAIT} s: nothing was declared. Ask again in a "
                               "moment; if it stays held, the operator looks at who holds it")
         if took is not True:
@@ -498,7 +527,7 @@ def _store(prog, entries, entry):
     argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", "net-allow",
             "--key", f"host={entry['host']}", "--key", f"seat={entry['seat']}",
             "--key", f"until={entry['until'].replace(':', '')}", "--key", f"at={entry['at'].replace(':', '')}",
-            "--key", f"by={entry['by']}",
+            "--key", f"by={entry['by']}", "--key", f"prog={env_mod.program_id(prog)}",
             "--", "cat", path]
     r = env_mod.sh(argv)
     if r.returncode == 0 and r.stdout.strip():
@@ -766,7 +795,7 @@ def selftest():
               and e1["receipt"] and json.load(open(os.path.join(prog, DECLARED_FILE))) == [bare(e1)],
               f"H a declaration names its host, seat, expiry and receipt: {e1}")
         check(logged() == [f"host=docs.example.net,seat=w,until={e1['until'].replace(':', '')}"
-                           f",at={e1['at'].replace(':', '')},by=op"],
+                           f",at={e1['at'].replace(':', '')},by=op,prog={env_mod.program_id(prog)}"],
               f"H every declaration is a row in the call log: {logged()}")
         head = ["# the boundary: the charter's reach, narrowed to this seat", "!bad.example.org",
                 "!.bad.example.org", "api.example.org"]
@@ -782,7 +811,9 @@ def selftest():
         store_before = open(store_path, encoding="utf-8").read()
         rows_before = logged()
         good_log = os.environ["CALL_LOG_FILE"]
-        os.environ["CALL_LOG_FILE"] = os.path.join(prog, "contract.toml", "call-log.tsv")   # under a file
+        bad_log = os.path.join(base, "unwritable-log")
+        os.makedirs(bad_log, exist_ok=True)
+        os.environ["CALL_LOG_FILE"] = bad_log   # a directory: lock beside it opens, call-log.sh refuses
         try:
             allow(prog, "w", "unlogged.example.net")
             check(False, "H a declaration whose row the call log refused was made")
@@ -819,10 +850,12 @@ def selftest():
         # and team: a row that isn't a bare name, names a denied host, a seat
         # without a grant, a lifetime past the ttl, or a time already past
         # is not policy
-        def forge(host, seat="w", until=None, at=None, dated=True):
+        def forge(host, seat="w", until=None, at=None, dated=True, row_ts=None, prog_key=None):
             now_f = time.time()
+            pk = env_mod.program_id(prog) if prog_key is None else prog_key
             keys = (f"host={host},seat={seat},until={(until or stamp(now_f + 600)).replace(':', '')}"
-                    f",by=op" + (f",at={(at or stamp(now_f)).replace(':', '')}" if dated else ""))
+                    f",by=op" + (f",at={(at or stamp(now_f)).replace(':', '')}" if dated else "")
+                    + (f",prog={pk}" if pk else ""))
             p = os.environ["CALL_LOG_FILE"]
             prev = ""
             if os.path.exists(p):
@@ -830,7 +863,8 @@ def selftest():
                     lines_f = f.read().splitlines()
                 if lines_f:
                     prev = lines_f[-1].split("\t")[-1]
-            row = "\t".join([at or stamp(now_f), "cFORGED", "net-allow", keys, "-", "-", "-", "0", prev])
+            ts_col = row_ts or at or stamp(now_f)
+            row = "\t".join([ts_col, "cFORGED", "net-allow", keys, "-", "-", "-", "0", prev])
             tok = os.environ.get("CALL_LOG_TOKEN", "")
             if tok:
                 rh = hmac.digest(tok.encode("utf-8", "surrogateescape"),
@@ -898,7 +932,7 @@ def selftest():
         # read-then-write is one held section, so a second declarer waits and
         # then reads what the first wrote. The lock is held here, by this
         # thread: the other declarer must still be waiting when it is released
-        lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd = os.open(_declared_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         outcome = []
 
@@ -925,7 +959,7 @@ def selftest():
         # it and the fix, with no row and no change to the store. The bound is
         # the suite's own here; then, the lock free again, the declaration
         # goes through: the late take of the wait that gave up released it
-        lock_fd = os.open(os.path.join(prog, DECLARED_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd = os.open(_declared_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         real_wait, rows_held, store_held = DECLARED_WAIT, logged(), open(store_path, encoding="utf-8").read()
         globals()["DECLARED_WAIT"] = 0.1
@@ -973,17 +1007,20 @@ def selftest():
         cl_bin = os.path.join(ROOT, "bin", "call-log.sh")
         read_logged = globals()["logged"]
 
-        def cl_record(log_p, host, cmd="/bin/true", tok=None):
+        def cl_record(log_p, host, cmd="/bin/true", tok=None, prog_key=None):
             env_v = {k: v for k, v in os.environ.items() if k != "CALL_LOG_TOKEN"}
             env_v["CALL_LOG_FILE"] = log_p
             if tok is not None:
                 env_v["CALL_LOG_TOKEN"] = tok
             now_v = time.time()
-            return subprocess.run(
-                [cl_bin, "record", "net-allow", "--key", f"host={host}", "--key", "seat=w",
-                 "--key", f"until={stamp(now_v + 1800).replace(':', '')}",
-                 "--key", f"at={stamp(now_v).replace(':', '')}", "--key", "by=op", "--", cmd],
-                capture_output=True, text=True, env=env_v, stdin=subprocess.DEVNULL)
+            pk = env_mod.program_id(prog) if prog_key is None else prog_key
+            argv_r = [cl_bin, "record", "net-allow", "--key", f"host={host}", "--key", "seat=w",
+                      "--key", f"until={stamp(now_v + 1800).replace(':', '')}",
+                      "--key", f"at={stamp(now_v).replace(':', '')}", "--key", "by=op"]
+            if pk:
+                argv_r += ["--key", f"prog={pk}"]
+            argv_r += ["--", cmd]
+            return subprocess.run(argv_r, capture_output=True, text=True, env=env_v, stdin=subprocess.DEVNULL)
 
         def cl_verify(log_p, tok=None):
             env_v = {k: v for k, v in os.environ.items() if k != "CALL_LOG_TOKEN"}
@@ -1127,6 +1164,118 @@ def selftest():
                   and [d["host"] for d in declared_of(prog)] == ["okrc.example"],
                   f"V6 rc=1 row verifies in chain but is not live in declared_of: "
                   f"sh={v_sh.returncode} why={v_why!r} live={[d['host'] for d in declared_of(prog)]}")
+            # D the declared rule made true (M2-F15): program-scoped rows, at
+            # bounded within AT_SKEW of the row stamp and never in the future,
+            # and one lock beside the shared call log.
+            # D1 reviewer shape 1: a forged row (BADPREV, BADSHA, rc=1, 2099)
+            # under a token is not live in declared_of or policy
+            d1log = os.path.join(vdir, "d1-forged.tsv")
+            with open(d1log, "w", encoding="utf-8") as f:
+                f.write("\t".join([
+                    stamp(time.time()), "forged-id", "net-allow",
+                    f"host=forged.example,seat=w,until=2099-01-01T010000Z,at=2099-01-01T000000Z,"
+                    f"by=op,prog={env_mod.program_id(prog)}",
+                    "-", "-", "-", "1", "BADPREV", "BADSHA"]) + "\n")
+            os.environ["CALL_LOG_FILE"] = d1log
+            os.environ["CALL_LOG_TOKEN"] = tok
+            buf_d1 = io.StringIO()
+            with contextlib.redirect_stderr(buf_d1):
+                d1_live = declared_of(prog)
+                d1_pol = policy(prog, ["api.example.org"], seat="w")
+            check(d1_live == [] and not any("forged.example" in ln for ln in d1_pol),
+                  f"D1 forged row (BADPREV/BADSHA/rc=1/2099) is not live: {d1_live}")
+            os.environ.pop("CALL_LOG_TOKEN", None)
+            # D2 reviewer shape 2 & skew bounds: a lawful row dated 2099 is not
+            # live; at 30 s from its stamp is live; at 120 s early, 120 s late,
+            # or 120 s in the future is not live, and the reason is said once
+            d2log = os.path.join(vdir, "d2-skew.tsv")
+            os.environ["CALL_LOG_FILE"] = d2log
+            t_ref = time.time()
+            forge("ok-early30.example", at=stamp(t_ref - 30), until=stamp(t_ref + 1800), row_ts=stamp(t_ref))
+            forge("ok-late30.example", at=stamp(t_ref + 30), until=stamp(t_ref + 1800), row_ts=stamp(t_ref))
+            forge("bad-2099-rownow.example", at="2099-01-01T00:00:00Z", until="2099-01-01T01:00:00Z",
+                  row_ts=stamp(t_ref))
+            forge("bad-2099-both.example", at="2099-01-01T00:00:00Z", until="2099-01-01T01:00:00Z",
+                  row_ts="2099-01-01T00:00:00Z")
+            forge("bad-early120.example", at=stamp(t_ref - 120), until=stamp(t_ref + 1800), row_ts=stamp(t_ref))
+            forge("bad-late120.example", at=stamp(t_ref + 120), until=stamp(t_ref + 1800), row_ts=stamp(t_ref))
+            forge("bad-future120.example", at=stamp(t_ref + 120), until=stamp(t_ref + 1800),
+                  row_ts=stamp(t_ref + 120))
+            buf_d2 = io.StringIO()
+            with contextlib.redirect_stderr(buf_d2):
+                d2_live = declared_of(prog, now=t_ref)
+            check([d["host"] for d in d2_live] == ["ok-early30.example", "ok-late30.example"]
+                  and len(buf_d2.getvalue().splitlines()) == 1,
+                  f"D2 skew bounds (30 s live, 120 s and 2099 dropped, stderr once): "
+                  f"live={[d['host'] for d in d2_live]} err={buf_d2.getvalue()!r}")
+            # Also check late-skew specifically when now == row_ts + 120 (not in future)
+            d2b_log = os.path.join(vdir, "d2-late.tsv")
+            os.environ["CALL_LOG_FILE"] = d2b_log
+            forge("bad-late120-notfuture.example", at=stamp(t_ref + 120), until=stamp(t_ref + 1800),
+                  row_ts=stamp(t_ref))
+            buf_d2b = io.StringIO()
+            with contextlib.redirect_stderr(buf_d2b):
+                d2b_live = declared_of(prog, now=t_ref + 120)
+            check(d2b_live == [] and "from the row's stamp" in buf_d2b.getvalue(),
+                  f"D2b at 120 s after row stamp is dropped even when not in future: "
+                  f"live={d2b_live} err={buf_d2b.getvalue()!r}")
+            # D3 reviewer shape 3: declaration for program A is not live for
+            # program B and does not spend B's declared_max; a row with no prog
+            # counts for no program; a symlink to A shares A's key
+            prog_b = os.path.join(base, "prog-b")
+            os.makedirs(os.path.join(prog_b, "roles"))
+            for fn, content in (
+                ("roles/w.md", "You are the worker seat.\n"),
+                ("contract.toml", 'schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "d"\n'
+                                  'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'),
+                ("charter.toml", 'schema = 1\nname = "stb"\n[reach]\nprofile = "dev"\n'
+                                 'allow = ["api.example.org"]\ndeny = ["bad.example.org"]\n'
+                                 'declared_max = 1\ndeclared_ttl = 3600\n'),
+                ("team.toml", 'schema = 1\nname = "tb"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                              'adapter = "stub"\nnetwork = ["api.example.org"]\n'),
+            ):
+                with open(os.path.join(prog_b, fn), "w", encoding="utf-8") as f:
+                    f.write(content)
+            d3log = os.path.join(vdir, "d3-shared.tsv")
+            os.environ["CALL_LOG_FILE"] = d3log
+            e_a = allow(prog, "w", "only-for-a.example", by="op")
+            cl_record(d3log, "noprog.example", prog_key="")
+            prog_link = os.path.join(base, "prog-link")
+            os.symlink(prog, prog_link)
+            check([d["host"] for d in declared_of(prog)] == ["only-for-a.example"]
+                  and [d["host"] for d in declared_of(prog_link)] == ["only-for-a.example"]
+                  and declared_of(prog_b) == []
+                  and not any("only-for-a.example" in ln for ln in policy(prog_b, ["api.example.org"], seat="w")),
+                  f"D3 prog A's row and a no-prog row do not leak to prog B: "
+                  f"a={declared_of(prog)} b={declared_of(prog_b)}")
+            e_b = allow(prog_b, "w", "own-for-b.example", by="op")
+            check(e_b["host"] == "own-for-b.example"
+                  and [d["host"] for d in declared_of(prog_b)] == ["own-for-b.example"]
+                  and [d["host"] for d in declared_of(prog)] == ["only-for-a.example"],
+                  f"D3 prog B's declared_max=1 is not spent by prog A: a={e_a['host']} b={e_b['host']}")
+            # D4 two programs over one log hold one lock beside the log
+            check(_declared_lock_path() == os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(d3log)),
+                                                                         DECLARED_LOCK)),
+                  f"D4 lock sits beside the resolved call log: {_declared_lock_path()}")
+            with open(os.path.join(prog_b, "charter.toml"), "w", encoding="utf-8") as f:
+                f.write('schema = 1\nname = "stb"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                        'deny = ["bad.example.org"]\ndeclared_max = 3\ndeclared_ttl = 3600\n')
+            real_wait_d4 = DECLARED_WAIT
+            globals()["DECLARED_WAIT"] = 0.1
+            try:
+                with declared_lock(prog):
+                    try:
+                        allow(prog_b, "w", "cross-lock.example", by="op")
+                        d4_res = "declared while prog A held the shared lock"
+                    except Exception as e:
+                        d4_res = e
+            finally:
+                globals()["DECLARED_WAIT"] = real_wait_d4
+            check(isinstance(d4_res, Refused) and "was not free in 0.1 s" in str(d4_res),
+                  f"D4 prog A's lock blocks prog B over the same log: {d4_res!r}")
+            e_b2 = allow(prog_b, "w", "cross-lock.example", by="op")
+            check(e_b2["host"] == "cross-lock.example",
+                  f"D4 once prog A releases the shared lock, prog B declares: {e_b2}")
         finally:
             if old_tok is None:
                 os.environ.pop("CALL_LOG_TOKEN", None)
