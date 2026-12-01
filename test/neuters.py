@@ -2431,8 +2431,14 @@ NEUTERS = [
      '            if h == p or h.startswith(p + "/"):\n',
      '            if False:\n'),
     ('EN-read-other-home', 'bin/environment.py',
-     '        if uid != me and p.startswith(home + "/"):\n',
-     '        if False:\n'),
+     '            if uid != me and p.startswith(h + "/"):\n',
+     '            if False:\n'),
+    # each home is taken normalised and resolved, and both are asked in both
+    # directions (M2-F3): where /home is a link the real ancestor of every home
+    # passed, and a pw_dir with a trailing slash escaped the other-user test
+    ('EN-home-resolved', 'bin/environment.py',
+     '        cands = {os.path.normpath(h) for h in (home, os.path.realpath(home))}\n',
+     '        cands = {home}\n'),
     ('EN-read-link', 'bin/environment.py',
      '        if os.path.islink(cur):\n            return f"{host!r} has a link on its path ({cur!r}): name the real directory"\n',
      ''),
