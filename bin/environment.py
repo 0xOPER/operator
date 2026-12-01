@@ -133,9 +133,14 @@ KILL_GRACE = 30           # seconds a killed run gets to die before the door giv
 # stream's first bytes, at most 6 ms after them in 70 runs, 50 of them under 16 and
 # 64 busy loops; the first byte came 18 ms after the exit idle, 89 ms under 16 loops
 # and 240 ms under 64. On CI's loaded runner (run 46509955089) the client took most
-# of two seconds to connect, and the old bound had no more than that to give
+# of two seconds to connect, and the old bound had no more than that to give.
+# The `oom` itself can come late: on CI's runners it arrived more than two seconds
+# after the stream's first byte four times on 2026-12-01 (runs 46619121306 and
+# 46693796818, arm L4; 46661867195 and that day's first battery, arm L4b), each
+# time for a kill 0.4 s after the start, on a runner under load. The read ends the
+# moment the event arrives, so the bound costs only the unwitnessed case
 WITNESS_CONNECT = 10        # seconds the client has to show the daemon's stream (its start is the host's)
-WITNESS_WAIT = 2            # seconds the stream is read for an `oom` logged late: 300 times the measured need
+WITNESS_WAIT = 10           # seconds the stream is read for an `oom` logged late: five times the latest CI showed
 FAKE = os.path.join(ROOT, "test", "lib", "fake-container.py")
 # the worker's door: the environment socket a jail may carry when its seat holds env grants
 ENV_SOCK = "/op-envd.sock"        # the socket inside the jail
