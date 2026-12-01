@@ -1982,8 +1982,8 @@ def main():
               and result_evidence(t, 0, {"oracle": ct.ORACLE_TIMEOUT}) == REVIEWED_ONLY
               and result_evidence(t, 0, {"twin": TWIN_RED, "line": LINE_RED,
                                          "oracle": ct.ORACLE_RED}) == "sealed",
-              f"OC6 a twin that timed out is a third verdict, named, never a red, and an "
-              f"unmeasured twin is never clean")
+              "OC6 a twin that timed out is a third verdict, named, never a red, and an "
+              "unmeasured twin is never clean")
     finally:
         ct.run_capped, ct.run_check = oc_real
         for k, v in oc_old.items():
