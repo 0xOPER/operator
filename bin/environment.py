@@ -2173,6 +2173,65 @@ def selftest():
         check(read_refusal(os.path.join(base, "datasets"), read_roots(prog)) is None
               and read_refusal("datasets", read_roots(prog)) is not None,
               "V20 a plain data directory passes the law; a relative path never does")
+        # V20k what a read root HOLDS (M2-F4, M2-F5): the bind is recursive, and
+        # MS_RDONLY, MS_NODEV, --unshare-net and --unshare-ipc stop neither a
+        # FIFO nor a pathname socket, so the root is walked by descriptor,
+        # lstat only, and a FIFO or a socket of any name refuses it; a tree past
+        # the budget refuses too, because a root the engine cannot see whole is
+        # not bound half
+        holds = os.path.join(base, "holds")
+        os.makedirs(os.path.join(holds, "clean", "sub"), exist_ok=True)
+        write(os.path.join(holds, "clean", "sub", "data.txt"), "D\n")
+        check(read_root_refusal(os.path.join(holds, "clean")) is None,
+              "V20k a clean dataset passes the walk")
+        os.makedirs(os.path.join(holds, "fifo"))
+        os.mkfifo(os.path.join(holds, "fifo", "pipe"))
+        got_f = read_root_refusal(os.path.join(holds, "fifo"))
+        check(got_f is not None and "holds a FIFO" in got_f,
+              f"V20k a FIFO inside a read root refuses it: {got_f}")
+        os.makedirs(os.path.join(holds, "deepfifo", "a", "b"))
+        os.mkfifo(os.path.join(holds, "deepfifo", "a", "b", "p"))
+        got_df = read_root_refusal(os.path.join(holds, "deepfifo"))
+        check(got_df is not None and "holds a FIFO" in got_df,
+              f"V20k a FIFO below a subdirectory refuses it: {got_df}")
+        os.makedirs(os.path.join(holds, "sock"))
+        _s_ok = True
+        try:
+            import socket as _socket
+            _socks = []
+            for _n in (".s.PGSQL.5432", "agent.sock"):
+                _sk = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                _sk.bind(os.path.join(holds, "sock", _n))
+                _socks.append(_sk)
+        except OSError:
+            _s_ok = False
+        try:
+            if _s_ok:
+                got_sk = read_root_refusal(os.path.join(holds, "sock"))
+                check(got_sk is not None and "holds a socket" in got_sk,
+                      f"V20k a socket of any name refuses the root: {got_sk}")
+        finally:
+            for _sk in (_socks if _s_ok else []):
+                _sk.close()
+        os.makedirs(os.path.join(holds, "big"))
+        for _i in range(8):
+            write(os.path.join(holds, "big", f"f{_i}"), "x")
+        _real_budget = READ_ENTRIES
+        globals()["READ_ENTRIES"] = 4
+        try:
+            got_big = read_root_refusal(os.path.join(holds, "big"))
+            check(got_big is not None and "can't see all of it" in got_big,
+                  f"V20k a root past the walk's budget refuses, and names the budget: {got_big}")
+        finally:
+            globals()["READ_ENTRIES"] = _real_budget
+        check(read_root_refusal(os.path.join(holds, "big")) is None,
+              "V20k the same root passes under the real budget")
+        # and the read law reaches it: a grant over a root holding a FIFO refuses
+        got_rf = read_refusal(os.path.join(holds, "fifo"), read_roots(prog))
+        check(got_rf is not None and "holds a FIFO" in got_rf,
+              f"V20k the read law asks what the root holds: {got_rf}")
+        check(read_refusal(os.path.join(holds, "fifo"), read_roots(prog), walk=False) is None,
+              "V20k walk=False asks the path alone, for the callers that need that")
         # V20c the fence of bin/team.py (crosses_engine) is what refuses a read
         # path at or above an engine root, the program a root here: the mount
         # law answers first, with its own wording, for a mount and a read alike
