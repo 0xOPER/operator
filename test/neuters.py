@@ -3837,4 +3837,21 @@ NEUTERS = [
      '        if ctl is not None:\n            ctl.close()\n        if egress is not None:',
      '        if False:\n            ctl.close()\n        if egress is not None:',
      CDF),
+    # M2-F15: reach.py verifies the call-log chain and token in one pass under a
+    # shared flock, believes only the verified prefix, and declared_of requires rc == 0
+    ('RC-log-cols', RC,
+     '                if len(cols) != 10:\n',
+     '                if False:\n'),
+    ('RC-log-token', RC,
+     '                if tok_bytes:\n',
+     '                if False:\n'),
+    ('RC-log-hash', RC,
+     '                if not hmac.compare_digest(rh, want):\n',
+     '                if False:\n'),
+    ('RC-log-chain', RC,
+     '                if prev != last:\n',
+     '                if False:\n'),
+    ('RC-declared-rc', RC,
+     '        if d.get("_rc") != "0":\n',
+     '        if False:\n'),
 ]
