@@ -2270,9 +2270,9 @@ def selftest():
         write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n")
         check(_mountinfo_refusal(os.path.join(base, "datasets"), path=mi) is None,
               "V20l a root under the plain / mount passes")
-        write(mi, "23 20 253:1 / /tmp/a\\040b rw - ext4 /dev/root rw\n")
+        write(mi, "23 20 253:1 /real/a\\040b /tmp/a\\040b rw - ext4 /dev/root rw\n")
         got_esc = _mountinfo_refusal("/tmp/a b", path=mi)
-        check(got_esc is not None and "is itself a bind" in got_esc,
+        check(got_esc is not None and "is itself a bind" in got_esc and "/real/a b" in got_esc,
               f"V20l an octal-escaped mount point is decoded before comparing: {got_esc}")
         # and the read law reaches it: a grant over a root holding a FIFO refuses
         got_rf = read_refusal(os.path.join(holds, "fifo"), read_roots(prog))
