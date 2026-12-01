@@ -2535,7 +2535,7 @@ NEUTERS = [
      '    if not ok:\n        raise Refused(\n',
      '    if False:\n        raise Refused(\n'),
     ('SP-read-ruling', 'bin/spawn.py',
-     '    arm = ruling_mod.newest(meta["prog"], "arm")\n',
+     '    arm = ruling_mod.newest(prog, "arm") if prog else None\n',
      '    arm = None\n'),
     # ...and the CLI's own question is answered in the config the engine plants: a
     # headless opencode rejects a path outside its project, and the jail, not the
