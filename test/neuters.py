@@ -1966,7 +1966,7 @@ NEUTERS = [
      '    if p != host or "//" in host:',
      '    if False:'),
     ('EN-mount-reserved', 'bin/environment.py',
-     '    if p in RESERVED or p.startswith("/w/"):',
+     '    if any(c in RESERVED for c in cands) or any(in_subtree(c, RESERVED_SUBTREES) or\n',
      '    if False:'),
     ('EN-cmd-shape', 'bin/environment.py',
      '    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\\x00" not in c for c in cmd):',
