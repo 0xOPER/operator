@@ -441,8 +441,8 @@ def mount_refusal(host, roots=()):
         return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
     if any(in_subtree(c, SYSTEM_TREES) for c in cands):
         return f"{host!r} is a system path: a spec mounts data, never the host"
-    if any(c in RESERVED for c in cands) or any(in_subtree(c, RESERVED_SUBTREES) or
-                                                c.startswith("/w/") for c in cands):
+    if any(in_subtree(c, RESERVED_SUBTREES) or c.startswith("/w/") or c in RESERVED
+           for c in cands):
         return f"{host!r} is a path the door uses inside the environment"
     return room_refusal(host)
 

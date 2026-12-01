@@ -1966,8 +1966,8 @@ NEUTERS = [
      '    if p != host or "//" in host:',
      '    if False:'),
     ('EN-mount-reserved', 'bin/environment.py',
-     '    if any(c in RESERVED for c in cands) or any(in_subtree(c, RESERVED_SUBTREES) or\n'
-     '                                                c.startswith("/w/") for c in cands):\n',
+     '    if any(in_subtree(c, RESERVED_SUBTREES) or c.startswith("/w/") or c in RESERVED\n'
+     '           for c in cands):\n',
      '    if False:\n'),
     ('EN-cmd-shape', 'bin/environment.py',
      '    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\\x00" not in c for c in cmd):',
@@ -2454,8 +2454,11 @@ NEUTERS = [
      '    if any(c in SYSTEM_TREES for c in cands):\n'
      '        return f"{host!r} is a system path: a spec mounts data, never the host"\n'),
     ('EN-reserved-subtree', 'bin/environment.py',
-     '    if any(c in RESERVED for c in cands) or any(in_subtree(c, RESERVED_SUBTREES) or\n',
-     '    if any(c in RESERVED for c in cands) or any(c == q for c in cands for q in RESERVED_SUBTREES) or\n'),
+     '    if any(in_subtree(c, RESERVED_SUBTREES) or c.startswith("/w/") or c in RESERVED\n'
+     '           for c in cands):\n'
+     '        return f"{host!r} is a path the door uses inside the environment"\n',
+     '    if any(c in RESERVED or c.startswith("/w/") for c in cands):\n'
+     '        return f"{host!r} is a path the door uses inside the environment"\n'),
     ('EN-segment-boundary', 'bin/environment.py',
      '    return any(path == t or (t == "/" and path.startswith("/")) or\n'
      '               (t != "/" and path.startswith(t + "/")) for t in trees)\n',
