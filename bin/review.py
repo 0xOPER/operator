@@ -346,7 +346,8 @@ def pack(attempt):
             if weak:
                 clines.append(f"{weak} row(s) below are reviewed-only: each stayed green on a "
                               "hollow twin (of the candidate: the same paths, every body "
-                              "emptied, or every body one line of text; or of the base "
+                              "emptied, or every body one line of text; on a row with an "
+                              "oracle, the oracle bodies one line of text; or of the base "
                               "commit, where derive's pin ran the row before a run began), "
                               "so it proves nothing by itself and this review is its evidence")
             for r in cdoc["receipts"][:32]:
