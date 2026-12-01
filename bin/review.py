@@ -783,7 +783,7 @@ def verify_record(doc, rd, task=None):
                                              "%Y-%m-%dT%H:%M:%SZ")
             except ValueError:
                 pass
-            if when and d0 <= when <= d1:
+            if when and ruling_mod.in_retired_window(when, d0, d1):
                 hs = os.path.join(t, "one")
                 with open(hs, "w") as h:
                     h.write(f"{doc.get('seat', '?')} {open(pub).read().strip()}\n")
@@ -1500,6 +1500,50 @@ def selftest():
               f"N14f the verb without --attempt reads the ledger's latest attempt: {lat_says}")
         if p_lat:
             os.unlink(p_lat)
+        # N16 (the M3 verification's F30) a retired reviewer key's window carries
+        # RETIRED_KEY_GRACE at its START and nothing at its end: a verdict stamped
+        # one second before the window opened still verifies with the retired key,
+        # one two seconds past its end does not. The stamps are built from the
+        # record's own signed_at, so no arm waits on a clock.
+        import datetime as _dt_g
+        k_ret = os.path.join(base, "k-ret")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "next-rev",
+                        "-f", k_ret], check=True, capture_output=True)
+        sf_g = signers_file()
+        sf_g_whole = open(sf_g, encoding="utf-8").read()
+        p_g = signed_record("esc-004.json", dict(esc_rec, task="esc",
+                                                 signed_at="2030-01-01T00:00:00Z"))
+        doc_g = json.load(open(p_g, encoding="utf-8"))
+        fp_g = sh(["ssh-keygen", "-lf", k]).stdout.split()[1]
+        retired_g = os.path.join(os.path.dirname(sf_g), "retired")
+        os.makedirs(retired_g, exist_ok=True)
+        shutil.copyfile(k + ".pub", os.path.join(retired_g, fp_g.replace("/", "_") + ".pub"))
+        with open(sf_g, "w") as f:
+            f.write(f'owner@next namespaces="{NAMESPACE}" {open(k_ret + ".pub").read().strip()}\n')
+        os.chmod(sf_g, 0o600)
+
+        def _retired_window(hist, label):
+            with open(os.path.join(os.path.dirname(sf_g), "history.tsv"), "w") as f:
+                f.write(f"{fp_g}\t{hist[0]}\t{hist[1]}\n")
+            return verify_record(json.load(open(p_g, encoding="utf-8")), rd, task="esc")
+
+        _when_g = _dt_g.datetime.strptime(doc_g["signed_at"], "%Y-%m-%dT%H:%M:%SZ")
+
+        def _at_g(sec):
+            return (_when_g + _dt_g.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        _g_start = _retired_window((_at_g(1), _at_g(3600)), "start+1")
+        check(_g_start is None,
+              f"N16 a verdict stamped 1 s before the retired window's start verifies: {_g_start}")
+        _g_in = _retired_window((_at_g(0), _at_g(3600)), "inside")
+        check(_g_in is None, f"N16 a verdict stamped inside the window verifies: {_g_in}")
+        _g_end = _retired_window((_at_g(-3600), _at_g(-2)), "end-2")
+        check(_g_end is not None, "N16 a verdict stamped 2 s past the window's end refuses")
+        os.unlink(os.path.join(os.path.dirname(sf_g), "history.tsv"))
+        with open(sf_g, "w") as f:
+            f.write(sf_g_whole)
+        os.chmod(sf_g, 0o600)
+        os.unlink(p_g)
         # J4 OPERATOR_SIGNERS override is honored
         old_osig = os.environ.get("OPERATOR_SIGNERS")
         try:

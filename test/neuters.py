@@ -104,6 +104,15 @@ NEUTERS = [
     ("CL-rowenv", CL, '''ID="$1" awk -F'\\t' '$2==ENVIRON["ID"]{print; exit}' "$LOG"''', '''awk -F'\\t' -v id="$1" '$2==id{print; exit}' "$LOG"'''),
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
     ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
+    ("CL-newline-under-lock", CL,
+     '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
+     '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
+    :; fi
+  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if [ -s "$LOG" ] && [ -n "$(x)" ]; then'''),
+    ("CL-trap-signals", CL,
+     """  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP""", "  :"),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
     ("CL-verifyfile", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] ||', '[ -r "$LOG" ] ||'),
     ("CL-ctrl", CL, 'case "$label" in *[[:cntrl:]]*)', 'case "$label" in nomatch)'),
@@ -1050,7 +1059,7 @@ NEUTERS = [
     # --- R3 C1d: rotation memory, the engine-owned repo, gc ---
     # a rotated-out key verifies only inside its history window
     ("RT-rotation", RT,
-     '            if fp == signer_fp and when and d0 <= when <= d1:',
+     '            if when and in_retired_window(when, d0, d1):',
      '            if fp == signer_fp:'),
     # a source with links refuses; files import as the first commit
     ("SP-owned-repo", SP,
@@ -3215,9 +3224,29 @@ NEUTERS = [
     ('RL-run-binding', RT,
      '    if run_name is not None and doc.get("run") and doc["run"] != run_name:',
      '    if False:'),
+    # a retired key's window keeps RETIRED_KEY_GRACE at its start and nothing at its end
+    # (the M3 verification's F30): one law in ruling.in_retired_window, asked by
+    # ruling.verify_one and by review's verify_record
+    ('RL-retired-grace-start', RT,
+     '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1',
+     '    return d0 <= when <= d1'),
+    ('RL-retired-grace-end', RT,
+     '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1',
+     '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when'),
+    ('RV-retired-grace', RV,
+     '            if when and ruling_mod.in_retired_window(when, d0, d1):',
+     '            if when and d0 <= when <= d1:'),
     ('RN-row-ruling-run', RN,
      '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
      '                ruling_mod.verify_one(prog, fn, doc)'),
+    # a human row/stage ruling is this run's by its BINDING first, its stamp only when
+    # unbound (the M3 verification's F31): one arm for the binding, one for the grace
+    ('RN-human-by-run', RN,
+     '                    if bound == run_name:',
+     '                    if True:'),
+    ('RN-human-by-stamp', RN,
+     '                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:',
+     '                    if ts_signed >= int(started):'),
     ('CT-closure-run', CT,
      '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),

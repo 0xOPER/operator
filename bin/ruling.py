@@ -313,6 +313,22 @@ def signers_history():
     return out
 
 
+# The window's start carries a grace, its end does not. The stamps are whole
+# seconds and the machine's clock steps back about a second at a time: a ruling
+# signed in the window's first second can carry the second before it, and reads
+# as signed before the window opened. A step-back only makes a stamp earlier,
+# never later, so the grace reaches before the start and never past the end: a
+# ruling signed after the key retired still does not verify with it.
+RETIRED_KEY_GRACE = 2
+
+
+def in_retired_window(when, d0, d1):
+    """Whether a stamp falls in a retired key's window, within RETIRED_KEY_GRACE
+    at its start. One law, asked by ruling.verify_one and review.verify_record."""
+    import datetime as _dt
+    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1
+
+
 def verify_one(prog, name, doc, run_name=None):
     """Verify one ruling: the program's closure and the signature, and then the ruling's
     own limits, which are law wherever a ruling verifies, not only where spawn asks at a
@@ -376,8 +392,12 @@ def verify_one(prog, name, doc, run_name=None):
         except ValueError:
             when = None
         signer_fp = doc.get("signer", "")
+        window = None      # the signer's retired window, whether or not the stamp is in it
         for fp, d0, d1, pub in signers_history():
-            if fp == signer_fp and when and d0 <= when <= d1:
+            if fp != signer_fp:
+                continue
+            window = (d0, d1)
+            if when and in_retired_window(when, d0, d1):
                 # the key is gone from allowed_signers; verify against the ONE
                 # retired key by materialising a one-key signers file
                 hs = os.path.join(t, "history-signers")
@@ -399,6 +419,13 @@ def verify_one(prog, name, doc, run_name=None):
                 ok = True
                 break
         if not ok:
+            if window is not None and when is not None:
+                # a window it has, but not over this stamp: name the window and the grace
+                raise Refused(
+                    f"{name}: the signature doesn't verify, or its signer was rotated out "
+                    f"of the window history.tsv records ({window[0].strftime('%Y-%m-%dT%H:%M:%SZ')} to "
+                    f"{window[1].strftime('%Y-%m-%dT%H:%M:%SZ')}, {RETIRED_KEY_GRACE} s of grace at the "
+                    "start); the ruling's signed_at is outside it")
             raise Refused(f"{name}: the signature doesn't verify, or its signer was rotated out")
     return doc
 
@@ -829,6 +856,43 @@ def selftest():
         f.write(f"{fp1}\t2020-01-01T00:00:00Z\t2020-01-02T00:00:00Z\n")
     rr3 = verb("verify", prog, env=env)
     check(rr3.returncode == 1, "H an expired window refuses")
+    # H3 (the M3 verification's F30) the window's START carries RETIRED_KEY_GRACE
+    # and its END does not: a stamp one second before the start verifies, one two
+    # seconds past the end does not, and the refusal names the window and the grace.
+    # The stamps are built from the ruling's own signed_at, so no arm waits on a clock
+    signed_at = json.load(open(rh.stdout.strip()))["signed_at"]
+
+    def _at(seconds):
+        return (_dt.datetime.strptime(signed_at, "%Y-%m-%dT%H:%M:%SZ")
+                + _dt.timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _window(t0, t1, label):
+        with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
+            f.write(f"{fp1}\t{t0}\t{t1}\n")
+        return verb("verify", prog, env=env)
+
+    r_g_start = _window(_at(1), _at(3600), "start+1")
+    check(r_g_start.returncode == 0,
+          f"H3 a stamp 1 s before the window's start verifies: rc={r_g_start.returncode} "
+          f"{r_g_start.stderr[:120]}")
+    r_g_end = _window(_at(-3600), _at(-2), "end-2")
+    check(r_g_end.returncode == 1 and "2 s of grace" in r_g_end.stderr
+          and _at(-3600) in r_g_end.stderr and _at(-2) in r_g_end.stderr,
+          f"H3 a stamp 2 s past the window's end refuses, naming the window and the "
+          f"grace: rc={r_g_end.returncode} {r_g_end.stderr[:160]}")
+    r_g_in = _window(_at(0), _at(3600), "inside")
+    check(r_g_in.returncode == 0, f"H3 a stamp inside the window verifies as before: "
+          f"{r_g_in.stderr[:80]}")
+    # the grace is exactly RETIRED_KEY_GRACE: the stamp at the grace's edge verifies,
+    # one second past it does not
+    r_g_edge = _window(_at(RETIRED_KEY_GRACE), _at(3600), "grace-edge")
+    check(r_g_edge.returncode == 0,
+          f"H3 a stamp at the grace's edge verifies: {r_g_edge.stderr[:100]}")
+    r_g_past = _window(_at(RETIRED_KEY_GRACE + 1), _at(3600), "past-grace")
+    check(r_g_past.returncode == 1,
+          f"H3 a stamp one second past the grace refuses: {r_g_past.stderr[:100]}")
+    with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
+        f.write(f"{fp1}\t2020-01-01T00:00:00Z\t2020-01-02T00:00:00Z\n")
 
     # G VOID shapes
     empty = tempfile.mkdtemp(prefix="rt.")
