@@ -3378,6 +3378,11 @@ NEUTERS = [
     ('RL-retired-grace-end', RT,
      '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1',
      '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when'),
+    # a bad signature inside a retired key's window names the signature and retired key,
+    # never claiming signed_at is outside the window (the M2 verification's F28)
+    ('RL-retired-badsig', RT,
+     '                if in_window:',
+     '                if False:'),
     ('RV-retired-grace', RV,
      '            if when and ruling_mod.in_retired_window(when, d0, d1):',
      '            if when and d0 <= when <= d1:'),
