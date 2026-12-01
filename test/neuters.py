@@ -2572,11 +2572,12 @@ NEUTERS = [
     ('SP-read-bind', 'bin/spawn.py',
      '        flat += read_binds(attempt, meta, fds)\n',
      '        pass\n'),
+    # the path law itself is asked twice (team.load at the build, this door at
+    # the bind) and read_refusal's own arms pin it in bin/environment.py; what
+    # this door alone asks is the walk of the DESCRIPTOR it is about to bind
     ('SP-read-law', 'bin/spawn.py',
-     '            why = env_mod.read_refusal(p, env_mod.read_roots(prog), walk=False)\n'
-     '            if why is None and not stat.S_ISDIR(os.fstat(fd).st_mode):\n',
-     '            why = None\n'
-     '            if False:\n'),
+     '                why = env_mod.read_root_refusal(p, fd)\n',
+     '                why = None\n'),
     ('SP-read-charter', 'bin/spawn.py',
      '        reach_mod.check_read(prog, paths)\n',
      '        pass\n'),
