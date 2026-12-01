@@ -117,11 +117,38 @@ def sh(argv):
 def engine_roots():
     """The engine's own tree and its state, resolved: what no seat's ro path and
     no environment's mount (bin/environment.py) may touch, in either direction.
-    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset."""
+    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset.
+
+    The directories of the engine's own files join them (M2-F6): the work
+    repository (CONTRACT_REPO: un-sparsed, with its .git), the directory of the
+    signers file, of the call log, the adapters' directory and the CLI
+    directory, and every OPERATOR_BROKER* socket's directory. Each is the
+    engine's by configuration, so a seat that read one would hold the engine's
+    own list of trust, its log, or the socket the seat talks to the broker
+    through. A variable that is unset adds nothing (its default already sits
+    under the engine's tree). crosses_engine walks this list in BOTH
+    directions, so an ancestor of any of them is refused too."""
     default_oph = os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
         "operator")
-    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
+    home = os.environ.get("OPERATOR_HOME") or default_oph
+    out = [os.path.realpath(ROOT), os.path.realpath(home)]
+    if os.environ.get("CONTRACT_REPO"):
+        out.append(os.path.realpath(os.environ["CONTRACT_REPO"]))
+    files = (os.environ.get("OPERATOR_SIGNERS"),
+             os.environ.get("CALL_LOG_FILE"))
+    dirs = (os.environ.get("OPERATOR_ADAPTERS"), os.environ.get("OPERATOR_CLI_DIR"))
+    socks = [v for k, v in os.environ.items()
+             if k.startswith("OPERATOR_BROKER") and v.startswith("/")]
+    for f in files:
+        if f and f.startswith("/"):
+            out.append(os.path.realpath(os.path.dirname(f)))
+    for d in dirs:
+        if d and d.startswith("/"):
+            out.append(os.path.realpath(d))
+    for x in socks:
+        out.append(os.path.realpath(os.path.dirname(x)))
+    return tuple(dict.fromkeys(out))
 
 
 def crosses_engine(real, roots=None):

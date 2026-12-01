@@ -104,6 +104,9 @@ PIN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{
                     r")=((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$")
 # a host path an environment may never mount: the roots of the host itself and
 # the daemon's sockets. The engine's own tree and state join at validate time.
+# Every member is a SUBTREE, by whole path segments: /etc refues /etc/ssl, and
+# /dev does not refuse /developer (system_subtree). The exact members stay here
+# for the message that names them ("is the host's own /etc").
 SYSTEM_PATHS = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32",
                 "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr",
                 "/var", "/var/lib", "/var/lib/containers", "/var/lib/docker",
@@ -111,9 +114,21 @@ SYSTEM_PATHS = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32",
                 "/run/user", "/snap")
 SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker",
                    "/var/lib/containers", "/var/lib/podman", "/var/lib/kubelet")
+# the host's own roots, as subtrees, by whole path segments (M2-F2): /etc/ssl,
+# /boot/grub, /usr/local/etc and /var/log are all inside one of these, and
+# /developer is not /dev. Each is refused whole, literal and resolved.
+SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
+                "/root", "/snap", "/home", "/var", "/run", "/proc", "/sys", "/dev")
+# the trees under /var and /run that are the container daemons' own state and
+# the runtime's sockets, named so the refusal names them when /var or /run is
+# not the first thing the path meets (the review's table)
+SYSTEM_SUBTREES = ("/var/log", "/var/lib/docker", "/var/lib/containers",
+                   "/var/lib/podman", "/var/lib/kubelet", "/var/run",
+                   "/run/docker", "/run/podman", "/run/user", "/run/containers",
+                   "/run/systemd", "/run/dbus")
 SOCKETS = ("docker.sock", "podman.sock", "containerd.sock", "crio.sock",
            "containers.sock")
-RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine")  # the door's own container paths
+RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine", "/opt")  # the door's own container paths
 # the read class: a credential or SSH directory by its path components (the
 # names the release lint refuses)
 CREDENTIAL_DIRS = {(".ssh",), (".aws",), (".kube",), (".docker",), (".gnupg",),
@@ -383,23 +398,41 @@ def pin_ok(pin):
     return int(m.group(6)) <= 65535
 
 
+def in_subtree(path, trees):
+    """Whether `path` is one of `trees`, or below one, by whole path segments:
+    /etc/ssl is in /etc's subtree, /developer is not in /dev's (M2-F2). The host
+    root holds everything, so no tree list can be asked without it."""
+    return any(path == t or (t == "/" and path.startswith("/")) or
+               (t != "/" and path.startswith(t + "/")) for t in trees)
+
+
 def mount_refusal(host, roots=()):
-    """Why an environment may not mount this host path, or None when it may."""
+    """Why an environment may not mount this host path, or None when it may. One
+    law for a mount, a read and an ro path (M2-F2): one clean absolute path, the
+    host's own roots as SUBTREES (in_subtree: /etc and everything below it), the
+    container sockets, the engine's own tree and state and everything they hold
+    or sit above, the paths the door uses inside an environment (and /opt, where
+    the adapters' CLI tree binds), and the engine's own rooms. The literal and
+    the resolved path are both asked for every one of them: a link into a system
+    tree or onto a daemon's socket is a bind of that tree (the review's table)."""
     import team as team_mod
     p = os.path.normpath(host)
     if p != host or "//" in host:
         return f"{host!r}: write it as one clean absolute path"
-    if p in SYSTEM_PATHS:
+    cands = (p, os.path.realpath(p))
+    if any(c in SYSTEM_PATHS for c in cands):
+        # the message today's arms pin: the exact member named
         return f"{host!r} is the host's own {p}: a spec mounts data, never the host"
-    if p.rsplit("/", 1)[-1].endswith(".sock") or any(s in p for s in SOCKETS):
+    if any(c.rsplit("/", 1)[-1].endswith(".sock") or any(s in c for s in SOCKETS)
+           for c in cands):
         return f"{host!r} is a container socket: the engine is the only container client"
-    if p.startswith(SYSTEM_PREFIXES):
+    if any(in_subtree(c, SYSTEM_TREES) for c in cands):
         return f"{host!r} is a system path: a spec mounts data, never the host"
     # the ro law of bin/team.py, literal and resolved: inside the engine's tree
     # or state, or an ANCESTOR of either, crosses it
-    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):
+    if any(team_mod.crosses_engine(c, roots) for c in cands):
         return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
-    if p in RESERVED or p.startswith("/w/"):
+    if any(in_subtree(c, RESERVED) or c.startswith("/w/") for c in cands):
         return f"{host!r} is a path the door uses inside the environment"
     return room_refusal(host)
 
