@@ -4119,7 +4119,7 @@ def selftest():
                 for p_n in (p_none, p_narrow, p_plain):
                     with open(os.path.join(p_n, "charter.toml"), "w") as f:
                         f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n'
-                                'allow = ["api.example.org"]\n')
+                                'allow = ["api.example.org", "only.example.org"]\n')
                 rd_none, _p_none, _ = _world(home, "w-net-none", {"src/a.py": "v=1\n"})
                 rd_narrow, _p_nar, _ = _world(home, "w-net-narrow", {"src/a.py": "v=1\n"})
                 rd_plain, _p_pl, _ = _world(home, "w-net-plain", {"src/a.py": "v=1\n"})
