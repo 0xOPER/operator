@@ -5,9 +5,11 @@
 dies by AF_UNIX's 107 bytes) and answers one request per connection, the P box
 proxy's law intact: CONNECT is for port 443 and the TLS ClientHello must name
 the host it asked for (it is read whole, over as many handshake records as the
-message takes under HEAD_MAX, and every bound inside it is checked); plain HTTP
-is setup-only on port 80; the host must be on the boundary's list and never an
-address form (an address is a pin, which the owner signs); resolution happens
+message takes under HEAD_MAX, no record or flight past its own bound and the
+whole flight inside one deadline, and every bound inside it is checked); plain
+HTTP is setup-only on port 80; the host must be on the boundary's list and never
+an address form (an address is a pin, which the owner signs), and an allow rule
+must be a host name; resolution happens
 here, proxy-side, and every address the host resolves to must be global
 (ipaddress decides -- no range literals in this tree) and not one this machine
 holds. A deny rule beats any allow, a rule with ` until <UTC>` stops matching
@@ -41,6 +43,10 @@ import time
 sys.dont_write_bytecode = True
 
 HEAD_MAX = 16384
+WAIT = 30            # one wait, and one whole flight's or head's clock
+RECORDS_MAX = 64                 # a 16 KiB message in 256-byte records takes 64
+RECORD_MAX = HEAD_MAX            # a TLS record's own length (RFC 8446 5.1)
+WIRE_MAX = HEAD_MAX + 5 * RECORDS_MAX   # the message, plus a header per record
 IDLE = 600
 DRAIN = 30
 SLOTS = 64
@@ -122,9 +128,18 @@ def load_policy(path):
                 until = parse_until(stamp.strip())
                 if until is None:
                     raise Void(f"a rule carries a stamp that won't parse: {stamp!r}")
-            if not line.startswith("!") and is_address_form(line):
-                raise Void(f"an allow rule is an address form, and an address is a "
-                           f"pin which the owner signs: {line!r}")
+            line = line.strip()
+            if not line.startswith("!") and line != "*":
+                # an allow rule is a name (`name`, or `.domain` for subdomains):
+                # an address (however spelled: dotted, octal, hex, or an IPv6
+                # literal), a stray space or a trailing dot is a pin's business,
+                # which the owner signs. A deny rule is left as it is
+                line = line.rstrip(".")
+                if is_address_form(line):
+                    raise Void(f"an allow rule is an address form, and an address is a "
+                               f"pin which the owner signs: {line!r}")
+                if not NAME.fullmatch(line.lstrip(".")) or len(line) > 253:
+                    raise Void(f"an allow rule isn't a host name: {line!r}")
             rules.append((line, until))
     return rules, pins, setup
 
@@ -204,14 +219,37 @@ def read_hello(conn):
     ClientHello, records are read on until the message is as long as it says,
     and not one further: a one-record ClientHello waits for nothing more. A
     record of another type, a message past HEAD_MAX and a client that closes
-    first are refused by name before the upstream is reached."""
-    hdr = conn.read_exact(5)
-    if hdr is None:
-        raise Refused("no TLS record")
-    body = conn.read_exact(int.from_bytes(hdr[3:5], "big"))
-    if body is None:
-        raise Refused("short TLS record")
-    wire, hs = hdr + body, body
+    first are refused by name before the upstream is reached.
+
+    Every bound is checked before the bytes for it are buffered: a record's own
+    length is at most HEAD_MAX, the whole flight at most WIRE_MAX, and the
+    records in it at most RECORDS_MAX, so a ClientHello cannot be padded with
+    record headers or spread over records without end. One deadline covers the
+    whole flight; every read waits only the time left of it, so a client
+    dripping a byte at a time starts no fresh clock with each byte."""
+    deadline = conn.clock() + WAIT
+
+    def need(n, why):
+        out = conn.read_exact(n, deadline)
+        if out is None:
+            if conn.clock() >= deadline:
+                raise Refused(f"the client stalled before its ClientHello was "
+                              f"complete: {WAIT} seconds is the whole flight")
+            raise Refused(why)
+        return out
+
+    hdr = need(5, "no TLS record")
+    n = int.from_bytes(hdr[3:5], "big")
+    if n > RECORD_MAX:
+        raise Refused(f"a TLS record is longer than HEAD_MAX ({n} bytes)")
+    if 5 + n > WIRE_MAX:
+        raise Refused(f"the client's first flight is longer than {WIRE_MAX} bytes, "
+                      "record headers and all")
+    body = need(n, "short TLS record")
+    wire, hs, records = hdr + body, body, 1
+    if hdr[0] == 0x16 and not body:
+        raise Refused("the client stalled before its ClientHello was complete: "
+                      "a handshake record carried nothing")
     if hdr[0] != 0x16 or not body or body[0] != 0x01:
         return wire, None
     while True:
@@ -221,15 +259,21 @@ def read_hello(conn):
                 raise Refused(f"the ClientHello is longer than HEAD_MAX ({want} bytes)")
             if len(hs) >= want:
                 return wire, hs
-        nxt = conn.read_exact(5)
-        if nxt is None:
-            raise Refused("the client closed before its ClientHello was complete")
+        records += 1
+        if records > RECORDS_MAX:
+            raise Refused(f"the client split its ClientHello over more than "
+                          f"{RECORDS_MAX} records")
+        nxt = need(5, "the client closed before its ClientHello was complete")
         if nxt[0] != 0x16:
             raise Refused("a record that is not a handshake record arrives "
                           "before the ClientHello is complete")
-        more = conn.read_exact(int.from_bytes(nxt[3:5], "big"))
-        if more is None:
-            raise Refused("short TLS record")
+        n = int.from_bytes(nxt[3:5], "big")
+        if n > RECORD_MAX:
+            raise Refused(f"a TLS record is longer than HEAD_MAX ({n} bytes)")
+        if len(wire) + 5 + n > WIRE_MAX:
+            raise Refused(f"the client's first flight is longer than {WIRE_MAX} "
+                          "bytes, record headers and all")
+        more = need(n, "short TLS record")
         # a record that carries no handshake byte moves the message nowhere:
         # a client sending them has stalled, and the loop ends rather than turn
         if not more:
@@ -273,9 +317,9 @@ def sni(msg):
                           "no room for its extensions length")
         end = p + 2 + int.from_bytes(body[p:p + 2], "big")
         p += 2
-        if end > len(body):
+        if end != len(body):
             raise Refused("a ClientHello that says more than it carries: "
-                          "its extensions run past its body")
+                          "its extensions do not end where its body does")
         while p + 4 <= end:
             etype = int.from_bytes(body[p:p + 2], "big")
             elen = int.from_bytes(body[p + 2:p + 4], "big")
@@ -285,19 +329,29 @@ def sni(msg):
             if etype == 0xfe0d:
                 raise Refused("the ClientHello carries encrypted ClientHello (ECH): "
                               "the name it shows is not the name it reaches")
-            if etype == 0 and name is None:
+            if etype == 0:
+                if name is not None:
+                    raise Refused("a ClientHello that says more than it carries: "
+                                  "it carries more than one server name")
                 ext = body[p + 4:p + 4 + elen]
                 if len(ext) < 5:
                     raise Refused("a ClientHello that says more than it carries: "
                                   "its server name extension is too short")
+                list_len = int.from_bytes(ext[0:2], "big")
+                if 2 + list_len != len(ext):
+                    raise Refused("a ClientHello that says more than it carries: "
+                                  "its server name list does not fill its extension")
                 if ext[2] != 0:
                     return None
                 n = int.from_bytes(ext[3:5], "big")
-                if 5 + n > len(ext):
+                if list_len != 3 + n:
                     raise Refused("a ClientHello that says more than it carries: "
-                                  "its server name runs past the extension")
+                                  "its server name list holds more than one entry")
                 name = ext[5:5 + n].decode("ascii")
             p += 4 + elen
+        if p != end:
+            raise Refused("a ClientHello that says more than it carries: "
+                          "its extension list has trailing bytes")
     except (IndexError, UnicodeDecodeError):
         return None
     return name
@@ -337,17 +391,33 @@ def safe(s):
 
 
 class Conn:
-    """One client connection over a socket (the relay's TCP side, or serve's)."""
+    """One client connection over a socket (the relay's TCP side, or serve's).
+
+    `deadline` is an absolute `time.monotonic()` instant: each read waits only
+    the time left, so a client dripping a byte every few seconds cannot start a
+    fresh clock with every byte and hold a slot for days. None keeps the
+    per-wait clock the readers had. `clock` is the reader of that instant; an
+    arm may set its own, so a drip is measured without sleeping."""
 
     def __init__(self, sock):
         self.sock, self.buf = sock, b""
         self.host, self.port, self.tunnel = "-", 0, False
+        self.deadline = None
+        self.clock = time.monotonic
 
-    def read_until(self, mark, limit):
+    def wait(self):
+        """Seconds left before the deadline (WAIT when there is none), or 0."""
+        if self.deadline is None:
+            return WAIT
+        return max(0.0, self.deadline - self.clock())
+
+    def read_until(self, mark, limit, deadline=None):
+        if deadline is not None:
+            self.deadline = deadline
         while mark not in self.buf:
             if len(self.buf) > limit:
                 return None
-            if not select.select([self.sock], [], [], 30)[0]:
+            if not select.select([self.sock], [], [], self.wait())[0]:
                 return None
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -356,9 +426,11 @@ class Conn:
         head, _, self.buf = self.buf.partition(mark)
         return head
 
-    def read_exact(self, n):
+    def read_exact(self, n, deadline=None):
+        if deadline is not None:
+            self.deadline = deadline
         while len(self.buf) < n:
-            if not select.select([self.sock], [], [], 30)[0]:
+            if not select.select([self.sock], [], [], self.wait())[0]:
                 return None
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -405,7 +477,8 @@ def relay_bytes(conn, up, first):
 def handle(conn, policy, resolve_fn, connect_fn, local):
     """One client connection. Returns (sent, received), or raises Refused."""
     rules, pins, setup = policy
-    head = conn.read_until(b"\r\n\r\n", HEAD_MAX)
+    # the request head is one door and one drip too: WAIT covers the whole head
+    head = conn.read_until(b"\r\n\r\n", HEAD_MAX, conn.clock() + WAIT)
     if head is None:
         raise Refused("no request head")
     lines = head.split(b"\r\n")
@@ -734,10 +807,10 @@ def selftest():
         return socket.create_connection(("127.0.0.1", up_port), timeout=5)
 
     def run(request, rules=("ok.test",), setup=False, local=lambda a: False,
-            resolve_fn=fake_resolve):
+            resolve_fn=fake_resolve, conn_factory=Conn):
         rules = [(r, None) if isinstance(r, str) else r for r in rules]
         a, b = socket.socketpair()
-        conn = Conn(a)
+        conn = conn_factory(a)
         b.sendall(request)
         b.shutdown(socket.SHUT_WR)
         try:
@@ -811,6 +884,32 @@ def selftest():
             at += 4 + elen
         raise AssertionError("hello() carries no SNI extension")
 
+    class Scripted:
+        """Bytes as a Conn hands them over, how many reads it took, and a clock
+        of the arm's own: no sleeping, no wall clock. `drip` is the seconds the
+        fake client takes to send each byte, so a read that waits first moves
+        the clock and finds less time left of the deadline."""
+        def __init__(self, data, drip=0.0):
+            self.data, self.calls, self.at = data, 0, 0
+            self.drip, self.now, self.waits, self.clock_calls = drip, 0.0, [], 0
+
+        def clock(self):
+            self.clock_calls += 1
+            return self.now
+
+        def read_exact(self, n, deadline=None):
+            self.calls += 1
+            self.waits.append(None if deadline is None else deadline - self.now)
+            if deadline is not None and self.now >= deadline:
+                return None
+            out = self.data[self.at:self.at + n]
+            self.at += len(out)
+            self.now += self.drip * len(out)
+            if deadline is not None and self.now > deadline:
+                # the bytes arrived, but the client took longer than the flight
+                return None
+            return out if len(out) == n else None
+
     one = hello("ok.test")
     lo, hi = (x - 5 for x in sni_span(one))   # the same span in handshake bytes
     v, rep = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + flight(one, lo + 6))
@@ -854,16 +953,145 @@ def selftest():
     check(v[0] == "refused" and "HEAD_MAX" in v[1],
           f"K2 a ClientHello over HEAD_MAX is refused: {v}")
 
-    class Scripted:
-        """Bytes as a Conn hands them over, and how many reads it took."""
-        def __init__(self, data):
-            self.data, self.calls, self.at = data, 0, 0
+    # L1 the flight's own bounds (M2-F22): a record's 16-bit length is refused at
+    # its five-byte header, before its body is read; the whole wire and the
+    # number of records are bounded, so record headers cannot pad a message
+    def chunked(record, size):
+        """`record` fragmented into handshake records of `size` handshake bytes."""
+        hs = record[5:]
+        return b"".join(b"\x16\x03\x01" + len(hs[i:i + size]).to_bytes(2, "big")
+                        + hs[i:i + size] for i in range(0, len(hs), size))
 
-        def read_exact(self, n):
-            self.calls += 1
-            out = self.data[self.at:self.at + n]
-            self.at += len(out)
-            return out if len(out) == n else None
+    # the reviewer's C5: a 1-byte record then a 65,535-byte record two
+    big = Scripted(chunked(one, 1)[:6] + b"\x16\x03\x01" + (0xFFFF).to_bytes(2, "big")
+                   + one[1:] + b"\x00" * (0xFFFF - len(one) + 1))
+    try:
+        read_hello(big)
+        check(False, "L1 a record of 65,535 bytes is refused at its header")
+    except Refused as e:
+        check("longer than HEAD_MAX" in str(e) and big.at == 11,
+              f"L1 a record of 65,535 bytes is refused at its header, its body unread: "
+              f"{e} at={big.at}")
+    # the reviewer's C10: a 20,000-byte first record, truncated
+    huge = Scripted(b"\x16\x03\x01" + (20000).to_bytes(2, "big") + b"\x00" * 500)
+    try:
+        read_hello(huge)
+        check(False, "L1 a first record of 20,000 bytes is refused at its header")
+    except Refused as e:
+        check("longer than HEAD_MAX" in str(e) and huge.at < 500,
+              f"L1 a first record of 20,000 bytes is refused at its header: {e}")
+    # the reviewer's C11: the 68-byte message in 1-byte records, 6x its size on
+    # the wire, is refused by the record count before the wire is padded
+    long_one = hello("a" * 60 + ".test")     # 121 handshake bytes
+    ratio = Scripted(chunked(long_one, 1))
+    try:
+        read_hello(ratio)
+        check(False, "L1 a ClientHello in 1-byte records is refused by the record count")
+    except Refused as e:
+        check("more than" in str(e) and str(RECORDS_MAX) in str(e)
+              and len(long_one) - 5 > RECORDS_MAX,
+              f"L1 a ClientHello in 1-byte records is refused by the record count: {e}")
+    wire2, msg2 = read_hello(Scripted(chunked(one, 16)))
+    check(msg2 == one[5:] and wire2 == chunked(one, 16),
+          "L1 a ClientHello in 16-byte records is allowed")
+    # the wire cap: with the message and record caps in place the widest legal
+    # flight is a HEAD_MAX message plus a header per record, so WIRE_MAX is
+    # exactly that and the bound refuses a client that pads with headers
+    check(WIRE_MAX == HEAD_MAX + 5 * RECORDS_MAX and RECORD_MAX == HEAD_MAX,
+          f"L1 WIRE_MAX ({WIRE_MAX}) holds a HEAD_MAX message in {RECORDS_MAX} records")
+
+    def wire_case(records):
+        """read_hello over a conn whose socket is a buffer: the bounds are
+        asked without a socket and the clock never moves."""
+        c = Conn(None)
+        c.buf, c.clock, c.deadline = records, (lambda: 0.0), None
+        return read_hello(c)
+
+    # a message whose own length is exactly HEAD_MAX, in 63 records of 260
+    # (16380 bytes), then one record of 16384 that overshoots it: the header of
+    # that record alone takes the wire past WIRE_MAX, and the bound stops it
+    hdr = b"\x01" + (HEAD_MAX - 4).to_bytes(3, "big")   # want == HEAD_MAX
+    body = hdr + b"\x00" * (HEAD_MAX - 4 - 4)
+    recs = b"".join(b"\x16\x03\x01" + len(body[i:i + 260]).to_bytes(2, "big")
+                    + body[i:i + 260] for i in range(0, len(body), 260))
+    recs += b"\x16\x03\x01" + (RECORD_MAX).to_bytes(2, "big") + b"\x00" * RECORD_MAX
+    check(len(recs) > WIRE_MAX,
+          f"L1 the over-wire flight is {len(recs)} bytes, past WIRE_MAX ({WIRE_MAX})")
+    try:
+        wire_case(recs)
+        check(False, "L1 a first flight past WIRE_MAX is refused by name")
+    except Refused as e:
+        check("first flight is longer" in str(e),
+              f"L1 a first flight past WIRE_MAX is refused by name: {e}")
+
+    # L2 the request head is one drip too (M2-F22): the whole head has one
+    # deadline, so a client that sends it a few bytes at a time is refused at
+    # the head and cannot hold a slot with a fresh WAIT per chunk. The clock is
+    # the arm's own and every chunk advances it: no sleeping.
+    class DrainingConn:
+        """A Conn whose socket is a pair the arm never actually reads: the head
+        arrives `per_chunk` bytes per recv, and each recv moves the arm's clock
+        by `seconds`. `handle` refuses at the head, so nothing reads the TLS
+        record."""
+
+        def __init__(self, data, per_chunk, seconds):
+            self.left = data
+            self.per_chunk, self.seconds = per_chunk, seconds
+            self.now, self.recvs = 0.0, 0
+            self.host, self.port, self.tunnel, self.pinned = "-", 0, False, None
+            self.deadline = None
+            self.clock = lambda: self.now
+
+        def wait(self):
+            if self.deadline is None:
+                return WAIT
+            return max(0.0, self.deadline - self.clock())
+
+        def read_until(self, mark, limit, deadline=None):
+            if deadline is not None:
+                self.deadline = deadline
+            buf = b""
+            while mark not in buf:
+                if len(buf) > limit:
+                    return None
+                if self.wait() <= 0:
+                    return None
+                if not self.left:
+                    return None
+                buf += self.left[:self.per_chunk]
+                self.left = self.left[self.per_chunk:]
+                self.recvs += 1
+                self.now += self.seconds
+            return buf.partition(mark)[0]
+
+        def write(self, _data):
+            pass
+
+        def read_exact(self, n, deadline=None):
+            return None
+
+    head = b"CONNECT ok.test:443 HTTP/1.1\r\nHost: ok.test:443\r\n\r\n"
+    # the whole head in one chunk, at once: read, and handle moves on to the
+    # tunnel's record (which this conn does not serve: "no TLS record" proves
+    # the head was read)
+    try:
+        handle(DrainingConn(head, len(head), 0.0), ([("ok.test", None)], {}, False),
+               fake_resolve, fake_connect, lambda a: False)
+        check(False, "L2 a head inside the deadline is read")
+    except Refused as e:
+        check("no TLS record" in str(e),
+              f"L2 a head inside the deadline is read: {e}")
+    # 4 bytes per 5 s: 13 chunks at 30 s each would hold the slot if every
+    # chunk restarted the clock; one deadline for the head stops it at six
+    slow = DrainingConn(head, 4, 5.0)
+    try:
+        handle(slow, ([("ok.test", None)], {}, False), fake_resolve, fake_connect,
+               lambda a: False)
+        check(False, "L2 a head dribbled past the deadline is refused")
+    except Refused as e:
+        check("no request head" in str(e) and slow.recvs < -(-len(head) // 4),
+              f"L2 a head dribbled past the deadline is refused at the head: {e} "
+              f"recvs={slow.recvs} of {-(-len(head) // 4)}")
 
     # a client that neither completes its message nor closes is refused where it
     # stalls, instead of holding this proxy's thread without end: an empty
@@ -875,14 +1103,40 @@ def selftest():
     except Refused as e:
         check("stalled" in str(e) and stalled.at < len(stalled.data),
               f"K2 a client that sends an empty record is refused as stalled, more to read: {e}")
+    # an empty FIRST handshake record is the same stall, by the same sentence
+    first_empty = Scripted(b"\x16\x03\x01\x00\x00")
+    try:
+        read_hello(first_empty)
+        check(False, "K2 an empty first handshake record is refused as stalled")
+    except Refused as e:
+        check("stalled" in str(e) and "TLS names" not in str(e),
+              f"K2 an empty first handshake record is refused as stalled: {e}")
     # and the performance law: a one-record ClientHello takes the record's five
-    # bytes and its body, never a read more, and what follows stays unread
+    # bytes and its body, never a read more, and what follows stays unread; one
+    # deadline covers the flight, read once before the first read
     quiet = Scripted(one + b"TAIL")
     wire, msg = read_hello(quiet)
     check(wire == one and msg == one[5:] and quiet.data[quiet.at:] == b"TAIL"
-          and quiet.calls == 2,
-          f"K2 a one-record ClientHello costs two reads and waits for nothing: "
-          f"calls={quiet.calls} rest={quiet.data[quiet.at:]!r}")
+          and quiet.calls == 2 and quiet.clock_calls == 1
+          and quiet.waits[0] == quiet.waits[1] == WAIT,
+          f"K2 a one-record ClientHello costs two reads and one deadline check: "
+          f"calls={quiet.calls} clock={quiet.clock_calls} waits={quiet.waits} "
+          f"rest={quiet.data[quiet.at:]!r}")
+    # the drip: a byte every 25 s would start a fresh 30 s clock with each byte
+    # and hold this slot for days; one deadline for the whole flight stops it
+    slow = Scripted(one, drip=25.0)
+    try:
+        read_hello(slow)
+        check(False, "K2 a client dripping its ClientHello past the deadline is refused")
+    except Refused as e:
+        check("stalled" in str(e) and WAIT == 30,
+              f"K2 a client dripping its ClientHello past the deadline is refused: {e}")
+    # and the same drip inside the budget is allowed: the deadline is a bound,
+    # not a floor
+    brisk = Scripted(one, drip=0.001)
+    wire, msg = read_hello(brisk)
+    check(msg == one[5:] and brisk.calls == 2,
+          f"K2 a ClientHello inside the deadline is allowed: calls={brisk.calls}")
 
     # every bound in the message is checked, each with its own sentence
     def bumped(rec, at, n, width=2):
@@ -892,11 +1146,11 @@ def selftest():
 
     for label, rec, want in (
             ("an extensions block past the message", bumped(one, extlen_at, 4),
-             "past its body"),
+             "do not end where its body does"),
             ("an extension past the extension list",
              bumped(one, sni_span(one)[0] + 2, 4), "past the extension list"),
-            ("a server name past its extension",
-             bumped(one, sni_span(one)[0] + 7, 0x40), "server name runs past")):
+            ("a server name list longer than its extension",
+             bumped(one, sni_span(one)[0] + 4, 0x40), "server name list does not fill")):
         v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + rec)
         check(v[0] == "refused" and "says more than it carries" in v[1] and want in v[1],
               f"K2 {label} is refused: {v}")
@@ -920,7 +1174,7 @@ def selftest():
              "no room for its extensions length"),
             ("an extensions length past its body",
              msg_of(head + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + b"\x00\x05"),
-             "past its body"),
+             "do not end where its body does"),
             ("a server name extension too short",
              msg_of_ext(b"\x00\x00\x00\x02\x00\x00"), "too short")):
         v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + b"\x16\x03\x01"
@@ -933,6 +1187,69 @@ def selftest():
     except Refused as e:
         check("runs past the message" in str(e),
               f"K2 a message length past what arrived is refused: {e}")
+
+    # L3 the parser's last questions (M2-F23): the reviewer's C1 to C4 and C6.
+    # Every shape is refused by name, before anything is resolved or connected
+    def sni_ext(name, list_len=None, ntype=0):
+        """A server name extension body: list_len | type | name_len | name."""
+        entry = bytes([ntype]) + len(name).to_bytes(2, "big") + name
+        n = len(entry) if list_len is None else list_len
+        return n.to_bytes(2, "big") + entry
+
+    def with_exts(*exts):
+        block = b"".join(t.to_bytes(2, "big") + len(b).to_bytes(2, "big") + b
+                         for t, b in exts)
+        return msg_of(b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                      + b"\x01\x00" + len(block).to_bytes(2, "big") + block)
+
+    for label, m, want in (
+            # PROBE_C1: list_len 0, then the entry
+            ("C1 a server name list of length 0 then an entry",
+             with_exts((0, sni_ext(b"ok.test", list_len=0))),
+             "server name list does not fill its extension"),
+            # PROBE_C2: two entries in one extension
+            ("C2 two server names in one extension",
+             with_exts((0, (3 + len(b"ok.test") + 3 + len(b"no.test")).to_bytes(2, "big")
+                        + b"\x00" + len(b"ok.test").to_bytes(2, "big") + b"ok.test"
+                        + b"\x00" + len(b"no.test").to_bytes(2, "big") + b"no.test")),
+             "server name list holds more than one entry"),
+            # PROBE_C3: two SNI extensions
+            ("C3 two server name extensions",
+             with_exts((0, sni_ext(b"ok.test")), (0, sni_ext(b"no.test"))),
+             "more than one server name"),
+            # PROBE_C4: list_len past the extension
+            ("C4 a server name list longer than its extension",
+             with_exts((0, sni_ext(b"ok.test", list_len=3 + 7 + 40))),
+             "server name list does not fill its extension"),
+            # a name entry whose type is not a host name reads as no name, as
+            # before: it is not a name this proxy may match against the host
+            ("an entry that is not a host name",
+             with_exts((0, sni_ext(b"ok.test", ntype=1))), "no name")):
+        if want == "no name":
+            check(sni(m) is None, f"K2 {label} reads as no name")
+            continue
+        try:
+            read = sni(m)
+            check(False, f"K2 {label} is refused: read {read!r}")
+        except Refused as e:
+            check("says more than it carries" in str(e) and want in str(e),
+                  f"K2 {label} is refused: {e}")
+
+    # PROBE_C6: one to three bytes left over after a valid SNI extension are
+    # refused by name, not walked past
+    for left in (b"\x00", b"\x00\x00", b"\x00\x00\x00"):
+        block = (0).to_bytes(2, "big") + len(sni_ext(b"ok.test")).to_bytes(2, "big") \
+            + sni_ext(b"ok.test")
+        m = msg_of(b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                   + b"\x01\x00" + (len(block) + len(left)).to_bytes(2, "big")
+                   + block + left)
+        try:
+            read = sni(m)
+            check(False, f"K2 {len(left)} bytes left over in the extension list are "
+                         f"refused: read {read!r}")
+        except Refused as e:
+            check("trailing bytes" in str(e),
+                  f"K2 {len(left)} bytes left over in the extension list are refused: {e}")
 
     # L an address is never a host name (review M2-F16): a resolver reads these
     # as IPv4 addresses, so under `*` a deny rule for the name it stands for
@@ -977,6 +1294,32 @@ def selftest():
             f.write(f"ok.test\n!{quad}\n")
         check(load_policy(pol_addr)[0][1:] == [(f"!{quad}", None)],
               "L a deny rule in an address form is harmless")
+        # L4 the boundary's own spellings (M2-F24): a trailing dot, a space
+        # before `until`, an address with a trailing dot, an IPv6 literal and a
+        # name outside the label law are all refused as Void
+        for rule_line, want in ((f"{quad}.", "address form"),
+                          (f"{quad}   until 2099-01-01T00:00:00Z", "address form"),
+                          ("0x%08x." % 0x01010101, "address form"),
+                          ("::1", "isn't a host name"),
+                          ("a_b.test", "isn't a host name"),
+                          ("$(x)", "isn't a host name")):
+            with open(pol_addr, "w") as f:
+                f.write("ok.test\n" + rule_line + "\n")
+            try:
+                load_policy(pol_addr)
+                check(False, f"L4 an allow rule that is not a host name is Void: {rule_line!r}")
+            except Void as e:
+                check(want in str(e),
+                      f"L4 an allow rule that is not a host name is Void, naming the "
+                      f"law: {rule_line!r}: {e}")
+        with open(pol_addr, "w") as f:
+            f.write("ok.test\n.Example.COM until 2099-01-01T00:00:00Z\n"
+                    f"!{quad}.\n")
+        got_rules = load_policy(pol_addr)[0]
+        check(got_rules == [("ok.test", None), (".example.com", 4070908800),
+                            (f"!{quad}.", None)],
+              f"L4 a name and a leading-dot rule still load, a deny rule is left as "
+              f"it is: {got_rules}")
     finally:
         _sh.rmtree(addr_dir, ignore_errors=True)
 
