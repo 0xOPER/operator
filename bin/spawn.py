@@ -5416,6 +5416,48 @@ def selftest():
         r_jail = read_jail(ro=[rd_x], read=[rd_x], network=["pypi.org"])
         check(r_jail.count(rd_x) == 3 and "REFUSED" not in str(r_jail),
               f"R-ro ro and read beside network: the one waiver covers both: {str(r_jail)[:120]}")
+        # R-recheck the path is asked again where the jail is built, and bound by
+        # what was checked (M2-F7). The ro path swapped for a link to the
+        # engine's own state since the build binds nothing; the read root's
+        # walk and its bind are the SAME descriptor number (the seam), because
+        # there is one open for both questions; and a root holding a FIFO still
+        # refuses before any bind
+        ro_swap = os.path.join(base, "ro-swap")
+        os.makedirs(ro_swap)
+        os.rename(ro_swap, ro_swap + ".real")
+        os.symlink(home, ro_swap)   # the engine's own state, through a link
+        r_jail = read_jail(ro=[ro_swap])
+        check(isinstance(r_jail, str) and r_jail.startswith("REFUSED")
+              and "engine's own tree or state" in r_jail,
+              f"R-recheck an ro path swapped for a link into the engine's state binds "
+              f"nothing: {str(r_jail)[:200]}")
+        os.unlink(ro_swap)
+        os.rename(ro_swap + ".real", ro_swap)
+        check(read_jail(ro=[ro_swap]).count(ro_swap) == 2,
+              "R-recheck the same path, unswapped, binds again")
+        globals()["READ_WALK_SEAM"] = seam = []
+        try:
+            read_jail(read=[rd_x])
+        finally:
+            globals()["READ_WALK_SEAM"] = None
+        check(len(seam) == 1 and seam[0][0] == seam[0][1] and len(seam[0][0]) == 1,
+              f"R-fd the walk and the --ro-bind-fd bind are the same descriptor, one open "
+              f"for both questions: {seam}")
+        fifo_root = os.path.join(base, "fifo-root")
+        os.makedirs(fifo_root)
+        os.mkfifo(os.path.join(fifo_root, "pipe"))
+        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                    f'read = ["{fifo_root}"]\n')
+        r_jail = read_jail(read=[fifo_root])
+        check(isinstance(r_jail, str) and "holds a FIFO" in r_jail,
+              f"R-fd a root holding a FIFO refuses before any bind: {str(r_jail)[:200]}")
+        check(not any(x.startswith("--ro-bind-fd") for x in
+                      (r_jail if isinstance(r_jail, list) else [])),
+              "R-fd and nothing is bound for it")
+        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                    f'read = ["{rd_x}"]\n')
         # R-env (M2 beside the review's F15): a read seat beside network that
         # also holds env is asked its waiver first, before the environment
         # door's binds; the budget that door opens with is the turn's own
