@@ -1739,7 +1739,10 @@ def selftest():
 
         def validates(needle, label, text=None):
             write(cpath, text if text is not None else charter_text())
-            got = charter_findings(charter(prog))
+            # with the program named, as every door names it: the program and
+            # the configured engine directories are roots a mount meets too
+            # (M2-F6), and a mount of them is a finding with its own wording
+            got = charter_findings(charter(prog), prog)
             check(any(needle in g for g in got), f"{label}: {got}")
 
         def clean(text, label):
