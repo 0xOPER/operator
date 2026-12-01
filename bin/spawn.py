@@ -5303,25 +5303,22 @@ def selftest():
         with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
             f.write('schema = 1\nname = "t"\n\n[reach]\n'
                     f'read = ["{rd_x}"]\n')
+        # the fixture adapter claims the read class for the jail's own build:
+        # the manifest is asked where the jail is built too (an adapter earns the
+        # class), so it stays set until the read arms are done with it
         keep_adapters = os.environ.get("OPERATOR_ADAPTERS")
         os.environ["OPERATOR_ADAPTERS"] = rd_adapters
-        try:
-            rd_run, _, _ = _world(home, "read-run", {"src/a.py": "v=1\n"})
-            a_rd = build_attempt(rd_run, "w", ["src/**"], "integration/R", "read-1", "t1",
-                                 rd_prog, ["w", "r"])
-        finally:
-            if keep_adapters is None:
-                os.environ.pop("OPERATOR_ADAPTERS", None)
-            else:
-                os.environ["OPERATOR_ADAPTERS"] = keep_adapters
+        rd_run, _, _ = _world(home, "read-run", {"src/a.py": "v=1\n"})
+        a_rd = build_attempt(rd_run, "w", ["src/**"], "integration/R", "read-1", "t1",
+                             rd_prog, ["w", "r"])
         check(meta_load(a_rd).get("read") == [rd_x],
               f"R the seat's read grant rides the attempt's meta: {meta_load(a_rd).get('read')}")
         rd_argv = worker_argv(a_rd, ["/bin/sh", "-c", "true"], "/no-etc")
         rd_i = rd_argv.index(rd_x) if rd_x in rd_argv else -1
-        check(rd_argv.count(rd_x) == 2 and rd_i > 0 and rd_argv[rd_i - 1] == "--ro-bind"
+        check(rd_argv.count(rd_x) == 2 and rd_i > 0 and rd_argv[rd_i - 1] == "--ro-bind-fd"
               and rd_argv[rd_i + 1] == rd_x,
-              f"R the jail carries each read directory read-only, at its own path: "
-              f"{[a for a in rd_argv if 'spawn-read.' in a]}")
+              f"R the jail carries each read directory read-only, through the descriptor the "
+              f"check opened, at its own path: {[a for a in rd_argv if 'spawn-read.' in a]}")
 
         def read_jail(**fields):
             """worker_argv for an attempt whose meta is exactly `fields`: the argv, or the refusal."""
@@ -5514,6 +5511,12 @@ def selftest():
               "own path: the signed waiver opens the door there too")
         check(not moved.startswith(os.path.join(operator_home(), "runs") + os.sep),
               f"R-two-b the moved run really is outside operator_home()/runs: {moved}")
+        # the fixture read adapter goes when the read arms are done (it held the
+        # read class for the jail's own build, above)
+        if keep_adapters is None:
+            os.environ.pop("OPERATOR_ADAPTERS", None)
+        else:
+            os.environ["OPERATOR_ADAPTERS"] = keep_adapters
         shutil.rmtree(rd_ds, ignore_errors=True)
 
         # S-clone the writable clone (M2): asked for by the seat's shell grant and
