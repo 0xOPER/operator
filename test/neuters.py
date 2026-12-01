@@ -2642,6 +2642,26 @@ NEUTERS = [
     ('SP-git-parent-only', 'bin/spawn.py',
      '                elif fn.name in parent_only and not _raw_on_parent(argv.elts):\n',
      '                elif False:\n'),
+    # M2-F10: the roads the scan used to miss -- an unreadable argv outside a
+    # launcher, a shell string built here, a re-bound `parent`, and the seal's
+    # own git lines as a closed list
+    ('SP-git-dynamic', 'bin/spawn.py',
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]\n',
+     '                continue\n'
+     '            first = argv.elts[0]\n'),
+    ('SP-git-shell-built', 'bin/spawn.py',
+     '            if unreadable:\n',
+     '            if False:\n'),
+    ('SP-git-parent-rebind', 'bin/spawn.py',
+     '        if fn.name in parent_only:\n'
+     '            out += [(fn.name, ln) for ln in _parent_rebindings(fn)]\n',
+     '        pass\n'),
+    ('SP-git-seal-list', 'bin/spawn.py',
+     '            check(seal_cmds == SEAL_GIT_COMMANDS,\n',
+     '            check(True,\n'),
 
     # --- the rule of two for the older seat key ro (M2): beside a network grant its
     # door (ro_binds) is the same exfiltration path a read grant is, so it asks for
