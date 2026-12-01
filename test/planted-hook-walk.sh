@@ -196,10 +196,12 @@ PY
     if [ "$rc" = 0 ]; then
       echo "sabotage($name): FAIL (the walk passed against an engine whose $name runs git in the attempt on the host)"
       sed 's/^/    /' "$S/walk.out"; rc_all=1
-    elif ! grep -q "ran host-side" "$S/walk.out"; then
-      echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_all=1
-    else
+    elif grep -q "ran host-side" "$S/walk.out"; then
       echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+    elif [ "$name" = sealinside ] && grep -q "the seal jail ran git against" "$S/walk.out"; then
+      echo "sabotage($name): OK (the walk reports a seal whose jail runs git against the worker's tree, by the mark it left in its one writable mount)"
+    else
+      echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_all=1
     fi
     [ -n "${PHW_KEEP:-}" ] || rm -rf -- "$S"
   done
