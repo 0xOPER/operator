@@ -472,18 +472,38 @@ def read_refusal(host, roots=(), homes=None, walk=True):
     a credential or SSH directory; never a home directory or anything above one,
     whoever's it is (each tool keeps its credentials in its user's home), and never
     inside another user's; no link anywhere on the path (a link moves the bind's
-    target off what was checked). `homes` is the user database as (uid, home)
-    pairs -- the selftest brings its own. Existence is the caller's to ask: a
-    charter is law, a grant is a directory on this host. Last, what the root
-    HOLDS (read_root_refusal): a FIFO, a socket, a mount or a tree past the
-    walk's budget refuses it, because the bind is recursive and read-only stops
-    none of them (M2-F4, M2-F5). `walk=False` asks the path alone, for the
-    callers that check a path the engine itself is about to create."""
+    target off what was checked). Those last two are `_credential_home_link_refusal`,
+    the one home of the law a prefix bound whole must meet too (M2-F19).
+    `homes` is the user database as (uid, home) pairs -- the selftest brings its
+    own. Existence is the caller's to ask: a charter is law, a grant is a directory
+    on this host. Last, what the root HOLDS (read_root_refusal): a FIFO, a socket,
+    a mount or a tree past the walk's budget refuses it, because the bind is
+    recursive and read-only stops none of them (M2-F4, M2-F5). `walk=False` asks
+    the path alone, for the callers that check a path the engine itself is about
+    to create."""
     if not host.startswith("/"):
         return f"{host!r} is not an absolute host path"
     why = mount_refusal(host, roots)
     if why:
         return why
+    why = _credential_home_link_refusal(host, homes)
+    if why:
+        return why
+    p = os.path.normpath(host)
+    if walk and os.path.isdir(p):
+        held = read_root_refusal(p)
+        if held:
+            return f"{host!r} {held}"
+    return None
+
+
+def _credential_home_link_refusal(host, homes=None):
+    """The read class's own half that needs no descriptor and reads nothing: never
+    a credential or SSH directory; never a home directory or anything above one;
+    never inside another user's home; and no link anywhere on the path. Asked by
+    read_refusal (a seat's read), and by cli_prefix_refusal (every adapter jail's
+    CLI tree, M2-F19), because both bind a host directory whole, read-only, and
+    neither may carry a home, a credential tree or a link's target into the jail."""
     p = os.path.normpath(host)
     parts = p.split("/")[1:]
     for i, part in enumerate(parts):
@@ -513,10 +533,6 @@ def read_refusal(host, roots=(), homes=None, walk=True):
             return f"{host!r} has a link on its path ({cur!r}): name the real directory"
         if not os.path.lexists(cur):
             break
-    if walk and os.path.isdir(p):
-        held = read_root_refusal(p)
-        if held:
-            return f"{host!r} {held}"
     return None
 
 
