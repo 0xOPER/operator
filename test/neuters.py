@@ -2576,6 +2576,23 @@ NEUTERS = [
     ('SP-ro-waiver-opens', 'bin/spawn.py',
      '        rule_of_two(attempt, meta, "an ro path")\n',
      '        rule_of_two(attempt, {**meta, "prog": "/no-ruling-here"}, "an ro path")\n'),
+    # the third door (M2-F1 part 1): a seat whose environment mounts a host
+    # directory beside a network grant is read-and-egress in one seat, which the
+    # read class's waiver exists for. team validate named it and no door asked.
+    # Asked where the environment door opens (before a socket exists) and again
+    # where the jail is built, the bare worker shape included (arm R-two)
+    ('SP-rule-two-env-door', 'bin/spawn.py',
+     '    env_rule_of_two(attempt, meta)\n    return env_mod.Door(attempt, prog, grants, budget_secs=budget).start()\n',
+     '    return env_mod.Door(attempt, prog, grants, budget_secs=budget).start()\n'),
+    ('SP-rule-two-env-jail', 'bin/spawn.py',
+     '        env_rule_of_two(attempt, meta)\n        # the seat\'s environment socket and its client. The socket exists only\n',
+     '        # the seat\'s environment socket and its client. The socket exists only\n'),
+    # the waiver is verified before one word of it is read (M2-F1 part 2): a
+    # `waivers` list edited after the signature, an expired ruling, a closure
+    # that moved, a run it does not bind -- none is a waiver (arm R-two)
+    ('SP-rule-two-verified', 'bin/spawn.py',
+     '                ruling_mod.verify_one(prog, arm[0], arm[1], run_name=run_name)\n',
+     '                pass\n'),
     ('TM-ro-two', 'bin/team.py',
      '    return [g for g in ("read", "ro") if seat.get(g)] if seat.get("network") else []\n',
      '    return [g for g in ("read",) if seat.get(g)] if seat.get("network") else []\n'),
