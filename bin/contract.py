@@ -4205,6 +4205,65 @@ def first_level():
     check(r5.returncode == 1, "D8 a hand-planted source with no manifest reds")
     for _f in (_fake_h + ".url", _fake_h + ".body"):
         os.unlink(os.path.join(prog8, "env", "sources", _f))
+    # D8/F20 the blockquote and manifest law, on the checker itself (the second
+    # review's M3-F20): a blockquote is one unit -- its marker verifies every line
+    # of the block, a fabricated line whose marker sits on another line is red with
+    # the line named, a block with no marker is refused, an indented honest quote is
+    # verified, two URLs with one body both verify, a second run of the fetch
+    # changes no verdict, and a hand-swapped manifest refuses rather than guessing
+    _chk8 = os.path.join(ROOT, "profiles", "templates", "research", "checks", "citations.py")
+    _src8 = os.path.join(prog8, "env", "sources")
+
+    def cit8(report_body):
+        rp8 = os.path.join(base8, "probe.md")
+        with open(rp8, "w") as f:
+            f.write(report_body)
+        _r = subprocess.run([sys.executable, "-I", _chk8, rp8, _src8],
+                            capture_output=True, text=True)
+        return _r.returncode, (_r.stdout + _r.stderr).strip()
+
+    rc, out = cit8("H\n\n> words never written anywhere at all\n> quoted text here [1]"
+                   "\n\n1. " + _u + "\n")
+    check(rc == 1 and "not verbatim" in out and "words never written" in out,
+          f"D8 a fabricated line whose marker sits on another line is red, the line "
+          f"named: {out[:160]!r}")
+    rc, out = cit8("H\n\n> a blockquote with no marker at all\n\n> quoted text here [1]"
+                   "\n\n1. " + _u + "\n")
+    check(rc == 1 and "no citation marker" in out,
+          f"D8 a block with no citation marker is refused, never skipped: {out[:160]!r}")
+    rc, out = cit8("H\n\nThe source says:\n\n  > quoted text here [1]\n\n1. " + _u + "\n")
+    check(rc == 0, f"D8 an indented honest quote is verified: {out[:160]!r}")
+    rc, out = cit8("H\n\n> quoted text here [1]\n\n> quoted text here [2]\n\n1. " + _u
+                   + "\n2. " + _u + "#frag\n")
+    check(rc == 0, f"D8 two URLs with one body both verify (a fragment is the same "
+          f"source): {out[:160]!r}")
+    _mf8 = os.path.join(_src8, "sources.manifest")
+    _good8 = open(_mf8).read()
+    with open(_mf8, "w") as f:
+        f.write(_u + "\t" + _bh + "\n")   # the columns swapped
+    rc, out = cit8("H\n\n> quoted text here [1]\n\n1. " + _u + "\n")
+    check(rc == 1 and "is not the fetcher's" in out,
+          f"D8 a hand-swapped manifest refuses rather than guessing: {out[:160]!r}")
+    with open(_mf8, "w") as f:
+        f.write(_good8)
+    # a second run of the fetch changes no verdict: the manifest is read the way it
+    # is written and the rewrite is the same set (the columns used to swap, reding
+    # every saved citation on the second run)
+    _fs8 = os.path.join(ROOT, "profiles", "templates", "research", "checks",
+                        "fetch_sources.py")
+    _rep8 = os.path.join(base8, "fetch.md")
+    with open(_rep8, "w") as f:
+        f.write("H\n\n> quoted text here [1]\n\n1. " + _u + "\n")
+    for _ in range(2):
+        _fr = subprocess.run([sys.executable, "-I", _fs8, _rep8, _src8],
+                             capture_output=True, text=True)
+        check(_fr.returncode == 0,
+              f"D8 the fetch runs cached: {_fr.stdout}{_fr.stderr}")
+    check(open(_mf8).read() == _good8,
+          f"D8 a second run of the fetch rewrites the same manifest: "
+          f"{open(_mf8).read()!r}")
+    rc, out = cit8("H\n\n> quoted text here [1]\n\n1. " + _u + "\n")
+    check(rc == 0, f"D8 the saved citation still verifies after the second run: {out[:160]!r}")
     _sh8.rmtree(rt_repo, ignore_errors=True)
     _sh8.rmtree(prog8, ignore_errors=True)
     _sh8.rmtree(base8, ignore_errors=True)

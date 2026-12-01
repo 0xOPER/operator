@@ -597,19 +597,22 @@ NEUTERS = [
      "bin/contract.py --first-level"),
 
     # --- the C4 review round's folds ---
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F20): the manifest became a set
+    # of (body hash, URL) pairs read the way the fetcher writes them, so the seal's
+    # deciding line is the pair lookup. Same law, same test.
     # only manifest-sealed bodies are citable truth
     ("RT-manifest-seal", RP,
-     '        u = sealed.get(h)',
-     '        u = sealed.get(h) or open(os.path.join(src, name[:-5] + ".url"), encoding="utf-8").read().strip() if os.path.isfile(os.path.join(src, name[:-5] + ".url")) else None',
+     '            hit = next((h for h in bodies if (h, u) in sealed), None)',
+     '            hit = next((h for h in bodies if (h, u) in sealed or os.path.isfile(os.path.join(src, h + ".url"))), None)',
      "test/citation-seal-check.sh"),
-    # the [n] map comes from the numbered closing list only
+    # the [n] map comes from the numbered closing list only (a #fragment stripped)
     ("RT-numbered-map", RP,
-     '    listed = {int(m.group(1)): m.group(2) for m in re.finditer(',
+     '    listed = {int(m.group(1)): m.group(2).split("#", 1)[0] for m in re.finditer(',
      '    listed = {i + 1: m for i, m in enumerate(  # any URL in prose maps',
      "bin/contract.py --first-level"),
     # an unparseable quote line refuses instead of silently skipping
     ("RT-unparseable", RP,
-     '        if t.startswith(">") and not _qm and "[" in t:',
+     '        if not QUOTE_RE.match(ln) and CITE_RE.search(ln):',
      '        if False:', "test/citation-seal-check.sh"),
     # the wildcard rides the fetch command only
     ("CT-wildcard-fetchonly", CT,
@@ -672,13 +675,30 @@ NEUTERS = [
     # block verified against its marker's source; the per-line verbatim check is the
     # law's deciding line now. Same law, same test.
     # a fabricated quote stays red (the verbatim check)
+    ("RT-quote-verbatim", RP,
+     '            if q.encode() not in body:',
+     '            if False:', "bin/contract.py --first-level"),
     # an unfetched URL has no saved source and stays red
+    ("RT-unfetched", RP,
+     '            if hit is None:',
+     '            if False:', "bin/contract.py --first-level"),
     # a blockquote's marker verifies every line of its block: the per-line verbatim
     # check is the block law's deciding line (WP-P, the second review's M3-F20)
+    ("RT-quote-block", RP,
+     "        for ln in block:\n            q = line_quote(ln)",
+     "        for ln in ():\n            q = None", "bin/contract.py --first-level"),
     # a #fragment is stripped from a URL before it is matched: two anchors of one page
     # are one saved source (WP-P, M3-F20)
+    ("RT-fragment", RP,
+     '    listed = {int(m.group(1)): m.group(2).split("#", 1)[0] for m in re.finditer(',
+     '    listed = {int(m.group(1)): m.group(2) for m in re.finditer(',
+     "bin/contract.py --first-level"),
     # the fetcher's manifest is read the way it is written, pairs validated, never
     # guessed at: a foreign manifest refuses (WP-P, M3-F20)
+    ("RT-manifest-pairs", "profiles/templates/research/checks/fetch_sources.py",
+     '            if len(parts) != 2 or not MANIFEST_SHAPE.fullmatch(parts[0]) \\',
+     '                    or not parts[1].startswith(("http://", "https://")):',
+     '            if False:', "bin/contract.py --first-level"),
     # setup.network may name the open-web wildcard
     # Retexted 2026-12-01 (WP-P, item 8): the wildcard's command shape is the quoted
     # one, so a host path with a space does not split. Same law.
