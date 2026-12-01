@@ -5358,14 +5358,14 @@ def selftest():
                 return f"REFUSED {e}"
 
         r_argv = read_jail(read=[rd_x])
-        check(r_argv.count(rd_x) == 2 and "REFUSED" not in str(r_argv),
+        check(r_argv.count(rd_x) == 1 and "REFUSED" not in str(r_argv),
               f"R a listed directory binds with no ruling asked: {str(r_argv)[:120]}")
         for fields, why, label in [
             ({"read": [rd_ds]}, "isn't inside the charter's directories",
              "R a directory the charter doesn't list refuses at the jail"),
-            ({"read": [os.path.join(rd_ds, "link", "x")]}, "has a link on its path",
-             "R a link on the path refuses at the jail"),
-            ({"read": [os.path.join(rd_ds, "absent")]}, "isn't a directory on this host",
+            ({"read": [os.path.join(rd_ds, "link", "x")]}, "can't be opened for the bind",
+             "R a link on the path refuses at the jail (O_NOFOLLOW, one component at a time)"),
+            ({"read": [os.path.join(rd_ds, "absent")]}, "can't be opened for the bind",
              "R a directory that isn't there refuses at the jail"),
             ({"read": [42]}, "is not a path", "R anything but a path refuses"),
             ({"read": [rd_x], "prog": None}, "needs the program directory",
@@ -5384,7 +5384,7 @@ def selftest():
         with contextlib_redirect():
             ruling_mod.sign(rd_prog, "arm", None, k, waivers=["rule-of-two"])
         r_jail = read_jail(read=[rd_x], network=["pypi.org"])
-        check(r_jail.count(rd_x) == 2 and "REFUSED" not in str(r_jail),
+        check(r_jail.count(rd_x) == 1 and "REFUSED" not in str(r_jail),
               f"R the signed waiver opens read beside network: {str(r_jail)[:120]}")
         check(read_jail(read=[rd_x]) == r_jail, "R the same waiver leaves a read-only seat as it was")
 
@@ -5412,7 +5412,7 @@ def selftest():
               f"R-ro the signed waiver opens ro beside network: {str(r_jail)[:120]}")
         check(read_jail(ro=[rd_x]) == ro_alone, "R-ro the waiver leaves an ro-only seat as it was")
         r_jail = read_jail(ro=[rd_x], read=[rd_x], network=["pypi.org"])
-        check(r_jail.count(rd_x) == 4 and "REFUSED" not in str(r_jail),
+        check(r_jail.count(rd_x) == 3 and "REFUSED" not in str(r_jail),
               f"R-ro ro and read beside network: the one waiver covers both: {str(r_jail)[:120]}")
         # R-env (M2 beside the review's F15): a read seat beside network that
         # also holds env is asked its waiver first, before the environment
