@@ -561,55 +561,59 @@ def read_root_refusal(host):
     except OSError as e:
         return f"can't be opened to see what it holds ({e.strerror or e})"
     try:
-        seen, capped = _read_walk(fd, host, 0, [READ_ENTRIES])
+        seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES])
     finally:
         os.close(fd)
     if seen is not None:
         return seen
-    if capped:
+    if stop == "budget":
         return (f"holds more than {READ_ENTRIES} entries or is deeper than {READ_DEPTH} "
                 "levels, so the engine can't see all of it: name a smaller dataset")
+    if stop == "unreadable":
+        return ("holds a directory the engine can't read, so it can't see all of it: check "
+                "the directory's permissions (the walk names every entry and opens none for "
+                "reading)")
     return _mountinfo_refusal(host)
 
 
 def _read_walk(dfd, host, depth, budget):
-    """One directory of a read root, by descriptor. Returns (reason, capped): the
-    reason a kind refuses it, and whether the budget or a read error ended the
-    walk before it was whole. `budget` is a one-element list so every recursion
-    spends the same count."""
+    """One directory of a read root, by descriptor. Returns (reason, stop): the
+    reason a kind refuses it, and "budget" or "unreadable" when the walk ended
+    before it was whole (each its own sentence above, because each has its own
+    fix). Recursion is depth-first inside the loop: one subdirectory is opened,
+    walked and closed before the next is named, so a directory wider than the
+    engine's descriptor limit keeps no more than READ_DEPTH open at once.
+    `budget` is a one-element list so every level spends the same count."""
     try:
         with os.scandir(dfd) as it:
             entries = list(it)
     except OSError:
-        return None, True
-    subdirs = []
+        return None, "unreadable"
     for e in entries:
         budget[0] -= 1
         if budget[0] < 0:
-            return None, True
+            return None, "budget"
         try:
             st = os.stat(e.name, dir_fd=dfd, follow_symlinks=False)
         except OSError:
-            return None, True
+            return None, "unreadable"
         why = _read_root_reason(os.path.join(host, e.name), st)
         if why:
-            return why, False
+            return why, None
         if stat.S_ISDIR(st.st_mode):
             if depth + 1 > READ_DEPTH:
-                return None, True
+                return None, "budget"
             try:
                 sub = os.open(e.name, OPEN_DIR, dir_fd=dfd)
             except OSError:
-                return None, True
-            subdirs.append(sub)
-    for sub in subdirs:
-        try:
-            why, capped = _read_walk(sub, host, depth + 1, budget)
-        finally:
-            os.close(sub)
-        if why or capped:
-            return why, capped
-    return None, False
+                return None, "unreadable"
+            try:
+                why, stop = _read_walk(sub, host, depth + 1, budget)
+            finally:
+                os.close(sub)
+            if why or stop:
+                return why, stop
+    return None, None
 
 
 def _mountinfo_refusal(host):
@@ -2226,6 +2230,26 @@ def selftest():
             globals()["READ_ENTRIES"] = _real_budget
         check(read_root_refusal(os.path.join(holds, "big")) is None,
               "V20k the same root passes under the real budget")
+        # a root WIDER than the descriptor limit keeps no more than READ_DEPTH
+        # open at once (the recursion is depth-first, one subdirectory at a time)
+        wide = os.path.join(holds, "wide")
+        for _w in range(120):
+            os.makedirs(os.path.join(wide, f"d{_w}"), exist_ok=True)
+            write(os.path.join(wide, f"d{_w}", "f"), "x")
+        got_wide = read_root_refusal(wide)
+        check(got_wide is None, f"V20k a root wider than the descriptor limit walks whole: {got_wide}")
+        # a subdirectory the engine cannot read gets its OWN sentence: the fix
+        # is the directory's permissions, never a smaller dataset
+        dark = os.path.join(holds, "dark")
+        os.makedirs(os.path.join(dark, "closed"), exist_ok=True)
+        os.chmod(os.path.join(dark, "closed"), 0)
+        try:
+            got_dark = read_root_refusal(dark)
+            check(got_dark is not None and "can't read" in got_dark
+                  and "permissions" in got_dark and "smaller dataset" not in got_dark,
+                  f"V20k an unreadable subdirectory refuses with the read-error sentence: {got_dark}")
+        finally:
+            os.chmod(os.path.join(dark, "closed"), 0o755)
         # and the read law reaches it: a grant over a root holding a FIFO refuses
         got_rf = read_refusal(os.path.join(holds, "fifo"), read_roots(prog))
         check(got_rf is not None and "holds a FIFO" in got_rf,
