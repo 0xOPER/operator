@@ -107,6 +107,13 @@ fi
 if ! grep -q 'run the forge through contract.py' "$B/err"; then
   echo "plan-jail: the forge's refusal does not name how to run it"; exit 1
 fi
+# ... and the same for --control: it runs the tools, so it refuses too, before any
+# command of the control plan runs
+(cd "$B" && python3 -I "$FORGE" --control) 2>"$B/err2"
+rc2=$?
+if [ "$rc2" -ne 1 ] || ! grep -q 'run only inside the check jail' "$B/err2"; then
+  echo "plan-jail: --control ran outside the check jail (rc=$rc2)"; exit 1
+fi
 echo "plan-shapes: OK (short-circuits, bare literals, trivial heads, rc-throwing chains, existence and one-byte checks refuse; a hollow second goal is named; outside the check jail nothing runs)"
 
 # --- the room: the check jail's own UTS name, and the tools with it ---
@@ -119,16 +126,35 @@ import sys
 sys.path.insert(0, sys.argv[1] + "/bin/lib")
 import jail
 open(sys.argv[2] + "/hostname", "w").write("engine-jail\n")
-args = jail.bwrap_args(etc=False, export=None, chdir=None)[:-1]
+args = jail.bwrap_args(etc=False, export=None, chdir=None)[1:-1]   # argv[0], and the trailing "--"
+# the read-only remounts are split out: a caller appends its own --ro-bind (/scratch),
+# and a remount of / before it would leave / read-only and the bind would fail
+remounts = []
+while "--remount-ro" in args:
+    i = args.index("--remount-ro")
+    remounts += args[i:i + 2]
+    del args[i:i + 2]
 args += ["--ro-bind", sys.argv[1], "/work",
          "--ro-bind", sys.argv[2] + "/hostname", "/etc/hostname",
          "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
          "--setenv", "TMPDIR", "/tmp",
          "--chdir", "/work"]
 print("\n".join(args))
+print("---")
+print("\n".join(remounts))
 PY
 )
-if [ "${#JARGS[@]}" -lt 10 ]; then
+# JARGS holds the room's binds; RO its last remounts. A call: bwrap "${JARGS[@]}"
+# <its own --ro-bind> "${RO[@]}" -- <command>
+RO=()
+seen_sep=0
+JARGS_TMP=()
+for a in "${JARGS[@]}"; do
+  if [ "$a" = "---" ]; then seen_sep=1; continue; fi
+  if [ "$seen_sep" = 0 ]; then JARGS_TMP+=("$a"); else RO+=("$a"); fi
+done
+JARGS=("${JARGS_TMP[@]}")
+if [ "${#JARGS[@]}" -lt 10 ] || [ "${#RO[@]}" -lt 2 ]; then
   echo "plan-room: the room could not be built"; exit 2
 fi
 
@@ -152,7 +178,7 @@ python3 -I "$C/goals_forge.py" --control
 printf '# P\n\n## g\n\ndesc: x\ncheck: `test -f src/x.py && env PYTHONPATH=. python3 -m unittest tests.test_a`\n' > h.md
 python3 -I "$C/goals_lint.py" h.md
 ROOM1
-if ! bwrap "${JARGS[@]}" --ro-bind "$B" /scratch -- /bin/sh /scratch/room1.sh; then
+if ! bwrap "${JARGS[@]}" --ro-bind "$B" /scratch "${RO[@]}" -- /bin/sh /scratch/room1.sh; then
   echo "plan-room: the shipped plan, the forge, the control, or an honest check failed inside the room"
   exit 1
 fi
@@ -192,7 +218,7 @@ if python3 -I "$L" d.md 2>d.err; then
 fi
 grep -q "not measured, and an unmeasured check is never passed" d.err
 ROOM2
-if ! bwrap "${JARGS[@]}" --ro-bind "$B" /scratch -- /bin/sh /scratch/room2.sh; then
+if ! bwrap "${JARGS[@]}" --ro-bind "$B" /scratch "${RO[@]}" -- /bin/sh /scratch/room2.sh; then
   echo "plan-measure: a measured refusal did not hold inside the room"
   exit 1
 fi
@@ -205,10 +231,10 @@ echo "plan-measure: OK (the empty tree, the one-line tree, globs matched, and an
 Q=$(mktemp -d)
 printf '# P\n\nThe plan quotes the shape: check: %senv PYTHONPATH=. python3 -m unittest tests.test_one%s\nis what a check looks like.\n\n## g.one\n\ndesc: x\ncheck: %senv PYTHONPATH=. python3 -m unittest tests.test_one%s\n' \
   "$tick" "$tick" "$tick" "$tick" > "$Q/plan.md"
-if ! bwrap "${JARGS[@]}" -- /bin/sh -c \
-     "python3 -I '$FORGE' /work/profiles/templates/plan/plan.md --plant-forge" > /dev/null 2>&1 \
-   || ! bwrap "${JARGS[@]}" -- /bin/sh -c \
-     "python3 -I '$FORGE' '$Q/plan.md' --plant-forge" > /dev/null 2>&1; then
+if ! bwrap "${JARGS[@]}" --ro-bind "$Q" /q "${RO[@]}" -- /bin/sh -c \
+     "python3 -I /work/profiles/templates/plan/checks/goals_forge.py /work/profiles/templates/plan/plan.md --plant-forge" > /dev/null 2>&1 \
+   || ! bwrap "${JARGS[@]}" --ro-bind "$Q" /q "${RO[@]}" -- /bin/sh -c \
+     "python3 -I /work/profiles/templates/plan/checks/goals_forge.py /q/plan.md --plant-forge" > /dev/null 2>&1; then
   echo "plan-splice: the forge reded the shipped plan, or a plan whose prose quotes its check"
   rm -rf "$Q"; exit 1
 fi
@@ -230,13 +256,17 @@ text = open(path, encoding="utf-8").read()
 line = '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")\n'
 assert text.count(line) == 1
 # the tree the lint measures in is emptied with it: a lint that blesses an existence
-# check blesses the tree it is green in, or the forge could not go red here
-for more in ("    return why\n", "    return r.returncode == 0\n"):
+# check blesses the tree it is green in, or the forge could not go red here. The
+# one-byte shapes go unread and the measurement never refuses (False, never None:
+# "not measured" refuses every check too, and the forge would pass on a lint that
+# saw nothing)
+for more, repl in (("    return why\n", "    return None\n"),
+                   ("    return r.returncode == 0\n", "    return False\n")):
     assert text.count(more) == 1, more
-    text = text.replace(more, "    return False\n" if "rc" in more else "    return None\n")
+    text = text.replace(more, repl)
 open(path, "w", encoding="utf-8").write(text.replace(line, "    return False\n"))
 PY
-if bwrap "${JARGS[@]}" --ro-bind "$S" /sab -- /bin/sh -c \
+if bwrap "${JARGS[@]}" --ro-bind "$S" /sab "${RO[@]}" -- /bin/sh -c \
      "python3 -I /sab/goals_forge.py /sab/plan.md --plant-forge" 2>"$S/err"; then
   echo "plan-forge: an existence hollow passed a lint that blesses it"; rm -rf "$S"; exit 1
 fi
@@ -259,7 +289,7 @@ for line, repl in (("    return why\n", "    return None\n"),
     text = text.replace(line, repl)
 open(path, "w", encoding="utf-8").write(text)
 PY
-if bwrap "${JARGS[@]}" --ro-bind "$S" /sab -- /bin/sh -c \
+if bwrap "${JARGS[@]}" --ro-bind "$S" /sab "${RO[@]}" -- /bin/sh -c \
      "python3 -I /sab/goals_forge.py /work/profiles/templates/plan/plan.md --plant-forge" 2>"$S/err"; then
   echo "plan-forge: a one-byte hollow passed a lint that blesses it"; rm -rf "$S"; exit 1
 fi
@@ -269,8 +299,10 @@ if ! grep -qF "the hollowed check 'grep -q . src/works' still passed the lint" "
 fi
 rm -rf "$S"
 # the control has teeth: against a lint that blesses every hollow, the control's own
-# plant must go red (a broken lint turns the control red, the forge row's control
-# fails, and the plan stage refuses)
+# plant must go red -- either the corrupted lint now refuses the control plan itself,
+# or (the corruption leaving it green on the fixture) a planted hollow survives it.
+# Either way a broken lint turns the control red, the forge row's control fails, and
+# the plan stage refuses.
 S=$(mktemp -d)
 cp "$ROOT/profiles/templates/plan/checks/"*.py "$ROOT/profiles/templates/plan/checks/control-plan.md" "$S/"
 python3 -I - "$S/goals_lint.py" <<'PY' || { echo "plan-control: the sabotage did not take"; rm -rf "$S"; exit 1; }
@@ -279,16 +311,17 @@ path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 line = '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")\n'
 assert text.count(line) == 1
-for more in ("    return why\n", "    return r.returncode == 0\n"):
+for more, repl in (("    return why\n", "    return None\n"),
+                   ("    return r.returncode == 0\n", "    return False\n")):
     assert text.count(more) == 1, more
-    text = text.replace(more, "    return False\n" if "rc" in more else "    return None\n")
+    text = text.replace(more, repl)
 open(path, "w", encoding="utf-8").write(text.replace(line, "    return False\n"))
 PY
-if bwrap "${JARGS[@]}" --ro-bind "$S" /sab -- /bin/sh -c \
+if bwrap "${JARGS[@]}" --ro-bind "$S" /sab "${RO[@]}" -- /bin/sh -c \
      "python3 -I /sab/goals_forge.py --control" 2>"$S/err"; then
   echo "plan-control: the control greens with a lint that blesses every hollow"; rm -rf "$S"; exit 1
 fi
-if ! grep -q "control: the lint refused the control plan" "$S/err"; then
+if ! grep -qE "control: the lint refused the control plan|the hollowed check .* still passed the lint in .* -- the plan's checks are hollow" "$S/err"; then
   echo "plan-control: the broken lint was not what red the control"; cat "$S/err"; rm -rf "$S"; exit 1
 fi
 rm -rf "$S"
