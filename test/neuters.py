@@ -2573,8 +2573,10 @@ NEUTERS = [
      '        flat += read_binds(attempt, meta, fds)\n',
      '        pass\n'),
     ('SP-read-law', 'bin/spawn.py',
-     '            why = env_mod.read_refusal(p, env_mod.read_roots(prog), walk=False)\n',
-     '            why = None\n'),
+     '                why = env_mod.read_refusal(p, env_mod.read_roots(prog), walk=False)\n'
+     '            if why is None and not stat.S_ISDIR(os.fstat(fd).st_mode):\n',
+     '                why = None\n'
+     '            if False:\n'),
     ('SP-read-charter', 'bin/spawn.py',
      '        reach_mod.check_read(prog, paths)\n',
      '        pass\n'),

@@ -5455,6 +5455,29 @@ def selftest():
         check(not any(x.startswith("--ro-bind-fd") for x in
                       (r_jail if isinstance(r_jail, list) else [])),
               "R-fd and nothing is bound for it")
+        # R-fd the grant is today's, twice (M2-F7): a team that dropped the
+        # seat's read grant binds none, and an adapter whose manifest no longer
+        # claims the class binds none, whatever attempt.json says
+        team_keep = None
+        with open(os.path.join(rd_prog, "team.toml"), "rb") as f:
+            team_keep = f.read()
+        try:
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                        'adapter = "stub"\nwrite = ["src/**"]\n[seat.w.budget]\nusd = 12.0\n')
+            r_jail = read_jail(read=[rd_x])
+            check(isinstance(r_jail, str) and "no longer holds a read grant" in r_jail,
+                  f"R-fd a team that dropped the seat's read grant binds none: {str(r_jail)[:200]}")
+        finally:
+            with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
+                f.write(team_keep)
+        with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write"]\nargv = ["true"]\n')
+        r_jail = read_jail(read=[rd_x])
+        check(isinstance(r_jail, str) and "does not test the read class" in r_jail,
+              f"R-fd an adapter whose manifest lost the read class binds none: {str(r_jail)[:200]}")
+        with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "read"]\nargv = ["true"]\n')
         with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
             f.write('schema = 1\nname = "st"\n\n[reach]\n'
                     f'read = ["{rd_x}"]\n')
