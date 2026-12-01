@@ -511,6 +511,39 @@ NEUTERS = [
      "                if False:"),
     ("EP-policy-strip", EP, "            line = line.strip()",
      "            line = line"),
+    # review M2-F25: real Conn stops past its deadline and clears it on None (proxy arm L5)
+    ("EP-conn-until-stop", EP,
+     "            if len(self.buf) > limit:\n"
+     "                return None\n"
+     "            left = self.wait()\n"
+     "            if left <= 0:\n"
+     "                return None",
+     "            if len(self.buf) > limit:\n"
+     "                return None\n"
+     "            left = self.wait()\n"
+     "            if False:\n"
+     "                return None"),
+    ("EP-conn-exact-stop", EP,
+     "        while len(self.buf) < n:\n"
+     "            left = self.wait()\n"
+     "            if left <= 0:\n"
+     "                return None",
+     "        while len(self.buf) < n:\n"
+     "            left = self.wait()\n"
+     "            if False:\n"
+     "                return None"),
+    ("EP-conn-until-reset", EP,
+     "    def read_until(self, mark, limit, deadline=None):\n"
+     "        self.deadline = deadline",
+     "    def read_until(self, mark, limit, deadline=None):\n"
+     "        if deadline is not None:\n"
+     "            self.deadline = deadline"),
+    ("EP-conn-exact-reset", EP,
+     "    def read_exact(self, n, deadline=None):\n"
+     "        self.deadline = deadline",
+     "    def read_exact(self, n, deadline=None):\n"
+     "        if deadline is not None:\n"
+     "            self.deadline = deadline"),
     ("EP-hello-max", EP, "            if want > HEAD_MAX:",
      "            if False:"),
     ("EP-hello-message", EP, "        if end_of_message > len(msg):",
