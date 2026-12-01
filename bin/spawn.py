@@ -1428,21 +1428,76 @@ def seat_gpu_binds(meta):
     return [x for n in nodes for x in ("--dev-bind", n, n)]
 
 
+def _attempt_run_name(attempt):
+    """The run whose attempt this is, when the attempt sits where the engine puts it
+    (<run>/attempts/<id>), else None: the ruling's run binding is asked wherever the
+    run is known, as every verifier asks it (ruling.verify_one)."""
+    d = os.path.dirname(os.path.abspath(attempt))
+    return os.path.basename(os.path.dirname(d)) if os.path.basename(d) == "attempts" else None
+
+
 def rule_of_two(attempt, meta, holds):
     """The rule of two, asked where the jail is built for a seat that holds `holds`
     beside a network grant (docs/charter.md section 5): a worker that can read a
     host path and talk to the network can exfiltrate what it reads, so the owner
-    signs that. The newest arm ruling must carry the signed rule-of-two waiver
-    (bin/review.py reads a ruling the same way at its door); a refusal names the
-    fix. The read class and the older seat key ro ask it here, each in its door."""
+    signs that. The newest arm ruling is VERIFIED before one word of it is read
+    (ruling.verify_one under environment.ruled_base, as environment.require_signed
+    does): the signature, the closure, the not-after and, where the attempt's run is
+    known, the run it binds. A ruling that does not verify is no waiver, and neither
+    is one whose SIGNED waivers lack rule-of-two: the envelope names them, so a list
+    edited after the signature refuses here. A refusal names the fix. The read class,
+    the older seat key ro and the environment's door ask it, each in its door."""
+    import environment as env_mod
     import ruling as ruling_mod
-    arm = ruling_mod.newest(meta["prog"], "arm")
-    if arm is None or "rule-of-two" not in (arm[1].get("waivers") or []):
+    prog = meta.get("prog")
+    arm = ruling_mod.newest(prog, "arm") if prog else None
+    why, ok = "no arm ruling exists for this program: sign it first", False
+    if arm is not None:
+        run_name = _attempt_run_name(attempt)
+        try:
+            with env_mod.ruled_base(arm[1], run_name=run_name):
+                ruling_mod.verify_one(prog, arm[0], arm[1], run_name=run_name)
+        except (ruling_mod.Refused, ruling_mod.Void) as e:
+            why = f"the newest arm ruling doesn't verify ({e}), so it carries no waiver"
+        else:
+            if "rule-of-two" in (arm[1].get("waivers") or []):
+                ok = True
+            else:
+                why = "the newest arm ruling was signed without the waiver"
+    if not ok:
         raise Refused(
             f"seat {meta.get('seat')} holds {holds} beside a network grant: a worker "
             "that can read a host directory and talk to the network can exfiltrate it, so "
-            "the owner signs that. Re-arm with the waiver (operator ruling sign <dir> "
-            "--kind arm --waive rule-of-two), or drop one of the two grants")
+            f"the owner signs that ({why}). Re-arm with the waiver (operator ruling sign "
+            "<dir> --kind arm --waive rule-of-two), or drop one of the two grants")
+
+
+def env_rule_of_two(attempt, meta):
+    """The rule of two at the environment's door (M2-F1 part 1): a seat whose
+    environment mounts a host directory and whose turn holds a network grant can
+    copy host files into the worker's world and send them out over the turn's
+    egress, exactly as a read grant can. Asked where the environment door opens
+    (env_door) and again where the jail is built (jail_binds_for), so every shape
+    that carries the environment socket is covered by the one function
+    (rule_of_two). A seat whose environments mount nothing owes nothing, as
+    team validate says (rule_of_two_grants)."""
+    if not (meta.get("env") and meta.get("network")):
+        return
+    prog = meta.get("prog")
+    if not prog:
+        raise Refused("the seat's environment beside a network grant needs the program "
+                      "directory: the charter declares what the environment mounts and "
+                      "the owner signs the waiver (operator ruling sign <dir> --kind arm "
+                      "--waive rule-of-two)")
+    import team as team_mod
+    try:
+        owes = "env" in team_mod.rule_of_two_grants(
+            {"env": list(meta["env"]), "network": list(meta["network"])}, prog)
+    except team_mod.Finding as e:
+        raise Refused(f"the seat's environment mounts can't be read, so the rule of two "
+                      f"can't be asked: {e}")
+    if owes:
+        rule_of_two(attempt, meta, team_mod.RULE_OF_TWO_TERMS["env"])
 
 
 def read_binds(attempt, meta):
@@ -1555,6 +1610,10 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True):
     flat += ro_binds(attempt, meta)
     flat += read_binds(attempt, meta)
     if meta.get("env"):
+        # the environment door's own rule of two (M2-F1 part 1): a seat whose
+        # environment mounts a host directory beside a network grant is asked
+        # here too, so the bare worker_argv path is covered as cmd_adapter's is
+        env_rule_of_two(attempt, meta)
         # the seat's environment socket and its client. The socket exists only
         # while the door is up, so a jail is built after env_door() starts.
         import environment as env_mod
@@ -1621,6 +1680,10 @@ def env_door(attempt, meta):
         mins = ((seats_doc.get(meta["seat"]) or {}).get("budget") or {}).get("env_minutes")
         if isinstance(mins, (int, float)) and not isinstance(mins, bool):
             budget = float(mins) * 60
+    # the rule of two, where the door opens (M2-F1 part 1): a seat whose
+    # environment mounts a host directory beside a network grant is refused
+    # here, before a socket exists for it to talk through
+    env_rule_of_two(attempt, meta)
     return env_mod.Door(attempt, prog, grants, budget_secs=budget).start()
 
 
@@ -5217,6 +5280,88 @@ def selftest():
         check(isinstance(r_jail, str) and "environment door isn't up" in r_jail,
               f"R-env the waiver signed, the environment door is what the jail asks for next: "
               f"{str(r_jail)[:200]}")
+        # R-two the rule of two at every door (M2-F1 parts 1 and 2): the seat
+        # whose environment mounts a host directory beside a network grant is
+        # the third door (team validate named the waiver; no door asked), and
+        # the waiver is VERIFIED before one word of it is read: a ruling whose
+        # signature does not cover its `waivers` is no waiver. env_door is
+        # asked first (rule_of_two before a socket exists), jail_binds_for
+        # again (the bare worker_argv shape)
+        two_mount = os.path.join(base, "two-mount")
+        os.makedirs(two_mount, exist_ok=True)
+        prog_two = _program(home, "p-two", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                            'env = ["tests"]\nnetwork = ["pypi.org"]\n')
+        with open(os.path.join(prog_two, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n\n'
+                    '[[environment.tests]]\nimage = "sha256:' + "c" * 64 + '"\n'
+                    'runtime = "docker"\nuser = "1000:1000"\n'
+                    f'mounts = ["{two_mount}:ro"]\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                    '  wall = 300\n')
+        rd_two, _parent_two, _ = _world(home, "w-two", {"src/a.py": "v=1\n"})
+        adir_two = build_attempt(rd_two, "w", ["src/**"], "integration/R", "two-1", "r1",
+                                 prog_two, ["w"])
+        meta_two = {"id": "two-1", "seat": "w", "prog": prog_two, "env": ["tests"],
+                    "network": ["pypi.org"], "grants": ["src/**"], "write": []}
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k)   # no waiver
+        try:
+            env_door(adir_two, meta_two)
+            check(False, "R-two env beside network with no waiver opened a door")
+        except Refused as e:
+            check("an environment with host mounts" in str(e) and "rule-of-two" in str(e),
+                  f"R-two env beside network with no waiver refuses at the door, the fix "
+                  f"named: {e}")
+        r_jail = read_jail(read=[], network=["pypi.org"], env=["tests"], prog=prog_two)
+        check(isinstance(r_jail, str) and "rule-of-two" in r_jail,
+              f"R-two the jail build asks it too, the bare worker shape: {str(r_jail)[:200]}")
+        # the tampered waivers list: the reviewer's case (a list edited after the
+        # attempt was built). verify_one refuses it, so it is no waiver
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k)
+        name_two, doc_two = ruling_mod.newest(prog_two, "arm")
+        with open(os.path.join(prog_two, "rulings", name_two), encoding="utf-8") as f:
+            tampered_two = json.load(f)
+        tampered_two["waivers"] = ["rule-of-two"]
+        with open(os.path.join(prog_two, "rulings", name_two), "w", encoding="utf-8") as f:
+            json.dump(tampered_two, f)
+        try:
+            env_door(adir_two, meta_two)
+            check(False, "R-two a tampered waivers list opened a door")
+        except Refused as e:
+            check("doesn't verify" in str(e) and "rule-of-two" in str(e),
+                  f"R-two a tampered waivers list is no waiver, and the refusal says why: {e}")
+        # the signed waiver opens it
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k, waivers=["rule-of-two"])
+        door_two = env_door(adir_two, meta_two)
+        door_two.close()
+        check(door_two is not None, "R-two the signed waiver opens env beside network at the door")
+        flat_two = jail_binds_for(adir_two, generated_etc(tempfile.mkdtemp(prefix="spawn-etc.")))
+        check(any("/op-envd.sock" in x for x in flat_two),
+              f"R-two the signed waiver carries the jail too: {flat_two[-6:]}")
+        # a seat whose environment mounts nothing owes nothing, as team validate says
+        prog_two_b = _program(home, "p-two-b", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                              '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                              'write = ["src/**"]\nenv = ["tests"]\nnetwork = ["pypi.org"]\n')
+        with open(os.path.join(prog_two_b, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n\n'
+                    '[[environment.tests]]\nimage = "sha256:' + "c" * 64 + '"\n'
+                    'runtime = "docker"\nuser = "1000:1000"\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                    '  wall = 300\n')
+        rd_two_b, _p2b, _ = _world(home, "w-two-b", {"src/a.py": "v=1\n"})
+        adir_two_b = build_attempt(rd_two_b, "w", ["src/**"], "integration/R", "two-b", "r1",
+                                   prog_two_b, ["w"])
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two_b, "arm", None, k)   # no waiver, and none owed
+        door_two_b = env_door(adir_two_b, {"id": "two-b", "seat": "w", "prog": prog_two_b,
+                                           "env": ["tests"], "network": ["pypi.org"],
+                                           "grants": ["src/**"]})
+        door_two_b.close()
+        check(door_two_b is not None,
+              "R-two an environment that mounts nothing owes no waiver, as team validate says")
         shutil.rmtree(rd_ds, ignore_errors=True)
 
         # S-clone the writable clone (M2): asked for by the seat's shell grant and
