@@ -2581,6 +2581,22 @@ NEUTERS = [
     ('SP-read-charter', 'bin/spawn.py',
      '        reach_mod.check_read(prog, paths)\n',
      '        pass\n'),
+    # at the bind (M2-F7): each ro and read path meets its law again where the
+    # jail is built, a read root is bound through the descriptor the check
+    # opened (--ro-bind-fd, one open for both questions), and the grant is
+    # today's: the ruled team's seat and the manifest's tested_classes
+    ('SP-ro-recheck', 'bin/spawn.py',
+     '        why = team_mod.ro_refusal(p)\n',
+     '        why = None\n'),
+    ('SP-read-recheck', 'bin/spawn.py',
+     '        _, seats_doc, _ = load_team(prog)\n'
+     '        seat = seats_doc.get(meta.get("seat")) or {}\n'
+     '        if not seat.get("read"):\n',
+     '        seat = {"read": True}\n'
+     '        if not seat.get("read"):\n'),
+    ('SP-read-fd', 'bin/spawn.py',
+     '            out += ["--ro-bind-fd", str(fd), p]\n',
+     '            out += ["--ro-bind", p, p]\n'),
     # what a read root HOLDS (M2-F4, M2-F5): the bind is recursive, and a stream
     # socket or a FIFO inside the root crosses it whatever the mount flags say,
     # so the root is walked by descriptor, lstat only, before anything is bound,
