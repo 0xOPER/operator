@@ -380,7 +380,7 @@ tool, key = {"claude-code": ("Bash", "command"), "opencode": ("bash", "command")
 probe = (
     "python3 -I -c '"
     "import socket,struct;"
-    f"h={sni_host!r}.encode();"
+    f'h=b"{sni_host}";'   # double quotes: a repr's single quotes would end the -c string
     "se=b\"\\x00\"+struct.pack(\"!H\",len(h))+h;"
     "sl=struct.pack(\"!H\",len(se))+se;"
     "ex=struct.pack(\"!HH\",0,len(sl))+sl"
