@@ -4795,13 +4795,17 @@ def selftest():
                   f"G-git2 the reviewer's five probes report and the control does, an argv this "
                   f"scan cannot read reports outside a launcher; a re-bound `parent` is named "
                   f"twice, its binding and the call it misleads: {seen2}")
-            check(not git_calls_outside(probes2, allowed2 | set(GIT_HELPERS)
-                                        | {"via_tree_read", "via_var_argv", "via_abs_git",
-                                           "via_shell_git", "control_direct"},
-                                        ("via_aliased_parent", "wrapped_ok", "shell_ok")),
-                  "G-git2 and when the law allows them, the same probes are no finding: the "
-                  "check's own shape (`_tree_read(parent, ...)`, `check_tree(parent, ...)`) "
-                  "passes a parent-only function")
+            # the check's own shape in a parent-only function passes; a re-bound
+            # `parent` is the one road that stays a finding even when allowed
+            check([n for n, _ in git_calls_outside(
+                probes2, allowed2 | set(GIT_HELPERS)
+                | {"via_tree_read", "via_var_argv", "via_abs_git", "via_shell_git",
+                   "control_direct"},
+                ("via_aliased_parent", "wrapped_ok", "shell_ok"))]
+                == ["via_aliased_parent", "via_aliased_parent"],
+                  "G-git2 when the law allows the same functions, only the re-bound `parent` is "
+                  "a finding: the check's own shape (`_tree_read(parent, ...)`, "
+                  "`check_tree(parent, ...)`) passes in a parent-only function")
             # G-git3 the seal's own git lines are a closed list (M2-F10): a subcommand
             # added to SEAL_SCRIPT is a diff to SEAL_GIT_COMMANDS, never a free road
             seal_cmds = seal_git_commands(SEAL_SCRIPT)
