@@ -2709,6 +2709,17 @@ def cmd_forge(repo_dir, out):
         sys.stdout.write(text)
 
 
+def _tool_control(cmd):
+    """A control that runs the program's own tools (`$PROG/...`): it can fail only
+    when the tools fail or are sabotaged, never on the work's shape, so its green is
+    the tools' own and its result reads reviewed-only (the second review's M3-F16:
+    the plan template's control is the two tools over a fixture the program holds,
+    never a goal of the work's plan). Anything else that anchors by control needs an
+    oracle or expect_base_fail: a control neither can fail on hollow work nor names
+    the program proves nothing."""
+    return "$PROG" in cmd
+
+
 def _is_unexercised_oracle_stat(cmd_s, oracle_list):
     """Detect dummy-oracle rows whose cmd is a bare `test`/`[` stat on a non-oracle path."""
     if any(ch in cmd_s for ch in (";", "|", "&", "`", "$(")):
@@ -2761,13 +2772,15 @@ def cmd_lint(prog):
         ctl = row.get("control")
         if ctl:
             crow = by_id.get(ctl)
-            if crow and not crow.get("oracle") and not crow.get("expect_base_fail"):
+            if crow and not crow.get("oracle") and not crow.get("expect_base_fail") \
+                    and not _tool_control(crow["cmd"]):
                 bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail")
         if not row["oracle"] and not ctl and not row.get("expect_base_fail"):
             # no anchor claimed is no lie: the row carries the reviewed-only label
             # unless its hollow twins stay red when the engine runs it
             unanchored.append(row["id"])
     tasks = tasks_of(contract)
+    bad.extend(_oracle_pin_findings(contract))
     print(f"lint: rows={len(rows)} stages={len(stages_of(contract))} tasks={len(tasks)} "
           f"findings={len(bad)} unanchored={len(unanchored)}")
     for b in bad:
@@ -4163,9 +4176,12 @@ def first_level():
     # repository with no `checks/` directory -- the usual repository (the M3 review's
     # F9: the rows' oracle named one, which the rows never read, so on any repository
     # without one every row was VOID, and the only green was this arm's, which copied
-    # one in). The rows carry no oracle and read author-reachable: the control greens
-    # on met goals and is red until a plan exists, the planted hollow FAILS the lint
-    # (so the forge row greens), and a hollow plan reds the lint row outright
+    # one in). The rows carry no oracle and read author-reachable; the lint and the
+    # forge rows read plan.md and are anchored by expect_base_fail (red until a plan
+    # exists); their control runs the two tools themselves over the control plan the
+    # program ships -- green exactly when the tools run, never a goal's check passing
+    # before its goal is met (the second review's M3-F16), so the stage is green on a
+    # commit where the goals' own work has not begun
     import shutil as _sh9
     base9 = tempfile.mkdtemp(prefix="plan9.")
     p_repo = os.path.join(base9, "p.git")
@@ -4188,16 +4204,10 @@ def first_level():
     for _n in "ab":
         with open(os.path.join(p_repo, "src", f"{_n}.py"), "w") as f:
             f.write("v=1\n")
-    p_base = p_commit("base")     # the pin: no plan yet, so the control is red on it
-    # the shipped sample plan, met by the tests it runs: the candidate
+    p_base = p_commit("base")     # the pin: no plan yet, so the anchored rows are red on it
+    # the shipped sample plan, its goals' work not yet begun: no tests exist
     _sh9.copy(os.path.join(ROOT, "profiles", "templates", "plan", "plan.md"),
               os.path.join(p_repo, "plan.md"))
-    os.makedirs(os.path.join(p_repo, "tests"), exist_ok=True)
-    for n, mod in (("first", "a"), ("second", "b")):
-        with open(os.path.join(p_repo, "tests", f"test_{n}.py"), "w") as f:
-            f.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
-                    f"    def test_{n}(self):\n        import src.{mod}\n"
-                    f"        self.assertEqual(src.{mod}.v, 1)\n")
     p_commit("plan")
     prog9 = os.path.join(base9, "plan-prog")
     _sh9.copytree(os.path.join(ROOT, "profiles", "templates", "plan"), prog9,
@@ -4214,13 +4224,19 @@ def first_level():
     r = plan_cli("validate")
     check(r.returncode == 0, f"D9 the plan template validates: {r.stdout}{r.stderr}")
     r = plan_cli("lint")
-    check(r.returncode == 0 and "findings=0 unanchored=0" in r.stdout,
-          f"D9 the plan template lints clean, every row anchored: {r.stdout}{r.stderr}")
+    check(r.returncode == 0 and "findings=0" in r.stdout
+          and "unanchored goals.control" in r.stdout,
+          f"D9 the plan template lints clean; the control is named unanchored (it is "
+          f"green exactly when the tools run): {r.stdout}{r.stderr}")
     r = plan_cli("run", "goals.lint")
     check(r.returncode == 0 and "evidence=author-reachable" in r.stdout
           and REVIEWED_ONLY not in r.stdout and "sealed" not in r.stdout,
           f"D9 the lint row greens on real goals, and can fail (its hollow twins are red): "
           f"{r.stdout.strip()[:120]} {r.stderr.strip()[-160:]}")
+    r = plan_cli("run", "goals.control")
+    check(r.returncode == 0,
+          f"D9 the control greens: the two tools hold over the control plan the program "
+          f"ships: {r.stdout.strip()[:120]} {r.stderr.strip()[-160:]}")
     r = plan_cli("run", "goals.forge")
     check(r.returncode == 0 and "evidence=author-reachable" in r.stdout
           and REVIEWED_ONLY not in r.stdout,
@@ -4228,19 +4244,33 @@ def first_level():
           f"{r.stdout.strip()[:120]} {r.stderr.strip()[-160:]}")
     r = plan_cli("advance")
     check(r.returncode == 0 and "advance: every stage is green on the tip" in r.stdout
-          and "labels: 3 author-reachable" in r.stdout,
-          f"D9 the three rows go green through advance on a repository without checks/: "
+          and "labels: 1 reviewed-only, 2 author-reachable" in r.stdout,
+          f"D9 the plan stage greens through advance on a repository with no checks/ and "
+          f"no goal's work: the control reads reviewed-only (it reads the program's "
+          f"tools, never the work), the rows that read the plan keep author-reachable: "
           f"{r.stdout.strip()[-200:]} {r.stderr.strip()[-160:]}")
-    # the control is red until a plan exists: a commit with no plan.md fails it by
-    # its own command (and its base probe is red on the pin, or the runs above
-    # would have refused it)
+    # nothing required a goal's check to pass: the goals' own checks still fail at the
+    # plan commit (the work is not done), and the stage stood green anyway
+    r_bare = subprocess.run(["/bin/sh", "-c",
+                             "env PYTHONPATH=. python3 -m unittest tests.test_first"],
+                            cwd=p_repo, capture_output=True, text=True)
+    check(r_bare.returncode != 0,
+          f"D9 a goal's honest check still fails at the plan commit (the work is not "
+          f"done): rc={r_bare.returncode} {r_bare.stderr.strip()[-120:]}")
+    # the control reads the fixture, never the work's plan: green on a commit with no
+    # plan at all; red until a plan exists is the anchored rows' own base probe
     git("reset", "-q", "--hard", p_base, cwd=p_repo)
     with open(os.path.join(p_repo, "README.md"), "w") as f:
         f.write("# no plan yet\n")
     p_commit("readme only")
     r = plan_cli("run", "goals.control")
-    check(r.returncode == 1 and "red" in r.stdout.lower(),
-          f"D9 the control is red on a commit that has no plan: {r.stdout.strip()[:160]}")
+    check(r.returncode == 0,
+          f"D9 the control greens on a commit that has no plan (it reads the fixture, "
+          f"never the work's plan): {r.stdout.strip()[:160]}")
+    r = plan_cli("run", "goals.lint")
+    check(r.returncode == 1,
+          f"D9 the lint row is red on a commit with no plan (red until a plan exists, "
+          f"by its own base probe): {r.stdout.strip()[:160]}")
     # a hollow plan reds the lint row
     with open(os.path.join(p_repo, "plan.md"), "w") as f:
         f.write("# Plan\n\n## x\n\ndesc: hollow\ncheck: `true`\n")

@@ -1529,7 +1529,8 @@ NEUTERS = [
      '        if row["oracle"] and _is_unexercised_oracle_stat(cmd_s, row["oracle"]):',
      '        if False:'),
     ("CT-lint-ctl-target", CT,
-     '            if crow and not crow.get("oracle") and not crow.get("expect_base_fail"):',
+     '            if crow and not crow.get("oracle") and not crow.get("expect_base_fail") \\\n'
+     '                    and not _tool_control(crow["cmd"]):',
      '            if False:'),
     ("CT-transplant-base", CT,
      '        tp_arg = (commit, list(tpaths)) if tpaths else None',
@@ -3079,6 +3080,10 @@ NEUTERS = [
     # Retexted 2026-12-01 (WP-P, the second review's M3-F16): the anchor moved from
     # goals.control (whose control greens exactly when the tools run, never red on the
     # base) to the rows that read plan.md, so the needle names goals.lint's own.
+    ('FT-plan-control-anchor', 'profiles/templates/plan/contract.toml',
+     'plan.md"\nevidence = "author-reachable"\nexpect_base_fail = true',
+     'plan.md"\nevidence = "author-reachable"\nexpect_base_fail = false',
+     'bin/init.py --selftest'),
     # a git row is reviewed-only, forbid or not (the M3 review's N5): a dummy forbid used to
     # read author-reachable, evaluate printed the shape's label for a require-only row, and
     # `done`'s effective count counted distinct labels, not rows
@@ -3290,14 +3295,38 @@ NEUTERS = [
      '    if not sections:',
      '    if False:',
      'bin/init.py --selftest'),
-    ('FT-docs-code', FT,
-     '        if in_code:\n            continue',
-     '        if False:\n            continue',
+    # --- WP-P: the second reviewer's step 5 and its step 8's missing rows ---
+    # the plan template's control is wired to the tools-over-the-fixture row, whose
+    # cmd runs the control plan the program ships, never a goal of the work's plan
+    ('FT-plan-control-wired', 'profiles/templates/plan/contract.toml',
+     'cmd = "python3 -I \\"$PROG/checks/goals_forge.py\\" --control"\nevidence = "author-reachable"',
+     'cmd = "python3 -I \\"$PROG/checks/goals_forge.py\\" --control"\noracle = ["tests"]',
      'bin/init.py --selftest'),
-    ('FT-docs-row', 'profiles/templates/feature/contract.toml',
-     'cmd = "python3 -I $PROG/checks/docs_check.py docs/feature.md"',
-     "cmd = \"grep -q '^# ..*' docs/feature.md\"",
-     'bin/contract.py --first-level'),
+    ('FT-plan-control-fixture', PL,
+     '            fixture = os.path.join(here, "control-plan.md")',
+     '            fixture = plan', "test/plan-template-check.sh"),
+    # the shipped plan's second goal is hollowed: the lint reds it, and names the goal
+    ('FT-plan-second-goal', 'profiles/templates/plan/plan.md',
+     'check: `env PYTHONPATH=. python3 -m unittest tests.test_second`',
+     'check: `true`', "test/plan-template-check.sh"),
+    # the research template's rows run the pinned copy from the export, never
+    # $PROG/checks (the second review's M3-F21)
+    ('FT-research-pinned', 'profiles/templates/research/contract.toml',
+     'cmd = "python3 -I checks/citations.py --structure-only reports/report.md"',
+     'cmd = "python3 -I $PROG/checks/citations.py --structure-only reports/report.md"',
+     'bin/init.py --selftest'),
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F23): the fence is remembered
+    # (its marker and its length), the in-code branch reads it. Same law, same test.
+    # the fence is remembered (its marker and its length); only the same marker closes
+    # the block (the second review's M3-F23)
+    # the placeholder scan reads the prose and the headings, never the code
+    # the two guards the second reviewer's step 8 found without rows (M3-F34 part 2)
+    ('FT-docs-title', FT,
+     '    if not titles:',
+     '    if False:', 'bin/init.py --selftest'),
+    ('FT-docs-placeholder', FT,
+     '    if hit:',
+     '    if False:', 'bin/init.py --selftest'),
     ('CT-label-line', CT,
      '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"',
      '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k) and k != REVIEWED_ONLY) or "no rows"', 'test/evidence-check.py'),
