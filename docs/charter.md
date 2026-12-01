@@ -274,9 +274,28 @@ resolving, and that address may be one the host itself holds, so a pin can
 reach the engine host's own services, and only the owner's signature stands
 there (`bin/reach.py --selftest`, arm E: a pin rides for an allowed host
 only).
-The proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`),
-wherever it sits: encrypted ClientHello would hide the real name behind an
-allowed front (`bin/egress-proxy.py --selftest`, arms K; row `EP-ech`).
+The proxy reads the ClientHello whole before it connects: over as many TLS
+handshake records as the message takes, up to `HEAD_MAX`, and not one record
+further than the message needs. The name it carries must be the host the
+CONNECT asked for, and the proxy refuses a ClientHello that carries the ECH
+extension (`0xfe0d`), wherever in the message it sits: encrypted ClientHello
+would hide the real name behind an allowed front, and a ClientHello split so
+the ECH sits in a record the proxy never read was the same bypass. Every bound
+inside the message is checked and a message that says more than it carries is
+refused by name (`bin/egress-proxy.py --selftest`, arms K and K2; rows
+`EP-ech`, `EP-hello-next`, `EP-hello-forward`, `EP-hello-complete`,
+`EP-hello-type`, `EP-hello-close`, `EP-hello-stall`, `EP-hello-max`,
+`EP-hello-message`, `EP-hello-sid`, `EP-hello-suites`,
+`EP-hello-compression`, `EP-hello-extlen`, `EP-hello-extbody`,
+`EP-hello-extend`, `EP-hello-sni`, `EP-hello-snilen`, `EP-hello-named`).
+An address is never a host name: a host the platform's resolver would read as
+an IPv4 address -- one to four parts, decimal, octal or hex -- is refused
+before the resolver is asked, because under an allow-all profile it would
+reach a host the deny list names by its address, directly or through a
+redirect. An address is a pin in `[reach].pins`, which the owner signs, and an
+allow rule in an address form makes the boundary Void
+(`bin/egress-proxy.py --selftest`, arm L; rows `EP-name-address`,
+`EP-policy-address`, `EP-hostname`).
 A boundary that won't load answers a jailed client with a fixed reason: the
 cause, which can name the policy file's host path, stays in the connection's
 log row, flattened as every reason there is (`--selftest`, arm I5; row
@@ -836,6 +855,8 @@ control is removed.
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
+| the ClientHello is read whole, and the name it carries is the host the CONNECT asked for (the M2 review's F17) | a ClientHello split over two handshake records hid its ECH extension in the second: the proxy read one record, the parser walked past the end of it in silence, and the records that carried the hidden name went upstream | `bin/egress-proxy.py --selftest`, arms K and K2 (a split inside the SNI, inside the handshake header, over four and over forty records; ECH in record two and ECH cut in two; a record of another type mid-flight; a client that closes first; a message past `HEAD_MAX`; every bound inside the message; a one-record ClientHello costs two reads and nothing after it); rows `EP-ech`, `EP-hello-next`, `EP-hello-forward`, `EP-hello-complete`, `EP-hello-type`, `EP-hello-close`, `EP-hello-stall`, `EP-hello-max`, `EP-hello-message`, `EP-hello-sid`, `EP-hello-suites`, `EP-hello-compression`, `EP-hello-extlen`, `EP-hello-extbody`, `EP-hello-extend`, `EP-hello-sni`, `EP-hello-snilen`, `EP-hello-named`. F16's other half (`bin/reach.py`) waits for part 2; F15 and F18 wait for it too |
+| an address is never a host name (the M2 review's F16, the proxy's half) | `NAME` accepted labels of digits and hex and `handle` asked nothing else, so `0x01010101`, `16843009`, `1.1`, `0177.0.0.1` and a dotted quad passed as names, the platform resolved them as IPv4 addresses, and under `*` with a deny list they were allowed: a worker reached a denied host by its address, directly or through a redirect. An allow rule could spell one too | `bin/egress-proxy.py --selftest`, arm L (the five forms refused under `*` with a deny list and the resolver never asked; `ok.test` and a leading-dot rule as before; an allow rule in an address form makes the policy Void; a deny rule in one is harmless; a name outside the label law refused); rows `EP-name-address`, `EP-policy-address`, `EP-hostname`. F16's other half (`reach.allow`, `declared_of`) waits for part 2 |
 | sealed oracle, runner-config seal, `pytest-guard` | test tampering, fake green | the hollow battery, the sealed probes |
 | dual gate with provenanced verdicts | forged or stale review | the review suite's forgery arms |
 | ledger that always settles | budget evasion | the settle arms |
