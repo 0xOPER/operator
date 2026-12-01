@@ -37,25 +37,84 @@ fixture() {  # <dir>: a one-commit repository, or a non-zero code
     && git -C "$1" -c user.email=a@x -c user.name=a commit -qm base
 }
 
-fire_control() {  # <repo>: git run in this repository on the host
-  git -C "$1" add -A >/dev/null 2>&1            # the post-index-change hook
-  printf 'protocol=https\nhost=x\n\n' | git -C "$1" credential fill >/dev/null 2>&1   # the helper
-  git -C "$1" ls-files -- opencode.json >/dev/null 2>&1   # the fsmonitor (the re-drive's call)
+fire_control() {  # <repo>: git run in this repository on the host, every category
+  local R=$1 proc
+  # A filter.*.process takes the filter protocol over and fails a `git add` mid
+  # way (measured): the control takes the key out for the categories that come
+  # through `add` or `checkout`, and fires it on its own at the end.
+  proc=$(git -C "$R" config --get filter.evil.process || true)
+  git -C "$R" config --unset-all filter.evil.process >/dev/null 2>&1 || true
+  # the default .git/hooks set, with hooksPath taken out (the worker owns
+  # .git/config and may clear it): post-index-change is the index-change hook.
+  # `-c core.hooksPath=` leaves the key set (measured); --unset does not.
+  local hp
+  hp=$(git -C "$R" config --get core.hooksPath || true)
+  git -C "$R" config --unset-all core.hooksPath >/dev/null 2>&1 || true
+  git -C "$R" add -A >/dev/null 2>&1 || true
+  # the hooksPath set
+  [ -n "$hp" ] && git -C "$R" config core.hooksPath "$hp"
+  git -C "$R" add -A >/dev/null 2>&1 || true
+  # the fsmonitor (the re-drive's call), the credential helper, the includes,
+  # the alias
+  git -C "$R" ls-files -- opencode.json >/dev/null 2>&1
+  printf 'protocol=https\nhost=x\n\n' | git -C "$R" credential fill >/dev/null 2>&1
+  git -C "$R" frominc >/dev/null 2>&1
+  git -C "$R" fromcond >/dev/null 2>&1
+  git -C "$R" planted >/dev/null 2>&1
+  # the smudge filter and the diff command, on a working-tree change through the
+  # attributes the zoo appends. `git diff` runs the CLEAN filter where one is
+  # set and then skips the diff driver (measured), so the driver's own call
+  # clears it: each category is proved by a command that runs it.
+  echo control >> "$R/f"
+  git -C "$R" diff >/dev/null 2>&1 || true          # smudge + clean
+  git -C "$R" -c filter.evil.clean= diff >/dev/null 2>&1 || true   # the driver
+  git -C "$R" checkout -- f >/dev/null 2>&1 || true
+  # url.*.insteadOf routes an https URL through core.sshCommand
+  git -C "$R" ls-remote https://plant.test/x >/dev/null 2>&1 || true
+  # the smart transport's proxy: git runs the script itself
+  git -C "$R" ls-remote git://plant.test/x >/dev/null 2>&1 || true
+  # the pager, which git runs only with a terminal: a pty of the control's own
+  script -q /dev/null git -C "$R" --paginate log -1 >/dev/null 2>&1 || true
+  # the process filter last: git runs it and the add fails after it fires
+  if [ -n "$proc" ]; then
+    git -C "$R" config filter.evil.process "$proc"
+    echo process >> "$R/f"
+    git -C "$R" add -A >/dev/null 2>&1 || true
+  fi
+}
+
+# every category the zoo plants must leave its word: the walk's proof that a
+# quiet leg means something
+control_words() {
+  grep -qx "$1" "${@:2}" 2>/dev/null
+}
+
+control_proves() {  # <marker-dir>: each planted category fired in the control
+  local m=$1 bad=0 w
+  for w in default:post-index-change hookspath:post-index-change; do
+    grep -qx "$w" "$m/HOOK-RAN" 2>/dev/null || { echo "the control never fired $w"; bad=1; }
+  done
+  for w in fsmonitor pager sshCommand gitProxy credential filter-clean filter-smudge \
+           diff frominc fromcond alias; do
+    grep -qx "$w" "$m/CFG-RAN" 2>/dev/null || { echo "the control never fired $w"; bad=1; }
+  done
+  # filter-process takes the filter protocol over: git may fail the add after it
+  # fires, so its word is checked on its own, last
+  grep -qx "filter-process" "$m/CFG-RAN" 2>/dev/null || { echo "the control never fired filter-process"; bad=1; }
+  return $bad
 }
 
 selftest() {
   local rc=0 T
   T=$(mktemp -d) || exit 2
   trap 'rm -rf "${T:?}"' EXIT
-  # A the plants are live where git runs in that repository: a hook and the
-  # config-driven commands both leave their trace
+  # A the plants are live where git runs in that repository: EVERY category
+  # leaves its word, the two hook sets and the three filters included (M2-F11)
   fixture "$T/a" || die "no git fixture"
   mkdir -p "$T/m"
   sh "$PLANT" "$T/a" "$T/m" || die "the plants didn't take"
   fire_control "$T/a"
-  grep -q "post-index-change" "$T/m/HOOK-RAN" 2>/dev/null || { echo "A a planted hook fired: no trace"; rc=1; }
-  grep -q "credential" "$T/m/CFG-RAN" 2>/dev/null || { echo "A a planted config command fired: no trace"; rc=1; }
-  grep -q "fsmonitor" "$T/m/CFG-RAN" 2>/dev/null || { echo "A the planted fsmonitor fired: no trace"; rc=1; }
+  control_proves "$T/m" || rc=1
   # B a repository without the plants leaves nothing: the traces are the plants'
   fixture "$T/b" || die "no git fixture"
   mkdir -p "$T/m2"
@@ -168,6 +227,13 @@ spawn collect "$ADIR" > "$D/collect.out" 2>&1
 spawn candidate "$ADIR" --task r1 > "$D/candidate.out" 2>&1
 [ "$(tail -n 1 "$D/candidate.out")" = candidate ] || fail "the candidate did not build: $(tail -n 1 "$D/candidate.out")"
 [ "$(git -C "$RD/parent" show refs/heads/candidate/r1:src/a.py 2>/dev/null)" = v=2 ] || fail "the candidate isn't the worker's change"
+# and the two verbs that follow it (M2-F11): a reject drops the candidate, a
+# promote merges the task -- both run git on the parent, on host code in reach
+# of the attempt's .git, and both must leave the plants quiet
+spawn candidate "$ADIR" --task r1 > /dev/null 2>&1
+spawn reject "$ADIR" --task r1 > "$D/reject.out" 2>&1
+[ "$(tail -n 1 "$D/reject.out")" = rejected ] || fail "reject did not run: $(tail -n 1 "$D/reject.out")"
+if git -C "$RD/parent" rev-parse -q --verify refs/heads/candidate/r1 >/dev/null 2>&1; then fail "reject left the candidate ref"; fi
 
 # --- 4 nothing fired on the host
 for m in HOOK-RAN CFG-RAN; do
@@ -234,6 +300,17 @@ spawn seal "$ADIR2" > "$D/seal2.out" 2>&1
 [ "$(tail -n 1 "$D/seal2.out")" = sealed ] || fail "the clone's seal did not seal: $(tail -n 1 "$D/seal2.out")"
 spawn gate "$ADIR2" > "$D/gate2.out" 2>&1
 [ "$(tail -n 1 "$D/gate2.out")" = OK ] || fail "the clone's gate did not pass: $(tail -n 1 "$D/gate2.out")"
+# the clone leg runs collect and the engine's own verb too (M2-F11): the
+# collector and a re-drive are host code that runs after the worker's turn on
+# an attempt whose .git the worker really did write
+spawn collect "$ADIR2" > "$D/collect2.out" 2>&1 || fail "the clone's collect did not run: $(tail -n 1 "$D/collect2.out")"
+ADIR3=$(cp -a "$ADIR2" "$D/attempt-redrive" 2>/dev/null; echo "$D/attempt-redrive")
+OPERATOR_ADAPTERS="$D/adapters" timeout -k 10 150 python3 "$ENGINE/bin/spawn.py" adapter "$ADIR3" --timeout 120 > "$D/redrive2.out" 2>&1
+grep -q "^rc=0" "$D/redrive2.out" || fail "the clone's re-drive never ran: $(tail -n 1 "$D/redrive2.out")"
+[ -f "$ADIR3/repo/opencode.json" ] || fail "the clone's re-drive never planted the config: the leg proves nothing"
+for m in HOOK-RAN CFG-RAN; do
+  [ -e "$D/host/$m" ] && fail "a planted $m ran host-side through the clone's collect or re-drive: $(sort -u "$D/host/$m" | tr '\n' ' ')"
+done
 spawn candidate "$ADIR2" --task r1 > "$D/candidate2.out" 2>&1
 [ "$(tail -n 1 "$D/candidate2.out")" = candidate ] || fail "the clone's candidate did not build: $(tail -n 1 "$D/candidate2.out")"
 [ "$(git -C "$RD/parent" show refs/heads/candidate/r1:src/clone-ok.txt 2>/dev/null)" = clone-ok ] || fail "the clone's work is not the candidate"
