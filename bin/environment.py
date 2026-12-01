@@ -585,7 +585,7 @@ def _read_walk(dfd, host, depth, budget):
     subdirs = []
     for e in entries:
         budget[0] -= 1
-        if budget[0] <= 0:
+        if budget[0] < 0:
             return None, True
         try:
             st = os.stat(e.name, dir_fd=dfd, follow_symlinks=False)
