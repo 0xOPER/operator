@@ -135,10 +135,11 @@ def load_policy(path):
                 # literal), a stray space or a trailing dot is a pin's business,
                 # which the owner signs. A deny rule is left as it is
                 line = line.rstrip(".")
-                if is_address_form(line):
+                bare = line[1:] if line.startswith(".") else line
+                if is_address_form(bare):
                     raise Void(f"an allow rule is an address form, and an address is a "
                                f"pin which the owner signs: {line!r}")
-                if not NAME.fullmatch(line.lstrip(".")) or len(line) > 253:
+                if not NAME.fullmatch(bare) or len(bare) > 253:
                     raise Void(f"an allow rule isn't a host name: {line!r}")
             rules.append((line, until))
     return rules, pins, setup
@@ -1438,6 +1439,27 @@ def selftest():
                             (f"!{quad}.", None)],
               f"L4 a name and a leading-dot rule still load, a deny rule is left as "
               f"it is: {got_rules}")
+        # L6 a leading dot is stripped once, and the bare name is the one
+        # checked (M2-F26): an address form under a dot and a doubled dot are
+        # Void, each naming its law, while a single leading-dot rule still loads
+        for rule_line, want in ((f".{quad}", "address form"),
+                                (".0x%08x" % 0x01010101, "address form"),
+                                ("." + ".".join(("1",) * 3), "address form"),
+                                ("..example.com", "isn't a host name")):
+            with open(pol_addr, "w") as f:
+                f.write("ok.test\n" + rule_line + "\n")
+            try:
+                load_policy(pol_addr)
+                check(False, f"L6 a leading-dot spelling that is not a host name is Void: "
+                             f"{rule_line!r}")
+            except Void as e:
+                check(want in str(e),
+                      f"L6 a leading-dot spelling that is not a host name is Void, naming "
+                      f"the law: {rule_line!r}: {e}")
+        with open(pol_addr, "w") as f:
+            f.write(".ok.test\n")
+        check(load_policy(pol_addr)[0] == [(".ok.test", None)],
+              "L6 a single leading-dot rule loads as before")
     finally:
         _sh.rmtree(addr_dir, ignore_errors=True)
 
