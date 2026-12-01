@@ -3419,9 +3419,11 @@ SEAL_GIT_COMMANDS = ("add", "bundle", "clone", "commit", "diff", "ls-files", "re
 def seal_git_commands(script):
     """The git subcommands a shell script runs, sorted: each `git` word and the
     word after it. `GIT_DIR=...` and a `git` inside a quoted path are not
-    subcommands of this script, and a script that runs no git returns ()."""
+    subcommands of this script, and a script that runs no git returns ().
+    Comments are dropped first: a line of prose naming git runs nothing."""
     seen = set()
-    for chunk in re.split(r"[;&|()`\n\"']+", script):
+    body = "\n".join(l for l in script.splitlines() if not l.lstrip().startswith("#"))
+    for chunk in re.split(r"[;&|()`\n\"']+", body):
         toks = chunk.split()
         for i, tok in enumerate(toks[:-1]):
             if os.path.basename(tok) == "git" and not tok.startswith("GIT_"):
@@ -5591,9 +5593,11 @@ def selftest():
               f"check opened, at its own path: {[a for a in rd_argv if 'spawn-read.' in a]}")
 
         def read_jail(**fields):
-            """worker_argv for an attempt whose meta is exactly `fields`: the argv, or the refusal."""
+            """worker_argv for an attempt whose meta is exactly `fields`: the argv, or the refusal.
+            The attempt has a repo with a real .git directory, as every attempt does
+            (repo_binds refuses a link, M2-F12): what these arms test is the read law."""
             ad = os.path.join(base, "read-meta")
-            os.makedirs(ad, exist_ok=True)
+            os.makedirs(os.path.join(ad, "repo", ".git"), exist_ok=True)
             with open(os.path.join(ad, "attempt.json"), "w") as f:
                 json.dump({"id": "read-meta", "seat": "w", "grants": ["src/**"], "prog": rd_prog,
                            **fields}, f)
