@@ -2444,6 +2444,31 @@ NEUTERS = [
     ('EN-read-charter', 'bin/environment.py',
      '            why = read_refusal(p, read_roots(prog))\n            if why:\n                out.append(f"[reach] read {why}")\n',
      '            pass\n'),
+    # one path law (M2-F2, M2-F6): the host's own roots are subtrees by whole
+    # path segments, on the literal and on the resolved path, and a mount meets
+    # the roots a read does. The rows below break one decision each (arms V20g,
+    # V20h, V7e, V21b)
+    ('EN-system-subtree', 'bin/environment.py',
+     '    if any(in_subtree(c, SYSTEM_TREES) for c in cands):\n'
+     '        return f"{host!r} is a system path: a spec mounts data, never the host"\n',
+     '    if any(c in SYSTEM_TREES for c in cands):\n'
+     '        return f"{host!r} is a system path: a spec mounts data, never the host"\n'),
+    ('EN-reserved-subtree', 'bin/environment.py',
+     '    if any(c in RESERVED for c in cands) or any(in_subtree(c, RESERVED_SUBTREES) or\n',
+     '    if any(c in RESERVED for c in cands) or any(c == q for c in cands for q in RESERVED_SUBTREES) or\n'),
+    ('EN-segment-boundary', 'bin/environment.py',
+     '    return any(path == t or (t == "/" and path.startswith("/")) or\n'
+     '               (t != "/" and path.startswith(t + "/")) for t in trees)\n',
+     '    return any(path == t or path.startswith(t) for t in trees)\n'),
+    ('EN-mount-resolved', 'bin/environment.py',
+     '    cands = (p, os.path.realpath(p))\n',
+     '    cands = (p,)\n'),
+    ('EN-roots-workrepo', 'bin/team.py',
+     '    if os.environ.get("CONTRACT_REPO"):\n        out.append(os.path.realpath(os.environ["CONTRACT_REPO"]))\n',
+     '    if False:\n        out.append(os.path.realpath(os.environ["CONTRACT_REPO"]))\n'),
+    ('EN-mount-prog', 'bin/environment.py',
+     '                    why = mount_refusal(mt.group(1), read_roots(prog))\n',
+     '                    why = mount_refusal(mt.group(1), extra_roots())\n'),
     # the engine's own rooms (the door's review, question 4): each directory the
     # doors' socket rooms may live in (/tmp and the temp dir) is the engine's,
     # whole, on any host. The mount law asks it last, so no message that
