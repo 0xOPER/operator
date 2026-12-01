@@ -39,6 +39,9 @@ exit: 0 ok, 1 refused or a finding, 2 usage or VOID
 import contextlib
 import datetime
 import fcntl
+import hashlib
+import hmac
+import io
 import ipaddress
 import json
 import os
@@ -246,32 +249,81 @@ def _key_epoch(text):
         return None
 
 
-def logged(label):
-    """The call log's rows of one label, oldest first: each row's keys, with the
-    row's id as `receipt`. The log is the engine's record; the chain itself is
-    `call-log.sh verify`'s to check."""
+def _call_log_path():
+    """The call log's path, as bin/call-log.sh resolves it (None when VOID)."""
     path = os.environ.get("CALL_LOG_FILE")
-    if not path:
-        import spawn as spawn_mod
-        try:
-            path = os.path.join(spawn_mod.operator_home(), "call-log.tsv")
-        except spawn_mod.Void:
-            return []
-    out = []
+    if path:
+        return path
+    import spawn as spawn_mod
     try:
-        with open(path, encoding="utf-8") as f:
-            for ln in f:
-                cols = ln.rstrip("\n").split("\t")
-                if len(cols) != 10 or cols[2] != label:
+        return os.path.join(spawn_mod.operator_home(), "call-log.tsv")
+    except spawn_mod.Void:
+        return None
+
+
+def verify_log(path, label=None, token=None):
+    """One pass over the call log under a shared flock, mirroring call-log.sh
+    verify (bin/call-log.sh): first nine fields joined by TAB, SHA-256 (or
+    HMAC-SHA-256 when CALL_LOG_TOKEN is set, where a plain hash is a forged or
+    pre-token row), and each row's prev equal to the hash before it (empty on
+    row 1). Returns (rows, break_reason): the verified rows up to the first
+    break (filtered to `label` when given), and None when the whole log
+    verifies or the first break's reason when it does not."""
+    tok = os.environ.get("CALL_LOG_TOKEN", "") if token is None else (token or "")
+    tok_bytes = tok.encode("utf-8", "surrogateescape") if tok else None
+    out, last = [], b""
+    with open(path, "rb") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+        try:
+            for lineno, raw in enumerate(f, 1):
+                line = raw[:-1] if raw.endswith(b"\n") else raw
+                cols = line.split(b"\t")
+                if len(cols) != 10:
+                    return out, f"row {lineno} malformed ({len(cols)} columns)"
+                row_bytes, prev, rh = b"\t".join(cols[:9]), cols[8], cols[9]
+                if tok_bytes:
+                    want = hmac.digest(tok_bytes, row_bytes, "sha256").hex().encode("ascii")
+                else:
+                    want = hashlib.sha256(row_bytes).hexdigest().encode("ascii")
+                if not hmac.compare_digest(rh, want):
+                    if tok_bytes and hmac.compare_digest(
+                            rh, hashlib.sha256(row_bytes).hexdigest().encode("ascii")):
+                        return out, f"row {lineno} is a PLAIN row in a token run (forged or pre-token)"
+                    return out, f"row {lineno} hash mismatch"
+                if prev != last:
+                    return out, f"row {lineno} chain break"
+                last = rh
+                if label is not None and cols[2].decode("utf-8", "replace") != label:
                     continue
+                keys_s = cols[3].decode("utf-8", "replace")
                 try:
-                    keys = dict(kv.split("=", 1) for kv in cols[3].split(",") if "=" in kv)
+                    keys = dict(kv.split("=", 1) for kv in keys_s.split(",") if "=" in kv)
                 except ValueError:
                     continue
-                out.append({**keys, "receipt": cols[1], "_ts": cols[0]})
+                out.append({**keys, "receipt": cols[1].decode("utf-8", "replace"),
+                            "_ts": cols[0].decode("utf-8", "replace"),
+                            "_rc": cols[7].decode("utf-8", "replace")})
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return out, None
+
+
+def logged(label):
+    """The call log's verified rows of one label, oldest first: each row's keys,
+    with the row's id as `receipt`, its stamp as `_ts` and its exit code as `_rc`.
+    Reads under the log's shared lock and stops at the first break, naming it
+    once on stderr."""
+    path = _call_log_path()
+    if not path:
+        return []
+    try:
+        rows, broken = verify_log(path, label=label)
     except OSError:
         return []
-    return out
+    if broken:
+        print(f"reach: call log did not verify ({broken}); ignoring that row and everything after it",
+              file=sys.stderr)
+    return rows
 
 
 def _row_epoch(text):
@@ -305,6 +357,8 @@ def declared_of(prog, now=None):
         return []
     out = []
     for d in logged("net-allow"):
+        if d.get("_rc") != "0":
+            continue
         host, seat = d.get("host"), d.get("seat")
         at, until = _key_epoch(d.get("at")), _key_epoch(d.get("until"))
         if at is None:   # a row from before the row carried `at` is dated by its own time
@@ -769,9 +823,22 @@ def selftest():
             now_f = time.time()
             keys = (f"host={host},seat={seat},until={(until or stamp(now_f + 600)).replace(':', '')}"
                     f",by=op" + (f",at={(at or stamp(now_f)).replace(':', '')}" if dated else ""))
-            with open(os.environ["CALL_LOG_FILE"], "a", encoding="utf-8") as f:
-                f.write("\t".join([at or stamp(now_f), "cFORGED", "net-allow", keys, "-", "-", "-", "0", "-", "-"])
-                        + "\n")
+            p = os.environ["CALL_LOG_FILE"]
+            prev = ""
+            if os.path.exists(p):
+                with open(p, encoding="utf-8") as f:
+                    lines_f = f.read().splitlines()
+                if lines_f:
+                    prev = lines_f[-1].split("\t")[-1]
+            row = "\t".join([at or stamp(now_f), "cFORGED", "net-allow", keys, "-", "-", "-", "0", prev])
+            tok = os.environ.get("CALL_LOG_TOKEN", "")
+            if tok:
+                rh = hmac.digest(tok.encode("utf-8", "surrogateescape"),
+                                 row.encode("utf-8"), "sha256").hex()
+            else:
+                rh = hashlib.sha256(row.encode("utf-8")).hexdigest()
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(f"{row}\t{rh}\n")
         for host, seat, until, at, why in (("*", "w", None, None, "a star"),
                                            ("192.0.2.5", "w", None, None, "an address"),
                                            ("Docs.Example.Net", "w", None, None, "an upper-case name"),
@@ -897,6 +964,174 @@ def selftest():
         r_c = at_the_door("policy", prog, "--seat", "w")
         check(r_c.returncode == 0 and any(ln.startswith("cli.example.net until ") for ln in r_c.stdout.splitlines()),
               f"H the policy door prints the declaration: {r_c.stdout!r}")
+        # V the in-Python verifier (M2-F15): one pass over the bytes under a
+        # shared flock, mirroring call-log.sh verify rule for rule; verified
+        # rows up to the first break stay live, the break is named once on
+        # stderr, and declared_of counts net-allow rows only with rc == 0.
+        # Every shape is compared against call-log.sh verify on the same log.
+        old_tok = os.environ.get("CALL_LOG_TOKEN")
+        cl_bin = os.path.join(ROOT, "bin", "call-log.sh")
+        read_logged = globals()["logged"]
+
+        def cl_record(log_p, host, cmd="/bin/true", tok=None):
+            env_v = {k: v for k, v in os.environ.items() if k != "CALL_LOG_TOKEN"}
+            env_v["CALL_LOG_FILE"] = log_p
+            if tok is not None:
+                env_v["CALL_LOG_TOKEN"] = tok
+            now_v = time.time()
+            return subprocess.run(
+                [cl_bin, "record", "net-allow", "--key", f"host={host}", "--key", "seat=w",
+                 "--key", f"until={stamp(now_v + 1800).replace(':', '')}",
+                 "--key", f"at={stamp(now_v).replace(':', '')}", "--key", "by=op", "--", cmd],
+                capture_output=True, text=True, env=env_v, stdin=subprocess.DEVNULL)
+
+        def cl_verify(log_p, tok=None):
+            env_v = {k: v for k, v in os.environ.items() if k != "CALL_LOG_TOKEN"}
+            env_v["CALL_LOG_FILE"] = log_p
+            if tok is not None:
+                env_v["CALL_LOG_TOKEN"] = tok
+            return subprocess.run([cl_bin, "verify"], capture_output=True, text=True,
+                                  env=env_v, stdin=subprocess.DEVNULL)
+
+        def logged_with_err(label):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                got = read_logged(label)
+            return got, buf.getvalue()
+
+        try:
+            vdir = os.path.join(base, "verify")
+            os.makedirs(vdir)
+            charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\nallow = ["api.example.org"]\n'
+                    'deny = ["bad.example.org"]\ndeclared_max = 8\ndeclared_ttl = 3600\n')
+            # V1 good plain log: verify_log and call-log.sh verify agree
+            vlog = os.path.join(vdir, "good.tsv")
+            os.environ["CALL_LOG_FILE"] = vlog
+            os.environ.pop("CALL_LOG_TOKEN", None)
+            for h in ("v1.example", "v2.example", "v3.example"):
+                r_rec = cl_record(vlog, h)
+                check(r_rec.returncode == 0 and r_rec.stdout.strip(), f"V1 record {h}: rc={r_rec.returncode}")
+            v_sh = cl_verify(vlog)
+            v_rows, v_why = verify_log(vlog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode == 0 and v_why is None
+                  and [r["host"] for r in v_rows] == ["v1.example", "v2.example", "v3.example"]
+                  and [r["host"] for r in got_v] == ["v1.example", "v2.example", "v3.example"]
+                  and err_v == ""
+                  and [d["host"] for d in declared_of(prog)] == ["v1.example", "v2.example", "v3.example"],
+                  f"V1 good log agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r} err={err_v!r}")
+            good_lines = open(vlog, encoding="utf-8").read().splitlines()
+            # V2 edited row: both fail with hash mismatch; rows before break stay live, break named once
+            elog = os.path.join(vdir, "edited.tsv")
+            with open(elog, "w", encoding="utf-8") as f:
+                f.write("\n".join([good_lines[0], good_lines[1].replace("v2.example", "evil.example"),
+                                   good_lines[2]]) + "\n")
+            os.environ["CALL_LOG_FILE"] = elog
+            v_sh = cl_verify(elog)
+            v_rows, v_why = verify_log(elog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode != 0 and v_why is not None and "hash mismatch" in v_why
+                  and [r["host"] for r in got_v] == ["v1.example"]
+                  and len(err_v.splitlines()) == 1 and "row 2" in err_v,
+                  f"V2 edited row agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r} "
+                  f"got={[r['host'] for r in got_v]} err={err_v!r}")
+            # V3 removed middle row (chain break): both fail with chain break; row 3 dropped
+            blog = os.path.join(vdir, "broken.tsv")
+            with open(blog, "w", encoding="utf-8") as f:
+                f.write("\n".join([good_lines[0], good_lines[2]]) + "\n")
+            os.environ["CALL_LOG_FILE"] = blog
+            v_sh = cl_verify(blog)
+            v_rows, v_why = verify_log(blog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode != 0 and v_why is not None and "chain break" in v_why
+                  and [r["host"] for r in got_v] == ["v1.example"]
+                  and len(err_v.splitlines()) == 1 and "chain break" in err_v,
+                  f"V3 chain break agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r} "
+                  f"got={[r['host'] for r in got_v]} err={err_v!r}")
+            # V3b malformed row (<10 columns): both fail, nothing after it passes
+            mlog = os.path.join(vdir, "malformed.tsv")
+            with open(mlog, "w", encoding="utf-8") as f:
+                f.write(good_lines[0] + "\nbad-row-only-two\tcols\n" + good_lines[2] + "\n")
+            os.environ["CALL_LOG_FILE"] = mlog
+            v_sh = cl_verify(mlog)
+            v_rows, v_why = verify_log(mlog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode != 0 and v_why is not None and "malformed" in v_why
+                  and [r["host"] for r in got_v] == ["v1.example"]
+                  and len(err_v.splitlines()) == 1,
+                  f"V3b malformed row agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r}")
+            # V4 forged row appended under a token (and wrong token)
+            tlog = os.path.join(vdir, "token.tsv")
+            tok = "reach-st-secret-token"
+            r_rec = cl_record(tlog, "tok1.example", tok=tok)
+            check(r_rec.returncode == 0 and r_rec.stdout.strip(), f"V4 token record: rc={r_rec.returncode}")
+            os.environ["CALL_LOG_FILE"] = tlog
+            os.environ["CALL_LOG_TOKEN"] = tok
+            v_sh = cl_verify(tlog, tok=tok)
+            v_rows, v_why = verify_log(tlog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode == 0 and v_why is None
+                  and [r["host"] for r in got_v] == ["tok1.example"] and err_v == "",
+                  f"V4 good token log agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r}")
+            tok_line = open(tlog, encoding="utf-8").read().splitlines()[0]
+            flog = os.path.join(vdir, "forged-tok.tsv")
+            with open(flog, "w", encoding="utf-8") as f:
+                f.write(tok_line + "\n")
+                f.write("\t".join([stamp(time.time()), "cFORGE", "net-allow",
+                                   f"host=forged.example,seat=w,until={stamp(time.time() + 1800).replace(':', '')},"
+                                   f"at={stamp(time.time()).replace(':', '')},by=op",
+                                   "-", "-", "-", "0", "BADPREV", "BADSHA"]) + "\n")
+            os.environ["CALL_LOG_FILE"] = flog
+            v_sh = cl_verify(flog, tok=tok)
+            v_rows, v_why = verify_log(flog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode != 0 and v_why is not None and "hash mismatch" in v_why
+                  and [r["host"] for r in got_v] == ["tok1.example"]
+                  and len(err_v.splitlines()) == 1,
+                  f"V4 forged row under token agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r}")
+            os.environ["CALL_LOG_FILE"] = tlog
+            os.environ["CALL_LOG_TOKEN"] = "wrong-token"
+            v_sh = cl_verify(tlog, tok="wrong-token")
+            v_rows, v_why = verify_log(tlog, label="net-allow")
+            check(v_sh.returncode != 0 and v_why is not None and v_rows == [],
+                  f"V4 wrong token agrees with call-log.sh verify: sh={v_sh.returncode} why={v_why!r}")
+            # V5 plain row appended in a token run: both refuse as PLAIN row in a token run
+            plog = os.path.join(vdir, "plain-in-tok.tsv")
+            with open(plog, "w", encoding="utf-8") as f:
+                f.write(tok_line + "\n")
+            r_rec = cl_record(plog, "plain.example", tok=None)
+            check(r_rec.returncode == 0, f"V5 plain record onto token log: rc={r_rec.returncode}")
+            os.environ["CALL_LOG_FILE"] = plog
+            os.environ["CALL_LOG_TOKEN"] = tok
+            v_sh = cl_verify(plog, tok=tok)
+            v_rows, v_why = verify_log(plog, label="net-allow")
+            got_v, err_v = logged_with_err("net-allow")
+            check(v_sh.returncode != 0 and "PLAIN row in a token run" in v_sh.stderr
+                  and v_why is not None and "PLAIN row in a token run" in v_why
+                  and [r["host"] for r in got_v] == ["tok1.example"]
+                  and len(err_v.splitlines()) == 1,
+                  f"V5 plain row in token run agrees with call-log.sh verify: sh={v_sh.returncode} "
+                  f"why={v_why!r} got={[r['host'] for r in got_v]}")
+            # V6 row with rc=1: chain verifies, declared_of refuses rc != 0
+            rclog = os.path.join(vdir, "rc1.tsv")
+            os.environ["CALL_LOG_FILE"] = rclog
+            os.environ.pop("CALL_LOG_TOKEN", None)
+            r_ok = cl_record(rclog, "okrc.example", cmd="/bin/true")
+            r_bad = cl_record(rclog, "badrc.example", cmd="/bin/false")
+            check(r_ok.returncode == 0 and r_bad.returncode == 1,
+                  f"V6 record rc=0 and rc=1: ok={r_ok.returncode} bad={r_bad.returncode}")
+            v_sh = cl_verify(rclog)
+            v_rows, v_why = verify_log(rclog, label="net-allow")
+            check(v_sh.returncode == 0 and v_why is None
+                  and [(r["host"], r["_rc"]) for r in v_rows] == [("okrc.example", "0"), ("badrc.example", "1")]
+                  and [d["host"] for d in declared_of(prog)] == ["okrc.example"],
+                  f"V6 rc=1 row verifies in chain but is not live in declared_of: "
+                  f"sh={v_sh.returncode} why={v_why!r} live={[d['host'] for d in declared_of(prog)]}")
+        finally:
+            if old_tok is None:
+                os.environ.pop("CALL_LOG_TOKEN", None)
+            else:
+                os.environ["CALL_LOG_TOKEN"] = old_tok
         if old_log is None:
             os.environ.pop("CALL_LOG_FILE", None)
         else:
