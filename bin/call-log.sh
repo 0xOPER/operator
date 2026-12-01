@@ -267,7 +267,7 @@ selftest() {
   # an interrupted selftest still writes every helper's stop file: no arm can leave
   # a helper looping (COMMON.md, the 2026-11-30 incident); the stop files live under
   # tmp, so they are written before it goes
-  trap '{ [ -n "${jstop:-}" ] && : > "$jstop"; rm -rf "${tmp:?}"; } 2>/dev/null' EXIT
+  trap '{ [ -n "${jstop:-}" ] && : > "$jstop"; [ -n "${kstop:-}" ] && : > "$kstop"; rm -rf "${tmp:?}"; } 2>/dev/null' EXIT
   cat > "$jdir/helper.sh" <<'HELPER'
 #!/bin/bash
 # hold the log's lock, wait for the writer to reach it, write half a row, let go
@@ -292,9 +292,39 @@ HELPER
   { [ "$jrc" = 2 ] && printf '%s' "$jerr" | grep -q "no newline" && [ "$(sha <"$LOG")" = "$(sha <"$jdir/seed.tsv")" ]; } \
     || { echo "J: a writer past the check did not refuse a half row (rc=$jrc err=$jerr log=[$(tail -c 40 "$LOG")])"; rc=1; }
   cp "$jdir/seed.tsv" "$LOG"
+  # K a record ended by INT, TERM or HUP ends through the EXIT trap (the M3
+  # verification's F29): no row, no payload temp under TMPDIR, the conventional code.
+  # Job control, because a non-interactive shell's background job inherits INT ignored.
+  kdir=$tmp/k; mkdir -p "$kdir"
+  klog=$tmp/k.tsv; export CALL_LOG_FILE="$klog"; LOG="$klog"
+  "$self" record first -- /bin/echo one >/dev/null || rc=1
+  krows=$(grep -c . "$klog")
+  kstop=$kdir/stop
+  cat > "$kdir/wait.sh" <<'WAIT'
+#!/bin/sh
+touch "$1"
+i=0; while [ ! -e "$2" ]; do i=$((i+1)); [ "$i" -gt 6000 ] && break; sleep 0.005; done
+WAIT
+  for sig in INT TERM HUP; do
+    case "$sig" in INT) want=130 ;; TERM) want=143 ;; HUP) want=129 ;; esac
+    kprobe=$kdir/probe-$sig; rm -rf "$kprobe"; mkdir -p "$kprobe"
+    rm -f "$kdir/ran-$sig" "$kstop"
+    set -m
+    TMPDIR="$kprobe" "$self" record "sig-$sig" -- /bin/sh "$kdir/wait.sh" "$kdir/ran-$sig" "$kstop" >/dev/null 2>&1 &
+    kpid=$!
+    set +m
+    i=0; while [ ! -e "$kdir/ran-$sig" ]; do i=$((i+1)); [ "$i" -gt 4000 ] && break; sleep 0.005; done
+    kill -"$sig" "$kpid" 2>/dev/null
+    : > "$kstop"                   # the recorded command can always die
+    wait "$kpid" 2>/dev/null; krc=$?
+    kleft=$(find "$kprobe" -mindepth 1 -maxdepth 1 | wc -l)
+    knew=$(grep -c . "$klog")
+    { [ "$krc" = "$want" ] && [ "$kleft" = 0 ] && [ "$knew" = "$krows" ]; } \
+      || { echo "K: $sig left rc=$krc (want $want), $kleft payload temp(s), rows $krows->$knew"; rc=1; }
+  done
   unset CALL_LOG_FILE
   if [ "$rc" -eq 0 ]; then
-    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock)"
+    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock, signals)"
   else
     echo "selftest: FAIL (see above)" >&2
   fi

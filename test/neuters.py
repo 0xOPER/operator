@@ -106,6 +106,8 @@ NEUTERS = [
     :; fi
   if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
   if [ -s "$LOG" ] && [ -n "$(x)" ]; then'''),
+    ("CL-trap-signals", CL,
+     """  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP""", "  :"),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
     ("CL-verifyfile", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] ||', '[ -r "$LOG" ] ||'),
     ("CL-ctrl", CL, 'case "$label" in *[[:cntrl:]]*)', 'case "$label" in nomatch)'),
