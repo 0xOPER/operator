@@ -104,9 +104,13 @@ PIN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{
                     r")=((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$")
 # a host path an environment may never mount: the roots of the host itself and
 # the daemon's sockets. The engine's own tree and state join at validate time.
-# Every member is a SUBTREE, by whole path segments: /etc refues /etc/ssl, and
-# /dev does not refuse /developer (system_subtree). The exact members stay here
-# for the message that names them ("is the host's own /etc").
+# Every member is a SUBTREE, by whole path segments: /etc refuses /etc/ssl, and
+# /dev does not refuse /developer (in_subtree). /home is the one exact member
+# here and no subtree: /home itself is above every home, and a home is the
+# homes law's (read_refusal's loop, where a directory in the engine's own
+# user's home is the owner's to name). /root is a subtree below: the engine
+# refuses to run an environment as root, so everything under /root is another
+# user's home.
 SYSTEM_PATHS = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32",
                 "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr",
                 "/var", "/var/lib", "/var/lib/containers", "/var/lib/docker",
@@ -116,9 +120,13 @@ SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker
                    "/var/lib/containers", "/var/lib/podman", "/var/lib/kubelet")
 # the host's own roots, as subtrees, by whole path segments (M2-F2): /etc/ssl,
 # /boot/grub, /usr/local/etc and /var/log are all inside one of these, and
-# /developer is not /dev. Each is refused whole, literal and resolved.
+# /developer is not /dev. Each is refused whole, literal and resolved. /home is
+# not here (it is an exact member of SYSTEM_PATHS: a read root under the
+# engine's own user's home is the owner's to name, the reviewer never asked for
+# more, and a CI runner's whole world -- its CLIs included -- lives under
+# /home/runner). /root is here: no environment runs as root.
 SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
-                "/root", "/snap", "/home", "/var", "/run", "/proc", "/sys", "/dev")
+                "/root", "/snap", "/var", "/run", "/proc", "/sys", "/dev")
 # the trees under /var and /run that are the container daemons' own state and
 # the runtime's sockets, named so the refusal names them when /var or /run is
 # not the first thing the path meets (the review's table)
@@ -1991,6 +1999,26 @@ def selftest():
         check(r_ts is not None and "inside another user's home" in r_ts,
               f"V20i a trailing-slash pw_dir: another user's home refuses: {r_ts}")
         check(r_own is None, f"V20i the engine's own home, however spelled, passes: {r_own}")
+        # V20j /home is above every home and refuses; a read root INSIDE the
+        # engine's own user's home is the owner's to name, and only another
+        # user's home's inside refuses (the charter's sentence, and what a CI
+        # runner's whole world needs: its CLIs and its scratch live under
+        # /home/runner). The mount law has no homes loop, so /home exact is
+        # what tells it apart from a home
+        hr = os.path.join(base, "realhome")
+        os.makedirs(os.path.join(hr, "mine", "datasets"), exist_ok=True)
+        os.makedirs(os.path.join(hr, "other", "datasets"), exist_ok=True)
+        own_homes = [(os.getuid(), os.path.join(hr, "mine")),
+                     (os.getuid() + 1, os.path.join(hr, "other"))]
+        got_home = mount_refusal("/home", read_roots(prog))
+        got_mine = read_refusal(os.path.join(hr, "mine", "datasets"), read_roots(prog), own_homes)
+        got_other = read_refusal(os.path.join(hr, "other", "datasets"), read_roots(prog), own_homes)
+        check(got_home is not None and "host's own /home" in got_home,
+              f"V20j the host's own /home is above every home and refuses: {got_home}")
+        check(got_mine is None,
+              f"V20j a read root inside the engine's own user's home is the owner's: {got_mine}")
+        check(got_other is not None and "inside another user's home" in got_other,
+              f"V20j and inside another user's home refuses: {got_other}")
         os.symlink(base, os.path.join(base, "rdlink"))
         r_link = read_refusal(os.path.join(base, "rdlink", "datasets"), read_roots(prog))
         check(r_link is not None and "has a link on its path" in r_link,
