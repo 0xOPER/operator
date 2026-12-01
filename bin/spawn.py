@@ -1708,16 +1708,26 @@ def clone_for(attempt, meta):
 def repo_binds(attempt, meta, repo_rw=True):
     """The worker's repository and its .git. With the clone the repository binds
     once, read-write, .git with it: the worker branches in it and adds worktrees.
-    Without it, .git is its own read-only bind. The clone is the worker's own to
-    write, and nothing else's: no git that honours its config runs outside the
-    worker's jail (GIT_FUNCTIONS; the seal stages the work tree into a git
-    directory of its own), so what a worker plants there fires only where the
-    worker already runs everything, and it is never delivered. A review turn's
-    repository is read-only whole, clone or not."""
+    Without it, .git is its own read-only bind -- and only when it is a real
+    directory of the attempt: a link at .git would make that bind follow it into
+    another tree, so a link refuses the jail (M2-F12; a link is never built by
+    the engine, and a worker that makes one has made the attempt unbindable
+    rather than aimable). The clone is the worker's own to write, and nothing
+    else's: no git that honours its config runs outside the worker's jail
+    (GIT_FUNCTIONS; the seal stages the work tree into a git directory of its
+    own), so what a worker plants there fires only where the worker already runs
+    everything, and it is never delivered. A review turn's repository is
+    read-only whole, clone or not."""
+    rel = os.path.join(attempt, "repo")
+    dotgit = os.path.join(rel, ".git")
     if not (repo_rw and clone_for(attempt, meta)):
-        return [(("--bind" if repo_rw else "--ro-bind"), os.path.join(attempt, "repo"), "/w/repo"),
-                ("--ro-bind", os.path.join(attempt, "repo", ".git"), "/w/repo/.git")]
-    return [("--bind", os.path.join(attempt, "repo"), "/w/repo")]
+        if os.path.islink(dotgit) or not os.path.isdir(dotgit):
+            raise Refused(f"this attempt's .git is no directory of its own: {dotgit} is "
+                          "a link or missing, and a jail never binds through one -- "
+                          "rebuild the attempt")
+        return [(("--bind" if repo_rw else "--ro-bind"), rel, "/w/repo"),
+                ("--ro-bind", dotgit, "/w/repo/.git")]
+    return [("--bind", rel, "/w/repo")]
 
 
 def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
@@ -2661,6 +2671,10 @@ mkdir -p /seal/.swork/.git/info
 printf '%s\n' '* -export-ignore -export-subst -text -eol -ident -working-tree-encoding -filter' > /seal/.swork/.git/info/attributes
 cp /seal-exclude /seal/.swork/.git/info/exclude
 export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo
+# enter the worker's tree only now, with the engine's git directory and work
+# tree already set: no command of this script reads the directory it stands in
+# before GIT_DIR names where git looks (M2-F12)
+cd /w/repo || { echo seal-failed; exit 0; }
 git symbolic-ref HEAD refs/heads/attempt 2>/dev/null &&
   git update-ref refs/heads/attempt "$s" 2>/dev/null &&
   git read-tree "$s" 2>/dev/null || { echo seal-failed; exit 0; }
@@ -2709,7 +2723,7 @@ def seal(attempt):
                                          ("GIT_CONFIG_GLOBAL", "/dev/null"),
                                          ("GIT_CONFIG_NOSYSTEM", "1"))
         argv = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
-                bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +
+                bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +
                 ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
                  "/bin/sh", "-c", SEAL_SCRIPT, "seal", meta["start"], *meta["grants"]])
         state = supervise(argv, SEAL_T, os.path.join(attempt, "seal.out"),
