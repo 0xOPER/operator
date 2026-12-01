@@ -4795,7 +4795,7 @@ def selftest():
                   f"G-git2 the reviewer's five probes report and the control does, an argv this "
                   f"scan cannot read reports outside a launcher; a re-bound `parent` is named "
                   f"twice, its binding and the call it misleads: {seen2}")
-            check(not git_calls_outside(probes2, allowed2 | GIT_HELPERS
+            check(not git_calls_outside(probes2, allowed2 | set(GIT_HELPERS)
                                         | {"via_tree_read", "via_var_argv", "via_abs_git",
                                            "via_shell_git", "control_direct"},
                                         ("via_aliased_parent", "wrapped_ok", "shell_ok")),
