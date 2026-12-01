@@ -3346,6 +3346,37 @@ NEUTERS = [
     ('RN-start-unmeasured', RN,
      '        for ln_u in _unmeasured_lines(baseline):\n            print(ln_u)',
      '        for ln_u in ():\n            print(ln_u)'),
+    # ... every line of it, and the two older decisions it stands on (the reviewer's step
+    # 8): the digest's line that names the known red; the JSON's copy of a baseline that
+    # was not measured and of one that could not be; the digest's own unmeasured lines;
+    # the whole baseline's error sentence; and the baseline's capture of both
+    ('RN-digest-known-red-line', RN,
+     '            if doc["known_red"]:\n                print("  known red at the base (the derived baseline; each is still a red at "',
+     '            if False:\n                print("  known red at the base (the derived baseline; each is still a red at "'),
+    ('RN-digest-unmeasured-json', RN,
+     '            if run.get("known_red_unmeasured"):\n                doc["known_red_unmeasured"] = run["known_red_unmeasured"]',
+     '            if False:\n                doc["known_red_unmeasured"] = run["known_red_unmeasured"]'),
+    ('RN-digest-error-json', RN,
+     '            if run.get("known_red_error"):\n                doc["known_red_error"] = run["known_red_error"]',
+     '            if False:\n                doc["known_red_error"] = run["known_red_error"]'),
+    ('RN-digest-unmeasured-lines', RN,
+     '            for ln_u in _unmeasured_lines(doc):\n                print("  " + ln_u)',
+     '            for ln_u in _unmeasured_lines(doc):\n                pass  # the lines are built and not said'),
+    ('RN-unmeasured-error-line', RN,
+     '    if baseline.get("known_red_error"):\n        out.append(f"the baseline could not be measured: {baseline[\'known_red_error\']}")',
+     '    if False:\n        out.append(f"the baseline could not be measured: {baseline[\'known_red_error\']}")'),
+    ('RN-known-red-unmeasured', RN,
+     '    if quiet:\n        doc["known_red_unmeasured"] = quiet',
+     '    if False:\n        doc["known_red_unmeasured"] = quiet', 'bin/run.py --first-level'),
+    ('RN-known-red-error', RN,
+     '    except (_dv_mod.Void, OSError) as e:\n'
+     '        # the record is held as empty, never absent: every derived row reads as a twin\n'
+     '        # that did not run (the M3 review\'s F5)\n'
+     '        return {"known_red_error": str(e)[:200], "derived_hollow": {}}',
+     '    except (_dv_mod.Void, OSError) as e:\n'
+     '        # the record is held as empty, never absent: every derived row reads as a twin\n'
+     '        # that did not run (the M3 review\'s F5)\n'
+     '        return {"derived_hollow": {}}  # the error is not kept', 'bin/run.py --first-level'),
     # the digest fails closed (the M3 review's N12): any other failure while it is built is
     # refused by name, and the verb exits 1; receipts that are not records are that failure
     ('RN-report-error', RN,
