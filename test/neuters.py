@@ -3871,4 +3871,15 @@ NEUTERS = [
     ('RC-allow-lock-shared', RC,
      '    path = _declared_lock_path()\n',
      '    path = os.path.join(prog, "runs", DECLARED_LOCK)\n'),
+    # M2-F16 (reach half): allow() and declared_of() refuse every IPv4 address
+    # form through egress-proxy.py's is_address_form
+    ('RC-is-address-form', RC,
+     '    if _proxy_mod().is_address_form(host):\n',
+     '    if False:\n'),
+    ('RC-netallow-address', RC,
+     '            or host != host.lower() or _is_address(host):\n',
+     '            or host != host.lower():\n'),
+    ('RC-declared-address', RC,
+     '                and host == host.lower() and not _is_address(host) and not denied(reach, host)):\n',
+     '                and host == host.lower() and not denied(reach, host)):\n'),
 ]
