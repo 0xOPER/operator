@@ -4791,9 +4791,10 @@ def selftest():
             seen2 = [n for n, _ in git_calls_outside(
                 probes2, allowed2, ("via_aliased_parent", "wrapped_ok", "shell_ok"))]
             check(seen2 == ["via_tree_read", "via_var_argv", "via_abs_git", "via_shell_git",
-                            "via_aliased_parent", "control_direct"],
+                            "via_aliased_parent", "via_aliased_parent", "control_direct"],
                   f"G-git2 the reviewer's five probes report and the control does, an argv this "
-                  f"scan cannot read reports outside a launcher: {seen2}")
+                  f"scan cannot read reports outside a launcher; a re-bound `parent` is named "
+                  f"twice, its binding and the call it misleads: {seen2}")
             check(not git_calls_outside(probes2, allowed2 | GIT_HELPERS
                                         | {"via_tree_read", "via_var_argv", "via_abs_git",
                                            "via_shell_git", "control_direct"},
