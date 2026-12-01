@@ -4012,7 +4012,16 @@ def selftest():
             shutil.rmtree(adir_se, ignore_errors=True)
         # S-net a seat's reach (docs/charter.md): the grant rides the meta, the
         # charter bounds it, the policy lands under the attempt, and the jail
-        # side is the socket, the relay leg and the proxy variables
+        # side is the socket, the relay leg and the proxy variables. The seat's
+        # adapter proves the network class: that is half of what egress_plan
+        # holds where the jail is built (M2-F18), so the fixture must hold it
+        sn_fixture = os.path.join(base, "net-fixture-adapters")
+        os.makedirs(sn_fixture, exist_ok=True)
+        with open(os.path.join(sn_fixture, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "network"]\n'
+                    'argv = ["true"]\n')
+        old_sn_adapters = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = sn_fixture
         prog_sn = _program(home, "p-net", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
                            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
                            'network = ["api.example.org"]\n[seat.x]\nrole = "roles/w.md"\n'
@@ -4166,6 +4175,10 @@ def selftest():
                 os.environ.pop("CALL_LOG_FILE", None)
             else:
                 os.environ["CALL_LOG_FILE"] = old_sn_log
+            if old_sn_adapters is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = old_sn_adapters
             shutil.rmtree(adir_sn, ignore_errors=True)
         prog_s0 = _program(home, "p-plain")
         adir_s0 = build_attempt(rd_se, "w", ["src/**"], "integration/R", "s0-1", "r1", prog_s0, ["w"])
