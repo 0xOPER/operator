@@ -500,6 +500,12 @@ NEUTERS = [
      "                if False:"),
     ("EP-hello-entrylen", EP, "                if list_len != 3 + n:",
      "                if False:"),
+    # review M2-F24: the boundary's own spellings (proxy arm L4)
+    ("EP-policy-name", EP,
+     "                if not NAME.fullmatch(line.lstrip(\".\")) or len(line) > 253:",
+     "                if False:"),
+    ("EP-policy-strip", EP, "            line = line.strip()",
+     "            line = line"),
     ("EP-hello-max", EP, "            if want > HEAD_MAX:",
      "            if False:"),
     ("EP-hello-message", EP, "        if end_of_message > len(msg):",
