@@ -3139,8 +3139,8 @@ NEUTERS = [
      '        return row.get("evidence")\n'
      '    marks = facts or {}', 'test/evidence-check.py'),
     ('CT-git-shape', CT,
-     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    marks = facts or {}',
-     '    if False:\n        return REVIEWED_ONLY\n    marks = facts or {}',
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
+     '    if False:\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
      'test/evidence-check.py'),
     ('CT-git-line', CT,
      '            lines.append(f"{\'green\' if rc == 0 else \'red\':6} {rid} git evidence={result_evidence(row, rc)} "',
