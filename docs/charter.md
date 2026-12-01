@@ -583,9 +583,13 @@ More power to act needs stronger evidence law, not weaker.
   that could not be, with its error. The record is held as empty when the pin
   could not run, never absent; a run that holds none holds an empty one. A
   task whose machine evidence is all unknown cannot close, whatever its rows
-  say. A twin that went red proves nothing either way. No row writes the
-  verdict: a `hollow*` key or `pin_twin` refuses at validate, naming the law
-  and the fix.
+  say: the promote gate refuses it, and so do `contract.py done` and
+  `contract.py advance` (the stage it evaluates, all unknown, is refused
+  too), naming the rows before any row runs; they used to print the unrun
+  rows and exit 0 (the M3 review's N15). A known row among the unknown ones
+  closes on the weakest label, as any task does. A twin that went red proves
+  nothing either way. No row writes the verdict: a `hollow*` key or
+  `pin_twin` refuses at validate, naming the law and the fix.
 - **Refusals for lies.** An existence-class command cannot claim
   `expect_base_fail`: it fails on base only because the file is new. It may
   anchor a row with a twin control, or carry the `reviewed-only` label. Built,

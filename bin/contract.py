@@ -40,9 +40,11 @@ share of the mutants of its changed source with its own tests. A derived row (on
 derive names) brings a twin measured earlier: derive's pin runs it on a hollow twin
 of the base commit when a run starts (run.json's derived_hollow), and a row that
 stayed green there is reviewed-only at most, before it ever runs on a candidate. A
-twin that did not run is unknown, never clean: the row keeps its own label, and the
-lines that show the evidence say the twin did not run. No row writes hollow_green
-or hollow_rc for itself: at validate that refuses, naming the law.
+twin that did not run is unknown, never clean: the row is reviewed-only, it is named
+on every line that shows the evidence, and a task whose machine rows are all unknown
+closes nowhere: the promote gate, advance and done refuse it, naming the rows. A
+known row among them closes on the weakest label, as any task does. No row writes
+hollow_green or hollow_rc for itself: at validate that refuses, naming the law.
 
 usage: contract.py <validate|lint|doctor|run|advance|done|setup|amend|forge> <program-dir> [row-id]
        contract.py advance|done <program-dir> --run <name>  (the run whose pin's record is read)
@@ -3080,8 +3082,25 @@ def format_mix(mix):
     return line
 
 
+def _refuse_all_unknown(verb, unknown):
+    """advance and done refuse when every machine row among the rows they evaluate is
+    unknown, as the promote gate refuses such a task (all_unknown, one law), and before
+    any row runs: the line names the rows, the law and the fix. Before the M3 review's
+    N15 both verbs printed the unrun rows and exited 0, so a program whose derived rows
+    had never been measured at the pin read done."""
+    print(f"{verb}: refused: the hollow twin did not run at the pin for {' '.join(unknown)}: "
+          "unknown is never clean, and nothing here closes on machine evidence that is all "
+          "unknown; start the run again so the pin measures its baseline")
+    sys.exit(1)
+
+
 def cmd_advance(prog, run=None):
     contract = load(prog, hollow=run_hollow(run))
+    # every machine row of the program unknown: nothing here advances on it, before a
+    # row runs (the M3 review's N15)
+    unknown = all_unknown(contract["rows"])
+    if unknown:
+        _refuse_all_unknown("advance", unknown)
     repo, commit = resolve()
     arm = tip_and_arm()[1]
     facts = {}
@@ -3092,13 +3111,17 @@ def cmd_advance(prog, run=None):
         if any(not _measured_green(r, results, facts, (r["id"], commit, arm)) for r in stage_rows):
             target = st
             break
+    rows = [r for r in contract["rows"] if target is None or r["stage"] == target]
+    # ... and the stage this verb evaluates, when it alone is all unknown
+    unknown = all_unknown(rows)
+    if unknown:
+        _refuse_all_unknown("advance", unknown)
     if target is None:
         labels = result_labels(contract, commit, arm, results, facts)
         print("advance: every stage is green on the tip")
         print("labels: " + label_line(labels.values()))
         _say_unrun(contract)
         return
-    rows = [r for r in contract["rows"] if r["stage"] == target]
     print(f"advance: stage {target}")
     red, lines = evaluate(contract, prog, repo, commit, arm, rows, results)
     print("\n".join(lines))
@@ -3109,6 +3132,11 @@ def cmd_advance(prog, run=None):
 
 def cmd_done(prog, run=None):
     contract = load(prog, hollow=run_hollow(run))
+    # every machine row unknown: nothing here is done on it, before a row runs (the M3
+    # review's N15); a known row among them leaves the weakest label's law as it was
+    unknown = all_unknown(contract["rows"])
+    if unknown:
+        _refuse_all_unknown("done", unknown)
     repo, commit = resolve()
     arm = tip_and_arm()[1]
     facts = {}

@@ -254,6 +254,96 @@ def main():
           and "author-reachable" not in out5
           and f"done: 2 {REVIEWED_ONLY} (2 reviewed) (effective: 2 {REVIEWED_ONLY})" in out5,
           f"N5 a git row is reviewed-only, forbid or not, and done counts rows: rc={rc5} {out5!r}")
+    # N15 (the third review's step 6: the rest of F5) advance and done refuse, naming the
+    # rows, when every machine row among the rows they evaluate is unknown, as the gate
+    # refuses such a task, and before any row runs (no repository is even asked for);
+    # they used to print the unrun rows and exit 0. The row itself reads reviewed-only
+    # there, never sealed (the reviewer's line at enclosure: `2_PIN_TWIN: None label=
+    # sealed`), whether the pin's record says nothing for it or contradicts itself. A
+    # known row among the unknown ones closes on the weakest label as before
+    n15_home = tempfile.mkdtemp(prefix="n15.")
+    n15_old = {k: os.environ.get(k) for k in ("OPERATOR_HOME", "CONTRACT_REPO", "CONTRACT_TIP",
+                                              "CONTRACT_PIN", "CONTRACT_ARM", "CALL_LOG_FILE")}
+    n15_row = ('[[row]]\nid = "tests.unittest"\nstage = "verify"\ndesc = "d"\nkind = "run"\n'
+               'seat = "w"\nreviewer = "r"\ncmd = "true"\n')
+    n15_pu = prog('schema = 2\n' + n15_row)
+    n15_pm = prog('schema = 2\n' + n15_row + '[[row]]\nid = "g.require"\nstage = "verify"\n'
+                                        'desc = "require only"\nkind = "git"\nseat = "w"\nreviewer = "r"\n'
+                                        'require = ["docs/**"]\n')
+
+    def n15_verb(fn, p, run="r0"):
+        # the verb's exit code, or the refusal it raised instead of the line (a verb that
+        # went past the refusal and asked for a repository says so here)
+        buf, code = io.StringIO(), None
+        with contextlib.redirect_stdout(buf):
+            try:
+                fn(p, run)
+                code = 0
+            except SystemExit as e:
+                code = e.code
+            except (ct.Void, ct.Finding) as e:
+                code = f"{type(e).__name__}: {e}"
+        return code, buf.getvalue()
+
+    os.environ["OPERATOR_HOME"] = n15_home
+    real_check15 = ct.run_check
+    try:
+        os.makedirs(os.path.join(n15_home, "runs", "r0"))
+        with open(os.path.join(n15_home, "runs", "r0", "run.json"), "w") as f:
+            json.dump({}, f)   # a run whose pin measured nothing: an empty record
+        for k15 in ("CONTRACT_REPO", "CONTRACT_TIP", "CONTRACT_PIN", "CONTRACT_ARM"):
+            os.environ.pop(k15, None)
+        n15_lab = {}
+        for shape, rec15 in (("absent", {}), ("contradicting itself", {"tests.unittest": {"hollow_green": True,
+                                                                                        "hollow_rc": 1}})):
+            r15 = load(n15_pu, hollow=rec15)["by_id"]["tests.unittest"]
+            n15_lab[shape] = (r15["pin_twin"], ct.label_of(r15), result_evidence(r15, 0, {"twin": TWIN_RED}),
+                              ct.unrun_rows([r15]))
+        rc_d, out_d = n15_verb(ct.cmd_done, n15_pu)
+        rc_a, out_a = n15_verb(ct.cmd_advance, n15_pu)
+        n15_line = ("refused: the hollow twin did not run at the pin for tests.unittest: unknown is never "
+                    "clean, and nothing here closes on machine evidence that is all unknown; start the "
+                    "run again so the pin measures its baseline\n")
+        check(all(v == (None, REVIEWED_ONLY, REVIEWED_ONLY, ["tests.unittest"]) for v in n15_lab.values())
+              and rc_d == 1 and rc_a == 1 and out_d == "done: " + n15_line and out_a == "advance: " + n15_line,
+              f"N15 an unknown derived row reads reviewed-only, never sealed, and done and advance "
+              f"refuse a program whose machine rows are all unknown before any row runs: "
+              f"{n15_lab} rc={rc_d},{rc_a} {out_d!r} {out_a!r}")
+        # ... a known row among them: the verb goes on and closes on the weakest label,
+        # naming the row whose twin did not run (the run row's check is scripted, as in P5;
+        # the git row needs no jail)
+        ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"], {"twin": TWIN_RED})
+        os.environ.update(CONTRACT_REPO=n5_repo, CONTRACT_TIP=n5_sha(), CONTRACT_PIN=n5_pin,
+                          CONTRACT_ARM="n15", CALL_LOG_FILE=os.path.join(n15_home, "cl.tsv"))
+        rc_m, out_m = n15_verb(ct.cmd_done, n15_pm)
+        # ... and the stage advance evaluates, when that stage alone is all unknown: the
+        # first stage's known row goes green once, then the verb refuses the second
+        n15_ps = prog('schema = 2\n[[row]]\nid = "g.require"\nstage = "one"\ndesc = "require only"\n'
+                      'kind = "git"\nseat = "w"\nreviewer = "r"\nrequire = ["docs/**"]\n'
+                      + n15_row.replace('stage = "verify"', 'stage = "two"'))
+        os.environ.update(CONTRACT_ARM="n15s", CALL_LOG_FILE=os.path.join(n15_home, "cls.tsv"))
+        rc_s1, out_s1 = n15_verb(ct.cmd_advance, n15_ps)
+        rc_s2, out_s2 = n15_verb(ct.cmd_advance, n15_ps)
+    finally:
+        ct.run_check = real_check15
+        for k, v in n15_old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(n15_home, ignore_errors=True)
+    check(rc_m == 0 and "refused" not in out_m
+          and "green  tests.unittest rc=0 evidence=" + REVIEWED_ONLY in out_m
+          and "green  g.require git evidence=" + REVIEWED_ONLY in out_m
+          and out_m.count("evidence=" + REVIEWED_ONLY) == 2
+          and "the hollow twin did not run for tests.unittest (unknown, never clean)" in out_m
+          and f"done: 2 {REVIEWED_ONLY} (2 reviewed) (effective: 2 {REVIEWED_ONLY})" in out_m,
+          f"N15b a known row among the unknown ones: the verb closes on the weakest label as "
+          f"before and names the row: rc={rc_m} {out_m!r}")
+    check(rc_s1 == 0 and "advance: stage=one red=0" in out_s1 and "refused" not in out_s1
+          and rc_s2 == 1 and out_s2 == "advance: " + n15_line,
+          f"N15c advance refuses the stage it evaluates when that stage alone is all unknown, "
+          f"after a known stage went green: rc={rc_s1},{rc_s2} {out_s1[-90:]!r} {out_s2!r}")
     shutil.rmtree(n5_base, ignore_errors=True)
     # T4 the label is the weakest link: a task resting on a reviewed-only row says so,
     # and one that does not rest on it is untouched

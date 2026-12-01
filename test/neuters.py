@@ -3318,6 +3318,20 @@ NEUTERS = [
     ('CT-held-record', CT,
      '    return rec if isinstance(rec, dict) else {}',
      '    return rec if isinstance(rec, dict) else None', 'test/evidence-check.py'),
+    # advance and done refuse a program whose machine rows are all unknown, as the gate
+    # does (the M3 review's N15: both printed the unrun rows and exited 0): the whole
+    # program, before a repository is even asked for, and the stage advance evaluates
+    ('CT-done-all-unknown', CT,
+     '    if unknown:\n        _refuse_all_unknown("done", unknown)',
+     '    if False:\n        _refuse_all_unknown("done", unknown)', 'test/evidence-check.py'),
+    ('CT-advance-all-unknown', CT,
+     '    unknown = all_unknown(contract["rows"])\n    if unknown:\n        _refuse_all_unknown("advance", unknown)',
+     '    unknown = all_unknown(contract["rows"])\n    if False:\n        _refuse_all_unknown("advance", unknown)',
+     'test/evidence-check.py'),
+    ('CT-advance-stage-unknown', CT,
+     '    unknown = all_unknown(rows)\n    if unknown:\n        _refuse_all_unknown("advance", unknown)',
+     '    unknown = all_unknown(rows)\n    if False:\n        _refuse_all_unknown("advance", unknown)',
+     'test/evidence-check.py'),
     ('RN-pin-error-record', RN,
      '        return {"known_red_error": str(e)[:200], "derived_hollow": {}}',
      '        return {"known_red_error": str(e)[:200]}', 'bin/run.py --first-level'),

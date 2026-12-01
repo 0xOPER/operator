@@ -506,8 +506,10 @@ never clean)` on a task's line in `next` and in the digest, and one line
 naming the rows from `advance` and `done` (`contract.py done <program-dir>
 --run <name>` reads the run's record, an empty one when the run holds none;
 without a run named, a row keeps the twin law of its own result alone). A
-task whose machine rows are all unknown cannot close. A twin that went red
-proves nothing either way. No row
+task whose machine rows are all unknown cannot close, and `contract.py done`
+and `contract.py advance` refuse a program whose machine rows are all
+unknown, naming the rows, where they used to print them and exit 0. A twin
+that went red proves nothing either way. No row
 writes the verdict for itself: `hollow_green`, `hollow_rc` or `pin_twin` in a
 row refuses at validate, naming the law and the fix (row `CT-pin-twin-forged`).
 
