@@ -651,7 +651,13 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
     subprocess.run(["git", "-C", repo, "add", "-f", "--all"],
                    check=True, capture_output=True, env=engine_env())
     egit(repo, "commit", "-q", "-m", "base", "--allow-empty", commit=True)
-    with open(os.path.join(info, "exclude"), "a") as f:
+    # The engine's droppings list is written where the worker cannot write: the
+    # attempt's compiled/ (engine-owned, ro-bound into the worker jail). It used
+    # to go into the clone's .git/info/exclude, which the writable clone makes
+    # the worker's to append to, clear or replace with a link; the seal then
+    # trusted it (M2-F9). A seat that wants an exclude of its own writes its
+    # own; the engine's is never read from the clone.
+    with open(os.path.join(adir, "compiled", "exclude"), "w") as f:
         for line in exclude_lines(visible):
             f.write(line + "\n")
     meta = {"id": aid, "seat": seat, "grants": grants, "see": see, "ref": ref,
@@ -2652,7 +2658,7 @@ trap 'rm -rf /seal/.swork' EXIT
 git clone -q --no-local --no-checkout /parent /seal/.swork 2>/dev/null || { echo seal-failed; exit 0; }
 mkdir -p /seal/.swork/.git/info
 printf '%s\n' '* -export-ignore -export-subst -text -eol -ident -working-tree-encoding -filter' > /seal/.swork/.git/info/attributes
-cp /w/repo/.git/info/exclude /seal/.swork/.git/info/exclude 2>/dev/null || true
+cp /seal-exclude /seal/.swork/.git/info/exclude
 export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo
 git symbolic-ref HEAD refs/heads/attempt 2>/dev/null &&
   git update-ref refs/heads/attempt "$s" 2>/dev/null &&
@@ -2678,17 +2684,23 @@ if [ $bad -eq 1 ]; then echo seal-partial; else echo sealed; fi
 def seal(attempt):
     """The seal jail: parent and repo ro-bound, seal/ rw-bound, no network, an engine
     identity. Stages each grant onto the start commit in /seal/.swork and bundles only
-    if the index differs."""
+    if the index differs. It reads nothing under /w/repo/.git: the droppings list it
+    trusts is the engine's own (compiled/exclude, written before any worker exists),
+    bound read-only at /seal-exclude (M2-F9)."""
     meta = meta_load(attempt)
     seal_dir = os.path.join(attempt, "seal")
     bundle = os.path.join(seal_dir, "attempt.bundle")
     if os.path.exists(bundle):
         os.unlink(bundle)
+    exclude = os.path.join(attempt, "compiled", "exclude")
+    if not os.path.isfile(exclude):
+        raise Void(f"the attempt's engine-owned droppings list is missing: {exclude}")
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
         etc = generated_etc(tmp)
         binds = ["--ro-bind", parent_of(attempt), "/parent",
                  "--ro-bind", os.path.join(attempt, "repo"), "/w/repo",
+                 "--ro-bind", exclude, "/seal-exclude",
                  "--bind", seal_dir, "/seal"]
         for f in ("passwd", "hosts", "machine-id", "hostname"):
             binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
@@ -3303,7 +3315,7 @@ def _seal_room(attempt):
         os.makedirs(os.path.join(swork, ".git", "info"), exist_ok=True)
         with open(os.path.join(swork, ".git", "info", "attributes"), "w") as f:
             f.write(ATTRIBUTES + "\n")
-        excl = os.path.join(attempt, "repo", ".git", "info", "exclude")
+        excl = os.path.join(attempt, "compiled", "exclude")
         if os.path.isfile(excl):
             shutil.copyfile(excl, os.path.join(swork, ".git", "info", "exclude"))
         gdir = os.path.join(swork, ".git")
