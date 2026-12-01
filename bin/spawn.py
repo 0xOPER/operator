@@ -5435,6 +5435,20 @@ def selftest():
         os.rename(ro_swap + ".real", ro_swap)
         check(read_jail(ro=[ro_swap]).count(ro_swap) == 2,
               "R-recheck the same path, unswapped, binds again")
+        # R-fd a path only the PATH law refuses: a directory that exists and is
+        # clean (the walk passes it) and that the charter lists (check_read
+        # passes it), so nothing but the path law stands over it. The tooth of
+        # this arm is SP-read-law's row
+        prog_sys = _program(home, "read-sys", team_body=
+                            'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                            'role = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                            f'read = ["/etc/ssl"]\n[seat.w.budget]\nusd = 12.0\n')
+        with open(os.path.join(prog_sys, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\nread = ["/etc/ssl"]\n')
+        sys_jail = read_jail(read=["/etc/ssl"], prog=prog_sys)
+        check(isinstance(sys_jail, str) and "is a system path" in sys_jail,
+              f"R-fd a real, clean directory the charter lists and the path law refuses: "
+              f"{str(sys_jail)[:200]}")
         globals()["READ_WALK_SEAM"] = seam = []
         try:
             read_jail(read=[rd_x])
