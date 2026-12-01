@@ -2570,8 +2570,8 @@ NEUTERS = [
      '        read = list(seat_doc.get("read") or [])\n',
      '        read = []\n'),
     ('SP-read-bind', 'bin/spawn.py',
-     '    flat += read_binds(attempt, meta)\n',
-     '    pass\n'),
+     '        flat += read_binds(attempt, meta, fds)\n',
+     '        pass\n'),
     ('SP-read-law', 'bin/spawn.py',
      '        why = env_mod.read_refusal(p, env_mod.read_roots(prog)) if isinstance(p, str) \\\n'
      '            else f"{p!r} is not a path"\n'
