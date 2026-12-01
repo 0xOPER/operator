@@ -1526,6 +1526,20 @@ def selftest():
     # the log: one row per CONNECT, control characters never land
     base = tempfile.mkdtemp(prefix="eg-rt.")
     kids = []   # every child this block starts, ended in the finally whatever interrupted the arms
+
+    def end(kid):
+        """Terminate a child and wait for it; one that ignores TERM (a mutant can make
+        one) is killed, so the children after it are ended too and no pipe stays open."""
+        try:
+            kid.terminate()
+            kid.wait(10)
+        except subprocess.TimeoutExpired:
+            kid.kill()
+            kid.wait(5)
+        finally:
+            for stream in (kid.stdout, kid.stderr):
+                if stream is not None:
+                    stream.close()
     try:
         pol = os.path.join(base, "policy")
         with open(pol, "w") as f:
@@ -1651,8 +1665,7 @@ def selftest():
                   and not rep2.startswith(b"HTTP/1.1 200"),
                   f"G an unwritable log refuses before serving: {rep2[:80]}")
         finally:
-            p2.terminate()
-            p2.wait(10)
+            end(p2)
             os.chmod(deadlog, 0o600)
         # through the relay's TCP leg to the same socket: the 403 comes back
         r = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__),
@@ -1678,10 +1691,8 @@ def selftest():
         # a CONNECT whose host names the log's discipline: exactly one row each
         connect_proxy(b"CONNECT a\tb\x1b.test:443 HTTP/1.1\r\n\r\n")
         connect_proxy(b"CONNECT deny.test:443 HTTP/1.1\r\n\r\n")
-        p.terminate()
-        p.wait(10)
-        r.terminate()
-        r.wait(10)
+        end(p)
+        end(r)
         rows = open(log, encoding="ascii").read().splitlines()
         check(len(rows) == 4 and sum(1 for x in rows if "refused" in x) == 4,
               f"F one row per CONNECT: {len(rows)}")
@@ -1712,8 +1723,7 @@ def selftest():
             check(rep_s.startswith(b"HTTP/1.1 403") and b"body" in rep_s,
                   f"H plain HTTP GET with body refuses: {rep_s[:80]}")
         finally:
-            p_smug.terminate()
-            p_smug.wait(10)
+            end(p_smug)
         # I unmocked is_local, port-80 setup vs worker gate, Proxy-Authorization strip, and SLOTS ceiling
         check(is_local("127.0.0.1") is True and is_local(PUB) is False,
               "I1 is_local binds loopback and rejects non-local global IP")
@@ -1783,8 +1793,7 @@ def selftest():
                 os.close(fd_s)
     finally:
         for kid in kids:
-            kid.terminate()
-            kid.wait(10)
+            end(kid)
         _sh.rmtree(base, ignore_errors=True)
         srv.close()
 
