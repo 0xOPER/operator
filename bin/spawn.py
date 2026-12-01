@@ -1315,18 +1315,23 @@ def _dump_record(path, state):
 
 
 def supervise(argv, timeout, out_path, err_path, watch=None, parse=False, append=False,
-              record=None):
+              record=None, pass_fds=()):
     """Runs argv with two pipes and alone writes the transcripts outside any sandbox.
     TERM then KILL at the deadline; a statvfs watcher stops the run when free space
     falls under the floor. Returns the state dict, rc None when killed. With record
     set, the supervisor state is written there at spawn time (rc null, the jailed
     child pinned by pid, namespace and starttime) and again when the run reaps, so
-    a live worker is stoppable and a dead one reads exactly what it was."""
+    a live worker is stoppable and a dead one reads exactly what it was.
+    `pass_fds` hands the read roots' descriptors to bwrap alone (the read class's
+    "bound by what was checked", M2-F7): bwrap --ro-bind-fd mounts the descriptor
+    itself, so the jailed process never sees a /proc/self/fd entry to read
+    through, and the descriptor dies with this spawn (close_fds leaves only these
+    open, and the caller closes them when the run returns)."""
     # bwrap is pid 1 in the jail and its /proc/1/environ is READABLE from
     # inside: the engine's own env (credentials included) must never ride it
     # (the turned-agent lens read OPERATOR_CREDENTIAL there). A minimal env.
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         stdin=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, pass_fds=tuple(pass_fds),
                          env={"PATH": "/usr/bin:/bin", "HOME": "/tmp",
                               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
     kid, pid_ns = _jailed_child(p.pid)
@@ -1506,13 +1511,37 @@ def env_rule_of_two(attempt, meta):
         rule_of_two(attempt, meta, team_mod.RULE_OF_TWO_TERMS["env"])
 
 
-def read_binds(attempt, meta):
+def open_read_root(path):
+    """The read class's descriptor handoff (M2-F7): one read root opened for the
+    bind, component by component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW and never
+    following a link, so what --ro-bind-fd mounts is the inode that was checked
+    and not a path bwrap resolves again. Returns the descriptor; the caller owns
+    it and closes it (a finally, or supervise's close_fds after the turn)."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in [p for p in os.path.normpath(path).split("/") if p]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_binds(attempt, meta, fds=None):
     """The read class where every worker jail is built (docs/charter.md section 5).
     Nothing in the attempt's meta is taken on trust: each path meets the stricter
-    path law again and is a directory on this host (bin/environment.py), and is
-    inside the charter's list (bin/reach.py). Beside a network grant the newest arm
-    ruling must carry the signed rule-of-two waiver (rule_of_two). The binds are
-    read-only, at each path's own place. A refusal names its fix."""
+    path law again and is a directory on this host (bin/environment.py), an
+    adapter that has earned the class grants it (the ruled team's seat and the
+    manifest's tested_classes, as clone_for asks them), it is inside the charter's
+    list (bin/reach.py), and what it HOLDS was walked (a FIFO, a socket or a
+    mount refuses it). Beside a network grant the newest arm ruling must carry the
+    signed rule-of-two waiver (rule_of_two). The bind is read-only, at the path's
+    own place, THROUGH THE DESCRIPTOR the check opened: --ro-bind-fd mounts the
+    inode that was checked, so no path is resolved a second time, and the
+    descriptor rides pass_fds for the spawn alone (M2-F7). `fds` is the list the
+    caller closes when the run returns. A refusal names its fix."""
     paths = meta.get("read") or []
     if not paths:
         return []
@@ -1522,6 +1551,23 @@ def read_binds(attempt, meta):
                       "lists what it may read")
     import environment as env_mod
     import reach as reach_mod
+    # the grant is today's (M2-F7): the ruled team's file for this seat, and the
+    # adapter's manifest must prove the class, as clone_for asks it for the clone
+    try:
+        _, seats_doc, _ = load_team(prog)
+        seat = seats_doc.get(meta.get("seat")) or {}
+        if not seat.get("read"):
+            raise Refused(f"seat {meta.get('seat')!r} no longer holds a read grant in "
+                          "team.toml, so this turn binds none: the owner re-runs validate "
+                          "and the next turn reads what the team says")
+        if "read" not in (adapter_manifest(seat.get("adapter") or "stub")
+                          .get("tested_classes") or []):
+            raise Refused(f"seat {meta.get('seat')!r} holds a read grant on adapter "
+                          f"{seat.get('adapter')!r}, whose manifest does not test the read "
+                          "class: an adapter earns it with a read-allowed conformance cell")
+    except (Void, ValueError) as e:
+        raise Refused(f"the seat's read grant can't be read from the ruled team, so no "
+                      f"read is bound: {e}")
     for p in paths:
         why = env_mod.read_refusal(p, env_mod.read_roots(prog)) if isinstance(p, str) \
             else f"{p!r} is not a path"
@@ -1535,7 +1581,17 @@ def read_binds(attempt, meta):
         raise Refused(f"the seat's read grant isn't inside the charter's directories: {e}")
     if meta.get("network"):
         rule_of_two(attempt, meta, "a read grant")
-    return [x for p in paths for x in ("--ro-bind", p, p)]
+    out = []
+    for p in paths:
+        try:
+            fd = open_read_root(p)
+        except OSError as e:
+            raise Refused(f"the seat's read grant names no directory this engine binds: "
+                          f"{p!r} can't be opened for the bind ({e.strerror or e})")
+        if fds is not None:
+            fds.append(fd)
+        out += ["--ro-bind-fd", str(fd), p]
+    return out
 
 
 def ro_binds(attempt, meta):
@@ -1543,17 +1599,52 @@ def ro_binds(attempt, meta):
     path's own place, as before. Beside a network grant they are the same
     exfiltration path a read grant is (the same worker, the same host directory),
     so the same door asks for the same signed rule-of-two waiver (rule_of_two).
-    ro is not the read class: no charter lists it and its path law stays the
-    author's (bin/team.py); what it binds on its own does not change."""
+    ro is not the read class: no charter lists it, but its path law is asked AGAIN
+    here, on the literal and the resolved path (M2-F7): an attempt.json whose ro
+    path was swapped for a link to the engine's own state since the build binds
+    nothing. A refusal names it."""
     paths = meta.get("ro") or []
     if not paths:
         return []
+    import environment as env_mod
+    import team as team_mod
+    for p in paths:
+        if not isinstance(p, str) or not p.startswith("/"):
+            raise Refused(f"the seat's ro grant names {p!r}, which is not an absolute "
+                          "host path: rebuild the attempt")
+        cands = (os.path.normpath(p), os.path.realpath(p))
+        for c in cands:
+            if c == os.sep or team_mod.crosses_engine(c):
+                raise Refused(f"the seat's ro path {p!r} now touches the engine's own tree "
+                              "or state, or names an ancestor of it: bind a data path instead, "
+                              "and rebuild the attempt")
+            if any(c == q or c.startswith(q + "/") for q in team_mod.JAIL_OWNED):
+                raise Refused(f"the seat's ro path {p!r} now sits on one of the jail's own "
+                              "mounts: bind a data path instead, and rebuild the attempt")
+        if not os.path.exists(p):
+            raise Refused(f"the seat's ro path {p!r} no longer exists on this host: "
+                          "rebuild the attempt")
     if meta.get("network"):
         if not meta.get("prog"):
             raise Refused("the seat's ro grant beside a network grant needs the program "
                           "directory: the owner signs the waiver (operator ruling sign "
                           "<dir> --kind arm --waive rule-of-two)")
         rule_of_two(attempt, meta, "an ro path")
+    out = []
+    for p in paths:
+        try:
+            fd = open_read_root(p)
+        except OSError as e:
+            raise Refused(f"the seat's ro path {p!r} can't be opened for the bind "
+                          f"({e.strerror or e}): rebuild the attempt")
+        # the descriptor proves the path is the one that was checked just above
+        # (each component opened O_NOFOLLOW); the bind itself is by path, as it
+        # always was, so what ro binds on its own does not change
+        st = os.fstat(fd)
+        os.close(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise Refused(f"the seat's ro path {p!r} is not a directory on this host: "
+                          "bind a data directory, and rebuild the attempt")
     return [x for p in paths for x in ("--ro-bind", p, p)]
 
 
@@ -1597,7 +1688,13 @@ def repo_binds(attempt, meta, repo_rw=True):
     return [("--bind", os.path.join(attempt, "repo"), "/w/repo")]
 
 
-def jail_binds_for(attempt, etc_dir, repo_rw=True):
+def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
+    """The jail's flat bwrap pairs. `fds`, when given, collects the descriptors
+    the read class's binds ride (read_binds' --ro-bind-fd): the caller hands
+    them to supervise's pass_fds and closes them when the run returns. A caller
+    that passes none (an argv a room's test builds, an arm) still gets the
+    binds, with the descriptors closed at once; nothing is bound that was not
+    checked."""
     meta = meta_load(attempt)
     binds = repo_binds(attempt, meta, repo_rw) + [
              ("--bind", os.path.join(attempt, "out"), "/w/out"),
@@ -1614,7 +1711,15 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True):
     # its read directories (the read class, its law held again here)
     flat += seat_gpu_binds(meta)
     flat += ro_binds(attempt, meta)
-    flat += read_binds(attempt, meta)
+    own = fds is None
+    if own:
+        fds = []
+    try:
+        flat += read_binds(attempt, meta, fds)
+    finally:
+        if own:
+            for fd in fds:
+                os.close(fd)
     if meta.get("env"):
         # the environment door's own rule of two (M2-F1 part 1): a seat whose
         # environment mounts a host directory beside a network grant is asked
@@ -1795,10 +1900,12 @@ def ctl_jail(meta):
             ((ctl_mod.CTL_SOCKET_ENV, ctl_mod.CTL_SOCK),))
 
 
-def worker_argv(attempt, cmd, etc_dir, nproc=NPROC):
+def worker_argv(attempt, cmd, etc_dir, nproc=NPROC, fds=None):
     """The worker jail: repo rw (.git its own read-only bind, unless the seat's
     clone opens it: repo_binds), out and home rw, compiled ro, generated
-    identifiers over a bare /etc, prlimit nproc inside, fsize and core outside."""
+    identifiers over a bare /etc, prlimit nproc inside, fsize and core outside.
+    `fds`, when given, collects the read class's descriptors for the caller's
+    pass_fds (jail_binds_for); the caller that runs the argv owns them."""
     meta = meta_load(attempt)
     ctl_path, ctl_env = ctl_jail(meta)
     setenvs = (("HOME", "/w/home"), ("PATH", ctl_path + "/usr/bin:/bin"),
@@ -1809,7 +1916,7 @@ def worker_argv(attempt, cmd, etc_dir, nproc=NPROC):
     if meta.get("env"):
         setenvs += (("OPERATOR_ENV_SOCKET", "/op-envd.sock"),)
     return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
-            bwrap_args(binds=jail_binds_for(attempt, etc_dir), setenvs=setenvs,
+            bwrap_args(binds=jail_binds_for(attempt, etc_dir, fds=fds), setenvs=setenvs,
                        chdir="/w/repo", etc=False) +
             ["prlimit", f"--nproc={nproc}", f"--as={as_cap()}", *cmd])
 
@@ -2308,6 +2415,7 @@ def cmd_adapter(attempt, timeout):
     door = env_door(attempt, meta)
     egress = None
     ctl = None
+    read_fds = []   # the read class's descriptors, for this spawn alone (M2-F7)
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
         # inside the try: whatever raises below, the door closes with the turn
@@ -2343,7 +2451,8 @@ def cmd_adapter(attempt, timeout):
                 f.write(egress_wrapper("/w/compiled/run-with-relay.sh" if broker_argv
                                        else "/engine/run-adapter.sh"))
             argv = ["/bin/sh", "/w/compiled/run-with-egress.sh", *argv]
-        binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn"))) + extra_binds
+        binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn")),
+                              fds=read_fds) + extra_binds
         nproc = NPROC + int(manifest.get("nproc_headroom", 0))
         prl_inner = ["prlimit", f"--nproc={nproc}"]
         req_as = int(manifest.get("as_limit_bytes", 0))
@@ -2358,7 +2467,7 @@ def cmd_adapter(attempt, timeout):
                           os.path.join(attempt, "transcript.out"),
                           os.path.join(attempt, "transcript.err"),
                           watch=os.path.dirname(attempt), parse=True, append=True,
-                          record=os.path.join(attempt, "supervisor.json"))
+                          record=os.path.join(attempt, "supervisor.json"), pass_fds=read_fds)
         if report_backing and os.path.isfile(report_backing) and not os.path.islink(report_backing):
             rdata = b""
             rfd = os.open(report_backing, os.O_RDONLY | os.O_NOFOLLOW)
@@ -2377,6 +2486,11 @@ def cmd_adapter(attempt, timeout):
                 _safe_write_file(attempt, os.path.join(attempt, "out", "report.json"),
                                  rdata, mode=0o600, binary=True)
     finally:
+        for fd in read_fds:   # the read class's descriptors die with the spawn
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if door is not None:
             door.close()
         if ctl is not None:
@@ -2475,18 +2589,25 @@ def adapter_of(attempt):
 def cmd_worker(attempt, timeout, cmd):
     door = env_door(attempt, meta_load(attempt))
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
+    fds = []
     try:
         ctl = ctl_door(attempt, meta_load(attempt))
         try:
-            state = supervise(worker_argv(attempt, cmd, generated_etc(tmp)), timeout,
+            state = supervise(worker_argv(attempt, cmd, generated_etc(tmp), fds=fds), timeout,
                               os.path.join(attempt, "transcript.out"),
                               os.path.join(attempt, "transcript.err"),
                               watch=os.path.dirname(attempt), parse=True, append=True,
-                              record=os.path.join(attempt, "supervisor.json"))
+                              record=os.path.join(attempt, "supervisor.json"),
+                              pass_fds=fds)
         finally:
             if ctl is not None:
                 ctl.close()
     finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if door is not None:
             door.close()
         shutil.rmtree(tmp, ignore_errors=True)
