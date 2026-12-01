@@ -5457,23 +5457,35 @@ def selftest():
         check(len(seam) == 1 and seam[0][0] == seam[0][1] and len(seam[0][0]) == 1,
               f"R-fd the walk and the --ro-bind-fd bind are the same descriptor, one open "
               f"for both questions: {seam}")
+        # a root holding a FIFO: the charter cannot list it either, now that the
+        # charter's own findings walk every entry (V20k), so the FIFO is
+        # planted AFTER the charter is written and the read grant is taken as
+        # today's: the refusal that reaches this door is the walk's
         fifo_root = os.path.join(base, "fifo-root")
         os.makedirs(fifo_root)
-        os.mkfifo(os.path.join(fifo_root, "pipe"))
         with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
             f.write('schema = 1\nname = "st"\n\n[reach]\n'
                     f'read = ["{fifo_root}"]\n')
+        with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+            f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                    'adapter = "stub"\nwrite = ["src/**"]\n'
+                    f'read = ["{fifo_root}"]\n[seat.w.budget]\nusd = 12.0\n')
+        os.mkfifo(os.path.join(fifo_root, "pipe"))
         r_jail = read_jail(read=[fifo_root])
         check(isinstance(r_jail, str) and "holds a FIFO" in r_jail,
               f"R-fd a root holding a FIFO refuses before any bind: {str(r_jail)[:200]}")
         check(not any(x.startswith("--ro-bind-fd") for x in
                       (r_jail if isinstance(r_jail, list) else [])),
               "R-fd and nothing is bound for it")
-        # (the charter goes back to the clean list before the arms below: the
-        # FIFO root was the walk's, and load_team reads the charter again)
+        # (the charter and the team go back to the clean list before the arms
+        # below: the FIFO root was the walk's, and load_team reads both again)
         with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
             f.write('schema = 1\nname = "st"\n\n[reach]\n'
                     f'read = ["{rd_x}"]\n')
+        with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+            f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                    'adapter = "stub"\nwrite = ["src/**"]\n'
+                    f'read = ["{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n')
         # R-fd the grant is today's, twice (M2-F7): a team that dropped the
         # seat's read grant binds none, and an adapter whose manifest no longer
         # claims the class binds none, whatever attempt.json says
