@@ -1525,6 +1525,7 @@ def selftest():
 
     # the log: one row per CONNECT, control characters never land
     base = tempfile.mkdtemp(prefix="eg-rt.")
+    kids = []   # every child this block starts, ended in the finally whatever interrupted the arms
     try:
         pol = os.path.join(base, "policy")
         with open(pol, "w") as f:
@@ -1577,7 +1578,8 @@ def selftest():
         sockdir = os.path.join(base, "socks")
         p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__),
                               "serve", sockdir, pol, log],
-                             stdout=subprocess.PIPE, text=True)
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        kids.append(p)
         sock_path = os.path.join(sockdir, "proxy.sock")
         for _ in range(100):
             if os.path.exists(sock_path):
@@ -1625,9 +1627,16 @@ def selftest():
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c.settimeout(10)
             c.connect(os.path.join(deadsock, "proxy.sock"))
-            c.sendall(b"CONNECT allowed.test:443 HTTP/1.1\r\n\r\n"
-                      + hello("allowed.test"))
-            c.shutdown(socket.SHUT_WR)
+            try:
+                c.sendall(b"CONNECT allowed.test:443 HTTP/1.1\r\n\r\n"
+                          + hello("allowed.test"))
+                c.shutdown(socket.SHUT_WR)
+            except OSError:
+                # the refusal closed the connection before this write went out: on a
+                # Unix socket a write after the peer's close is EPIPE (seen under load
+                # on 2026-12-01, where the raised arm left the first child alive). The
+                # reply the refusal wrote is still this socket's to read
+                pass
             rep2 = b""
             try:
                 while True:
@@ -1648,7 +1657,8 @@ def selftest():
         # through the relay's TCP leg to the same socket: the 403 comes back
         r = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__),
                               "relay", sock_path, "--port", "0"],
-                             stdout=subprocess.PIPE, text=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        kids.append(r)
         r_port = int(r.stdout.readline().strip())
         c = socket.create_connection(("127.0.0.1", r_port), timeout=10)
         c.sendall(b"CONNECT nope.test:443 HTTP/1.1\r\n\r\n")
@@ -1686,6 +1696,7 @@ def selftest():
         p_smug = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__),
                                    "serve", smug_dir, smug_pol, smug_log],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        kids.append(p_smug)
         try:
             for _ in range(40):
                 if os.path.exists(os.path.join(smug_dir, "proxy.sock")):
@@ -1771,6 +1782,9 @@ def selftest():
             for fd_s in held_fds:
                 os.close(fd_s)
     finally:
+        for kid in kids:
+            kid.terminate()
+            kid.wait(10)
         _sh.rmtree(base, ignore_errors=True)
         srv.close()
 
