@@ -8,6 +8,11 @@ The default test is the tool's own --selftest. The old text must appear exactly 
 # arm can see clearenv's break anymore, and the row survived the full ratchet. The flag
 # stays in jail.py as defense-in-depth; SP-pid1-environ pins the law.
 #
+# Deleted 2026-12-01 (the proxy's second package, the M2 verification's F23): EP-hello-sni --
+# a server name's length against its extension. With the list's own length checked against
+# the extension (EP-hello-listlen) and against the entry (EP-hello-entrylen), the guard could
+# not fire, so no mutant of it could be seen; those two rows pin the law it stood for.
+#
 ROW POLICY (the incident class, paid for 2026-11-07): no row may weaken a guard whose
 break would signal processes outside the suite's own children, or let a suite outgrow
 its memory bounds. A row that re-arms a kill sweep or drops a memory cap kills the box
