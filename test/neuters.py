@@ -3171,6 +3171,18 @@ NEUTERS = [
     ('RL-run-binding', RT,
      '    if run_name is not None and doc.get("run") and doc["run"] != run_name:',
      '    if False:'),
+    # a retired key's window keeps RETIRED_KEY_GRACE at its start and nothing at its end
+    # (the M3 verification's F30): one law in ruling.in_retired_window, asked by
+    # ruling.verify_one and by review's verify_record
+    ('RL-retired-grace-start', RT,
+     '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1',
+     '    return d0 <= when <= d1'),
+    ('RL-retired-grace-end', RT,
+     '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1',
+     '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when'),
+    ('RV-retired-grace', RV,
+     '            if when and ruling_mod.in_retired_window(when, d0, d1):',
+     '            if when and d0 <= when <= d1:'),
     ('RN-row-ruling-run', RN,
      '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
      '                ruling_mod.verify_one(prog, fn, doc)'),
