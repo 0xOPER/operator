@@ -8,7 +8,8 @@ the host it asked for (it is read whole, over as many handshake records as the
 message takes under HEAD_MAX, no record or flight past its own bound and the
 whole flight inside one deadline, and every bound inside it is checked); plain
 HTTP is setup-only on port 80; the host must be on the boundary's list and never
-an address form (an address is a pin, which the owner signs); resolution happens
+an address form (an address is a pin, which the owner signs), and an allow rule
+must be a host name; resolution happens
 here, proxy-side, and every address the host resolves to must be global
 (ipaddress decides -- no range literals in this tree) and not one this machine
 holds. A deny rule beats any allow, a rule with ` until <UTC>` stops matching
@@ -127,9 +128,18 @@ def load_policy(path):
                 until = parse_until(stamp.strip())
                 if until is None:
                     raise Void(f"a rule carries a stamp that won't parse: {stamp!r}")
-            if not line.startswith("!") and is_address_form(line):
-                raise Void(f"an allow rule is an address form, and an address is a "
-                           f"pin which the owner signs: {line!r}")
+            line = line.strip()
+            if not line.startswith("!") and line != "*":
+                # an allow rule is a name (`name`, or `.domain` for subdomains):
+                # an address (however spelled: dotted, octal, hex, or an IPv6
+                # literal), a stray space or a trailing dot is a pin's business,
+                # which the owner signs. A deny rule is left as it is
+                line = line.rstrip(".")
+                if is_address_form(line):
+                    raise Void(f"an allow rule is an address form, and an address is a "
+                               f"pin which the owner signs: {line!r}")
+                if not NAME.fullmatch(line.lstrip(".")) or len(line) > 253:
+                    raise Void(f"an allow rule isn't a host name: {line!r}")
             rules.append((line, until))
     return rules, pins, setup
 
@@ -237,6 +247,9 @@ def read_hello(conn):
                       "record headers and all")
     body = need(n, "short TLS record")
     wire, hs, records = hdr + body, body, 1
+    if hdr[0] == 0x16 and not body:
+        raise Refused("the client stalled before its ClientHello was complete: "
+                      "a handshake record carried nothing")
     if hdr[0] != 0x16 or not body or body[0] != 0x01:
         return wire, None
     while True:
@@ -1090,6 +1103,14 @@ def selftest():
     except Refused as e:
         check("stalled" in str(e) and stalled.at < len(stalled.data),
               f"K2 a client that sends an empty record is refused as stalled, more to read: {e}")
+    # an empty FIRST handshake record is the same stall, by the same sentence
+    first_empty = Scripted(b"\x16\x03\x01\x00\x00")
+    try:
+        read_hello(first_empty)
+        check(False, "K2 an empty first handshake record is refused as stalled")
+    except Refused as e:
+        check("stalled" in str(e) and "TLS names" not in str(e),
+              f"K2 an empty first handshake record is refused as stalled: {e}")
     # and the performance law: a one-record ClientHello takes the record's five
     # bytes and its body, never a read more, and what follows stays unread; one
     # deadline covers the flight, read once before the first read
@@ -1273,6 +1294,32 @@ def selftest():
             f.write(f"ok.test\n!{quad}\n")
         check(load_policy(pol_addr)[0][1:] == [(f"!{quad}", None)],
               "L a deny rule in an address form is harmless")
+        # L4 the boundary's own spellings (M2-F24): a trailing dot, a space
+        # before `until`, an address with a trailing dot, an IPv6 literal and a
+        # name outside the label law are all refused as Void
+        for rule_line, want in ((f"{quad}.", "address form"),
+                          (f"{quad}   until 2099-01-01T00:00:00Z", "address form"),
+                          ("0x%08x." % 0x01010101, "address form"),
+                          ("::1", "isn't a host name"),
+                          ("a_b.test", "isn't a host name"),
+                          ("$(x)", "isn't a host name")):
+            with open(pol_addr, "w") as f:
+                f.write("ok.test\n" + rule_line + "\n")
+            try:
+                load_policy(pol_addr)
+                check(False, f"L4 an allow rule that is not a host name is Void: {rule_line!r}")
+            except Void as e:
+                check(want in str(e),
+                      f"L4 an allow rule that is not a host name is Void, naming the "
+                      f"law: {rule_line!r}: {e}")
+        with open(pol_addr, "w") as f:
+            f.write("ok.test\n.Example.COM until 2099-01-01T00:00:00Z\n"
+                    f"!{quad}.\n")
+        got_rules = load_policy(pol_addr)[0]
+        check(got_rules == [("ok.test", None), (".example.com", 4070908800),
+                            (f"!{quad}.", None)],
+              f"L4 a name and a leading-dot rule still load, a deny rule is left as "
+              f"it is: {got_rules}")
     finally:
         _sh.rmtree(addr_dir, ignore_errors=True)
 
