@@ -5948,11 +5948,23 @@ def selftest():
                 jail_binds_for(r_link, os.path.join(base, "no-etc"))
                 check(False, "S-clone2 a .git that is a link opened a jail")
             except Refused as e:
-                check("never binds through one" in str(e) and "/tmp" in str(e) or ".git is no" in str(e),
+                check(".git is no" in str(e) and "link" in str(e),
                       f"S-clone2 a .git that is a link refuses, naming the link: {e}")
             check(os.readlink(os.path.join(r_link, "repo", ".git")) == "/tmp",
                   "S-clone2 and the link is still the worker's own: nothing was followed")
             shutil.rmtree(r_link, ignore_errors=True)
+            # the other stale shape the same refusal catches: no .git at all
+            r_nogit = os.path.join(base, "nogitclone")
+            os.makedirs(os.path.join(r_nogit, "repo"), exist_ok=True)
+            shutil.copy(os.path.join(clones["quiet"], "attempt.json"),
+                        os.path.join(r_nogit, "attempt.json"))
+            try:
+                jail_binds_for(r_nogit, os.path.join(base, "no-etc"))
+                check(False, "S-clone2 an attempt with no .git opened a jail")
+            except Refused as e:
+                check(".git is no" in str(e),
+                      f"S-clone2 an attempt with no .git refuses too: {e}")
+            shutil.rmtree(r_nogit, ignore_errors=True)
             # never delivered, under the grant that asks for it: what the worker
             # puts into its .git -- a branch holding a blob no work tree shows, a
             # hook, a config command -- stays there. The seal stages the work
