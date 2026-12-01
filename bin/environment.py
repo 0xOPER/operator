@@ -1790,6 +1790,44 @@ def selftest():
                 os.environ.pop("XDG_STATE_HOME", None)
             else:
                 os.environ["XDG_STATE_HOME"] = old_xdg
+        # V7e the engine's own files by configuration are engine roots too
+        # (M2-F6): the work repository (with its .git), the signers file's
+        # directory, the call log's, the adapters' and the CLI directory, and
+        # every OPERATOR_BROKER* socket's -- a read of one is a read of the
+        # engine's list of trust, its log, or the door it talks through
+        ext = os.path.join(base, "ext-roots")
+        _dirs = {k: os.path.join(ext, k) for k in
+                 ("workrepo", "signers", "logs", "adapters", "cli", "broker")}
+        for _d in _dirs.values():
+            os.makedirs(_d, exist_ok=True)
+        saved_ext = {k: os.environ.get(k) for k in
+                     ("CONTRACT_REPO", "OPERATOR_SIGNERS", "CALL_LOG_FILE", "OPERATOR_ADAPTERS",
+                      "OPERATOR_CLI_DIR", "OPERATOR_BROKER")}
+        try:
+            os.environ["CONTRACT_REPO"] = _dirs["workrepo"]
+            os.environ["OPERATOR_SIGNERS"] = os.path.join(_dirs["signers"], "allowed_signers")
+            os.environ["CALL_LOG_FILE"] = os.path.join(_dirs["logs"], "call-log.tsv")
+            os.environ["OPERATOR_ADAPTERS"] = _dirs["adapters"]
+            os.environ["OPERATOR_CLI_DIR"] = _dirs["cli"]
+            os.environ["OPERATOR_BROKER"] = os.path.join(_dirs["broker"], "b.sock")
+            for _label, _d in _dirs.items():
+                got = read_refusal(_d, read_roots(prog))
+                check(got is not None and "engine's own tree or state" in got,
+                      f"V7e the {_label} directory is an engine root, refused as a read: {got}")
+            got = read_refusal(_dirs["workrepo"], read_roots(prog))
+            check(got is not None, "V7e the work repository itself (with its .git) is refused")
+            for _k, _v in saved_ext.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+        except Exception:
+            for _k, _v in saved_ext.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            raise
         # V20 a mount is one clean absolute path: no `..`, no doubled slash (the
         # runtime binds the literal, so the validate-time literal is what counts)
         validates("one clean absolute path", "V20 a mount path with `..` is refused",
@@ -1952,6 +1990,45 @@ def selftest():
                 (f'["{base}//datasets"]', "one clean absolute path", "V20f a doubled slash"),
                 (f'["{base}/x/../datasets"]', "one clean absolute path", "V20f a `..` segment")):
             rd(text, needle, f"{label} is no clean absolute host directory")
+        # V20g one path law (M2-F2): the host's own roots are subtrees by whole
+        # path segments, on the literal and on the resolved path, for a mount
+        # and a read alike; a path that only shares a prefix with one passes;
+        # /opt is the adapters' CLI tree's (OPERATOR_CLI_DIR binds there)
+        for p, needle, label in (
+                ("/etc/ssl", "is a system path", "V20g /etc/ssl"),
+                ("/boot/grub", "is a system path", "V20g /boot/grub"),
+                ("/usr/local/etc", "is a system path", "V20g /usr/local/etc"),
+                ("/snap/core", "is a system path", "V20g /snap/core"),
+                ("/var/log", "is a system path", "V20g /var/log"),
+                ("/var/lib/docker/x", "is a system path", "V20g the daemon's state"),
+                ("/run/docker/x", "is a system path", "V20g the runtime's socket tree"),
+                ("/engine/bin", "path the door uses", "V20g /engine/bin"),
+                ("/work/sub", "path the door uses", "V20g /work/sub"),
+                ("/prog/sub", "path the door uses", "V20g /prog/sub"),
+                ("/env/sub", "path the door uses", "V20g /env/sub"),
+                ("/opt/cli", "path the door uses", "V20g the adapters' CLI tree"),
+                ("/w/x", "path the door uses", "V20g /w/x")):
+            got_m = mount_refusal(p, read_roots(prog))
+            got_r = read_refusal(p, read_roots(prog))
+            check(got_m is not None and needle in got_m and got_r is not None and needle in got_r,
+                  f"{label} is refused, as a mount and as a read: {got_m} / {got_r}")
+        for p in ("/developer/corpus", "/etcetera", "/devdata", "/procdata", "/sysdata"):
+            got_m = mount_refusal(p, read_roots(prog))
+            check(got_m is None and read_refusal(p, read_roots(prog)) is None,
+                  f"V20g {p} merely shares a prefix with a host root, and passes: {got_m}")
+        # V20h the literal and the resolved path are both asked, for a mount:
+        # a link into a system tree or onto a daemon's socket is a bind of it
+        lk_sys = os.path.join(base, "lk-sys")
+        lk_sock = os.path.join(base, "lk-sock")
+        if not os.path.lexists(lk_sys):
+            os.symlink("/proc", lk_sys)
+        if not os.path.lexists(lk_sock):
+            os.symlink("/var/run/docker.sock", lk_sock)
+        got_sys = mount_refusal(lk_sys, read_roots(prog))
+        got_sock = mount_refusal(lk_sock, read_roots(prog))
+        check(got_sys is not None and got_sock is not None and "container socket" in got_sock,
+              f"V20h a link into a system tree and onto a daemon's socket are refused for a "
+              f"mount, literal and resolved: {got_sys} / {got_sock}")
         # V18f a charter past its not_after that also lists read directories:
         # the date is the first finding, so the list neither hides nor delays it
         write(cpath, charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
