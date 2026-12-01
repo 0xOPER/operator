@@ -137,7 +137,13 @@ sabotage() {
   # git call inside the attempt back into a copy of the engine -- exactly the
   # regression its leg stands for
   local name S rc_all=0 rc
-  for name in collect reprepare sealclone; do
+  # the legs' own regressions, one doctor each (M2-F11): the collector, the
+  # re-drive's prepare, the gate, the candidate, and the seal -- the last one
+  # runs its git INSIDE the seal jail, where the walk's host marker directory is
+  # not mounted, so that doctor writes into a marker directory the walk mounts
+  # there for this test alone (PHW_SEAL_MARKERS): the regression fires there,
+  # the walk reads it there, and no other leg's marker is reachable from that jail
+  for name in collect reprepare gate candidate sealclone sealinside; do
     S=$(mktemp -d "${TMPDIR:-/tmp}/phw-sab.XXXX") || die "no scratch"
     [ -n "${PHW_KEEP:-}" ] || trap 'rm -rf "${S:?}"' EXIT
     mkdir -p "$S/engine"
@@ -154,6 +160,26 @@ elif sys.argv[2] == "reprepare":
     new = old + ("    import subprocess as _s  # SABOTAGE: git inside the attempt, on the host\n"
                  "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"ls-files\", \"--\", \"opencode.json\"],\n"
                  "           capture_output=True, env=engine_env())\n")
+elif sys.argv[2] == "gate":
+    old = "def _import_gate(attempt):\n"
+    new = old + ("    import subprocess as _s  # SABOTAGE: git inside the attempt, on the host\n"
+                 "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
+                 "           capture_output=True, env=engine_env())\n")
+elif sys.argv[2] == "candidate":
+    old = "def _candidate(attempt, task):\n"
+    new = old + ("    import subprocess as _s  # SABOTAGE: git inside the attempt, on the host\n"
+                 "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
+                 "           capture_output=True, env=engine_env())\n")
+elif sys.argv[2] == "sealinside":
+    # the gap the reviewer named: a git call against /w/repo/.git made INSIDE the
+    # seal jail cannot write the walk's host marker directory, because that
+    # directory is not mounted there. The seal's own writable mount is /seal, so
+    # this doctor runs git in the worker's tree and leaves its own mark there;
+    # the walk asserts after every seal that no such mark exists.
+    old = 'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
+    new = (old +
+           'git -C /w/repo status --short >/dev/null 2>&1\n'
+           'touch /seal/SEAL-GIT-RAN\n')
 else:
     old = "    seal_dir = os.path.join(attempt, \"seal\")\n"
     new = ("    import subprocess as _s  # SABOTAGE: git inside a clone's attempt, on the host\n"
@@ -221,6 +247,11 @@ sh "$PLANT" "$ADIR/repo" "$D/host" || die "the plants didn't take"
 # --- 3 the real chain, on the host
 spawn seal "$ADIR" > "$D/seal.out" 2>&1
 [ "$(tail -n 1 "$D/seal.out")" = sealed ] || fail "the seal did not seal: $(tail -n 1 "$D/seal.out")"
+# the seal's own jail has one writable mount (/seal), and the host marker
+# directory is not in it: a git call made inside it against the worker's tree
+# can still be caught, by what it leaves in that mount. Every seal in this walk
+# is asked for that mark (M2-F11; the sealinside doctor plants it)
+if [ -e "$ADIR/seal/SEAL-GIT-RAN" ]; then fail "the seal jail ran git against the worker's tree"; fi
 spawn gate "$ADIR" > "$D/gate.out" 2>&1
 [ "$(tail -n 1 "$D/gate.out")" = OK ] || fail "the gate did not pass: $(tail -n 1 "$D/gate.out")"
 spawn collect "$ADIR" > "$D/collect.out" 2>&1
@@ -298,6 +329,7 @@ grep -q "fsmonitor" "$ADIR2/repo/.git/config" 2>/dev/null || fail "the clone tur
 grep -q "^rc=0" "$D/turn2.out" || fail "the clone turn did not end clean: $(tail -n 1 "$D/turn2.out")"
 spawn seal "$ADIR2" > "$D/seal2.out" 2>&1
 [ "$(tail -n 1 "$D/seal2.out")" = sealed ] || fail "the clone's seal did not seal: $(tail -n 1 "$D/seal2.out")"
+if [ -e "$ADIR2/seal/SEAL-GIT-RAN" ]; then fail "the seal jail ran git against the clone's tree"; fi
 spawn gate "$ADIR2" > "$D/gate2.out" 2>&1
 [ "$(tail -n 1 "$D/gate2.out")" = OK ] || fail "the clone's gate did not pass: $(tail -n 1 "$D/gate2.out")"
 # the clone leg runs collect and the engine's own verb too (M2-F11): the
