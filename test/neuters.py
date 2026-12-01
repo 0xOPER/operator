@@ -2709,6 +2709,18 @@ NEUTERS = [
     ('SP-seal-own-gitdir', 'bin/spawn.py',
      'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n',
      'export GIT_WORK_TREE=/w/repo\n', SPF),
+    # M2-F9: the seal reads the engine's own droppings list, never the clone's
+    # .git/info/exclude (a writable clone makes that the worker's to append to,
+    # clear, or replace with a link)
+    ('SP-seal-own-exclude', 'bin/spawn.py',
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n',
+     'cp /w/repo/.git/info/exclude /seal/.swork/.git/info/exclude 2>/dev/null || true\n', SPF),
+    ('SP-seal-exclude-src', 'bin/spawn.py',
+     '    excl = os.path.join(attempt, "compiled", "exclude")\n',
+     '    excl = os.path.join(attempt, "repo", ".git", "info", "exclude")\n'),
+    ('SP-build-exclude-home', 'bin/spawn.py',
+     '    with open(os.path.join(adir, "compiled", "exclude"), "w") as f:\n',
+     '    with open(os.path.join(repo, ".git", "info", "exclude"), "a") as f:\n'),
 
 # --- the broker's wire law and the export's exec bit (from main) ---
     # --- the broker's header law (both ways) and its frame ---
