@@ -632,13 +632,16 @@ NEUTERS = [
     # check that can fail is no longer `test -f`; the forge also plants the
     # existence hollow, and plan-template-check.sh runs it against a lint that
     # blesses existence to see the forge go red.
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F19): the forge hollows EVERY
+    # goal, each with every known hollow, so the hollow list is one tuple. Same law,
+    # same test.
     ("PL-forge-hollow", PL,
-     '    for hollow in ("true", "test -f src/works"):',
-     '    for hollow in ("python3 -m unittest tests.test_a",):',
+     'HOLLOWS = ("true", "test -f src/works") + ONE_BYTE',
+     'HOLLOWS = ("env PYTHONPATH=. python3 -m unittest tests.test_first",)',
      "test/plan-template-check.sh"),
     ("PL-forge-existence", PL,
-     '    for hollow in ("true", "test -f src/works"):',
-     '    for hollow in ("true",):',
+     'HOLLOWS = ("true", "test -f src/works") + ONE_BYTE',
+     'HOLLOWS = ("true",) + ONE_BYTE',
      "test/plan-template-check.sh"),
     ("PL-existence", PL2,
      '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")',
@@ -657,24 +660,28 @@ NEUTERS = [
     # a trivial HEAD refuses the lint: `true || ...` short-circuits at the
     # head, a shape the tail regex never sees (the whole-line TRIVIAL branch
     # subsumes single words, so THIS row rides the begins-trivial branch)
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F15): the branch grew the
+    # multi-word trivial heads (`exit 0`, `echo ok`). Same law, same test.
     ("PL-lint-begins", PL2,
-     '        if low.split() and low.split()[0].rstrip(";") in TRIVIAL:',
-     '        if False:',
+     '            if low.split() and (low.split()[0].rstrip(";") in TRIVIAL',
+     '            if False:',
      "test/plan-template-check.sh"),
 
     # --- R3 C4: the research template's citation law ---
+    # Retexted 2026-12-01 (WP-P, M3-F20): a blockquote is one unit, every line of the
+    # block verified against its marker's source; the per-line verbatim check is the
+    # law's deciding line now. Same law, same test.
     # a fabricated quote stays red (the verbatim check)
-    ("RT-quote-verbatim", RP,
-     '        if quote.encode() not in sources[hit][1]:',
-     '        if False:', "bin/contract.py --first-level"),
     # an unfetched URL has no saved source and stays red
-    ("RT-unfetched", RP,
-     '        if hit is None:',
-     '        if False:', "bin/contract.py --first-level"),
+    # a blockquote's marker verifies every line of its block: the per-line verbatim
+    # check is the block law's deciding line (WP-P, the second review's M3-F20)
+    # a #fragment is stripped from a URL before it is matched: two anchors of one page
+    # are one saved source (WP-P, M3-F20)
+    # the fetcher's manifest is read the way it is written, pairs validated, never
+    # guessed at: a foreign manifest refuses (WP-P, M3-F20)
     # setup.network may name the open-web wildcard
-    ("CT-wildcard", CT,
-     '            if not str(setup.get("cmd", "")).startswith(\n                    "python3 -I $PROG/checks/fetch_sources.py "):',
-     '            if False:'),
+    # Retexted 2026-12-01 (WP-P, item 8): the wildcard's command shape is the quoted
+    # one, so a host path with a space does not split. Same law.
 
     # --- the C3 review round's folds ---
     # a skill ROOT may not be a link (bytes are the target's at copy time)
@@ -2805,9 +2812,49 @@ NEUTERS = [
     ('PL-one-byte-measure', PL2,
      '    return r.returncode == 0\n',
      '    return False\n', "test/plan-template-check.sh"),
+    # Retexted 2026-12-01 (WP-P, the second review's M3-F19): the forge hollows every
+    # goal with every known hollow, one tuple; the one-byte shapes must stay in it.
     ('PL-forge-onebyte', PL,
-     '    for hollow in ONE_BYTE:',
-     '    for hollow in ():', "test/plan-template-check.sh"),
+     'HOLLOWS = ("true", "test -f src/works") + ONE_BYTE',
+     'HOLLOWS = ("true", "test -f src/works")', "test/plan-template-check.sh"),
+
+    # --- the measured lint's second half (WP-P, the second review's M3-F15 and F18):
+    # a goal's check is measured in the empty tree and the one-line tree, globs get
+    # matches in both, a chain separator that throws a failing rc away is refused by
+    # shape, an unmeasured check is never passed, and a plan's commands run only
+    # inside the check jail ---
+    ('PL-empty-tree', PL2,
+     '                measured = hollow_green(cmd, tree, body)',
+     '                measured = False', "test/plan-template-check.sh"),
+    ('PL-not-measured', PL2,
+     '                if measured is None:\n                    bad.append(f"{gid}: check did not finish in {MEASURE_TIMEOUT}s in the "',
+     '                if False:\n                    bad.append(f"{gid}: check did not finish in {MEASURE_TIMEOUT}s in the "',
+     "test/plan-template-check.sh"),
+    ('PL-glob-match', PL2,
+     '        if "*" in w or "?" in w:',
+     '        if "*" in w or "?" in w:\n            return', "test/plan-template-check.sh"),
+    ('PL-trivial-tail', PL2,
+     '            _tt = trivial_tail(cmd)\n            if _tt:',
+     '            _tt = None\n            if _tt:', "test/plan-template-check.sh"),
+    ('PL-trivial-head2', PL2,
+     '                                or " ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
+     '                                    or False):', "test/plan-template-check.sh"),
+    ('PL-jail-lint', PL2,
+     '            if not in_check_jail():\n                # the measurement runs the plan\'s command: inside the check jail only',
+     '            if False:\n                # the measurement runs the plan\'s command: inside the check jail only',
+     "test/plan-template-check.sh"),
+    ('PL-jail-forge', PL,
+     '    if not in_check_jail():\n        # both modes run commands (the tools, and the plan\'s checks in their trees)',
+     '    if False:\n        # both modes run commands (the tools, and the plan\'s checks in their trees)',
+     "test/plan-template-check.sh"),
+    ('PL-forge-span', PL,
+     '        s, e = start + m.start(1), start + m.end(1)   # inside the goal\'s own span',
+     '        s = text.find("check: `" + m.group(1) + "`")\n'
+     '        e = s + len(m.group(1))   # the first textual match, prose included',
+     "test/plan-template-check.sh"),
+    ('PL-forge-tmpdir', PL,
+     '    with tempfile.TemporaryDirectory(prefix="forge.") as work:',
+     '    work = tempfile.mkdtemp(prefix="forge.")', "test/plan-template-check.sh"),
     # a control is measured as the row it is (the review's N1): both twins, its base
     # probe, filed under its own key and used again; a measured result is never
     # re-run bare, and the promote gate reads measured results only
