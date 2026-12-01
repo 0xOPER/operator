@@ -452,7 +452,8 @@ NEUTERS = [
     # review M2-F17: the ClientHello is read whole, over as many handshake
     # records as it takes and no record further, and every record read goes
     # upstream unchanged (proxy arms K2)
-    ("EP-hello-next", EP, "        nxt = conn.read_exact(5)",
+    ("EP-hello-next", EP,
+     "        nxt = need(5, \"the client closed before its ClientHello was complete\")",
      "        nxt = None"),
     ("EP-hello-forward", EP, "        wire += nxt + more",
      "        wire += more"),
@@ -460,9 +461,9 @@ NEUTERS = [
      "            if False:"),
     ("EP-hello-type", EP, "        if nxt[0] != 0x16:",
      "        if False:"),
-    ("EP-hello-close", EP, "        if nxt is None:\n"
-     "            raise Refused(\"the client closed before its ClientHello was complete\")",
-     "        if nxt is None:\n            return wire, hs"),
+    ("EP-hello-close", EP,
+     "    nxt = need(5, \"the client closed before its ClientHello was complete\")",
+     "    nxt = conn.read_exact(5)"),
     ("EP-hello-stall", EP, "        if not more:",
      "        if False:"),
     ("EP-hello-max", EP, "            if want > HEAD_MAX:",
