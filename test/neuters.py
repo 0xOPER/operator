@@ -2658,11 +2658,11 @@ NEUTERS = [
     # needle removes the write line, not the file (a missing file breaks the zoo
     # itself, which proves nothing about the walk)
     ('PHW-default-hooks', PHW,
-     '    printf "printf \'%%s\\\\n\' \'default:%s\' >> \\"%s/HOOK-RAN\\" 2>/dev/null || true\\n" "$h" "$marks"\n',
-     '    true\n', PHWS),
+     "'default:%s'",
+     "'default-x:%s'", PHWS),
     ('PHW-hooks-path', PHW,
-     '    printf "printf \'%%s\\\\n\' \'hookspath:%s\' >> \\"%s/HOOK-RAN\\" 2>/dev/null || true\\n" "$h" "$marks"\n',
-     '    true\n', PHWS),
+     "'hookspath:%s'",
+     "'hookspath-x:%s'", PHWS),
 
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
