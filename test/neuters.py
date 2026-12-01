@@ -495,6 +495,14 @@ NEUTERS = [
      "                if False:"),
     ("EP-hello-named", EP, "        if name is None or name.lower().rstrip(\".\") != host:",
      "        if name is None:"),
+    # review M2-F16: an address form is never a host name, and an allow rule
+    # in one makes the boundary Void (proxy arm L)
+    ("EP-name-address", EP,
+     "    return 1 <= len(parts) <= 4 and all(ADDR_PART.fullmatch(p) for p in parts)",
+     "    return False and all(ADDR_PART.fullmatch(p) for p in parts)"),
+    ("EP-policy-address", EP,
+     "            if not line.startswith(\"!\") and is_address_form(line):",
+     "            if False:"),
     # the doors the selftest proves and no row named yet
     ("EP-hostname", EP, "    if len(host) > 253 or not NAME.fullmatch(host):", "    if False:"),
     ("EP-setup", EP, "        if not setup:", "        if False:"),
