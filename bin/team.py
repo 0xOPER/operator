@@ -931,6 +931,46 @@ human = true
         ({"network": ["pypi.org"]}, [], "R-ro network alone owes no waiver"),
     ]:
         check(rule_of_two_grants(seat) == owes, f"{label}: {rule_of_two_grants(seat)}")
+    # R-roots the engine's own files by configuration are engine roots (M2-F6):
+    # each variable that names one moves that directory into the fence, so a
+    # read of the work repository or of the directory of the signers file, the
+    # call log, the adapters, the CLI tree or a broker socket is an engine read
+    _root_dirs = {k: os.path.join(tempfile.mkdtemp(prefix="tm-roots."), k) for k in
+                  ("CONTRACT_REPO", "OPERATOR_SIGNERS", "CALL_LOG_FILE", "OPERATOR_ADAPTERS",
+                   "OPERATOR_CLI_DIR", "OPERATOR_BROKER")}
+    for _d in _root_dirs.values():
+        os.makedirs(os.path.dirname(_d), exist_ok=True)
+        if os.environ.get(_d[0]) is None and _d.split("/")[-1] in ("CONTRACT_REPO",
+                                                                  "OPERATOR_ADAPTERS",
+                                                                  "OPERATOR_CLI_DIR"):
+            os.makedirs(_d, exist_ok=True)
+    _saved_roots = {k: os.environ.get(k) for k in _root_dirs}
+    try:
+        os.environ["CONTRACT_REPO"] = _root_dirs["CONTRACT_REPO"]
+        os.environ["OPERATOR_SIGNERS"] = os.path.join(_root_dirs["OPERATOR_SIGNERS"],
+                                                      "allowed_signers")
+        os.environ["CALL_LOG_FILE"] = os.path.join(_root_dirs["CALL_LOG_FILE"], "call-log.tsv")
+        os.environ["OPERATOR_ADAPTERS"] = _root_dirs["OPERATOR_ADAPTERS"]
+        os.environ["OPERATOR_CLI_DIR"] = _root_dirs["OPERATOR_CLI_DIR"]
+        os.environ["OPERATOR_BROKER"] = os.path.join(_root_dirs["OPERATOR_BROKER"], "b.sock")
+        for _k, _p in _root_dirs.items():
+            _dir = _p if _k in ("CONTRACT_REPO", "OPERATOR_ADAPTERS", "OPERATOR_CLI_DIR") \
+                else os.path.dirname(_p)
+            check(crosses_engine(os.path.realpath(_dir)),
+                  f"R-roots {_k}'s directory is an engine root: {_dir}")
+            check(crosses_engine(os.path.realpath(os.path.dirname(_dir))),
+                  f"R-roots and an ancestor of {_k}'s directory crosses it too")
+        for _k, _v in _saved_roots.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    finally:
+        for _k, _v in _saved_roots.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
     shutil.rmtree(ds, ignore_errors=True)
     # F rule of two with an environment (the review's open question 9): a seat
     # that holds env for an environment with any mounts, together with
