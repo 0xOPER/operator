@@ -2634,14 +2634,14 @@ NEUTERS = [
      '        if subprocess.run(["git", "-C", os.path.join(attempt, "repo"), "ls-files", "--", name],\n'
      '                            capture_output=True, text=True, env=engine_env()).stdout.strip():\n'),
     ('SP-git-nowhere-raw', 'bin/spawn.py',
-     'args[0].elts[0].value == "git"',
-     'args[0].elts[0].value == "GIT"'),
+     '            if prog == "git":\n',
+     '            if prog == "GIT":\n'),
     ('SP-git-nowhere-helper', 'bin/spawn.py',
-     'head.id in ("egit", "egit_ok", "egit_bytes")',
-     'head.id in ()'),
+     '            helper = isinstance(head, ast.Name) and head.id in GIT_HELPERS\n',
+     '            helper = False\n'),
     ('SP-git-parent-only', 'bin/spawn.py',
-     '                if not on_parent:\n',
-     '                if False:\n'),
+     '                elif fn.name in parent_only and not _raw_on_parent(argv.elts):\n',
+     '                elif False:\n'),
 
     # --- the rule of two for the older seat key ro (M2): beside a network grant its
     # door (ro_binds) is the same exfiltration path a read grant is, so it asks for
