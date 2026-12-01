@@ -1844,15 +1844,37 @@ def egress_plan(attempt, meta):
     """The egress files of a seat with a network grant (docs/charter.md): the
     policy under the attempt and the log beside it. The charter bounds the
     grant here, where the jail is built: an uncovered host refuses the turn.
-    Returns (policy_path, log_path), or None for a seat without a grant."""
+    Returns (policy_path, log_path), or None for a seat without a grant.
+
+    clone_for's law, line for line (M2-F18): the grant is TODAY's, read from the
+    ruled team file for the seat, and the adapter's manifest must prove the
+    network class. The attempt's meta opens nothing by itself: it says the seat
+    asked where the attempt was built, and a re-driven attempt's copy is exactly
+    what the owner's later `team.toml` may have taken away. A seat without
+    today's grant, or on an adapter that has not earned the class, gets no
+    egress files, whatever `attempt.json` says; an attempt with no program gets
+    none either."""
     if not meta.get("network"):
+        return None
+    prog = meta.get("prog")
+    if not prog:
+        return None
+    try:
+        _, seats, _ = load_team(prog)
+        seat = seats.get(meta.get("seat")) or {}
+        if not seat.get("network"):
+            return None
+        if "network" not in (adapter_manifest(seat.get("adapter") or "stub")
+                             .get("tested_classes") or []):
+            return None
+    except (Void, Refused, ValueError):
         return None
     import reach as reach_mod
     edir = os.path.join(attempt, "egress")
     os.makedirs(edir, exist_ok=True)
     policy_path, log_path = os.path.join(edir, "policy"), os.path.join(edir, "egress.log")
     try:
-        lines = reach_mod.policy(meta.get("prog"), meta["network"], meta.get("seat"))
+        lines = reach_mod.policy(prog, seat.get("network"), meta.get("seat"))
     except reach_mod.Finding as e:
         raise Refused(f"the seat's network grant isn't inside the charter's reach: {e}")
     with open(policy_path, "w", encoding="ascii") as f:
@@ -4063,6 +4085,82 @@ def selftest():
                   f"S-net one log row per connection, the refusal named: {log_t!r}")
             egress_stop(proc_n, room_n)
             check(not os.path.exists(room_n), "S-net the proxy's room goes with the turn")
+            # S-net2 today's grant and the adapter's class (M2-F18), clone_for's
+            # law line for line: attempt.json opens nothing by itself
+            sn_adapters = os.path.join(base, "net-adapters")
+            os.makedirs(sn_adapters, exist_ok=True)
+            for nm_n, classes_n in (("nproven", ["write", "network"]), ("nplain", ["write"])):
+                with open(os.path.join(sn_adapters, nm_n + ".toml"), "w") as f:
+                    f.write(f'schema = 2\nname = "{nm_n}"\ntested_classes = {classes_n}\n'
+                            'argv = ["true"]\n')
+            keep_net = os.environ.get("OPERATOR_ADAPTERS")
+            os.environ["OPERATOR_ADAPTERS"] = sn_adapters
+            try:
+                def net_prog(tag, adapter_n, network_line):
+                    return _program(home, "p-" + tag, team_body=
+                                    'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                                    'role = "roles/w.md"\n'
+                                    f'adapter = "{adapter_n}"\nwrite = ["src/**"]\n'
+                                    + network_line)
+                p_none = net_prog("net-none", "nproven", "")   # today: no grant
+                p_narrow = net_prog("net-narrow", "nproven",
+                                    'network = ["only.example.org"]\n')
+                p_plain = net_prog("net-plain", "nplain",
+                                   'network = ["api.example.org"]\n')
+                for p_n in (p_none, p_narrow, p_plain):
+                    with open(os.path.join(p_n, "charter.toml"), "w") as f:
+                        f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n'
+                                'allow = ["api.example.org"]\n')
+                rd_none, _p_none, _ = _world(home, "w-net-none", {"src/a.py": "v=1\n"})
+                rd_narrow, _p_nar, _ = _world(home, "w-net-narrow", {"src/a.py": "v=1\n"})
+                rd_plain, _p_pl, _ = _world(home, "w-net-plain", {"src/a.py": "v=1\n"})
+                # (a) the attempt says network, today's team file does not
+                a_none = build_attempt(rd_none, "w", ["src/**"], "integration/R", "sn-a",
+                                       "r1", p_none, ["w"])
+                m_none = meta_load(a_none)
+                with open(os.path.join(a_none, "attempt.json"), "w") as f:
+                    json.dump({**m_none, "network": ["api.example.org"]}, f)
+                a_none_m = meta_load(a_none)
+                check(a_none_m.get("network") == ["api.example.org"] and
+                      egress_plan(a_none, a_none_m) is None,
+                      "S-net2 an attempt whose team dropped the grant gets no egress files")
+                check(not any(x in jail_binds_for(a_none, etc_se) for x in
+                              ("/egress.sock", "/engine/egress-proxy.py")),
+                      "S-net2 and no egress socket in the jail's binds")
+                # (b) today's grant, an adapter that has not earned the class
+                a_plain = build_attempt(rd_plain, "w", ["src/**"], "integration/R", "sn-b",
+                                        "r1", p_plain, ["w"])
+                check(meta_load(a_plain).get("network") == ["api.example.org"] and
+                      egress_plan(a_plain, meta_load(a_plain)) is None,
+                      "S-net2 an adapter whose manifest lacks network gets no egress files")
+                # (c) both hold: the files are built, and the policy is today's
+                a_narrow = build_attempt(rd_narrow, "w", ["src/**"], "integration/R", "sn-c",
+                                         "r1", p_narrow, ["w"])
+                pol_narrow, _ = egress_plan(a_narrow, meta_load(a_narrow))
+                lines_narrow = open(pol_narrow, encoding="ascii").read().splitlines()
+                check(any(ln == "only.example.org" for ln in lines_narrow)
+                      and not any("api.example.org" == ln for ln in lines_narrow),
+                      f"S-net2 today's grant holds and the policy is its lines: {lines_narrow}")
+                # (d) today's grant narrower than the attempt's copy: today's only
+                a_narrow_m = meta_load(a_narrow)
+                with open(os.path.join(a_narrow, "attempt.json"), "w") as f:
+                    json.dump({**a_narrow_m, "network": ["api.example.org",
+                                                         "only.example.org"]}, f)
+                pol_today, _ = egress_plan(a_narrow, meta_load(a_narrow))
+                lines_today = open(pol_today, encoding="ascii").read().splitlines()
+                check(any(ln == "only.example.org" for ln in lines_today)
+                      and not any(ln == "api.example.org" for ln in lines_today),
+                      f"S-net2 a copy wider than today's team is ignored: {lines_today}")
+                # a meta with no program gets none either
+                check(egress_plan(a_narrow, {**meta_load(a_narrow), "prog": None}) is None,
+                      "S-net2 an attempt with no program gets no egress files")
+                for a_n in (a_none, a_plain, a_narrow):
+                    shutil.rmtree(a_n, ignore_errors=True)
+            finally:
+                if keep_net is None:
+                    os.environ.pop("OPERATOR_ADAPTERS", None)
+                else:
+                    os.environ["OPERATOR_ADAPTERS"] = keep_net
         finally:
             if old_sn_log is None:
                 os.environ.pop("CALL_LOG_FILE", None)
