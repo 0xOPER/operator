@@ -1612,15 +1612,9 @@ def ro_binds(attempt, meta):
         if not isinstance(p, str) or not p.startswith("/"):
             raise Refused(f"the seat's ro grant names {p!r}, which is not an absolute "
                           "host path: rebuild the attempt")
-        cands = (os.path.normpath(p), os.path.realpath(p))
-        for c in cands:
-            if c == os.sep or team_mod.crosses_engine(c):
-                raise Refused(f"the seat's ro path {p!r} now touches the engine's own tree "
-                              "or state, or names an ancestor of it: bind a data path instead, "
-                              "and rebuild the attempt")
-            if any(c == q or c.startswith(q + "/") for q in team_mod.JAIL_OWNED):
-                raise Refused(f"the seat's ro path {p!r} now sits on one of the jail's own "
-                              "mounts: bind a data path instead, and rebuild the attempt")
+        why = team_mod.ro_refusal(p)
+        if why:
+            raise Refused(f"the seat's ro path {why}; rebuild the attempt")
         if not os.path.exists(p):
             raise Refused(f"the seat's ro path {p!r} no longer exists on this host: "
                           "rebuild the attempt")
@@ -5315,7 +5309,7 @@ def selftest():
               f"R the seat's read grant rides the attempt's meta: {meta_load(a_rd).get('read')}")
         rd_argv = worker_argv(a_rd, ["/bin/sh", "-c", "true"], "/no-etc")
         rd_i = rd_argv.index(rd_x) if rd_x in rd_argv else -1
-        check(rd_argv.count(rd_x) == 2 and rd_i > 0 and rd_argv[rd_i - 1] == "--ro-bind-fd"
+        check(rd_argv.count(rd_x) == 1 and rd_i > 0 and rd_argv[rd_i - 1] == "--ro-bind-fd"
               and rd_argv[rd_i + 1] == rd_x,
               f"R the jail carries each read directory read-only, through the descriptor the "
               f"check opened, at its own path: {[a for a in rd_argv if 'spawn-read.' in a]}")

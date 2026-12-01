@@ -151,6 +151,27 @@ def engine_roots():
     return tuple(dict.fromkeys(out))
 
 
+def ro_refusal(v):
+    """Why a seat's ro path is no data path this engine binds, or None when it is.
+    ONE law, asked at validate (load) and again where the jail is built
+    (bin/spawn.py's ro_binds, M2-F7): the engine's own rooms first (their refusal
+    names the rooms, not a jail mount), then the jail's own mounts, literal and
+    resolved, then the engine's tree and state in either direction. The threat:
+    an attempt.json whose ro path was swapped for a link after the build bound
+    the engine's own state."""
+    import environment as env_mod
+    why = env_mod.room_refusal(v)
+    if why:
+        return why
+    for p in (v, os.path.realpath(v)):
+        if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
+            return f"{v!r} sits on one of the jail's own mounts; bind a data path instead"
+        if p == os.sep or crosses_engine(p):
+            return (f"{v!r} touches the engine's own tree or state (or names an ancestor of "
+                    "it); bind a data path instead")
+    return None
+
+
 def crosses_engine(real, roots=None):
     """Whether a resolved path touches the engine's own tree or state in EITHER
     direction: inside it, or an ANCESTOR of it (/home would cross the engine,
@@ -271,24 +292,14 @@ def load(prog):
                 if real == os.sep or os.path.normpath(v) == os.sep:
                     raise Finding(f"seat {sname}: ro {v!r} resolves to the host "
                                   f"root; name the data path itself")
-                # each directory the engine's own rooms may live in is the
-                # engine's, whole, whatever else it is on this host (the temp
-                # dir is a jail-owned mount too): asked first, so the reason
-                # given is the rooms (bin/environment.py, room_refusal)
-                import environment as env_mod
-                why = env_mod.room_refusal(v)
+                # one law for the ro path, asked here and again where the
+                # jail is built (ro_refusal): the rooms first, then the jail's
+                # own mounts, then the engine's tree and state either way
+                why = ro_refusal(v)
                 if why:
                     raise Finding(f"seat {sname}: ro {why}")
-                for p in (v, real):
-                    if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
-                        raise Finding(f"seat {sname}: ro {v!r} sits on one of the jail's "
-                                      f"own mounts; bind a data path instead")
                 if not os.path.exists(v):
                     raise Finding(f"seat {sname}: ro {v!r} doesn't exist on this host")
-                if crosses_engine(real):
-                    raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
-                                  f"tree or state (or names an ancestor of it); "
-                                  f"bind a data path instead")
         if "read" in seat:
             # host directories the seat may read, bound read-only at their own
             # paths (docs/charter.md, the read class). The ro fence above is the
