@@ -57,6 +57,11 @@ AUTONOMY = ("attended", "unattended")
 RUN_STATES = ("running", "paused", "stopped", "done", "done-uncontained")
 ATTEMPT_STATES = ("reserved", "refused", "started", "exited", "timed-out", "cancelled", "unknown")
 LINE_DEFAULT = 10
+# A human ruling's stamp is whole seconds and the clock steps back about one at a
+# time: an UNBOUND ruling reads as this run's within this grace before the start.
+# Two seconds, the same value ruling.RETIRED_KEY_GRACE gives a key's window; its
+# own name because it is about a rule's stamp, not a key's rotation (M3-F31).
+HUMAN_STAMP_GRACE = 2
 SCRUB_SAFE = re.compile(r"[^\t\n -~\u00a0-\uffff]")
 # what SCRUB_SAFE lets through still hides direction and joinery tricks:
 # bidi overrides, zero-width, line/paragraph separators, variation selectors
@@ -2801,7 +2806,14 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
         1 for e in events
         if e.get("kind") in ("reply", "retry", "ruling") and e.get("source") == "human"
     )
-    # Count post-start human row/stage rulings on disk when not already logged as events
+    # Count post-start human row/stage rulings on disk when not already logged as
+    # events. A ruling is this run's by its BINDING first: one whose envelope names
+    # this run is this run's whatever its stamp says, and one bound to another run
+    # is not, whatever its stamp says. Only an unbound ruling is placed by its
+    # stamp, and then within HUMAN_STAMP_GRACE before the start (M3-F31: a ruling
+    # signed in the start's second carried a stamp the clock had stepped back from
+    # and was not counted, so the report undercounted human interventions).
+    run_name = run.get("run") or os.path.basename(os.path.normpath(rd))
     ruling_dir = os.path.join(prog, "rulings")
     if started > 0 and os.path.isdir(ruling_dir) and not any(e.get("kind") == "ruling" for e in events):
         import calendar as _cal
@@ -2811,9 +2823,16 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
             try:
                 rdoc_f = json.load(open(os.path.join(ruling_dir, fn), encoding="utf-8"))
                 env_obj = json.loads(rdoc_f.get("envelope_bytes") or "{}")
-                if env_obj.get("kind") in ("row", "stage") and env_obj.get("signed_at"):
+                if env_obj.get("kind") not in ("row", "stage"):
+                    continue
+                bound = env_obj.get("run")
+                if bound is not None:
+                    if bound == run_name:
+                        human_ev += 1
+                    continue
+                if env_obj.get("signed_at"):
                     ts_signed = _cal.timegm(time.strptime(env_obj["signed_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                    if ts_signed >= int(started):
+                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:
                         human_ev += 1
             except Exception:
                 continue
@@ -4698,6 +4717,59 @@ def selftest():
               and "passed    suite -- evidence: 2 sealed, 1 environment receipt; no receipt: added-later" in out_add,
               f"OP4e a row of a passed task with no receipt is named, never counted by its shape: "
               f"{rep_add.get('done')} {te_add.get('suite')} {out_add[-300:]}")
+        # OP4q (the M3 verification's F31) a human row/stage ruling is this run's by
+        # its BINDING first and by its stamp only when unbound: one bound to this run
+        # counts whatever its stamp says (a clock stepped back stamps the start's
+        # second one early), one bound to another run counts never, whatever its
+        # stamp; only an unbound ruling is placed by its stamp, and within
+        # HUMAN_STAMP_GRACE before the start. Scripted stamps: no arm waits on a clock.
+        import datetime as _dt_am
+        _sec = None
+
+        def _human_count(rulings):
+            """human_interventions for a run started at a scripted second, with the
+            given [(kind, run binding, signed_at, name)] on disk."""
+            p_am = spawn_mod._program(home, "pam", team_body=mix_team, contract_body=mix_body)
+            rd_am = run_dir_of("amr")
+            shutil.rmtree(rd_am, ignore_errors=True)
+            os.makedirs(os.path.join(rd_am, "attempts"), exist_ok=True)
+            _save_run(rd_am, {"state": "done", "autonomy": "attended", "program": p_am,
+                              "run": "amr", "started_at": _sec})
+            shutil.rmtree(os.path.join(p_am, "rulings"), ignore_errors=True)
+            os.makedirs(os.path.join(p_am, "rulings"))
+            for kind, bound, stamp, fn in rulings:
+                env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
+                         "not_after": None, "signed_at": stamp, "waivers": [],
+                         "closure_sha": "x", "closure": {}}
+                with open(os.path.join(p_am, "rulings", fn), "w") as f:
+                    json.dump({"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                               "signer": "owner", "envelope_bytes": json.dumps(env_a)}, f)
+            return _compute_autonomy_metrics(
+                p_am, rd_am, load_run(rd_am), [], {"rows": []}, [])["human_interventions"]
+
+        _start = _dt_am.datetime(2026, 12, 1, 12, 0, 0)
+        _sec = _start.timestamp()
+
+        def _ts(delta):
+            return (_start + _dt_am.timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        _n_bound = _human_count([("row", "amr", _ts(-1), "00001-row.json")])
+        check(_n_bound == 1,
+              "OP4q a human ruling bound to this run, stamped one second before its "
+              f"start, counts: {_n_bound}")
+        _n_other = _human_count([("stage", "otherrun", _ts(3600), "00001-stage.json")])
+        check(_n_other == 0,
+              "OP4q a human ruling bound to another run, stamped an hour after this "
+              f"run's start, counts never: {_n_other}")
+        _n_past = _human_count([("row", None, _ts(-HUMAN_STAMP_GRACE - 1), "00001-row.json")])
+        check(_n_past == 0,
+              "OP4q an unbound human ruling stamped past the grace before the start "
+              f"counts never: {_n_past}")
+        _n_edge = _human_count([("row", None, _ts(-HUMAN_STAMP_GRACE), "00001-row.json")])
+        _n_after = _human_count([("row", None, _ts(0), "00001-row.json")])
+        check(_n_edge == 1 and _n_after == 1,
+              "OP4q an unbound human ruling inside the grace, or after the start, "
+              f"counts: {_n_edge} {_n_after}")
         # OP4b _auto_resolve_on_promote archives matching resolvable escalations (leaving protected ones)
         # and cmd_loop does not trip circuit breaker on notified=True when no unresolvable escalation exists
         ar_rd = os.path.join(home, "runs", "ar-test")
