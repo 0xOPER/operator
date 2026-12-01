@@ -289,11 +289,24 @@ def selftest():
             dt = os.path.join(base, f"tpl-{tpl}")
             cmd_init(dt, tpl, None, None)
             team_mod.load(dt)
-            contract_mod.load(dt)
+            ct_t = contract_mod.load(dt)
             rl_t = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "contract.py"), "lint", dt],
                                   capture_output=True, text=True)
             check(rl_t.returncode == 0,
                   f"E2 {tpl} template scaffolds, validates, and passes contract lint: {rl_t.stdout}{rl_t.stderr}")
+            if tpl == "plan":
+                # E3 the plan template runs on any repository (the M3 review's F9): its
+                # rows carry no oracle (one named a checks/ of the work repository that
+                # they never read, and every row was VOID on a repository without one),
+                # they read author-reachable, and the control the other two name is
+                # anchored by expect_base_fail. The rows running green on such a
+                # repository is the first level's (contract.py, arm D9)
+                check(not any(r["oracle"] or r.get("oracle_from") for r in ct_t["rows"])
+                      and all(r["evidence"] == "author-reachable" for r in ct_t["rows"])
+                      and ct_t["by_id"]["goals.control"].get("expect_base_fail") is True,
+                      "E3 the plan template's rows carry no oracle, read author-reachable, "
+                      "and their control is anchored: "
+                      f"{[(r['id'], r['oracle'], r['evidence']) for r in ct_t['rows']]}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1

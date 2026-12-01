@@ -391,7 +391,14 @@ side branch's commit and blob stay out of the parent. Host-side code never
 opens a file under `.git`. No jail binds `.git` on its own any more, so a
 worker cannot aim a bind through it. Delivery is what it was: the main work
 tree's files, under the seat's grants, through the git-object gate; a
-worktree the worker adds is the worker's own and delivers nothing.
+worktree the worker adds is the worker's own and delivers nothing. The
+contract's own fence says the same where `contract.py run`, `advance` and
+`done` stand on it alone (a sealed row's candidate diff): the seat's grants
+on every path, a list; a seat with no grant, or one the team does not name,
+writes nothing, and a candidate that touched anything outside the oracle is
+refused path by path (`outside seat write grants`); a team file that does not
+load refuses the row by name (`the team no longer loads`). Before, each of
+those answered `None`, which switched the fence off.
 
 The seam the walk had was closed first (measured before and after: a planted
 `core.fsmonitor` fired on the host, then did not). `adapter_prepare`
@@ -521,35 +528,59 @@ More power to act needs stronger evidence law, not weaker.
 
 - **Derived baseline.** `operator derive <repo>` finds the runners, linters,
   type checks and build, and writes sealed rows over them. Rows already red at
-  the pin become the known-red baseline, shown in the digest; done means no
-  new red. Built (first slice): pytest, unittest, Makefile targets,
+  the pin become the known-red baseline, shown in the digest. A known red is
+  still a red: the gate decides on each row's result and never reads the
+  baseline, so any red keeps the goal open, a known red among them, and the two
+  honest ways out are to fix it or for the owner to take the row out of the
+  contract. Built (first slice): pytest, unittest, Makefile targets,
   package.json scripts, cargo and go are found and their rows sealed. The
   oracle is the suite for pytest and unittest; for the other four it is the
   manifest and the test paths the manifest names, so a worker can change the
   tests it does not name (`docs/authoring.md`, a derived baseline). Linters and
   type checks are their own rows: ruff, flake8 and mypy by their config, tsc by
   `tsconfig.json`, go vet and cargo clippy with their toolchain, each pinning
-  the config it reads. The pin runs every derived row twice, on the tree (the
+  the config it reads; every config the tool reads is sealed in the row's
+  export, from the tool's own discovery (ruff's nested `ruff.toml` and
+  `pyproject.toml` and its ignore files among them), so a config the candidate
+  plants cannot silence the row. The pin runs every derived row twice, on the
+  tree (the
   red ones are the known-red baseline) and on a hollow twin, and prints which
   rows stay green there (`bin/derive.py --first-level`, arms L1b and L4); it
   files nothing, and `run.py start` holds its record (`derived_hollow` in
   `run.json`), which the label below reads. `run.py start` measures the baseline
   once at the base commit for the rows a contract shares with `derive`, holds
-  it in `run.json`, and the digest names the known red. Not built: the gate's
-  reading of the known red (a row red at the base and still red at the
-  candidate blocks its task like any red row).
-- **Labels, not refusals, for weakness.** Every row the manager adds runs once
-  against a hollow twin of the candidate (same paths, emptied bodies). A row
-  that stays green is labelled `reviewed-only`. Built: the twin is the row's own
-  sealed export, built by the one function that builds the candidate's
-  (`run_check` in `bin/contract.py`: pin first, the diff outside the oracle,
-  runner configs pinned), with every body the seal does not pin emptied. The
-  oracle, the runner configs and the row's own `test_paths` stay. A green run row
-  runs once more against it. A green that stays green wears `reviewed-only` on
-  its filed result (`twin=hollow-green` in the call log), in the task's receipts,
-  beside the row in the reviewer's pack, and as the weakest link of every task
-  that rests on the row. A git row that only requires paths is its own hollow
-  twin. No row writes the label: a `reviewed*` key is an unknown key, and
+  it in `run.json`, and the digest names the known red. The gate's law for a
+  known red is that of any red row: a row red at the base and still red at the
+  candidate blocks its task (`gate_task_green` reads the results and not the
+  baseline; `test/evidence-check.py`, arm R11). Until this package four
+  sentences said "done means no new red", which the gate never made true.
+- **Labels, not refusals, for weakness.** Every row the manager adds runs
+  against two hollow twins of the candidate (same paths: every body emptied, and
+  every body replaced by one line of text). A row that stays green on either is
+  labelled `reviewed-only`. Built: each twin is the row's own sealed export,
+  built by the one function that builds the candidate's (`run_check` in
+  `bin/contract.py`: pin first, the diff outside the oracle, runner configs
+  pinned), with every body the seal does not pin emptied, or replaced by one
+  line. The oracle, the runner configs and the row's own `test_paths` stay, on
+  every row, with an oracle or without (before, a row with no oracle emptied
+  the runner configs on its twin, the runner died there, and a hollow check
+  kept its label and slipped past the refusal); go's `go.mod` and `go.sum`
+  are runner configs. A green run row runs once more against each. A green that stays green on either
+  wears `reviewed-only` on its filed result (`twin=hollow-green` or
+  `line=line-green` in the call log), in the task's receipts, beside the row in
+  the reviewer's pack, and as the weakest link of every task that rests on the
+  row. So `sealed` promises this much: the check went red on both hollow twins
+  before it was green on the candidate. A check that needs one byte, one line,
+  or any letter or digit of a file the seal does not pin is caught; one that
+  needs a specific word of a file is not, and that weakness rides the review.
+  One class runs the one-line twin alone: a linter or a type check (the derived
+  `lint.*`, `type.*`, `vet.go`), because nothing is wrong with an empty file
+  and its empty twin stayed green whatever it measured. A `git` row is its
+  own hollow twin, `forbid` or not: its check reads the diff's paths, the same
+  whatever the bodies hold, so it is `reviewed-only` by its shape and on its
+  result (before, a dummy `forbid` read `author-reachable`, and `evaluate`
+  printed the shape's label for a row that had run). No row writes the label: a `reviewed*`
+  key is an unknown key, and
   `evidence = "reviewed-only"` refuses at validate. The label refuses nothing: a
   green stays green and promotes as the law already allows. A result filed
   before the twin existed is not kept; the engine files it again. A derived
@@ -559,11 +590,20 @@ More power to act needs stronger evidence law, not weaker.
   most, before it ever runs on a candidate: by its shape, by its result, in
   the mix and as the weakest link (`pin_twin` in `bin/contract.py`; the verdict
   rides the receipt). A twin that did not run, or a record that disagrees with
-  itself, is unknown and never clean: the row keeps its own label, is not
-  promoted on it, and `next`, the digest, `advance` and `done` say which row's
-  twin did not run. A twin that went red proves nothing either way. No row
-  writes the verdict: a `hollow*` key or `pin_twin` refuses at validate, naming
-  the law and the fix.
+  itself, is unknown, and unknown is the weakest label: the row counts as
+  `reviewed-only`, in the mix and in the digest, whether or not it ran green;
+  `next`, the digest, `advance` and `done` say which row's twin did not run,
+  and the digest names a baseline that was not measured, row by row, and one
+  that could not be, with its error. The record is held as empty when the pin
+  could not run, never absent; a run that holds none holds an empty one. A
+  task whose machine evidence is all unknown cannot close, whatever its rows
+  say: the promote gate refuses it, and so do `contract.py done` and
+  `contract.py advance` (the stage it evaluates, all unknown, is refused
+  too), naming the rows before any row runs; they used to print the unrun
+  rows and exit 0 (the M3 review's N15). A known row among the unknown ones
+  closes on the weakest label, as any task does. A twin that went red proves
+  nothing either way. No row writes the verdict: a `hollow*` key or
+  `pin_twin` refuses at validate, naming the law and the fix.
 - **Refusals for lies.** An existence-class command cannot claim
   `expect_base_fail`: it fails on base only because the file is new. It may
   anchor a row with a twin control, or carry the `reviewed-only` label. Built,
@@ -572,9 +612,11 @@ More power to act needs stronger evidence law, not weaker.
   the refusal is filed with the twin's verdict beside it. The measurement
   catches every check that is green once every body the seal does not pin is
   empty (`test`, `[`, `ls`, `find`, `stat`, a one-liner that stats a path, and
-  any chain or wrapper around them), whatever it names. It does not catch a
-  check that needs one line of a new file: that is weakness, and it rides the
-  review. Load refuses as well the one shape it can name exactly, a bare
+  any chain or wrapper around them), and every check that is green once each is
+  one line of text (`test -s`, `[ -n "$(cat f)" ]`, `grep -q .`, `wc -c`, a
+  one-liner that counts a file's bytes), whatever it names. It does not catch a
+  check that needs a specific word of a new file: that is weakness, and it
+  rides the review. Load refuses as well the one shape it can name exactly, a bare
   `test` or `[` over literals. Lint no longer refuses a `run` row with no
   `oracle`, `control` or `expect_base_fail`: it names the row, which carries
   `reviewed-only` unless its hollow twin stays red.
@@ -582,40 +624,110 @@ More power to act needs stronger evidence law, not weaker.
   engine mutates the candidate's changed source and the row's own tests must
   kill a share of the mutants. Built: `scripts/ast-mutants.py`'s generator
   makes the mutants of the changed Python source (outside the oracle, the
-  row's `test_paths` and test files); the row's check runs once per mutant
+  row's `test_paths` and test files; for a row with `deps` the change is the
+  step's own, from the step's parent, as it is for a sealed row, and for a
+  row without it is from the pin); `test_paths` names tests, a test file
+  or a directory under a test directory, and validate refuses anything else,
+  since a path named there is kept whole on the hollow twin and never mutated
+  (source named there used to pass every guard); the row's check runs once per mutant
   through the same jail, and a kill below the floor is a red row naming the
   floor, the share and the surviving mutants' ids. The floor is the row's own
   ask or the charter's `[evidence].min_mutation_kill`, which reaches every row
   with `test_paths`; a row may raise it, never lower it, and nothing runs
-  without a charter. Caps: at most 40 mutants per row and a 600-second wall.
-  The sample is sized from the candidate's own measured run time and taken
-  evenly by position, so it is the same sample every time; the filed row says
-  `sampled=` when it sampled. A floor the wall cannot measure is red, never
-  silently met.
+  without a charter. Under a charter floor an `expect_base_fail` row that names
+  no tests is refused at load (it had no floor and passed lint); a base run
+  that did not run the tests (rc 4, 2, 5, 126, 127 with `test_paths`
+  transplanted) is no base-fail; and a guard on `TYPE_CHECKING`, false at
+  runtime, is never mutated: its mutant would be the same code, and no test
+  could kill it. Caps: at most 40 mutants per row and a 600-second wall.
+  The sample is sized from the candidate's own measured run time, taken
+  before any twin runs, and taken evenly by position, so it is the same
+  sample every time: the wall over one mutant's deadline (four times the
+  candidate's rung, at least ten seconds, at most the row's timeout), the
+  same number the run gives each mutant, so a sample in which every mutant
+  hangs to its deadline still fits the wall. A mutant starts only with room
+  to be stopped inside the wall, its deadline is cut to that room, and the
+  wall is read again after the last mutant. A mutant is killed by a test
+  that fails on it, never by the clock: a run that timed out, or found no
+  runner, kills nothing, survives nothing and is reported. The row's line in
+  `advance` and `done` says `sampled=` when it sampled. A sample the wall sizes under five is red (`the wall
+  cannot measure this floor`): one known mutant is no measurement, and a
+  suite slow enough let its author pick the mutant. A floor the wall cannot measure is red, never
+  silently met, and so is a floor above zero on a source the generator makes no
+  mutant of: no mutant is not a met floor, and the red says `unmeasured`. For
+  the floor the generator also carries wide classes, arithmetic swaps, numeric
+  constants, a loop that iterates nothing and a return of `None`; the classes
+  the harness scores itself with do not move. The limit: a test that only
+  hashes the source kills every mutant and meets the floor; the floor cannot
+  tell a kill that checked behaviour from one that checked the file's bytes.
 - **A receipt beats a note.** Evidence from an environment run is an
   engine-written receipt. Anything attached by hand is shown to the reviewer as
   an unverified claim, never as a result.
 - **The run reports its evidence mix.** "Done: 3 sealed, 1 reviewed-only,
   1 human." Built: `run.py report` counts, for the tasks that passed, how many
   rows are sealed, author-reachable, reviewed-only and human, and how many
-  receipts came out of an environment, each by what its result earned; it
-  names the reviewed-only rows and the known red, and `run.py next` prints
-  each task's mix on its line. A task whose machine rows are all
+  receipts came out of an environment, each by what its result earned, read
+  from the engine's own receipts and never from the contract as it stands: a
+  passed task with no readable receipts counts nothing and its line says
+  `receipts missing`, and a row of a passed task that has no receipt is named
+  (`no receipt:`) and never counted by its shape. It names the reviewed-only
+  rows and the known red, and `run.py next` prints each task's mix on its
+  line. A kept result's receipt is the result it is: the environment it ran
+  in, the verdicts of its hollow twins and its mutation line are read from
+  the call log's own row whenever a result is kept (the gate's evaluation,
+  `next`, a second `report`), through the one function that fills a fresh
+  receipt too; before, a kept receipt lost them, and the digest read
+  `environment_receipts=0` and no mutation line. A task whose machine rows are all
   `reviewed-only` says on its line that it closes on reviewed-only evidence
-  only. A human row counts when its row ruling is signed.
+  only. A human row counts when its row ruling verifies (`ruling.verify_one`:
+  the closure and the signature, the ruling's `not_after` and the run it was
+  signed for, over the base the ruling closed over), and it
+  counts once; a ruling that does not verify is dropped and named (`rulings
+  not verified`), an unsigned file among them. The digest and both gates (the
+  gate of an attempt and the promote gate) verify the signed closure as
+  `run.py start` does, once each: a program that no longer closes as its arm
+  ruling signed it counts nothing under a label, the digest says why and
+  exits 1, and the gates refuse before a row runs. A contract that no longer
+  loads is named (`the contract no longer loads: ...`) and the digest exits 1;
+  it is never `none yet`. Nor is any other failure while the digest is built:
+  a team file that no longer loads, receipts that are not records, a bug in the
+  digest itself: each is named (`the digest could not be built: <type>:
+  <message>`), the JSON carries `digest: refused`, and the verb exits 1.
+- **A verdict is the task's own, in this run, by its number.** `review.py`
+  reads a task's verdicts by their whole names (`<task>-<number>.json`, as
+  `review.py verdict` writes them) and takes the greatest number: never a
+  file whose name merely begins with the task's (`auth-docs-001.json` is
+  `auth-docs`', not `auth`'s), never by `signed_at` (two verdicts inside a
+  second, or a clock that steps back, would hand the task an older one). The
+  promote gate and the record's own check (`verify_record`) ask that the
+  verdict names this task and this run before anything else is read from it,
+  and refuse naming both; a signature that does not decode is a refusal that
+  says so, never a crash. The operator-evidence channel takes
+  `<run>/evidence/<task>.md`, that whole name and no other, in the pack and
+  in the brief. And `review.py verdict` without `--attempt` reads the task's
+  latest attempt by the ledger's order (the last row whose task matches and
+  whose directory exists, a review turn excepted), as `run.latest_attempt`
+  does: no directory listing orders anything (the M3 review's N14).
 - **Templates ship checks that can fail.** The starter's `docs` row went green
   on a four-byte file. Built: it now reads the document
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
   least 40 words of prose, no placeholder), so four bytes with a heading are
   red. The plan template's lint refuses a goal check that only asks that a
-  path exists, its forge plants that hollow beside the always-true one, and
-  its sample goals run tests. The research template's citation row is red on
+  path exists or holds a byte, its forge plants those hollows beside the
+  always-true one, and its sample goals run tests. The plan template's rows
+  carry no oracle and read `author-reachable`: what they read of the work is
+  the author's own plan, and the lint and the forge are the program's. Their
+  oracle used to name a `checks/` directory of the work repository that the
+  rows never read, so on any repository without one every row was VOID (the
+  M3 review's F9); the control is anchored by `expect_base_fail` instead, red
+  until a plan exists. The research template's citation row is red on
   a report with nothing to verify. Every shipped template's rows go red on
-  the hollow twin of an honest candidate (the first-level arms D8, D9, D10 of
+  the hollow twin of an honest candidate, the plan template's on a repository
+  with no `checks/` directory (the first-level arms D8, D9, D10 of
   `bin/contract.py`).
 
 What remains of this section: a receipt beats a note, which is the manager's
-`evidence.attach` (M4); and the gate's reading of the known red.
+`evidence.attach` (M4).
 
 ## 9. Default charters
 
@@ -686,6 +798,32 @@ control is removed.
 | Control | Threat | The test that breaks without it |
 |---|---|---|
 | credential broker | a prompt-injected worker exfiltrates the key | the canary walk, the topology drill, the broker selftest |
+| the one-line twin | a check that needs one byte, one line or any letter of a file the seal does not pin (`test -s`, `grep -q .`, `wc -c`, a one-liner counting bytes) went red on the empty twin and read `sealed` on any file with a body; the plan template's lint blessed it | rows `CT-line-body`, `CT-line-build`, `CT-line-run`, `CT-line-verdict`, `CT-line-label`, `CT-line-refuse`, `CT-line-kept`, `CT-line-receipt`, `CT-line-receipt-kept`, `PL-one-byte-shapes`, `PL-one-byte-measure`, `PL-forge-onebyte` (`test/evidence-check.py`, `test/plan-template-check.sh`, the first levels of `contract.py`, `run.py` and `derive.py`) |
+| the measured result: a control runs measured as the row it is, and the promote gate reads a measured result only | a control re-run bare files a green that overwrites the control's own verdict in the call log, a reviewed-only or a refused one, and the gate accepted it | rows `CT-control-measured`, `-reuse`, `-probe`, `-refused`, `CT-gate-measured`, `CT-gate-control-measured` (`test/evidence-check.py`) |
+| a row a verdict closes is never sealed: it pins nothing and writes no label | an external row claims an oracle it never runs and reads `sealed` | rows `CT-external-oracle`, `-label`, `-class`, `CT-label-reviewed`, `RV-human-verdict` |
+| no mutant is not a met floor | a floor above zero on a source the generator made no mutant of read green with nothing measured; the generator had no arithmetic, constant, loop or return to mutate | rows `CT-mut-no-mutant`, `CT-mut-wide`, `CT-mut-unmeasured-receipt`, `AM-wide-opt-in`, `AM-wide-arith`, `AM-wide-aug`, `AM-wide-const`, `AM-wide-loop`, `AM-wide-ret`, `AM-wide-kill` (`test/evidence-check.py`, arms F4b, F7, F2b; `scripts/ast-mutants.py --selftest`) |
+| the digest reads what the results earned | a digest that trusted the contract on disk read `sealed` for rows that had earned `reviewed-only`, counted a row added after the pass, and answered a refused contract with `none yet` and exit 0 | rows `CT-mix-passed`, `-missing`, `-named`, `RN-report-passed`, `RN-claims-earned`, `RN-receipts-why`, `RN-report-refused` |
+| a human row counts when its ruling verifies, once | any file that said `kind: row` counted as a signed ruling, and one signed row counted twice | rows `RN-digest-human`, `RN-human-verify`, `-shape`, `CT-mix-human-once` (`bin/run.py --selftest`, arm OP4c; `test/evidence-check.py`) |
+| every config a linter reads is sealed, and a linter is judged by its one-line twin | a config the candidate plants (a nested `ruff.toml`, an ignore file) silenced a sealed lint row; an honest one read `reviewed-only` on its empty twin | rows `CT-config-linters`, `CT-lint-twin`, `CT-lint-twin-run`, `DV-lint-twin`, `DV-hollow-body` (`test/evidence-check.py`; the first levels of `contract.py`, arm N4f, and `derive.py`, arm L5) |
+| the runner configs stay on every row's twin | a row with no oracle emptied them on its twin, the runner died there, and a hollow check kept `author-reachable` and slipped past the existence-class refusal | rows `CT-twin-configs`, `CT-config-names`, `CT-config-go` (`bin/contract.py --first-level`, arm N4h; `test/evidence-check.py`) |
+| the signed closure, verified at the digest and at both gates as at start | a program edited after the start, its rows swapped, still reported its labels and promoted | rows `CT-closure-verify`, `CT-promote-closure`, `RN-report-closure`, `RN-gate-closure` (`test/evidence-check.py`, arm N1f; `bin/run.py --selftest`, arms OP4f to OP4i) |
+| unknown is the weakest label | a derived row whose twin did not run kept `sealed` in the mix, a pin that failed left no record, and a task closed on rows nobody had measured | rows `CT-pin-twin-unrun-label`, `CT-gate-all-unknown`, `CT-promote-all-unknown`, `CT-held-record`, `RN-pin-twin-gate`, `RN-pin-error-record`, `RN-digest-unmeasured`: a row with `pin_twin is None` reads `reviewed-only` and is named (`test/evidence-check.py`, arms P2, P3, P5), and an all-unknown task passes neither the gate's evaluation nor the promote gate (arms P5b and N1g); the first level of `run.py`, arms FL2b3c and FL2b4 |
+| a refused contract is not `none yet` | a digest that could not load the contract answered `none yet` and exit 0: no mix, no known red, no refusal | row `RN-report-refused` (`bin/run.py --selftest`, arm OP4k) |
+| `test_paths` is tests | a `test_paths` entry naming source was kept whole on the hollow twin and shielded from mutation, so a row whose tests never called the code passed the floor | rows `CT-test-paths-named`, `CT-twin-tests-named`, `CT-test-named-any` (`test/evidence-check.py`, arms F7, F7b) |
+| the sample is sized from the candidate's own run | the twins' time was counted with the candidate's, a slow suite's sample was one known mutant, and it read as a measured floor | rows `CT-mut-sample-min`, `CT-mut-own-time`, `CT-mut-sampled-line` (`test/evidence-check.py`, arms F8, F8b, F8c, F9) |
+| the plan template runs on any repository | its rows' oracle named a `checks/` directory of the work repository that the rows never read, so on any repository without one every row was VOID, and the template ran nowhere but in its own arm | rows `FT-plan-oracle`, `FT-plan-control-anchor` (`bin/init.py --selftest`, arms E2, E3; `bin/contract.py --first-level`, arm D9, runs the rows green on such a repository) |
+| a git row is `reviewed-only`, forbid or not | a dummy `forbid` let a git row read `author-reachable`, `evaluate` printed the shape's label for a row that had run, and `done`'s effective count counted labels, not rows | rows `CT-git-reviewed`, `CT-git-shape`, `CT-git-line`, `CT-done-effective` (`test/evidence-check.py`, arms T3b, N5) |
+| a known red keeps the goal open | the words said "done means no new red", as if a row red at the base could stay red; a gate that skipped the baseline's rows would have made them true | row `CT-gate-known-red` (`test/evidence-check.py`, arm R11) |
+| the gate's verdict is the task's own, in this run, by its number | `latest` took any file whose name began with the task's (`auth-docs-001.json` for `auth`) and ordered by the clocks; the gate and the record's check never asked the verdict's task or run, so another task's green that named the candidate delivered; a signature that did not decode crashed the gate; the pack and the brief carried every `evidence/<task>.*.md`; the verb without `--attempt` ordered attempts by a directory listing | rows `RV-latest-exact`, `RV-latest-number`, `RV-verdict-task`, `RV-verdict-run`, `RV-sig-malformed`, `RV-pack-exact`, `SP-evidence-exact`, `RV-verdict-latest-attempt` (`bin/review.py --selftest`, arms B2b and N14a to N14f; `bin/spawn.py --selftest`, arm E9b) |
+| a mutant is killed by a test, never by the clock; the sample is sized with the deadline the run gives; no mutant outlives the wall | a mutant whose run timed out counted as a kill (a sealed pytest row's guard turned rc 124 into 1); the sample was sized as the row's whole deadline times a cap (37 mutants of 32 s = 1184 s against a wall of 600 s); the loop launched its last mutants past the wall | rows `CT-mut-clock`, `CT-mut-no-runner`, `CT-guard-keeps-clock`, `CT-mut-budget-deadline`, `CT-mut-wall-clamp`, `CT-mut-wall-after` (`test/evidence-check.py`, arms N6a, N6b, N6c) |
+| a row with `deps` mutates its step's own diff | on a row with `test_paths` and no oracle the floor was diffed from the pin, so the second task's floor was measured against the first task's source too | row `CT-floor-step-diff` (`test/evidence-check.py`, arm N7) |
+| three ways around the charter's floor close | under a charter floor an `expect_base_fail` row without `test_paths` got no floor; a decoy `test_paths` passed the base-fail proof on an rc that means no test ran (4, 2); a `TYPE_CHECKING` guard yielded a mutant nothing can kill | rows `CT-floor-needs-tests`, `CT-basefail-codes`, `AM-type-checking` (`test/evidence-check.py`, arms N8a to N8c) |
+| a kept result's receipt is the result it is | a result kept from the call log came back with no environment and no mutation line, so a second evaluation's digest read `environment_receipts=0` for a row that ran in one | rows `CT-receipt-env`, `CT-receipt-mutation` (`test/evidence-check.py`, arms N9, N9b), with `CT-line-receipt`, `CT-line-receipt-kept`, `CT-mut-unmeasured-receipt` and `CT-mix-receipt-twin`, whose needles follow the one helper |
+| a ruling's `not_after` and its run are law wherever it verifies | an arm ruling whose not-after had passed still verified and the closure check closed on it; a row ruling signed for run `r1` counted under run `r2` | rows `RL-not-after`, `RL-run-binding` (`bin/ruling.py --selftest`), `RN-row-ruling-run` (`bin/run.py --selftest`, arm OP4l), `CT-closure-run` (`test/evidence-check.py`, arm N10), with `RN-human-verify` and `CT-closure-verify`, whose needles follow the call that passes the run |
+| the digest names what the JSON names, and `start` says what it could not measure | the digest printed `reviewed_only_rows=2` and named no row; `start` said nothing of a baseline it could not measure; no row pinned the line that names the known red, nor the baseline's capture of a row it could not measure or of an error | rows `RN-digest-reviewed-rows`, `RN-start-unmeasured`, `RN-digest-unmeasured`, `RN-digest-known-red-line`, `RN-digest-unmeasured-json`, `RN-digest-error-json`, `RN-digest-unmeasured-lines`, `RN-unmeasured-error-line` (`bin/run.py --selftest`, arms OP4c, OP4j, OP4n); `RN-known-red-unmeasured`, `RN-known-red-error` (`bin/run.py --first-level`, arms FL2b3, FL2b3c) |
+| the digest fails closed | a team file that no longer loaded read `none yet; claims ride the contract's rows on the candidate` with exit 0, and receipts that were not records were dropped in silence | rows `RN-report-error`, `RN-report-error-rc`, `RN-receipts-records` (`bin/run.py --selftest`, arm OP4p) |
+| the contract's own seat-write fence holds on every path | `_seat_allowed_writes` answered `None` for a read-only seat, for a seat the team does not name, for a missing or broken team file (any exception swallowed), and `None` switched the check off | rows `CT-seat-readonly`, `CT-seat-team-raises` (`test/evidence-check.py`, arms N13a to N13c) |
+| `done` and `advance` refuse a program whose machine rows are all unknown | both verbs printed the unrun rows and exited 0, so a program nobody had measured at the pin read done while the promote gate refused the same task | rows `CT-done-all-unknown`, `CT-advance-all-unknown`, `CT-advance-stage-unknown` (`test/evidence-check.py`, arms N15, N15b, N15c) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
@@ -701,7 +839,7 @@ control is removed.
 
 | What | Why it is theatre | Re-homed in | Status |
 |---|---|---|---|
-| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; an existence-class anchor refuses; the shipped templates' rows go red on a hollow twin |
+| signing a plan whose rows cannot fail on wrong work | the signature certifies nothing about truth | M3 | built (M3): a row that cannot fail reads `reviewed-only` on its result, in the pack and in the digest; an existence-class anchor and a one-byte anchor refuse; the shipped templates' rows go red on the hollow twins |
 | refusing all network to a worker that holds no secret and delivers through the write gate | blocks work, not the threat | M2 | open |
 | human-only `review_red` after three tries | a person rubber-stamping an LLM's opinion at 2 AM | M4 | open |
 | re-arming to raise a budget | the owner as a budget clerk | M4 | open |
@@ -729,7 +867,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twin and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence. Open: the gate's reading of the known red, a receipt beats a note (M4) |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the two hollow twins (every body emptied, and every body one line of text) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract). Open: a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | in progress, first stage: the door is built. The seat that holds the operator role has `operator ctl` in its jail, six verbs go through it with their guards and one row of the call log per request, every refusal carries a stable code and its fix, and the plan's abuse table is written as arms (section 6). Open: the other eleven verbs, the stop law, the purse, the cell, the goal, the exit programs |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |

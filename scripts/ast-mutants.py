@@ -8,6 +8,20 @@ named in CLAIMS.md (`TCB_TARGETS`):
   bin/compose-fence.py, bin/untrusted-span-fence.py
 plus optional developer release-tooling (`DEV_TARGETS`: scripts/release-lint.py).
 
+The classes above are the base classes: the ones this script scores the
+harness with. `generate_for_source(..., wide=True)` adds the classes the
+evidence law's mutation floor measures a candidate's own tests with
+(bin/contract.py, docs/charter.md section 8): arithmetic swaps (`+`/`-`,
+`*`/`/`, also augmented), numeric constants (`n` becomes `n + 1`), a `for`
+loop that iterates nothing, and a `return` that returns `None`. Each is a
+mutant whose kill needs a test that checks what the code computes, not only
+that it ran. Left out, on purpose: string constants (a name, a key, an
+encoding or a format: its mutants crash whatever line runs, or change a
+message), `%`, `//` and `**` (type-changing noise, or a hang), lookups (no
+operator to flip), and statement deletion. The scoring (`list`, `score`)
+stays on the base classes, so CLAIMS.md's mutation report keeps its ids and
+counts.
+
 Test harnesses (`selftest`, `first_level`) and namespace process-kill sweeps
 (`_stop_namespace`, per test/neuters.py ROW POLICY) are excluded from mutation.
 When `bwrap` is functional on the host, mutants surviving `--selftest` are
@@ -84,6 +98,10 @@ CMP_SYMBOL = {
     ast.NotIn: "not in",
 }
 DIE_NAMES = frozenset({"die", "_void", "exit"})
+# the wide classes (generate_for_source(wide=True)): a binary operator swapped for its
+# neighbour, and the same swap on an augmented assignment
+ARITH_FLIP = {ast.Add: "-", ast.Sub: "+", ast.Mult: "/", ast.Div: "*"}
+ARITH_SYMBOL = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 TIMEOUT_S = 60
 FIRST_LEVEL_TIMEOUT_S = 180
 
@@ -115,6 +133,13 @@ def _in_excluded(lineno, ranges):
     return any(lo <= lineno <= hi for lo, hi in ranges)
 
 
+def _is_type_checking(test):
+    """`TYPE_CHECKING` or `typing.TYPE_CHECKING`: false at runtime, so a guard on it mutated to
+    `if False:` is the same code, a mutant no test can kill; the generator makes none of it."""
+    return ((isinstance(test, ast.Name) and test.id == "TYPE_CHECKING")
+            or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"))
+
+
 def _is_terminating_stmt(stmt):
     if isinstance(stmt, (ast.Raise, ast.Return)):
         return True
@@ -127,8 +152,34 @@ def _is_terminating_stmt(stmt):
     return False
 
 
-def generate_for_source(rel, src, limit=0):
-    """Return deterministic list of AST-valid mutant dicts for `src`."""
+def _operator_span(offs, raw, left, right, symbols):
+    """(start, end) of the operator between two operand nodes, when the text from the
+    left operand's end to the right operand's start is that operator alone (one line,
+    nothing else in between); else None."""
+    if left.end_lineno != right.lineno:
+        return None
+    _, l_end = _span_bytes(offs, left.lineno, left.col_offset, left.end_lineno, left.end_col_offset)
+    r_start, _ = _span_bytes(offs, right.lineno, right.col_offset, right.end_lineno, right.end_col_offset)
+    between = raw[l_end:r_start].decode("utf-8", "replace")
+    text = between.strip()
+    if text not in symbols:
+        return None
+    s_b = l_end + (len(between) - len(between.lstrip()))
+    return s_b, s_b + len(text.encode("utf-8"))
+
+
+def _constant_repl(node):
+    """A numeric constant's replacement, `n + 1`; None for anything else (a string, a
+    boolean, a complex number)."""
+    if not isinstance(node, ast.Constant) or isinstance(node.value, bool) or not isinstance(
+            node.value, (int, float)):
+        return None
+    return repr(node.value + 1)
+
+
+def generate_for_source(rel, src, limit=0, wide=False):
+    """Return deterministic list of AST-valid mutant dicts for `src`. `wide=True`
+    adds the wide classes (the module docstring says which, and why)."""
     tree = ast.parse(src, filename=rel)
     raw = src.encode("utf-8")
     offs = _line_offsets(src)
@@ -191,9 +242,34 @@ def generate_for_source(rel, src, limit=0):
         elif isinstance(node, ast.If) and not node.orelse and node.body \
                 and _is_terminating_stmt(node.body[0]) and node.test.end_lineno is not None:
             t = node.test
-            if not (isinstance(t, ast.Constant) and t.value is False):
+            if not (isinstance(t, ast.Constant) and t.value is False) and not _is_type_checking(t):
                 s_b, e_b = _span_bytes(offs, t.lineno, t.col_offset, t.end_lineno, t.end_col_offset)
                 candidates.append((t.lineno, t.col_offset, "guard_off", s_b, e_b, "False"))
+        # 6-10. the wide classes (the evidence law's floor): only when asked for
+        elif wide and isinstance(node, ast.BinOp) and type(node.op) in ARITH_FLIP:
+            span = _operator_span(offs, raw, node.left, node.right, {ARITH_SYMBOL[type(node.op)]})
+            if span:
+                candidates.append((node.lineno, node.col_offset, "arith", span[0], span[1],
+                                   ARITH_FLIP[type(node.op)]))
+        elif wide and isinstance(node, ast.AugAssign) and type(node.op) in ARITH_FLIP:
+            sym = ARITH_SYMBOL[type(node.op)] + "="
+            span = _operator_span(offs, raw, node.target, node.value, {sym})
+            if span:
+                candidates.append((node.lineno, node.col_offset, "aug", span[0], span[1],
+                                   ARITH_FLIP[type(node.op)] + "="))
+        elif wide and _constant_repl(node) is not None and node.end_lineno is not None:
+            s_b, e_b = _span_bytes(offs, node.lineno, node.col_offset, node.end_lineno, node.end_col_offset)
+            candidates.append((node.lineno, node.col_offset, "const", s_b, e_b, _constant_repl(node)))
+        elif wide and isinstance(node, ast.For) and node.iter.end_lineno is not None:
+            it = node.iter
+            s_b, e_b = _span_bytes(offs, it.lineno, it.col_offset, it.end_lineno, it.end_col_offset)
+            candidates.append((it.lineno, it.col_offset, "loop", s_b, e_b, "[]"))
+        elif wide and isinstance(node, ast.Return) and node.value is not None \
+                and not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool)) \
+                and node.value.end_lineno is not None:
+            v = node.value
+            s_b, e_b = _span_bytes(offs, v.lineno, v.col_offset, v.end_lineno, v.end_col_offset)
+            candidates.append((v.lineno, v.col_offset, "ret", s_b, e_b, "None"))
 
     candidates.sort(key=lambda x: (x[0], x[1], x[2], x[5]))
     short = pathlib.Path(rel).stem
@@ -495,6 +571,49 @@ def selftest():
         check(sc["killed"] >= 2 and sc["survived"] >= 1
               and sc["strict_kill_pct"] == round(100.0 * sc["killed"] / sc["total"], 2),
               f"C scorer kills tested mutants and reports strict_kill_pct: {sc}")
+
+    # D the wide classes come only when asked for (the evidence law's floor asks), each
+    # one a parseable change of exactly its span, in a fixed order
+    wide_src = ("def total(xs, rate):\n    t = 0\n    for x in xs:\n        t += x * rate\n"
+                "    return t\n\n\nRATE = 7\n")
+    ms_w = generate_for_source("bin/fx.py", wide_src, wide=True)
+    raw_w = wide_src.encode("utf-8")
+    check([(m["kind"], m["orig"], m["repl"]) for m in ms_w] == [
+        ("const", "0", "1"), ("loop", "xs", "[]"), ("aug", "+=", "-="), ("arith", "*", "/"),
+        ("ret", "t", "None"), ("const", "7", "8")]
+    and generate_for_source("bin/fx.py", wide_src) == []
+    and all(ast.parse(raw_w[:m["start_byte"]] + m["repl"].encode("utf-8") + raw_w[m["end_byte"]:])
+            for m in ms_w)
+    and generate_for_source("bin/fx.py", wide_src, wide=True) == ms_w,
+          f"D the wide classes come only when asked for, each a parseable change, deterministic: "
+          f"{[(m['kind'], m['orig'], m['repl']) for m in ms_w]}")
+    # what was left out stays out: a string constant, a lookup, %, // and ** make no wide
+    # mutant of their own (a return around them makes its own)
+    left = generate_for_source("bin/fx.py", 'S = "a"\nRATE = 7\n\n\ndef get(d, k):\n    return d[k]\n'
+                                '\n\ndef rest(a, b):\n    return a % b, a // b, a ** b\n', wide=True)
+    check(sorted(m["kind"] for m in left) == ["const", "ret", "ret"]
+          and all(m["orig"] != "S" for m in left),
+          f"D3 string constants, lookups, %, // and ** are left out: {[(m['kind'], m['orig']) for m in left]}")
+
+    # E a wide mutant is killed by a test that checks what the code computes, and survives
+    # one that only runs the line: its kill means something
+    for label, body, want_killed, want_survived in (
+            ("asserts", "    if area(2, 3) != 6:\n        ok = False\n", 2, 0),
+            ("only calls", "    area(2, 3)\n", 0, 2)):
+        with tempfile.TemporaryDirectory(prefix="amut-wide.") as td:
+            troot = pathlib.Path(td)
+            (troot / "bin").mkdir()
+            fx_w = ("#!/usr/bin/env python3\nimport sys\ndef area(w, h):\n    return w * h\n\n"
+                    "def selftest():\n    ok = True\n" + body +
+                    "    print('selftest: OK' if ok else 'selftest: FAIL')\n"
+                    "    return 0 if ok else 1\n\n"
+                    "if __name__ == '__main__' and '--selftest' in sys.argv:\n"
+                    "    sys.exit(selftest())\n")
+            (troot / "bin" / "fx.py").write_text(fx_w, encoding="utf-8")
+            sc_w = score_mutants(troot, generate_for_source("bin/fx.py", fx_w, wide=True), workers=2)
+        check(sc_w["total"] == 2 and sc_w["killed"] == want_killed and sc_w["survived"] == want_survived,
+              f"E a wide mutant's kill needs a test of the result ({label}): {sc_w['killed']} killed, "
+              f"{sc_w['survived']} survived of {sc_w['total']}")
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1

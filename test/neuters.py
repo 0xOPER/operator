@@ -502,7 +502,7 @@ NEUTERS = [
      '    task_ev = str(meta.get("task") or "")',
      '    task_ev = ""  # evidence never rides'),
     ("RV-evidence-pack", RV,
-     '            if not (name.startswith(str(task) + ".") and name.endswith(".md")):\n'
+     '            if name != f"{task}.md":\n'
      '                continue',
      '            if True:\n'
      '                continue  # evidence never rides the pack'),
@@ -932,7 +932,7 @@ NEUTERS = [
     # the verdict's signature VERIFIES at the gate (the fired proof: a
     # hand-written signed:true record delivered work)
     ("RV-sig-verify", RV,
-     "    why_not = verify_record(doc, rd)",
+     "    why_not = verify_record(doc, rd, task=task)",
      "    why_not = None  # the boolean is trusted"),
     # a reply's task name is ID_RE-checked (traversal closed)
     ("RN-reply-idre", RN,
@@ -1271,7 +1271,7 @@ NEUTERS = [
      '        if am.get("review_turn") is not True:',
      '        if False:', "bin/review.py --first-level"),
     ("CT-label-sealed", CT,
-     '    if ev in EVIDENCE:\n'
+     '    if ev in EVIDENCE or ev == REVIEWED_ONLY:\n'
      '        return ev\n'
      '    if row["kind"] == "ruling":\n'
      '        return "human"\n'
@@ -1430,6 +1430,29 @@ NEUTERS = [
     ("AM-skip-funcs", AM,
      'SKIP_FUNCS = frozenset({"selftest", "first_level", "_stop_namespace"})',
      'SKIP_FUNCS = frozenset()'),
+    # the wide classes (the evidence law's floor): each only when asked for, each a
+    # mutant whose kill needs a test of the result
+    ("AM-wide-opt-in", AM,
+     '        elif wide and isinstance(node, ast.BinOp) and type(node.op) in ARITH_FLIP:',
+     '        elif isinstance(node, ast.BinOp) and type(node.op) in ARITH_FLIP:'),
+    ("AM-wide-arith", AM,
+     '            span = _operator_span(offs, raw, node.left, node.right, {ARITH_SYMBOL[type(node.op)]})',
+     '            span = None'),
+    ("AM-wide-aug", AM,
+     '            span = _operator_span(offs, raw, node.target, node.value, {sym})',
+     '            span = None'),
+    ("AM-wide-const", AM,
+     '            candidates.append((node.lineno, node.col_offset, "const", s_b, e_b, _constant_repl(node)))',
+     '            pass'),
+    ("AM-wide-loop", AM,
+     '            candidates.append((it.lineno, it.col_offset, "loop", s_b, e_b, "[]"))',
+     '            pass'),
+    ("AM-wide-ret", AM,
+     '            candidates.append((v.lineno, v.col_offset, "ret", s_b, e_b, "None"))',
+     '            pass'),
+    ("AM-wide-kill", AM,
+     'ARITH_FLIP = {ast.Add: "-", ast.Sub: "+", ast.Mult: "/", ast.Div: "*"}',
+     'ARITH_FLIP = {ast.Add: "-", ast.Sub: "+", ast.Div: "*"}'),
     ("CE-zcode-review-door", CE,
      'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
      'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals")'),
@@ -1633,6 +1656,43 @@ NEUTERS = [
     ("RV-verdict-pack-req", RV,
      '        if not pack_p or not os.path.isfile(pack_p):',
      '        if False:  # unpacked candidate signs anyway'),
+    # --- the M3 review's N14: the gate's verdict is bound to what it names ---
+    # latest takes the file named for the task alone, by its whole name: another
+    # task's green (esc-docs-001.json for esc) delivered
+    ("RV-latest-exact", RV,
+     '            if not m or m.group("task") != task:',
+     '            if not m or not m.group("task").startswith(task):  # a prefix is enough'),
+    # and by its number, never by the clocks: two verdicts inside a second, the
+    # second on a clock that stepped back, read the older one as latest
+    ("RV-latest-number", RV,
+     '            if best is None or k >= best[0]:',
+     '            if best is None or doc.get("signed_at", "") >= best[2].get("signed_at", ""):  # the clock orders'),
+    # the verdict's own task is asked at the gate
+    ("RV-verdict-task", RV,
+     '    if doc.get("task") != task:\n        return f"it names task',
+     '    if False:  # any task\'s verdict opens the gate\n        return f"it names task'),
+    # and its run: a verdict given in another run refused, both runs named
+    ("RV-verdict-run", RV,
+     '    if doc.get("run") != run_name:',
+     '    if False:  # a verdict from any run opens the gate'),
+    # a signature that does not decode is a refusal, never a crash
+    ("RV-sig-malformed", RV,
+     '    except (ValueError, TypeError) as e:\n        return (f"its signature does not decode ({type(e).__name__}: "',
+     '    except (ValueError, TypeError) as e:\n        sig_bytes = b"not a signature"\n        if False:\n            return (f"its signature does not decode ({type(e).__name__}: "'),
+    # the pack takes <task>.md alone, never a name that begins with it
+    ("RV-pack-exact", RV,
+     '            if name != f"{task}.md":',
+     '            if not name.startswith(f"{task}."):  # any of the task\'s files'),
+    # the verb without --attempt reads the ledger's latest attempt, never a
+    # directory listing (sorted by name, r-999 came after r-1000)
+    ("RV-verdict-latest-attempt", RV,
+     '    for r in rows:\n        if r[2] != task:\n            continue',
+     '    for r in sorted(os.listdir(os.path.join(rd, "attempts"))):\n'
+     '        r = [r, "w", task, "0", "settled", ""]\n        if False:\n            continue'),
+    # and the brief takes <task>.md alone, as the pack does
+    ("SP-evidence-exact", SP,
+     '            if name != task_ev + ".md":',
+     '            if not name.startswith(task_ev + "."):  # any of the task\'s files'),
     ("RN-human-review-wait", RN,
      '            if who and (seats.get(who) or {}).get("human") is True:',
      '            if False:  # human-reviewed row falls into _promote',
@@ -2674,7 +2734,7 @@ NEUTERS = [
      '        rk = _PROV_RANK.get(labels.get(cur) or label_of(r), 0)',
      '        rk = _PROV_RANK.get(label_of(r), 0)', 'test/evidence-check.py'),
     ('CT-twin-unmeasured', CT,
-     '    return (rc != 0 or not twinnable(row) or "twin" in keys) and (\n'
+     '    return (rc != 0 or not twinnable(row) or all(m in keys for m in twin_marks(row))) and (\n'
      '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
      '    return True', 'test/evidence-check.py'),
     ('CT-twin-facts', CT,
@@ -2702,6 +2762,130 @@ NEUTERS = [
      '                            record_log=False, hollow=True)[0]',
      '            trc = 1',
      'bin/contract.py --first-level'),
+    # the one-line twin (the review's F1): a check that needs one byte of a file is red
+    # on the empty twin and green on the one-line one, so it is reviewed-only, never
+    # sealed, and an expect_base_fail one refuses; a green measured on one twin alone
+    # is not kept, and a receipt carries both verdicts
+    ('CT-line-body', CT,
+     '            if body:\n                os.write(fd, body)',
+     '            if False:\n                os.write(fd, body)', 'test/evidence-check.py'),
+    ('CT-line-build', CT,
+     '                         body=HOLLOW_LINE if hollow == "line" else b"")',
+     '                         body=b"")',
+     'test/evidence-check.py'),
+    ('CT-line-run', CT,
+     '            lrc = run_check(row, prog, repo, commit, arm, results, prog_key,\n'
+     '                            record_log=False, hollow="line")[0]',
+     '            lrc = None',
+     'test/evidence-check.py'),
+    ('CT-line-verdict', CT,
+     '        facts["line"] = LINE_GREEN if lrc == 0 else LINE_RED',
+     '        facts["line"] = LINE_RED', 'test/evidence-check.py'),
+    ('CT-line-label', CT,
+     '    if (facts or {}).get("line") == LINE_GREEN:\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    ('CT-line-refuse', CT,
+     '    elif lrc == 0 and row.get("expect_base_fail"):',
+     '    elif False:', 'test/evidence-check.py'),
+    ('CT-line-kept', CT,
+     'all(m in keys for m in twin_marks(row))',
+     '"twin" in keys', 'test/evidence-check.py'),
+    ('CT-line-receipt', CT,
+     '    for mark in TWIN_MARKS:\n        if mark in facts:\n            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS:\n        if mark == "twin" and mark in facts:\n'
+     '            rec[mark] = facts[mark]', 'test/evidence-check.py'),
+    ('CT-line-receipt-kept', CT,
+     '                kept_rec = measured_receipt({',
+     '                kept_rec = ({', 'test/evidence-check.py'),
+    # the plan template's lint names the one-byte shapes and measures the rest in a tree
+    # where every path holds one line (the engine's one-line twin, ahead of a candidate)
+    ('PL-one-byte-shapes', PL2,
+     '    return why\n',
+     '    return None\n', "test/plan-template-check.sh"),
+    ('PL-one-byte-measure', PL2,
+     '    return r.returncode == 0\n',
+     '    return False\n', "test/plan-template-check.sh"),
+    ('PL-forge-onebyte', PL,
+     '    for hollow in ONE_BYTE:',
+     '    for hollow in ():', "test/plan-template-check.sh"),
+    # a control is measured as the row it is (the review's N1): both twins, its base
+    # probe, filed under its own key and used again; a measured result is never
+    # re-run bare, and the promote gate reads measured results only
+    ('CT-control-measured', CT,
+     '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
+     '                                          prog_key, twin=True)',
+     '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
+     '                                          prog_key)', 'test/evidence-check.py'),
+    ('CT-control-reuse', CT,
+     '    if key in done and kept_result(crow, done[key][0], facts.get(key, {})):',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-control-probe', CT,
+     '    if crow.get("expect_base_fail"):\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(',
+     '    if False:\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(', 'test/evidence-check.py'),
+    ('CT-control-refused', CT,
+     '        if not bf_ok:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     '        if False:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     'test/evidence-check.py'),
+    ('CT-gate-measured', CT,
+     '        if hit is None or not kept_result(row, hit[0], facts.get((row["id"], cand_sha, arm), {})):',
+     '        if hit is None:', 'test/evidence-check.py'),
+    ('CT-gate-control-measured', CT,
+     '            if chit is None or crow is None or not kept_result(',
+     '            if chit is None or crow is None or kept_result(',
+     'test/evidence-check.py'),
+    # a verdict closes an external row (the review's N2): it pins nothing, writes no
+    # label, is never sealed or author-reachable, and its green is the verdict's class
+    ('CT-external-oracle', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(',
+     '        if False and kind == "run" and row.get("driver") == "external" and any(',
+     'test/evidence-check.py'),
+    ('CT-external-label', CT,
+     '            row["evidence"] = REVIEWED_ONLY\n        row.setdefault("ro", [])',
+     '            pass\n        row.setdefault("ro", [])', 'test/evidence-check.py'),
+    ('CT-label-reviewed', CT,
+     '    if ev in EVIDENCE or ev == REVIEWED_ONLY:',
+     '    if ev in EVIDENCE:', 'test/evidence-check.py'),
+    ('CT-external-class', CT,
+     '                ev = "human" if review_mod.human_verdict(repo_dir, rid) else REVIEWED_ONLY',
+     '                ev = "sealed"', 'test/evidence-check.py'),
+    ('RV-human-verdict', RV,
+     '    return (seats.get(who) or {}).get("human") is True',
+     '    return False', "bin/review.py --selftest"),
+    # the linters' configs and twin (the M3 review's N3): every config the tools read is
+    # sealed in a row's export, and a linter or a type check runs the one-line twin alone
+    ('CT-lint-twin', CT,
+     '    if row["id"] in LINT_IDS:\n        return ("line",)',
+     '    if False:\n        return ("line",)', 'test/evidence-check.py'),
+    ('CT-lint-twin-run', CT,
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)):',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-config-linters', CT,
+     '    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",\n'
+     '    ".gitignore", "**/.gitignore", ".ignore", "**/.ignore",\n'
+     '    ".prettierignore", "**/.prettierignore",\n'
+     '    ".flake8", "mypy.ini", ".mypy.ini", "clippy.toml", ".clippy.toml",\n'
+     '    ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",',
+     '    ".mypy.ini",', 'test/evidence-check.py'),
+    ('DV-lint-twin', DV,
+     '        body = b"" if "twin" in contract_mod.twin_marks(row) else contract_mod.HOLLOW_LINE',
+     '        body = b""', 'bin/derive.py --first-level'),
+    ('DV-hollow-body', DV,
+     '    empty = git("hash-object", "-w", "--stdin", stdin=body).strip()',
+     '    empty = git("hash-object", "-w", "--stdin", stdin=b"").strip()'),
+    # the runner configs stay on every row's twin (the M3 review's N4): emptied, they
+    # killed the runner on the twin of a row with no oracle, and a hollow check kept its
+    # label; go's module and sums are runner configs
+    ('CT-twin-configs', CT,
+     '        keep = ([p for p, t in resolved_oracles if t == "blob"] + runner_configs_present(exp_files),',
+     '        keep = ([p for p, t in resolved_oracles if t == "blob"],',
+     'test/evidence-check.py'),
+    ('CT-config-names', CT,
+     '    return sorted(p for p in files if rx.fullmatch(p))',
+     '    return []', 'test/evidence-check.py'),
+    ('CT-config-go', CT,
+     '    "go.mod", "go.sum",\n)',
+     '    "go.sum",\n)', 'test/evidence-check.py'),
     ('RV-reviewed-only-note', RV,
      '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
      '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',
@@ -2734,7 +2918,7 @@ NEUTERS = [
      '    for rid in unanchored:\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "',
      '    for rid in ():\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "', 'test/evidence-check.py'),
     ('CT-exist-wired', CT,
-     '        rc, facts, note = judge_twin(row, rc, trc)',
+     '        rc, facts, note = judge_twin(row, rc, trc, lrc)',
      '        rc, facts, note = rc, ({"twin": TWIN_RED} if trc == 0 else {}), b""',
      'bin/contract.py --first-level'),
 
@@ -2774,8 +2958,9 @@ NEUTERS = [
      '                row["mutation_floor"] = float(charter_floor)',
      '                pass', 'test/evidence-check.py'),
     ('CT-mut-cap', CT,
-     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))',
-     '    return rung, max(1, MUTATION_WALL // max(1, int(2 * rung)))', 'test/evidence-check.py'),
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung)))',
+     '    return rung, max(1, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung))',
+     'test/evidence-check.py'),
     ('CT-mut-sample', CT,
      '    return [mutants[i] for i in sorted({round(i * last / (n - 1)) for i in range(n)})]',
      '    return mutants[-n:]', 'test/evidence-check.py'),
@@ -2801,9 +2986,135 @@ NEUTERS = [
      '        if False and twin and record_log and rc == 0 and row.get("mutation_floor") is not None:',
      'bin/contract.py --first-level'),
     ('CT-mut-wall', CT,
-     '        if time.monotonic() - t0 > MUTATION_WALL:',
-     '        if False:',
-     'bin/contract.py --first-level'),
+     '        if left <= WALL_GRACE:',
+     '        if False:', 'test/evidence-check.py'),
+    # no mutant is not a met floor (the review's F2): a floor above zero on a source the
+    # generator makes no mutant of is red and says so; the floor's generator carries the
+    # wide classes (arithmetic, constants, loops, returns) beside the comparisons and guards
+    ('CT-mut-no-mutant', CT,
+     '    if not muts:\n        if floor > 0:',
+     '    if not muts:\n        if False:', 'test/evidence-check.py'),
+    ('CT-mut-wide', CT,
+     'out.extend(gen.generate_for_source(rel, raw.decode("utf-8"), wide=True))',
+     'out.extend(gen.generate_for_source(rel, raw.decode("utf-8")))', 'test/evidence-check.py'),
+    ('CT-mut-unmeasured-receipt', CT,
+     '    elif facts.get("unmeasured") == "no-mutant":',
+     '    elif False:', 'test/evidence-check.py'),
+    # a kept result's receipt is the result it is (the M3 review's N9): one helper derives a
+    # receipt's measured keys from the facts, for the fresh path and the kept path
+    ('CT-receipt-env', CT,
+     '        rec["env"] = facts["env"]',
+     '        pass', 'test/evidence-check.py'),
+    ('CT-receipt-mutation', CT,
+     '    if "killed" in facts:\n        rec["mutation"] = (f"{facts[\'killed\']} of {facts[\'mutants\']} mutants killed"',
+     '    if False:\n        rec["mutation"] = (f"{facts[\'killed\']} of {facts[\'mutants\']} mutants killed"',
+     'test/evidence-check.py'),
+    # the sample is sized from the candidate's own run, before any twin, and a sample
+    # under five is red (the M3 review's F8); the line says sampled=
+    ('CT-mut-sample-min', CT,
+     '    if n < MUTANT_SAMPLE_MIN:',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-mut-own-time', CT,
+     "        t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)",
+     "        t_c = (time.monotonic() - t_run) * 21", 'test/evidence-check.py'),
+    ('CT-mut-sampled-line', CT,
+     '                     + (f" sampled={rfacts[\'sampled\']}" if rfacts.get("sampled") else "")',
+     '                     + ""', 'test/evidence-check.py'),
+    # the plan template runs on any repository (the M3 review's F9): its rows carry no
+    # oracle and read author-reachable; one named a checks/ of the work repository that
+    # the rows never read, so on a repository without one every row was VOID
+    ('FT-plan-oracle', 'profiles/templates/plan/contract.toml',
+     'goals_lint.py plan.md"\nevidence = "author-reachable"\n',
+     'goals_lint.py plan.md"\noracle = ["checks"]\n', 'bin/init.py --selftest'),
+    ('FT-plan-control-anchor', 'profiles/templates/plan/contract.toml',
+     'expect_base_fail = true', 'expect_base_fail = false', 'bin/init.py --selftest'),
+    # a git row is reviewed-only, forbid or not (the M3 review's N5): a dummy forbid used to
+    # read author-reachable, evaluate printed the shape's label for a require-only row, and
+    # `done`'s effective count counted distinct labels, not rows
+    ('CT-git-reviewed', CT,
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    if (facts or {}).get("twin")',
+     '    if row["kind"] == "git":\n'
+     '        return row.get("evidence")\n'
+     '    if (facts or {}).get("twin")', 'test/evidence-check.py'),
+    ('CT-git-shape', CT,
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
+     '    if False:\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
+     'test/evidence-check.py'),
+    ('CT-git-line', CT,
+     '            lines.append(f"{\'green\' if rc == 0 else \'red\':6} {rid} git evidence={result_evidence(row, rc)} "',
+     '            lines.append(f"{\'green\' if rc == 0 else \'red\':6} {rid} git evidence={ev} "',
+     'test/evidence-check.py'),
+    ('CT-done-effective', CT,
+     '          f"(effective: {label_line(effs)})")',
+     '          f"(effective: {label_line(set(effs))})")', 'test/evidence-check.py'),
+    # a known red keeps the goal open (ruling 11): the gate decides on the result and never
+    # reads the baseline; the words used to promise "no new red"
+    # a ruling's own limits are law wherever it verifies (the M3 review's N10): its not-after
+    # and the run it was signed for, in ruling.verify_one, asked with the run's name by the
+    # closure check and by the digest's row rulings
+    ('RL-not-after', RT,
+     '        if time.time() > ends:\n            raise Refused(f"{name}: the ruling passed its not-after {doc[\'not_after\']}; re-sign it")',
+     '        if False:\n            raise Refused(f"{name}: the ruling passed its not-after {doc[\'not_after\']}; re-sign it")'),
+    ('RL-run-binding', RT,
+     '    if run_name is not None and doc.get("run") and doc["run"] != run_name:',
+     '    if False:'),
+    ('RN-row-ruling-run', RN,
+     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
+     '                ruling_mod.verify_one(prog, fn, doc)'),
+    ('CT-closure-run', CT,
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
+     '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),
+    # the contract's own seat-write fence returns a list on every path (the M3 review's N13):
+    # a seat that may write nothing writes nothing; a team file that does not load raises
+    ('CT-seat-readonly', CT,
+     '    return list((seats_doc.get(row["seat"]) or {}).get("write") or [])',
+     '    return list((seats_doc.get(row["seat"]) or {}).get("write")) if (seats_doc.get(row["seat"]) or {}).get("write") else None',
+     'test/evidence-check.py'),
+    ('CT-seat-team-raises', CT,
+     '    except team_mod.Finding as e:\n        raise Finding(f"the team no longer loads: {e}")',
+     '    except team_mod.Finding:\n        return None', 'test/evidence-check.py'),
+    ('CT-gate-known-red', CT,
+     '        elif hit[0] != 0:\n            failed.append(f"{row[\'id\']}(rc={hit[0]})")',
+     '        elif hit[0] != 0 and row["id"] not in (rdoc.get("known_red") or []):\n'
+     '            failed.append(f"{row[\'id\']}(rc={hit[0]})")', 'test/evidence-check.py'),
+    # the clock, the sample and the wall (the M3 review's N6): a timed-out mutant is no kill, the
+    # sample is the wall over one mutant's deadline, a mutant is cut to the wall's room, and the
+    # wall is read after the loop
+    ('CT-mut-clock', CT,
+     '        elif rc_m in (124, 125):',
+     '        elif False:', 'test/evidence-check.py'),
+    ('CT-mut-no-runner', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif False:', 'test/evidence-check.py'),
+    ('CT-guard-keeps-clock', CT,
+     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok:', 'test/evidence-check.py'),
+    ('CT-mut-budget-deadline', CT,
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung)))',
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))',
+     'test/evidence-check.py'),
+    ('CT-mut-wall-clamp', CT,
+     '        budget = int(max(1, min(deadline, left - WALL_GRACE)))',
+     '        budget = deadline', 'test/evidence-check.py'),
+    ('CT-mut-wall-after', CT,
+     '    if spent > MUTATION_WALL + WALL_GRACE:',
+     '    if False:', 'test/evidence-check.py'),
+    # a row with deps mutates its step's own diff (the M3 review's N7)
+    ('CT-floor-step-diff', CT,
+     '            base = _step_parent_of(repo, pin, commit)\n',
+     '            base = pin\n', 'test/evidence-check.py'),
+    # three ways around the charter's floor (the M3 review's N8): an expect_base_fail row that
+    # names no tests, a decoy test_paths on a code that means the runner did not run, and a
+    # guard already false at runtime
+    ('CT-floor-needs-tests', CT,
+     '        elif charter_floor is not None and row.get("expect_base_fail"):',
+     '        elif False:', 'test/evidence-check.py'),
+    ('CT-basefail-codes', CT,
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):',
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (5, 126, 127):', 'test/evidence-check.py'),
+    ('AM-type-checking', AM,
+     '            if not (isinstance(t, ast.Constant) and t.value is False) and not _is_type_checking(t):',
+     '            if not (isinstance(t, ast.Constant) and t.value is False):', 'test/evidence-check.py'),
 
     # --- the evidence mix (M3): the digest and each task's line count what the rows'
     # results earned -- sealed, author-reachable, reviewed-only, human, environment
@@ -2822,8 +3133,8 @@ NEUTERS = [
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]',
      '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k) and k != REVIEWED_ONLY]', 'test/evidence-check.py'),
     ('CT-mix-receipt-twin', CT,
-     '            if "twin" in rfacts:\n                rec["twin"] = rfacts["twin"]',
-     '            if False:\n                rec["twin"] = rfacts["twin"]', 'test/evidence-check.py'),
+     '    for mark in TWIN_MARKS:\n        if mark in facts:\n            rec[mark] = facts[mark]',
+     '    for mark in ():\n        if mark in facts:\n            rec[mark] = facts[mark]', 'test/evidence-check.py'),
     ('DV-derived-ids', DV,
      'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
      'DERIVED_IDS = frozenset(("tests.unittest", "make.test", "make.check",'),
@@ -2836,12 +3147,65 @@ NEUTERS = [
     ('RN-digest-done', RN,
      '                        done_mix[k] += task_mixes[t["task"]][k]',
      '                        pass'),
+    # a human row counts when its ruling verifies (the review's F4): every `row` ruling
+    # on disk is verified with ruling.verify_one over the base it closed over, what does
+    # not verify is dropped and named, and a ruling row is counted once
+    ('RN-human-verify', RN,
+     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
+     '                pass'),
     ('RN-digest-human', RN,
-     '            done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)',
-     '            done_mix["human"] += 0'),
+     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            failed.append((fn, str(e)))\n'
+     '            continue',
+     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            pass'),
+    ('RN-human-shape', RN,
+     '            if "sig" not in doc or "closure_bytes" not in doc:',
+     '            if False:'),
+    ('CT-mix-human-once', CT,
+     '                if signed is None or row["id"] in signed:\n                    counts["human"] += 1',
+     '                if signed is None or row["id"] in signed:\n                    counts["human"] += 2',
+     'test/evidence-check.py'),
     ('RN-digest-reviewed', RN,
      '            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)',
      '            reviewed_only = []'),
+    # the digest reads what the results earned (the review's F3): once a task has passed a
+    # row with no receipt is named and not counted by its shape, a passed task with no
+    # readable receipts counts nothing and says why, and the claims line counts the labels
+    # the receipts earned, never the contract's shape
+    ('CT-mix-passed', CT,
+     '        if rec is None and passed:',
+     '        if rec is None and passed and row["kind"] == "ruling":', 'test/evidence-check.py'),
+    ('CT-mix-missing', CT,
+     '    if passed and missing and any(r["kind"] != "ruling" and r.get("driver") != "external" for r in rows):',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-mix-named', CT,
+     '    if no_receipt:\n        mix["no_receipt"] = no_receipt',
+     '    if False:\n        mix["no_receipt"] = no_receipt', 'test/evidence-check.py'),
+    ('RN-report-passed', RN,
+     '                                                         missing=why)',
+     '                                                         passed=False, missing="")'),
+    ('RN-claims-earned', RN,
+     '                f"tasks_done={n_done}/{len(ts)} sealed_rows={sealed_ran} "',
+     '                f"tasks_done={n_done}/{len(ts)} sealed_rows={ev_counts[\'sealed\']} "'),
+    ('RN-receipts-why', RN,
+     '    if not os.path.isfile(cpath):\n        return [], f"attempts/{aid} holds no contract.json"',
+     '    if not os.path.isfile(cpath):\n        return [], ""'),
+    # the signed closure, verified as start verifies it (the review's F3): a program that
+    # no longer closes as armed counts nothing in the digest, which exits 1; the gate of
+    # an attempt and the promote gate refuse before a row runs
+    ('CT-closure-verify', CT,
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
+     '            pass', 'test/evidence-check.py'),
+    ('CT-promote-closure', CT,
+     '    why = closure_why(prog, rd)\n    if why:',
+     '    why = closure_why(prog, rd)\n    if False:', 'test/evidence-check.py'),
+    ('RN-report-closure', RN,
+     '            closure = _ct_mod.closure_why(prog, rd)',
+     '            closure = None'),
+    ('RN-gate-closure', RN,
+     '    closure = contract_mod.closure_why(prog, rd)\n    if closure:',
+     '    closure = contract_mod.closure_why(prog, rd)\n    if False:'),
     ('RN-digest-known-red', RN,
      '            known_red = run.get("known_red") or []',
      '            known_red = []'),
@@ -2942,20 +3306,121 @@ NEUTERS = [
     ('CT-pin-twin-say', CT,
      '    if unrun:\n        print(twin_unrun_line(unrun))',
      '    if False:\n        print(twin_unrun_line(unrun))', 'test/evidence-check.py'),
+    # unknown is the weakest label (the M3 review's F5): a derived row whose twin did not
+    # run at the pin, or whose baseline was not measured, is reviewed-only and named; the
+    # record is held as empty, never absent; a task cannot close on evidence that is all unknown
+    ('CT-pin-twin-unrun-label', CT,
+     '    if "pin_twin" in row and row["pin_twin"] is None:',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-gate-all-unknown', CT,
+     '        if unknown:\n            all_ok = False\n',
+     '        if False:\n            all_ok = False\n', 'test/evidence-check.py'),
+    ('CT-promote-all-unknown', CT,
+     '    unknown = all_unknown(mrows)\n    if unknown:',
+     '    unknown = all_unknown(mrows)\n    if False:', 'test/evidence-check.py'),
+    ('CT-held-record', CT,
+     '    return rec if isinstance(rec, dict) else {}',
+     '    return rec if isinstance(rec, dict) else None', 'test/evidence-check.py'),
+    # advance and done refuse a program whose machine rows are all unknown, as the gate
+    # does (the M3 review's N15: both printed the unrun rows and exited 0): the whole
+    # program, before a repository is even asked for, and the stage advance evaluates
+    ('CT-done-all-unknown', CT,
+     '    if unknown:\n        _refuse_all_unknown("done", unknown)',
+     '    if False:\n        _refuse_all_unknown("done", unknown)', 'test/evidence-check.py'),
+    ('CT-advance-all-unknown', CT,
+     '    unknown = all_unknown(contract["rows"])\n    if unknown:\n        _refuse_all_unknown("advance", unknown)',
+     '    unknown = all_unknown(contract["rows"])\n    if False:\n        _refuse_all_unknown("advance", unknown)',
+     'test/evidence-check.py'),
+    ('CT-advance-stage-unknown', CT,
+     '    unknown = all_unknown(rows)\n    if unknown:\n        _refuse_all_unknown("advance", unknown)',
+     '    unknown = all_unknown(rows)\n    if False:\n        _refuse_all_unknown("advance", unknown)',
+     'test/evidence-check.py'),
+    ('RN-pin-error-record', RN,
+     '        return {"known_red_error": str(e)[:200], "derived_hollow": {}}',
+     '        return {"known_red_error": str(e)[:200]}', 'bin/run.py --first-level'),
+    ('RN-digest-unmeasured', RN,
+     '           for rid_u, why_u in sorted((baseline.get("known_red_unmeasured") or {}).items())]',
+     '           for rid_u, why_u in ()]'),
+    # the digest names what the JSON names, and start says what it could not measure (the M3
+    # review's N11)
+    ('RN-digest-reviewed-rows', RN,
+     '                print(f"  reviewed-only rows: {\' \'.join(doc[\'reviewed_only_rows\'])}")',
+     '                pass'),
+    ('RN-start-unmeasured', RN,
+     '        for ln_u in _unmeasured_lines(baseline):\n            print(ln_u)',
+     '        for ln_u in ():\n            print(ln_u)'),
+    # ... every line of it, and the two older decisions it stands on (the reviewer's step
+    # 8): the digest's line that names the known red; the JSON's copy of a baseline that
+    # was not measured and of one that could not be; the digest's own unmeasured lines;
+    # the whole baseline's error sentence; and the baseline's capture of both
+    ('RN-digest-known-red-line', RN,
+     '            if doc["known_red"]:\n                print("  known red at the base (the derived baseline; each is still a red at "',
+     '            if False:\n                print("  known red at the base (the derived baseline; each is still a red at "'),
+    ('RN-digest-unmeasured-json', RN,
+     '            if run.get("known_red_unmeasured"):\n                doc["known_red_unmeasured"] = run["known_red_unmeasured"]',
+     '            if False:\n                doc["known_red_unmeasured"] = run["known_red_unmeasured"]'),
+    ('RN-digest-error-json', RN,
+     '            if run.get("known_red_error"):\n                doc["known_red_error"] = run["known_red_error"]',
+     '            if False:\n                doc["known_red_error"] = run["known_red_error"]'),
+    ('RN-digest-unmeasured-lines', RN,
+     '            for ln_u in _unmeasured_lines(doc):\n                print("  " + ln_u)',
+     '            for ln_u in _unmeasured_lines(doc):\n                pass  # the lines are built and not said'),
+    ('RN-unmeasured-error-line', RN,
+     '    if baseline.get("known_red_error"):\n        out.append(f"the baseline could not be measured: {baseline[\'known_red_error\']}")',
+     '    if False:\n        out.append(f"the baseline could not be measured: {baseline[\'known_red_error\']}")'),
+    ('RN-known-red-unmeasured', RN,
+     '    if quiet:\n        doc["known_red_unmeasured"] = quiet',
+     '    if False:\n        doc["known_red_unmeasured"] = quiet', 'bin/run.py --first-level'),
+    ('RN-known-red-error', RN,
+     '    except (_dv_mod.Void, OSError) as e:\n'
+     '        # the record is held as empty, never absent: every derived row reads as a twin\n'
+     '        # that did not run (the M3 review\'s F5)\n'
+     '        return {"known_red_error": str(e)[:200], "derived_hollow": {}}',
+     '    except (_dv_mod.Void, OSError) as e:\n'
+     '        # the record is held as empty, never absent: every derived row reads as a twin\n'
+     '        # that did not run (the M3 review\'s F5)\n'
+     '        return {"derived_hollow": {}}  # the error is not kept', 'bin/run.py --first-level'),
+    # the digest fails closed (the M3 review's N12): any other failure while it is built is
+    # refused by name, and the verb exits 1; receipts that are not records are that failure
+    ('RN-report-error', RN,
+     '            doc["claims"] = f"the digest could not be built: {type(e).__name__}: {str(e)[:200]}"',
+     '            doc["claims"] = "none yet; claims ride the contract\'s rows on the candidate"'),
+    ('RN-report-error-rc', RN,
+     '                 or doc.get("digest") == "refused") else 0',
+     '                 or False) else 0'),
+    ('RN-receipts-records', RN,
+     '            return [], f"attempts/{aid}/contract.json holds receipts that are not records"',
+     '            return cdoc["receipts"], ""'),
+    # a refused contract is not "none yet" (the M3 review's F6): named, and the digest exits 1
+    ('RN-report-refused', RN,
+     '            doc["claims"] = f"the contract no longer loads: {e}"',
+     '            raise'),
+    # test_paths is tests (the M3 review's F7): load refuses an entry that is not
+    # test-named, and the twin keeps only what is
+    ('CT-test-paths-named', CT,
+     '                if not test_named_entry(p):',
+     '                if False:', 'test/evidence-check.py'),
+    ('CT-twin-tests-named', CT,
+     '    return [p for p in test_paths or () if test_named_entry(p)]',
+     '    return list(test_paths or ())', 'test/evidence-check.py'),
+    ('CT-test-named-any', CT,
+     '    if TEST_FILE_RE.search(entry):\n        return True\n    import derive\n    name = entry.rsplit("/", 1)[-1]',
+     '    if True:\n        return True\n    import derive\n    name = entry.rsplit("/", 1)[-1]',
+     'test/evidence-check.py'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),
     ('RN-pin-twin-next', RN,
-     '    ct = _ct_mod.load(prog, hollow=load_run(rd).get("derived_hollow"))',
+     '    ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(load_run(rd)))',
      '    ct = _ct_mod.load(prog)', 'bin/run.py --first-level'),
     ('RN-pin-twin-report', RN,
-     '            ct = _ct_mod.load(prog, hollow=run.get("derived_hollow"))',
-     '            ct = _ct_mod.load(prog)', 'bin/run.py --first-level'),
+     '    ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))',
+     '    ct = _ct_mod.load(prog)', 'bin/run.py --first-level'),
     ('RN-pin-twin-rows', RN,
      '                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})',
      '                and False})', 'bin/run.py --first-level'),
     ('RN-pin-twin-gate', RN,
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=run.get("derived_hollow"))',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))',
      '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None)', 'bin/run.py --first-level'),
     ('RV-pin-twin-note', RV,
      '                if "pin_twin" in r and r["pin_twin"] is None:',

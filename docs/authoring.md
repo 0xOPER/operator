@@ -303,7 +303,12 @@ and closes with it: a run in flight is killed.
 
 When signing an arm ruling (`bin/operator.sh ruling sign <dir> --kind arm`),
 you can also bind it to a single run (`--run <name>`) and/or an expiry time
-(`--not-after <UTC ISO-8601>`).
+(`--not-after <UTC ISO-8601>`). Both are law wherever the ruling verifies, not
+only at the run's start: a ruling past its not-after refuses at the digest and
+at both gates (`passed its not-after <date>; re-sign it`), and a ruling signed
+for another run is refused there and dropped from the digest's human rows,
+named (`ruling not verified: <file>: the ruling binds run 'r1', not 'r2'`). A
+row ruling takes the same two limits.
 
 Rows with the same seat, stage and deps form ONE task: one attempt, one
 delivery, one review.
@@ -367,7 +372,11 @@ diff_base = "step"                  # git rows only: "step" (commit^1, default) 
 
 *(Note: `driver = "external"` routes a `run` row through an external verdict
 gate and cannot be combined with `cmd` on the same row; `bin/contract.py`
-refuses both together.)*
+refuses both together. A verdict closes such a row, so it takes no `oracle`,
+`oracle_from` or `evidence` either: validate refuses each, the fix named. It is
+never sealed and never author-reachable, and its green is the verdict's own
+class: `human` when a person's signed verdict verifies, `reviewed-only`
+otherwise.)*
 
 ### The evidence label
 
@@ -388,34 +397,56 @@ The default derives from the shape, and an explicit label that lies refuses:
   `control` twin (itself anchored by `oracle` or `expect_base_fail`) or
   `expect_base_fail = true` (optionally with `test_paths = ["tests"]` to
   transplant newly authored candidate tests onto `CONTRACT_PIN` and verify
-  they fail on the unpatched base) is how such a row anchors. A row with
+  they fail on the unpatched base) is how such a row anchors. `test_paths`
+  names tests: a test file (`test_*.py`, `*_test.py`, `conftest.py`, and the
+  test files of the languages `derive` knows), or a directory under a test
+  directory (`test`, `tests`, `__tests__`, `spec`, `specs`, `e2e`). Validate
+  refuses anything else: a path named there is kept whole on the hollow twin
+  and never mutated, so it cannot be the work under check. A row with
   neither is not a finding: `bin/operator.sh contract lint` names it, and it
-  carries `reviewed-only` unless its hollow twin stays red.
+  carries `reviewed-only` unless its hollow twins stay red. An `oracle` names
+  paths of the pinned tree that the row's check reads, and nothing else: a
+  check the program holds (`$PROG/checks/...`) reading the author's own work
+  has none and is `author-reachable`. The plan template's rows are that shape,
+  which is why the template runs on any repository (the M3 review's F9).
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
 - **reviewed-only** -- no row writes this one; the engine sets it on a result.
-  Every green `run` row runs once more against a hollow twin of the candidate:
-  the same export with every body the seal does not pin emptied (the oracle, the
-  runner configs and the row's own `test_paths` stay). A row that stays green
-  cannot fail on wrong work, so its result carries `reviewed-only` (`twin=hollow-green`
-  in the call log), its receipts say so, the reviewer's pack says so beside the
-  row, and every task that rests on the row is only as strong as it. A `git` row
-  that only `require`s paths is its own hollow twin. The label changes no exit
-  code and blocks no promotion; `evidence = "reviewed-only"` in a row refuses.
+  Every green `run` row runs once more against two hollow twins of the
+  candidate: the same export with every body the seal does not pin emptied, and
+  again with every body replaced by one line of text (the oracle, the runner
+  configs and the row's own `test_paths` stay, on every row). A row that stays
+  green on either
+  cannot fail on wrong work, so its result carries `reviewed-only`
+  (`twin=hollow-green` or `line=line-green` in the call log), its receipts say
+  so, the reviewer's pack says so beside the row, and every task that rests on
+  the row is only as strong as it. A linter or a type check among the derived
+  rows (`lint.ruff`, `lint.flake8`, `type.mypy`, `type.tsc`, `lint.cargo`,
+  `vet.go`) runs the one-line twin alone: nothing is wrong with an empty file,
+  and its empty twin said nothing. A `git` row is its own hollow twin,
+  `forbid` or not: its check reads the diff's paths, the same whatever the
+  bodies hold (the M3 review's N5). The label changes no exit code and blocks no promotion;
+  `evidence = "reviewed-only"` in a row refuses.
 
 ### The twin law (`control`) and differential falsifiability (`expect_base_fail`)
 
 A `control` row runs the CHECKER'S own inputs through the same check. A control
 that can't fail proves nothing, so a row whose control is red or hollow fails
-its own row -- the twin must be alive, not present. Alternatively, setting
+its own row -- the twin must be alive, not present. The engine measures a
+control as the row it is: its base probe when it claims `expect_base_fail`,
+then its check with both hollow twins, filed in the call log under the
+control's own id with the verdicts it earned; a result already measured is
+used again and never re-run bare, and the promote gate (`gate_task_green`)
+counts a measured result only, a control's as a row's. Alternatively, setting
 `expect_base_fail = true` on a `run` row enforces a two-point differential
 gate: the engine runs `cmd` on `CONTRACT_PIN` first and refuses as vacuous if
 it exits 0 on the unmodified base commit before requiring exit 0 on the
 candidate.
 
 `expect_base_fail` is a claim about *why* the check fails on the base, and the
-engine measures it: a green row also runs against its hollow twin, and a row
-that stays green there fails on the base only because a path is new. Such a
-row refuses with the verdict filed beside it (`twin=hollow-green`, rc 1),
+engine measures it: a green row also runs against each hollow twin, and a row
+that stays green there fails on the base only because a path is new, or a file
+has no body. Such a row refuses with the verdicts filed beside it
+(`twin=hollow-green`, or `twin=hollow-red` with `line=line-green`; rc 1),
 naming the two honest ways out: anchor the row with a `control` twin, or drop
 `expect_base_fail` and let the row carry the `reviewed-only` label. Validate
 refuses the one shape that is existence-class by construction, a bare `test`
@@ -429,23 +460,47 @@ line of a new file passes it and is weakness for the review to read.
 
 A row with `test_paths` may set `min_mutation_kill = 0.5`: the engine makes the
 mutants of the candidate's changed Python source with `scripts/ast-mutants.py`'s
-generator (outside the oracle, the row's `test_paths` and test files), runs the
+generator (outside the oracle, the row's `test_paths` and test files; for a row
+with `deps` the change is the step's own, from the step's parent to the
+candidate, as it is for a sealed row; for a row without, from the pin), runs the
 row's own check once per mutant through the same jail, and the row is red when
 the tests kill less than that share. The red names the floor, the share and the
 surviving mutants' ids. A program's `charter.toml` may set
 `[evidence].min_mutation_kill` as the default for every row with `test_paths`; a
 row may raise its floor and never lower the charter's, and the floor never runs
-in a program without a charter. A row with no changed Python source to mutate
-meets it vacuously and its result says `mutants=0`.
+in a program without a charter. The charter's floor reaches a row through its
+tests: under a charter floor an `expect_base_fail` row that names no
+`test_paths` is refused at load (`name the row's tests`). With `test_paths`
+transplanted onto the base, only a base run that means the tests ran and failed
+is a base-fail: rc 4 and 2 (a usage error: the path the cmd names is not there,
+no such script) refuse as 5, 126 and 127 do. The mutants are the generator's comparisons and
+guards and, for the floor, its wide classes: arithmetic swaps (`+`/`-`, `*`/`/`,
+also augmented), numeric constants, a loop that iterates nothing and a return of
+`None`. Left out on purpose: string constants, `%`, `//`, `**`, lookups,
+statement deletion, and a guard on `TYPE_CHECKING`, which is false at runtime
+and whose mutant would be the same code. No mutant is not a met floor: a row whose changed source
+yields none is red when its floor is above zero, and the red says so
+(`unmeasured`); a floor of zero asks nothing and its result says `mutants=0`.
+The limit: a test that only hashes the source kills every mutant and meets the
+floor; the floor cannot tell a kill that checked behaviour from one that
+checked the file's bytes.
 
 Two caps keep the cost bounded: at most 40 mutants run for one row, and their
 runs share a 600-second wall. The sample is sized from the candidate's own
-measured run time (the wall over twice that time, rounded up to a coarse rung)
-and taken evenly by position, so the same diff gives the same sample every
-time; the result row says `sampled=` when it sampled. A mutant left running to
-its own deadline (four times the candidate's run, at least 10 seconds) counts as
-killed and is reported as killed by timeout. A floor the wall cannot measure is
-red and says so: an unmeasured floor never reads as met.
+measured run time, taken before any hollow twin runs: the wall over one
+mutant's deadline, which is four times the candidate's rung, at least 10
+seconds and at most the row's timeout, the same number the run gives each
+mutant, so a sample in which every mutant hangs to its deadline fits the
+wall. The sample is taken evenly by position, so the same diff gives the same
+sample every time; the row's line says `sampled=` when it sampled. A sample
+under five is red, `the wall cannot measure this floor`: make the suite
+faster or split the change. A mutant starts only with room to be stopped
+inside the wall, its deadline cut to that room, and the wall is read again
+after the last mutant. A mutant is killed by a test that fails on it, never
+by the clock: a mutant whose run timed out, or found no runner (rc 124, 125,
+126, 127), kills nothing and is no survivor either; it is reported
+(`timeouts=`, `not_run=`) and stays in the total. A floor the wall cannot
+measure is red and says so: an unmeasured floor never reads as met.
 
 ### Kinds
 
@@ -459,7 +514,7 @@ red and says so: an unmeasured floor never reads as met.
   refuses exact trivial commands (`true`, `:`, `pass`...) as well as `|| true`
   / `true ||` shell short-circuits, and names every `run` row that carries
   none of `oracle`, `control` or `expect_base_fail`: such a row is
-  `reviewed-only` unless its hollow twin stays red.
+  `reviewed-only` unless its hollow twins stay red.
 - **ruling** -- a signed ruling of the named kind IS the row's green.
 - **tsv** -- the ENGINE generates the check: `file` must exist, parse, hold
   `columns` columns and at least `rows_min` rows (an EMPTY tsv is never
@@ -518,7 +573,8 @@ long: at the pin its hollow twin stays green too, so the label below makes it
 
 `derive pin <program-dir> <run-parent> --at <commit>` runs every derived row
 twice at the commit, through the check jail: on the tree, which says which
-rows are red there (the known-red baseline: done then means no new red), and
+rows are red there (the known-red baseline: a known red is still a red; see
+below), and
 on a hollow twin of it, the same paths with every file outside the row's
 oracle emptied. A row that stays green on the hollow twin cannot fail on
 wrong work by itself, and the pin prints `STAYS GREEN on a hollow twin` beside
@@ -532,13 +588,17 @@ in `run.json`), and from there a derived row whose twin stayed green is
 `reviewed-only` at most, before it ever runs: by its shape, by its result, in
 the task's mix and as the weakest link (`bin/contract.py`, `pin_twin`; rows
 `CT-pin-twin-label`, `CT-pin-twin-verdict`). A twin that did not run, or a
-record that disagrees with itself, is unknown and never clean: the row keeps
-its own label and is not promoted on it, and the line that shows the evidence
-says so: `1 sealed; the hollow twin did not run for make.lint (unknown, never
-clean)` on a task's line in `next` and in the digest, and one line naming the
-rows from `advance` and `done` (`contract.py done <program-dir> --run <name>`
-reads the run's record; without a run named, a row keeps the twin law of its
-own result alone). A twin that went red proves nothing either way. No row
+record that disagrees with itself, is unknown, and unknown is the weakest
+label: the row is `reviewed-only`, and the line that shows the evidence says
+why: `2 reviewed-only; the hollow twin did not run for make.lint (unknown,
+never clean)` on a task's line in `next` and in the digest, and one line
+naming the rows from `advance` and `done` (`contract.py done <program-dir>
+--run <name>` reads the run's record, an empty one when the run holds none;
+without a run named, a row keeps the twin law of its own result alone). A
+task whose machine rows are all unknown cannot close, and `contract.py done`
+and `contract.py advance` refuse a program whose machine rows are all
+unknown, naming the rows, where they used to print them and exit 0. A twin
+that went red proves nothing either way. No row
 writes the verdict for itself: `hollow_green`, `hollow_rc` or `pin_twin` in a
 row refuses at validate, naming the law and the fix (row `CT-pin-twin-forged`).
 
@@ -549,8 +609,10 @@ A derived row is a starting point. One that needs what the jail does not have
 `derive`: each runs at the base commit through the check jail, nothing is filed
 as a check, and `run.json` holds the result (`known_red`). `run.py report`
 names the rows already red at the base. A program with no such row pays
-nothing. The gate does not yet read the baseline: a row red at the base and
-still red at the candidate blocks its task like any red row.
+nothing. The gate decides on each row's result and never reads the baseline:
+any red keeps the goal open, a known red among them, and the digest names it.
+The two honest ways out are to fix it, or for the owner to take the row out of
+the contract.
 
 ### The evidence mix
 
