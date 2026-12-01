@@ -411,18 +411,28 @@ The default derives from the shape, and an explicit label that lies refuses:
   which is why the template runs on any repository (the M3 review's F9).
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
 - **reviewed-only** -- no row writes this one; the engine sets it on a result.
-  Every green `run` row runs once more against two hollow twins of the
+  Every green `run` row runs once more against the hollow twins of the
   candidate: the same export with every body the seal does not pin emptied, and
   again with every body replaced by one line of text (the oracle, the runner
-  configs and the row's own `test_paths` stay, on every row). A row that stays
-  green on either
+  configs and the row's own `test_paths` stay, on every row). A row with an
+  oracle runs a third twin, the candidate's export with every oracle body one
+  line of text: a green that stays green there never read what the seal pins,
+  and `sealed` means the check was shown to read the pinned oracle -- measured,
+  never by a list of shapes (the second review's M3-F17). A twin that timed
+  out (rc 124 to 127) is a third verdict, named (`hollow-timeout`,
+  `line-timeout`, `oracle-timeout`), never a red, and an unmeasured twin is
+  never clean: the row reads `reviewed-only` and its line names the twin. A
+  row that stays
+  green on any twin
   cannot fail on wrong work, so its result carries `reviewed-only`
-  (`twin=hollow-green` or `line=line-green` in the call log), its receipts say
+  (`twin=hollow-green`, `line=line-green`, `oracle=oracle-green` in the call
+  log), its receipts say
   so, the reviewer's pack says so beside the row, and every task that rests on
   the row is only as strong as it. A linter or a type check among the derived
   rows (`lint.ruff`, `lint.flake8`, `type.mypy`, `type.tsc`, `lint.cargo`,
-  `vet.go`) runs the one-line twin alone: nothing is wrong with an empty file,
-  and its empty twin said nothing. A `git` row is its own hollow twin,
+  `vet.go`) runs the one-line twin in place of the empty one: nothing is wrong
+  with an empty file, and its empty twin said nothing; one that pins an oracle
+  runs the oracle twin too. A `git` row is its own hollow twin,
   `forbid` or not: its check reads the diff's paths, the same whatever the
   bodies hold (the M3 review's N5). The label changes no exit code and blocks no promotion;
   `evidence = "reviewed-only"` in a row refuses.
@@ -436,7 +446,14 @@ control as the row it is: its base probe when it claims `expect_base_fail`,
 then its check with both hollow twins, filed in the call log under the
 control's own id with the verdicts it earned; a result already measured is
 used again and never re-run bare, and the promote gate (`gate_task_green`)
-counts a measured result only, a control's as a row's. Alternatively, setting
+counts a measured result only, a control's as a row's. A control target
+without an oracle or `expect_base_fail` must be the program's own tools
+(`$PROG/...`): it can fail only when the tools fail or are sabotaged, never on
+the work's shape, so its green is the tools' own and its result reads
+`reviewed-only` -- the plan template's control runs the lint and the forge
+over a control plan the program ships, green exactly when the tools run, and
+nothing in that template requires a goal's check to pass before its goal is
+met (the second review's M3-F16). Alternatively, setting
 `expect_base_fail = true` on a `run` row enforces a two-point differential
 gate: the engine runs `cmd` on `CONTRACT_PIN` first and refuses as vacuous if
 it exits 0 on the unmodified base commit before requiring exit 0 on the
