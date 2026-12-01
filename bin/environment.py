@@ -128,7 +128,14 @@ SYSTEM_SUBTREES = ("/var/log", "/var/lib/docker", "/var/lib/containers",
                    "/run/systemd", "/run/dbus")
 SOCKETS = ("docker.sock", "podman.sock", "containerd.sock", "crio.sock",
            "containers.sock")
-RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine", "/opt")  # the door's own container paths
+# the door's own paths INSIDE a container: a spec never mounts a host directory
+# onto one, nor anything below one (a subtree: /work/sub was mountable before
+# M2-F2). /opt is the same law for the adapters' CLI tree (OPERATOR_CLI_DIR
+# binds at /opt/cli, bin/spawn.py). /tmp is the one member asked EXACTLY: on the
+# host it is where data and every fixture lives, and the rooms law already
+# refuses its root whole; inside a container /tmp belongs to the door
+RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine", "/opt")
+RESERVED_SUBTREES = tuple(r for r in RESERVED if r != "/tmp")
 # the read class: a credential or SSH directory by its path components (the
 # names the release lint refuses)
 CREDENTIAL_DIRS = {(".ssh",), (".aws",), (".kube",), (".docker",), (".gnupg",),
@@ -426,13 +433,16 @@ def mount_refusal(host, roots=()):
     if any(c.rsplit("/", 1)[-1].endswith(".sock") or any(s in c for s in SOCKETS)
            for c in cands):
         return f"{host!r} is a container socket: the engine is the only container client"
-    if any(in_subtree(c, SYSTEM_TREES) for c in cands):
-        return f"{host!r} is a system path: a spec mounts data, never the host"
     # the ro law of bin/team.py, literal and resolved: inside the engine's tree
-    # or state, or an ANCESTOR of either, crosses it
+    # or state, or an ANCESTOR of either, crosses it. Asked before the host's own
+    # roots so a path inside the engine's tree names the engine it would expose,
+    # even where that tree sits under /var or /home (the review's table, M2-F6)
     if any(team_mod.crosses_engine(c, roots) for c in cands):
         return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
-    if any(in_subtree(c, RESERVED) or c.startswith("/w/") for c in cands):
+    if any(in_subtree(c, SYSTEM_TREES) for c in cands):
+        return f"{host!r} is a system path: a spec mounts data, never the host"
+    if any(c in RESERVED for c in cands) or any(in_subtree(c, RESERVED_SUBTREES) or
+                                                c.startswith("/w/") for c in cands):
         return f"{host!r} is a path the door uses inside the environment"
     return room_refusal(host)
 
