@@ -1963,6 +1963,34 @@ def selftest():
               f"V20 a home directory, and anything above one, refuse: {r_hold}")
         check(read_refusal("/xhomes/me/ds", (), fake_homes) is None,
               "V20 a data path under the engine's own home passes the law")
+        # V20i each home is taken normalised and resolved, and both are asked in
+        # both directions (M2-F3): where /home is a link (Silverblue, CoreOS,
+        # ostree) the real ancestor of every home passed, and with it every
+        # .ssh, .aws, .gnupg, .claude, .codex and .config/gh inside them; a
+        # pw_dir with a trailing slash escaped the "inside another user's" test
+        hm = os.path.join(base, "homes-real")
+        os.makedirs(os.path.join(hm, "alice", "docs"), exist_ok=True)
+        os.makedirs(os.path.join(hm, "bob"), exist_ok=True)
+        os.symlink("homes-real", os.path.join(base, "homes-link"))
+        pw_link = os.path.join(base, "homes-link", "alice")
+        r_anc = read_refusal(hm, (), [(os.getuid() + 1, pw_link)])
+        r_in = read_refusal(os.path.join(hm, "alice", "docs"), (), [(os.getuid() + 1, pw_link)])
+        r_sib = read_refusal(os.path.join(hm, "bob"), (), [(os.getuid() + 1, pw_link)])
+        check(r_anc is not None and "holds one" in r_anc,
+              f"V20i a symlinked pw_dir: the real ancestor of every home refuses: {r_anc}")
+        check(r_in is not None and "inside another user's home" in r_in,
+              f"V20i a symlinked pw_dir: the real home's own subtree refuses: {r_in}")
+        check(r_sib is None,
+              f"V20i a symlinked pw_dir does not refuse its sibling: {r_sib}")
+        ts = os.path.join(base, "homes-ts")
+        os.makedirs(os.path.join(ts, "carol", "docs"), exist_ok=True)
+        r_ts = read_refusal(os.path.join(ts, "carol", "docs"), (), [(os.getuid() + 1,
+                                                                    os.path.join(ts, "carol") + "/")])
+        r_own = read_refusal(os.path.join(ts, "carol", "docs"), (), [(os.getuid(),
+                                                                     os.path.join(ts, "carol") + "/")])
+        check(r_ts is not None and "inside another user's home" in r_ts,
+              f"V20i a trailing-slash pw_dir: another user's home refuses: {r_ts}")
+        check(r_own is None, f"V20i the engine's own home, however spelled, passes: {r_own}")
         os.symlink(base, os.path.join(base, "rdlink"))
         r_link = read_refusal(os.path.join(base, "rdlink", "datasets"), read_roots(prog))
         check(r_link is not None and "has a link on its path" in r_link,
