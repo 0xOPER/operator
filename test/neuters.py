@@ -2734,6 +2734,22 @@ NEUTERS = [
     # M2-F9: the seal reads the engine's own droppings list, never the clone's
     # .git/info/exclude (a writable clone makes that the worker's to append to,
     # clear, or replace with a link)
+    # M2-F12: the seal jail starts in /seal (the worker's tree only once GIT_DIR
+    # names where git looks), and repo_binds never binds a .git that is a link
+    ('SP-seal-start-dir', 'bin/spawn.py',
+     '                bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +\n',
+     '                bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +\n',
+     SPF),
+    ('SP-seal-cd-order', 'bin/spawn.py',
+     'cd /w/repo || { echo seal-failed; exit 0; }\n',
+     '',
+     SPF),
+    ('SP-gitlink-refused', 'bin/spawn.py',
+     '        if os.path.islink(dotgit) or not os.path.isdir(dotgit):\n',
+     '        if False:\n'),
+    ('SP-gitlink-notdir', 'bin/spawn.py',
+     '        if os.path.islink(dotgit) or not os.path.isdir(dotgit):\n',
+     '        if os.path.islink(dotgit):\n'),
     ('SP-seal-own-exclude', 'bin/spawn.py',
      'cp /seal-exclude /seal/.swork/.git/info/exclude\n',
      'cp /w/repo/.git/info/exclude /seal/.swork/.git/info/exclude 2>/dev/null || true\n', SPF),
