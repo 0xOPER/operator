@@ -2654,12 +2654,15 @@ NEUTERS = [
     ('PHW-smudge', PHW,
      "\tsmudge = sh -c 'echo filter-smudge >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
      '', PHWS),
+    # the hook sets: a hook that writes nothing is still a file git runs, so the
+    # needle removes the write line, not the file (a missing file breaks the zoo
+    # itself, which proves nothing about the walk)
     ('PHW-default-hooks', PHW,
-     '  } > "$repo/.git/hooks/$h"\n',
-     '  } > /dev/null\n', PHWS),
+     '    printf "printf \'%%s\\\\n\' \'default:%s\' >> \\"%s/HOOK-RAN\\" 2>/dev/null || true\\n" "$h" "$marks"\n',
+     '    true\n', PHWS),
     ('PHW-hooks-path', PHW,
-     '  } > "$repo/.githooks/$h"\n',
-     '  } > /dev/null\n', PHWS),
+     '    printf "printf \'%%s\\\\n\' \'hookspath:%s\' >> \\"%s/HOOK-RAN\\" 2>/dev/null || true\\n" "$h" "$marks"\n',
+     '    true\n', PHWS),
 
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
