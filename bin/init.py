@@ -316,18 +316,30 @@ def selftest():
               f"D2 a space in the log path renders a working hook: rc={r.returncode} {r.stderr[:80]}")
         sneaky = os.path.join(base, "p2x")
         pwned = os.path.join(base, "pwned")
-        doc4x = cmd_init(sneaky, None, None, f"{base}/evil.log; touch {pwned}")
+        # a ; in the log path is ONE WORD: the instance writes the literal file (no
+        # slash after the ;, so the literal path is writable) and no command runs
+        doc4x = cmd_init(sneaky, None, None, f"{base}/evil.log; touch pwned")
         body4x = open(doc4x["hook"]).read()
         r = subprocess.run(["/bin/sh", doc4x["hook"], "post_tool_use"], input="{}",
-                           capture_output=True, text=True,
-                           env={**os.environ, "OPERATOR_HOOK_LOG": f"{base}/evil.log"})
-        check(r.returncode == 0 and not os.path.exists(pwned) and "touch" in body4x,
-              f"D2 a ; in the log path is one word, not a command: {body4x!r}")
+                           cwd=base, capture_output=True, text=True)
+        check(r.returncode == 0 and not os.path.exists(pwned)
+              and os.path.exists(f"{base}/evil.log; touch pwned") and "touch" in body4x,
+              f"D2 a ; in the log path is one word, not a command: rc={r.returncode} "
+              f"{body4x!r} {r.stderr[:80]}")
         try:
             cmd_init(os.path.join(base, "p2n"), None, None, f"{base}/new\nline.log")
             check(False, "D2 a newline in the log path refuses")
         except Refused as e:
             check("control character" in str(e), f"D2 the refusal names the law: {e}")
+        # a $() in the log path is one word too: no substitution runs (the review ran a
+        # command through the log path); both paths shlex-quoted in the template
+        pwned2 = os.path.join(base, "pwned2")
+        doc4y = cmd_init(os.path.join(base, "p2y"), None, None, f"{base}/$(touch pwned2).log")
+        r = subprocess.run(["/bin/sh", doc4y["hook"], "post_tool_use"], input="{}",
+                           cwd=base, capture_output=True, text=True)
+        check(r.returncode == 0 and not os.path.exists(pwned2),
+              f"D2 a $() in the log path is one word, not a substitution: rc={r.returncode} "
+              f"{r.stderr[:80]}")
 
         # F a second --hook refuses rather than clobber the rendered instance
         try:
@@ -390,14 +402,28 @@ def selftest():
                 check(doc_t["notes"] and "before the base commit" in doc_t["notes"][0]
                       and "pinned copy" in doc_t["notes"][0],
                       f"E4 init's output says where checks/ lives: {doc_t['notes']}")
+                # every command that reads a check runs the staged copy from the work
+                # repository (`python3 -I checks/...`), never the program's own
+                # `$PROG/checks` -- the row that read the program's copy would read
+                # reviewed-only after the oracle twin, which is the truth about it
+                _cmds = [r["cmd"] for r in ct_t["rows"]] + [ct_t["setup"].get("cmd", "")]
+                check(any(c.startswith("python3 -I checks/") for c in _cmds)
+                      and all("$PROG" not in c for c in _cmds if "checks/" in c),
+                      f"E4 the research template's checks all run the staged copy: {_cmds}")
                 repo4 = os.path.join(base, "repo4")
                 os.makedirs(os.path.join(repo4, "docs"))
+                with open(os.path.join(repo4, "docs", "notes.md"), "w") as f:
+                    f.write("# notes\n")
                 subprocess.run(["git", "-C", repo4, "init", "-q"], capture_output=True)
-                os.makedirs(os.path.join(repo4, ".git", "info"))
+                os.makedirs(os.path.join(repo4, ".git", "info"), exist_ok=True)
                 with open(os.path.join(repo4, ".git", "info", "attributes"), "w") as f:
                     f.write(contract_mod.ATTRIBUTES + "\n")
-                subprocess.run(["git", "-C", repo4, "add", "-A"], capture_output=True)
-                subprocess.run(["git", "-C", repo4, "commit", "-qm", "base"], capture_output=True)
+                ge4 = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                       "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                       "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+                subprocess.run(["git", "-C", repo4, "add", "-A"], capture_output=True, env=ge4)
+                subprocess.run(["git", "-C", repo4, "commit", "-qm", "base"], capture_output=True,
+                               env=ge4)
                 pin4 = subprocess.run(["git", "-C", repo4, "rev-parse", "HEAD"],
                                       capture_output=True, text=True).stdout.strip()
                 env4 = {**os.environ, "CONTRACT_REPO": repo4, "CONTRACT_PIN": pin4,
