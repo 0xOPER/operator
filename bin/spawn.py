@@ -5841,12 +5841,18 @@ def first_level():
 
         def worker(a, cmd, timeout=90, argv=None):
             tmp = tempfile.mkdtemp(prefix="fl-etc.")
+            fds = []
             try:
-                av = argv or worker_argv(a, cmd, generated_etc(tmp))
+                av = argv or worker_argv(a, cmd, generated_etc(tmp), fds=fds)
                 return supervise(av, timeout, os.path.join(a, "transcript.out"),
                                  os.path.join(a, "transcript.err"),
-                                 watch=os.path.dirname(a), parse=True)
+                                 watch=os.path.dirname(a), parse=True, pass_fds=fds)
             finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 shutil.rmtree(tmp, ignore_errors=True)
 
         def out(a):
@@ -6135,9 +6141,6 @@ def first_level():
                 else:
                     os.environ["OPERATOR_ADAPTERS"] = keep_fl
             t_rd = out(a_rd)
-            if not t_rd:
-                print("H8B-DEBUG out empty; err:", open(os.path.join(a_rd, "transcript.err"), errors="replace").read()[-600:])
-                print("H8B-DEBUG rc state:", os.path.exists(os.path.join(a_rd, "transcript.out")))
             check("H8B-READ-DATA" in t_rd and "READ-ONLY-OK" in t_rd and "WROTE-READ" not in t_rd
                   and "LEAK" not in t_rd and t_rd.count("ABSENT") == 4,
                   f"H8b the seat's read directory crosses read-only at its own path, and nothing "
