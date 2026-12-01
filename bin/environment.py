@@ -389,7 +389,7 @@ def charter_findings(doc, prog=None):
                                     and all(isinstance(x, str) and ID_RE.fullmatch(x)
                                             for x in reserved["extra"])):
         out.append("[reserved] extra must be a list of names, [a-z0-9][a-z0-9._-]{0,63}")
-    out += environment_findings(doc)
+    out += environment_findings(doc, prog)
     return out
 
 
@@ -516,9 +516,12 @@ def device_refusal(path):
     return None
 
 
-def environment_findings(doc):
+def environment_findings(doc, prog=None):
     # TOML reads [[environment.<name>]] as environment = {name: [block, ...]}: one
-    # block per environment, and a repeated header appends to the same name
+    # block per environment, and a repeated header appends to the same name.
+    # `prog` is the program whose charter this is: with it, a mount meets the
+    # SAME roots a read does (read_roots), so mounts = ["<prog>:rw"] -- a
+    # container overwriting the program's signed files -- refuses (M2-F6)
     out = []
     envs = doc.get("environment", {})
     if not isinstance(envs, dict):
@@ -569,7 +572,7 @@ def environment_findings(doc):
                     if not mt:
                         out.append(f"{w}: mount {m!r} must be '/host/path:ro' or '/host/path:rw'")
                         continue
-                    why = mount_refusal(mt.group(1), extra_roots())
+                    why = mount_refusal(mt.group(1), read_roots(prog))
                     if why:
                         out.append(f"{w}: mount {why}")
         if "network" in spec and spec["network"] != "none":
@@ -875,7 +878,7 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
         real = os.path.realpath(host)
         # a symlink into a refused root refuses too, socket before existence:
         # the daemon's socket may be absent in a room and is refused either way
-        why = mount_refusal(real, extra_roots())
+        why = mount_refusal(real, read_roots(prog))
         if why:
             raise Refused(f"environment {name!r}: mount {host!r} resolves to {real!r}: {why}")
         if not os.path.exists(real):
