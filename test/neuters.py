@@ -2670,17 +2670,17 @@ NEUTERS = [
      'def _import_gate(attempt):\n',
      'def _import_gate(attempt):\n    import subprocess as _s\n'
      '    _s.run(["git", "-C", os.path.join(attempt, "repo"), "status"], capture_output=True)\n',
-     'test/planted-hook-walk.sh --sabotage'),
+     'test/planted-hook-walk.sh'),
     ('PHW-sab-candidate', 'bin/spawn.py',
      'def _candidate(attempt, task):\n',
      'def _candidate(attempt, task):\n    import subprocess as _s\n'
      '    _s.run(["git", "-C", os.path.join(attempt, "repo"), "status"], capture_output=True)\n',
-     'test/planted-hook-walk.sh --sabotage'),
+     'test/planted-hook-walk.sh'),
     ('PHW-sab-sealinside', 'bin/spawn.py',
      'cp /seal-exclude /seal/.swork/.git/info/exclude\n',
      'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
      'git -C /w/repo status --short >/dev/null 2>&1\ntouch /seal/SEAL-GIT-RAN\n',
-     'test/planted-hook-walk.sh --sabotage'),
+     'test/planted-hook-walk.sh'),
 
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
