@@ -382,7 +382,13 @@ plants are live, and `--sabotage` shows that each leg can fail. A static half
 backs the walk: `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
 say where engine git lives (the helpers, the build's own repositories, and
 after the build the run's parent only), and the selftest refuses a git call
-anywhere else in the module.
+anywhere else in the module. It sees every road to git: a call through a
+wrapper (`_tree_read`, `check_tree`, both named), an absolute path to git, a
+shell handed a command string that names it, and a `subprocess` argv the scan
+cannot read outside a short list of launchers (`LAUNCHER_FUNCTIONS`, one
+comment each). Inside a parent-only function, `parent` may only be the
+parameter or `parent_of(...)`, and the seal's own script runs a closed list of
+subcommands (`SEAL_GIT_COMMANDS`).
 
 What a writable `.git` lets a worker plant, and why none of it reaches the
 host. There is no kill switch: a setting written into a config the worker can
