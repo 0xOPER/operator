@@ -466,6 +466,29 @@ NEUTERS = [
      "    nxt = conn.read_exact(5)"),
     ("EP-hello-stall", EP, "        if not more:",
      "        if False:"),
+    # review M2-F22: the first flight's own bounds, and one deadline for it and
+    # for the request head (proxy arms L1 and L2)
+    ("EP-hello-record-max", EP,
+     "    if n > RECORD_MAX:\n"
+     "        raise Refused(f\"a TLS record is longer than HEAD_MAX ({n} bytes)\")\n"
+     "    if 5 + n > WIRE_MAX:",
+     "    if False:\n        pass\n    if 5 + n > WIRE_MAX:"),
+    ("EP-hello-record-max2", EP,
+     "        n = int.from_bytes(nxt[3:5], \"big\")\n"
+     "        if n > RECORD_MAX:",
+     "        n = int.from_bytes(nxt[3:5], \"big\")\n        if False:"),
+    ("EP-hello-wire-max", EP,
+     "        if len(wire) + 5 + n > WIRE_MAX:",
+     "        if False:"),
+    ("EP-hello-records", EP, "        if records > RECORDS_MAX:",
+     "        if False:"),
+    ("EP-hello-deadline", EP, "            if conn.clock() >= deadline:",
+     "            if False:"),
+    ("EP-head-deadline", EP,
+     "    head = conn.read_until(b\"\\r\\n\\r\\n\", HEAD_MAX, conn.clock() + WAIT)",
+     "    head = conn.read_until(b\"\\r\\n\\r\\n\", HEAD_MAX)"),
+    ("EP-hello-firstempty", EP, "    if hdr[0] == 0x16 and not body:",
+     "    if False:"),
     ("EP-hello-max", EP, "            if want > HEAD_MAX:",
      "            if False:"),
     ("EP-hello-message", EP, "        if end_of_message > len(msg):",
