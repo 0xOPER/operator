@@ -56,6 +56,7 @@ DV = "bin/derive.py"
 RN = "bin/run.py"
 JL = "bin/lib/jail.py"
 WJ = "test/wave-job.sh"
+PHW = "test/planted-hook-walk.sh"
 CE = "bin/census.py"
 FX = "bin/fixtures.py"
 EP = "bin/egress-proxy.py"
@@ -2621,6 +2622,43 @@ NEUTERS = [
      '  "permission": { "external_directory": "allow" },\n',
      '',
      'bin/spawn.py --selftest'),
+
+    # --- the delivery walk plants every vector and proves each live (M2-F11):
+    # each row deletes one planted category, and the walk's own control must
+    # notice that the category no longer fires
+    ('PHW-pager', PHW,
+     "\tpager = sh -c 'echo pager >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     ''),
+    ('PHW-ssh', PHW,
+     "\tsshCommand = sh -c 'echo sshCommand >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     ''),
+    ('PHW-gitproxy', PHW,
+     "\tgitProxy = $repo/.git/hooks/planted-proxy\n",
+     ''),
+    ('PHW-include', PHW,
+     '[include]\n\tpath = $repo/.git/hooks/planted-inc.cfg\n',
+     ''),
+    ('PHW-includeif', PHW,
+     '[includeIf "gitdir:"]\n\tpath = $repo/.git/hooks/planted-cond.cfg\n',
+     ''),
+    ('PHW-alias', PHW,
+     "\tplanted = !sh -c 'echo alias >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     ''),
+    ('PHW-insteadof', PHW,
+     '[url "ssh://plant.test/"]\n\tinsteadOf = https://plant.test/\n',
+     ''),
+    ('PHW-process', PHW,
+     "\tprocess = sh -c 'echo filter-process >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     ''),
+    ('PHW-smudge', PHW,
+     "\tsmudge = sh -c 'echo filter-smudge >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     ''),
+    ('PHW-default-hooks', PHW,
+     '  } > "$repo/.git/hooks/$h"\n',
+     '  } > /dev/null\n'),
+    ('PHW-hooks-path', PHW,
+     '  } > "$repo/.githooks/$h"\n',
+     '  } > /dev/null\n'),
 
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
