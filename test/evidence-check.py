@@ -1900,8 +1900,10 @@ def main():
             return open(p, "rb").read() if os.path.isfile(p) else None
         app, tests = rd("src/app.py"), rd("tests/test_a.py")
         if tests == ct.HOLLOW_LINE:
+            # the oracle twin: the oracle loses its body and the candidate's own files
+            # keep theirs -- a check that reads the work still answers by the work, so
+            # only a check that reads the oracle goes red
             oc_seen.append(("oracle", app[:9] if app else None, tests[:9]))
-            # the oracle twin: red only for a check that reads the oracle
             return (0 if "tests/test_a.py" not in cmd else 1), b""
         if app is not None and app.startswith(b"v = 2"):
             oc_seen.append(("cand", app[:9], (tests or b"")[:9]))
@@ -1931,8 +1933,10 @@ def main():
               f"OC1 a sealed row whose check never reads its oracle is reviewed-only, its "
               f"line naming the twin: {r[3]}")
         check([k for k, *_ in oc_seen if k == "oracle"] == ["oracle"]
+              and oc_seen[-1][1] is not None and oc_seen[-1][1].startswith(b"v = 2")
               and oc_seen[-1][2] == ct.HOLLOW_LINE[:9],
-              f"OC1b the oracle twin's export holds the oracle one line: {oc_seen}")
+              f"OC1b the oracle twin's export holds the oracle one line and the candidate's "
+              f"own bodies untouched: {oc_seen}")
         # the reviewer's shapes 2 and 3 (M3-F17): a glob that names no pinned path, and
         # a stat of $PROG, each read reviewed-only under the oracle twin too -- the pin
         # decided nothing in any of the three

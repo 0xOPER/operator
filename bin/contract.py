@@ -1925,7 +1925,11 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
         keep = ([p for p, t in resolved_oracles if t == "blob"] + runner_configs_present(exp_files),
                 [p for p, t in resolved_oracles if t == "tree"]
                 + tests_kept(row.get("test_paths")))
-        if hollow:
+        if hollow and hollow != "oracle":
+            # the oracle twin changes the oracle and nothing else: the candidate's own
+            # bodies stay. Emptied too (the first build of this), a check that reads the
+            # candidate went red for the wrong reason and the row kept `sealed` without
+            # ever reading the pin -- the reviewer's first shape, exactly
             hollow_export(export, keep,
                          body=HOLLOW_LINE if hollow == "line" else b"")
         if mutate is not None:

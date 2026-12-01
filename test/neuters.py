@@ -2803,7 +2803,7 @@ NEUTERS = [
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
      '                                             contract["prog_key"], twin=False)', 'test/evidence-check.py'),
     ('CT-twin-build', CT,
-     '        if hollow:',
+     '        if hollow and hollow != "oracle":',
      '        if False:',
      'bin/contract.py --first-level'),
     ('CT-twin-run', CT,
@@ -3574,6 +3574,12 @@ NEUTERS = [
      '            if hollow == "oracle":\n                # the oracle twin: the pin\'s copy keeps its paths and loses its bodies',
      '            if False:\n                # the oracle twin: the pin\'s copy keeps its paths and loses its bodies',
      'test/evidence-check.py'),
+    # the oracle twin changes the oracle and nothing else (WP-P, M3-F17): emptied too,
+    # a check that reads the candidate goes red for the wrong reason and a row that
+    # never read the pin keeps `sealed` -- the reviewer's first shape
+    ('CT-oracle-twin-cand', CT,
+     '        if hollow and hollow != "oracle":',
+     '        if hollow:', 'test/evidence-check.py'),
     # a BLOB oracle (a pinned file, not a directory) is hollowed too: walking a file as a
     # tree hollows nothing, and a check that reads the pinned file stays green (WP-P,
     # M3-F17; N4g pins a file oracle)
