@@ -405,9 +405,13 @@ trusts is the engine's own, written into the attempt before any worker exists
 and bound into the seal jail read-only. git matches no path inside a work
 tree's `.git`, even under the grant that names it (measured): `.git` is never
 delivered, and a side branch's commit and blob stay out of the parent.
-Host-side code never opens a file under `.git`. No jail binds `.git` on its
-own any more, so a worker cannot aim a bind through it. Delivery is what it
-was: the main work tree's files, under the seat's grants, through the
+Host-side code never opens a file under `.git`. No writable-clone jail binds
+`.git` on its own any more, and the read-only bind a plain attempt gets
+refuses a `.git` that is a link rather than following it, so a worker cannot
+aim a bind through it. The seal jail starts in `/seal` and enters `/w/repo`
+only after `GIT_DIR` and `GIT_WORK_TREE` are set, so no command of it reads
+the directory it stands in before git is told where to look. Delivery is
+what it was: the main work tree's files, under the seat's grants, through the
 git-object gate; a worktree the worker adds is the worker's own and delivers
 nothing. The contract's own fence says the same where `contract.py run`,
 `advance` and `done` stand on it alone (a sealed row's candidate diff): the
