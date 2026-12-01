@@ -2573,11 +2573,8 @@ NEUTERS = [
      '        flat += read_binds(attempt, meta, fds)\n',
      '        pass\n'),
     ('SP-read-law', 'bin/spawn.py',
-     '        why = env_mod.read_refusal(p, env_mod.read_roots(prog)) if isinstance(p, str) \\\n'
-     '            else f"{p!r} is not a path"\n'
-     '        if why is None and not os.path.isdir(p):\n'
-     '            why = f"{p!r} isn\'t a directory on this host"\n',
-     '        why = None\n'),
+     '            why = env_mod.read_refusal(p, env_mod.read_roots(prog), walk=False)\n',
+     '            why = None\n'),
     ('SP-read-charter', 'bin/spawn.py',
      '        reach_mod.check_read(prog, paths)\n',
      '        pass\n'),
