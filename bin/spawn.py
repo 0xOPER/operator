@@ -6120,19 +6120,24 @@ def first_level():
             try:
                 a_rd = build_attempt(rd, "w", ["src/**"], "integration/R",
                                      "h8-read", "impl", prog_rd, ["w", "r"])
+                # the fixture holds while the jail is built: the bind re-reads the
+                # adapter's tested_classes (M2-F7), the way a real turn's does
+                worker(a_rd, ["/bin/sh", "-c",
+                              f"cat {fl_x}/data.txt; touch {fl_x}/w 2>/dev/null && echo WROTE-READ "
+                              "|| echo READ-ONLY-OK; "
+                              f"for p in {fl_ds}/outside.txt {fl_ds}/x2/outside.txt "
+                              f"{fl_x}/../outside.txt {fl_x}/link-out; do "
+                              'if [ -r "$p" ]; then echo "LEAK $(cat "$p")"; else echo ABSENT; fi; done'],
+                       timeout=120)
             finally:
                 if keep_fl is None:
                     os.environ.pop("OPERATOR_ADAPTERS", None)
                 else:
                     os.environ["OPERATOR_ADAPTERS"] = keep_fl
-            worker(a_rd, ["/bin/sh", "-c",
-                          f"cat {fl_x}/data.txt; touch {fl_x}/w 2>/dev/null && echo WROTE-READ "
-                          "|| echo READ-ONLY-OK; "
-                          f"for p in {fl_ds}/outside.txt {fl_ds}/x2/outside.txt "
-                          f"{fl_x}/../outside.txt {fl_x}/link-out; do "
-                          'if [ -r "$p" ]; then echo "LEAK $(cat "$p")"; else echo ABSENT; fi; done'],
-                   timeout=120)
             t_rd = out(a_rd)
+            if not t_rd:
+                print("H8B-DEBUG out empty; err:", open(os.path.join(a_rd, "transcript.err"), errors="replace").read()[-600:])
+                print("H8B-DEBUG rc state:", os.path.exists(os.path.join(a_rd, "transcript.out")))
             check("H8B-READ-DATA" in t_rd and "READ-ONLY-OK" in t_rd and "WROTE-READ" not in t_rd
                   and "LEAK" not in t_rd and t_rd.count("ABSENT") == 4,
                   f"H8b the seat's read directory crosses read-only at its own path, and nothing "
