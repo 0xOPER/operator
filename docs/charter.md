@@ -298,7 +298,11 @@ and the broker stays the only door that has one.
 
 Built so far (M2, first slice): the policy comes from the charter and the proxy
 re-reads it on every connection; a seat's `network` grant is bounded by the
-charter and refused outside it; the jail gets the proxy as its only door, with
+charter and refused outside it, and the grant the policy is built from is
+today's -- read from the ruled team for the seat, and only for an adapter whose
+manifest proves the `network` class, which is the writable clone's law line for
+line, so a re-driven attempt's `attempt.json` opens nothing by itself; the jail
+gets the proxy as its only door, with
 one log row per connection; `network` is in the `tested_classes` of
 `claude-code`, `codex` and `opencode`, each with a `net-allowed` conformance
 cell; a credential shape riding a request head is refused and logged (the
