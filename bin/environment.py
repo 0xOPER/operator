@@ -480,13 +480,21 @@ def read_refusal(host, roots=(), homes=None):
                     f"({'/'.join([''] + parts[:i + 1])}): a seat never reads one")
     me = os.getuid()
     for uid, home in ([(e.pw_uid, e.pw_dir) for e in pwd.getpwall()] if homes is None else homes):
-        if not home.startswith("/") or home == "/":
-            continue
-        if home == p or home.startswith(p + "/"):
-            return (f"{host!r} is a home directory, or holds one ({home}): every credential "
-                    "directory in a home would ride the bind")
-        if uid != me and p.startswith(home + "/"):
-            return f"{host!r} is inside another user's home ({home}): a seat never reads one"
+        # each home, normalised and resolved, asked in both directions (M2-F3):
+        # where /home is a link (/home -> /var/home, as Fedora Silverblue,
+        # CoreOS and ostree hosts make it) the real ancestor of every home
+        # passed, and with it every .ssh, .aws, .gnupg, .claude, .codex and
+        # .config/gh inside them; a pw_dir with a trailing slash escaped the
+        # "inside another user's home" test because home + "/" doubled it
+        cands = {os.path.normpath(h) for h in (home, os.path.realpath(home))}
+        for h in cands - {"/", ""}:
+            if not h.startswith("/"):
+                continue
+            if h == p or h.startswith(p + "/"):
+                return (f"{host!r} is a home directory, or holds one ({h}): every credential "
+                        "directory in a home would ride the bind")
+            if uid != me and p.startswith(h + "/"):
+                return f"{host!r} is inside another user's home ({h}): a seat never reads one"
     for i in range(1, len(parts) + 1):
         cur = "/".join([""] + parts[:i])
         if os.path.islink(cur):
