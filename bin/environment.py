@@ -463,7 +463,7 @@ def read_roots(prog=None):
     return extra_roots() + ((os.path.realpath(prog),) if prog else ())
 
 
-def read_refusal(host, roots=(), homes=None):
+def read_refusal(host, roots=(), homes=None, walk=True):
     """Why a seat may not read this host path, or None when it may. The environment's
     mount law first (mount_refusal: one clean absolute path, never the host root, a
     system path or prefix, a container socket, at, inside or above an engine root --
@@ -474,7 +474,11 @@ def read_refusal(host, roots=(), homes=None):
     inside another user's; no link anywhere on the path (a link moves the bind's
     target off what was checked). `homes` is the user database as (uid, home)
     pairs -- the selftest brings its own. Existence is the caller's to ask: a
-    charter is law, a grant is a directory on this host."""
+    charter is law, a grant is a directory on this host. Last, what the root
+    HOLDS (read_root_refusal): a FIFO, a socket, a mount or a tree past the
+    walk's budget refuses it, because the bind is recursive and read-only stops
+    none of them (M2-F4, M2-F5). `walk=False` asks the path alone, for the
+    callers that check a path the engine itself is about to create."""
     if not host.startswith("/"):
         return f"{host!r} is not an absolute host path"
     why = mount_refusal(host, roots)
@@ -509,7 +513,150 @@ def read_refusal(host, roots=(), homes=None):
             return f"{host!r} has a link on its path ({cur!r}): name the real directory"
         if not os.path.lexists(cur):
             break
+    if walk and os.path.isdir(p):
+        held = read_root_refusal(p)
+        if held:
+            return f"{host!r} {held}"
     return None
+
+
+# what a read root may HOLD (M2-F4, M2-F5): bwrap --ro-bind is a recursive bind,
+# so a mount at or under a listed root crosses into the jail unseen by islink and
+# realpath; and MS_NODEV, MS_RDONLY, --unshare-net and --unshare-ipc do not stop
+# a FIFO or a pathname socket inside it (connect() on an AF_UNIX socket by inode
+# works across a network namespace and needs the inode's write permission, not
+# the mount's; a FIFO's pipe is the host's). So the engine looks at what the root
+# holds, by descriptor, before anything is bound. The walk STATS ONLY: it never
+# opens a file, so it costs one lstat a turn per entry and reads no dataset
+READ_ENTRIES = 20000           # entries one read-root walk names before it refuses (a budget, not a
+                               # limit: a dataset larger than this refuses and says so, never half-checks)
+READ_DEPTH = 64                # directory levels one read-root walk descends
+
+
+def _read_root_reason(name, st):
+    """Why one entry under a read root refuses the root, or None. Only the kinds
+    that cross a read-only bind carry a signal into the host: a FIFO and a
+    pathname socket. A device node is refused by the bind itself (MS_NODEV), and
+    a link is not followed here (O_NOFOLLOW opens it and says what it is)."""
+    if stat.S_ISFIFO(st.st_mode):
+        return f"holds a FIFO ({name})"
+    if stat.S_ISSOCK(st.st_mode):
+        return f"holds a socket ({name})"
+    return None
+
+
+def read_root_refusal(host):
+    """Why a seat may not bind this host directory as a read root, or None when it
+    may: what the root HOLDS is part of the law (M2-F4, M2-F5). Walked by
+    descriptor, lstat only (nothing under the root is opened for reading, so a
+    turn's cost is one lstat per entry and no dataset byte), O_NOFOLLOW on each
+    directory, to READ_ENTRIES entries and READ_DEPTH levels: a FIFO or a socket
+    of any name refuses the root, and so does a walk that could not finish
+    inside its budget (a root the engine cannot see whole is not bound half).
+    On Linux /proc/self/mountinfo is read too: a mount point below the root, or
+    a root whose covering mount is a bind into another tree, refuses it (the
+    bind is recursive and would carry the foreign tree in)."""
+    try:
+        fd = os.open(host, OPEN_DIR)
+    except OSError as e:
+        return f"can't be opened to see what it holds ({e.strerror or e})"
+    try:
+        seen, capped = _read_walk(fd, host, 0, [0])
+    finally:
+        os.close(fd)
+    if seen is not None:
+        return seen
+    if capped:
+        return (f"holds more than {READ_ENTRIES} entries or is deeper than {READ_DEPTH} "
+                "levels, so the engine can't see all of it: name a smaller dataset")
+    return _mountinfo_refusal(host)
+
+
+def _read_walk(dfd, host, depth, budget):
+    """One directory of a read root, by descriptor. Returns (reason, capped): the
+    reason a kind refuses it, and whether the budget or a read error ended the
+    walk before it was whole. `budget` is a one-element list so every recursion
+    spends the same count."""
+    try:
+        with os.scandir(dfd) as it:
+            entries = list(it)
+    except OSError:
+        return None, True
+    subdirs = []
+    for e in entries:
+        budget[0] -= 1
+        if budget[0] <= 0:
+            return None, True
+        try:
+            st = os.stat(e.name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return None, True
+        why = _read_root_reason(os.path.join(host, e.name), st)
+        if why:
+            return why, False
+        if stat.S_ISDIR(st.st_mode):
+            if depth + 1 > READ_DEPTH:
+                return None, True
+            try:
+                sub = os.open(e.name, OPEN_DIR, dir_fd=dfd)
+            except OSError:
+                return None, True
+            subdirs.append(sub)
+    for sub in subdirs:
+        try:
+            why, capped = _read_walk(sub, host, depth + 1, budget)
+        finally:
+            os.close(sub)
+        if why or capped:
+            return why, capped
+    return None, False
+
+
+def _mountinfo_refusal(host):
+    """Why a read root may not be bound because of a mount (M2-F4), or None. On
+    Linux /proc/self/mountinfo lists every mount of this namespace; its fields
+    are id, parent, major:minor, mount root, mount point, options. A mount point
+    strictly below the root is a foreign tree the recursive bind would carry in;
+    a root whose own covering mount has a mount root other than / is a bind into
+    another tree's subtree, and carries that tree in. The octal escapes (\\040 a
+    space, \\011 a tab, \\012 a newline, \\134 a backslash) are decoded before
+    comparing. A host without mountinfo (this Mac) has nothing to read."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    real = os.path.realpath(host)
+    best = None
+    for line in lines:
+        fields = line.split(" ")
+        if len(fields) < 5:
+            continue
+        mount_root = _mount_unescape(fields[3])
+        point = _mount_unescape(fields[4])
+        if point == real or point == host:
+            best = (point, mount_root)
+        elif point.startswith(real.rstrip("/") + "/"):
+            return (f"holds a mount of another tree below it ({point}): the bind is recursive "
+                    "and would carry it into the jail")
+    if best is not None and best[1] not in ("/", ""):
+        return (f"is itself a bind of another tree (its covering mount's root is {best[1]!r}): "
+                "name the directory in the tree that holds it")
+    return None
+
+
+def _mount_unescape(text):
+    """A mountinfo field with its octal escapes decoded (\\040 a space, \\011 a
+    tab, \\012 a newline, \\134 a backslash)."""
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\" and i + 3 < len(text) + 1 and re.fullmatch(r"[0-7]{3}", text[i + 1:i + 4]):
+            out.append(chr(int(text[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 def device_refusal(path):
