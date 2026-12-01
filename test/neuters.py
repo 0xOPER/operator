@@ -1006,7 +1006,7 @@ NEUTERS = [
     # --- R3 C1d: rotation memory, the engine-owned repo, gc ---
     # a rotated-out key verifies only inside its history window
     ("RT-rotation", RT,
-     '            if fp == signer_fp and when and d0 <= when <= d1:',
+     '            if when and in_retired_window(when, d0, d1):',
      '            if fp == signer_fp:'),
     # a source with links refuses; files import as the first commit
     ("SP-owned-repo", SP,
