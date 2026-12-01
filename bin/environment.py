@@ -616,7 +616,7 @@ def _read_walk(dfd, host, depth, budget):
     return None, None
 
 
-def _mountinfo_refusal(host):
+def _mountinfo_refusal(host, path="/proc/self/mountinfo"):
     """Why a read root may not be bound because of a mount (M2-F4), or None. On
     Linux /proc/self/mountinfo lists every mount of this namespace; its fields
     are id, parent, major:minor, mount root, mount point, options. A mount point
@@ -624,9 +624,11 @@ def _mountinfo_refusal(host):
     a root whose own covering mount has a mount root other than / is a bind into
     another tree's subtree, and carries that tree in. The octal escapes (\\040 a
     space, \\011 a tab, \\012 a newline, \\134 a backslash) are decoded before
-    comparing. A host without mountinfo (this Mac) has nothing to read."""
+    comparing. A host without mountinfo (this Mac) has nothing to read. `path` is
+    the seam the selftest brings its own listing through, as `clock` and `homes`
+    are elsewhere: the room cannot mount, and the law is this function's."""
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
             lines = f.read().splitlines()
     except OSError:
         return None
@@ -2250,6 +2252,28 @@ def selftest():
                   f"V20k an unreadable subdirectory refuses with the read-error sentence: {got_dark}")
         finally:
             os.chmod(os.path.join(dark, "closed"), 0o755)
+        # V20l the mountinfo law the room cannot mount, through its `path` seam
+        # (as `clock` and `homes` are seams elsewhere): a mount point below the
+        # root, a root that IS a bind of another tree, and the octal escapes a
+        # space, a tab and a backslash are written as
+        mi = os.path.join(base, "mountinfo")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"21 20 253:1 {base}/datasets {base}/datasets/sub rw - ext4 /dev/root rw\n")
+        got_below = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        check(got_below is not None and "mount of another tree" in got_below,
+              f"V20l a mount point below the root refuses it: {got_below}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"22 20 253:1 {base}/elsewhere {base}/datasets rw - ext4 /dev/root rw\n")
+        got_at = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        check(got_at is not None and "is itself a bind" in got_at,
+              f"V20l a root whose covering mount is a bind of another tree refuses: {got_at}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n")
+        check(_mountinfo_refusal(os.path.join(base, "datasets"), path=mi) is None,
+              "V20l a root under the plain / mount passes")
+        write(mi, "23 20 253:1 / /tmp/a\\040b rw - ext4 /dev/root rw\n")
+        got_esc = _mountinfo_refusal("/tmp/a b", path=mi)
+        check(got_esc is not None and "is itself a bind" in got_esc,
+              f"V20l an octal-escaped mount point is decoded before comparing: {got_esc}")
         # and the read law reaches it: a grant over a root holding a FIFO refuses
         got_rf = read_refusal(os.path.join(holds, "fifo"), read_roots(prog))
         check(got_rf is not None and "holds a FIFO" in got_rf,
