@@ -449,6 +449,58 @@ NEUTERS = [
      '        reply(conn, b"403 Forbidden", reason)'),
     ("EP-pin", EP, "addrs = [pinned[0]] if pinned else public_addrs(host, conn.port, resolve_fn,",
      "addrs = public_addrs(host, conn.port, resolve_fn,"),
+    # review M2-F17: the ClientHello is read whole, over as many handshake
+    # records as it takes and no record further, and every record read goes
+    # upstream unchanged (proxy arms K2)
+    ("EP-hello-next", EP, "        nxt = conn.read_exact(5)",
+     "        nxt = None"),
+    ("EP-hello-forward", EP, "        wire += nxt + more",
+     "        wire += more"),
+    ("EP-hello-complete", EP, "            if len(hs) >= want:",
+     "            if False:"),
+    ("EP-hello-type", EP, "        if nxt[0] != 0x16:",
+     "        if False:"),
+    ("EP-hello-close", EP, "        if nxt is None:\n"
+     "            raise Refused(\"the client closed before its ClientHello was complete\")",
+     "        if nxt is None:\n            return wire, hs"),
+    ("EP-hello-stall", EP, "        if not more:",
+     "        if False:"),
+    ("EP-hello-max", EP, "            if want > HEAD_MAX:",
+     "            if False:"),
+    ("EP-hello-message", EP, "        if end_of_message > len(msg):",
+     "        if False:"),
+    ("EP-hello-sid", EP, "        if p + 1 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for a session id\")",
+     "        if False:\n            pass"),
+    ("EP-hello-suites", EP, "        if p + 2 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its cipher suites\")",
+     "        if False:\n            pass"),
+    ("EP-hello-compression", EP, "        if p + 1 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its compression methods\")",
+     "        if False:\n            pass"),
+    ("EP-hello-extlen", EP, "        if p + 2 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its extensions length\")",
+     "        if False:\n            pass"),
+    ("EP-hello-extbody", EP, "        if end > len(body):",
+     "        if False:"),
+    ("EP-hello-extend", EP, "            if p + 4 + elen > end:",
+     "            if False:"),
+    ("EP-hello-sni", EP, "                if 5 + n > len(ext):",
+     "                if False:"),
+    ("EP-hello-snilen", EP, "                if len(ext) < 5:",
+     "                if False:"),
+    ("EP-hello-named", EP, "        if name is None or name.lower().rstrip(\".\") != host:",
+     "        if name is None:"),
+    # the doors the selftest proves and no row named yet
+    ("EP-hostname", EP, "    if len(host) > 253 or not NAME.fullmatch(host):", "    if False:"),
+    ("EP-setup", EP, "        if not setup:", "        if False:"),
+    ("EP-subdomain", EP,
+     '    return rule == "*" or host == rule or (rule.startswith(".") and host.endswith(rule))',
+     '    return rule == "*" or host == rule'),
     # demo.py: the three refusals and the missing sandbox
     ("DM-bwrap", DM, "if bwrap_missing():\n        return sandbox_unavailable()",
      "if False:\n        return sandbox_unavailable()"),
