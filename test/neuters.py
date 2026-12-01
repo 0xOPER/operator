@@ -99,6 +99,13 @@ NEUTERS = [
     ("CL-rowenv", CL, '''ID="$1" awk -F'\\t' '$2==ENVIRON["ID"]{print; exit}' "$LOG"''', '''awk -F'\\t' -v id="$1" '$2==id{print; exit}' "$LOG"'''),
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
     ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
+    ("CL-newline-under-lock", CL,
+     '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
+     '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
+    :; fi
+  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if [ -s "$LOG" ] && [ -n "$(x)" ]; then'''),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
     ("CL-verifyfile", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] ||', '[ -r "$LOG" ] ||'),
     ("CL-ctrl", CL, 'case "$label" in *[[:cntrl:]]*)', 'case "$label" in nomatch)'),

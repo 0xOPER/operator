@@ -51,10 +51,13 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   local rc id prev rowdir ts row   # out and err stay global: the EXIT trap outlives this function
   rowdir=$(dirname -- "$LOG"); mkdir -p "$rowdir"
   (umask 077; : >>"$LOG") 2>/dev/null || { echo "call-log: can't write $LOG, command not run" >&2; return 2; }
-  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
-    echo "call-log: the log's last row has no newline, refusing to glue a row onto it" >&2; return 2
-  fi
+  # The last-row check runs under the lock, not before it: two writers used to pass
+  # it at once, the one that took the lock first could crash mid-row, and the second,
+  # already past the check, glued its row onto the half row (M3-F28).
   out=$(mktemp) || return 2; err=$(mktemp) || { rm -f -- "$out"; return 2; }
+  # INT, TERM and HUP end the record through the EXIT trap below, so a killed record
+  # leaves no payload temp behind: exit is the conventional code for each (M3-F29)
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
   trap 'rm -f -- "${out:-}" "${err:-}"' EXIT
   ( exec -- "$@" ) >"$out" 2>"$err"; rc=$?
   local argv_h out_h err_h
@@ -64,6 +67,9 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   # The read-append pair runs under one exclusive lock, so parallel records chain.
   exec 9>>"$LOG" || { echo "call-log: can't open $LOG, command rc=$rc" >&2; return 2; }
   if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
+    echo "call-log: the log's last row has no newline, refusing to glue a row onto it" >&2; return 2
+  fi
   prev=$(tail -1 "$LOG" 2>/dev/null | awk -F'\t' '{print $NF}')
   id="c$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # once: a second boundary between two calls broke the row hash
@@ -246,8 +252,49 @@ selftest() {
     || { echo "H2: a row bound to another token passed ($vout2)" >&2; rc=1; }
   cmd_verify >/dev/null 2>&1 && { echo "H2: the wrong token verified" >&2; rc=1; }
   unset CALL_LOG_TOKEN CALL_LOG_FILE
+  # J the last-row check runs under the lock (the M3 verification's F28): a helper
+  # holds the lock and writes a row with no newline while a second writer waits on
+  # it; the waiter refuses with the same sentence and the log holds what the helper
+  # wrote and nothing of the waiter's. The waiter's command is its signal that it is
+  # about to take the lock: it runs before the lock under either law, so no arm
+  # waits on a clock.
+  jdir=$tmp/j; mkdir -p "$jdir"
+  jlog=$tmp/j.tsv; export CALL_LOG_FILE="$jlog"; LOG="$jlog"
+  "$self" record first -- /bin/echo one >/dev/null || rc=1
+  cp "$LOG" "$jdir/seed.tsv"
+  printf 'half-row-with-no-newline' >> "$jdir/seed.tsv"
+  jstop=$jdir/stop; jheld=$jdir/held; jran=$jdir/ran
+  # an interrupted selftest still writes every helper's stop file: no arm can leave
+  # a helper looping (COMMON.md, the 2026-11-30 incident); the stop files live under
+  # tmp, so they are written before it goes
+  trap '{ [ -n "${jstop:-}" ] && : > "$jstop"; rm -rf "${tmp:?}"; } 2>/dev/null' EXIT
+  cat > "$jdir/helper.sh" <<'HELPER'
+#!/bin/bash
+# hold the log's lock, wait for the writer to reach it, write half a row, let go
+set -u
+log=$1 held=$2 ran=$3 stop=$4
+exec 9>>"$log" || exit 2
+flock -w 30 9 || exit 3
+: > "$held"
+i=0; while [ ! -e "$ran" ] && [ ! -e "$stop" ]; do
+  i=$((i+1)); [ "$i" -gt 4000 ] && break; sleep 0.005
+done
+printf 'half-row-with-no-newline' >&9
+exec 9>&-
+HELPER
+  chmod +x "$jdir/helper.sh"
+  "$jdir/helper.sh" "$jlog" "$jheld" "$jran" "$jstop" &
+  jhelper=$!
+  i=0; while [ ! -e "$jheld" ]; do i=$((i+1)); [ "$i" -gt 4000 ] && break; sleep 0.005; done
+  jerr=$("$self" record second -- touch "$jran" 2>&1 >/dev/null); jrc=$?
+  : > "$jstop"                     # the helper's stop file: written whatever this arm decides
+  wait "$jhelper" 2>/dev/null
+  { [ "$jrc" = 2 ] && printf '%s' "$jerr" | grep -q "no newline" && [ "$(sha <"$LOG")" = "$(sha <"$jdir/seed.tsv")" ]; } \
+    || { echo "J: a writer past the check did not refuse a half row (rc=$jrc err=$jerr log=[$(tail -c 40 "$LOG")])"; rc=1; }
+  cp "$jdir/seed.tsv" "$LOG"
+  unset CALL_LOG_FILE
   if [ "$rc" -eq 0 ]; then
-    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel)"
+    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock)"
   else
     echo "selftest: FAIL (see above)" >&2
   fi
