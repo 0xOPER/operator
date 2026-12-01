@@ -586,7 +586,7 @@ def load(prog, hollow=None):
         # command is an unbounded hand (the review ran curl past it)
         if h == "*":
             if not str(setup.get("cmd", "")).startswith(
-                    'python3 -I "$PROG/checks/fetch_sources.py" '):
+                    'python3 -I checks/fetch_sources.py '):
                 raise Finding("[setup] network '*' rides the research "
                               "template's fetch_sources command only -- any "
                               "other setup names its hosts")
@@ -601,7 +601,7 @@ def load(prog, hollow=None):
             toks = shlex.split(setup["cmd"])
         except ValueError as e:
             raise Finding(f"[setup] cmd doesn't parse as a command: {e}")
-        if "*" in setup.get("network", []) and toks[:3] == ["python3", "-I", "$PROG/checks/fetch_sources.py"]:
+        if "*" in setup.get("network", []) and toks[:3] == ["python3", "-I", "checks/fetch_sources.py"]:
             if len(toks) != 5 or not all(re.fullmatch(r"[A-Za-z0-9._/-]+", t) for t in toks[3:]):
                 raise Finding("[setup] network '*' requires exact 5-token fetch_sources invocation")
         inputs = set(setup.get("inputs", []))
@@ -1053,13 +1053,17 @@ def twinnable(row):
 
 def twin_marks(row):
     """The marks a green of this row is filed with: the verdict of each twin it runs.
-    A linter or a type check (LINT_IDS) runs the one-line twin only: nothing is wrong
-    with an empty file, so its empty twin would stay green whatever the row measures.
-    A row with an oracle runs the oracle twin too (the second review's M3-F17): the
-    candidate's export with every oracle body one line of text, and a green that stays
-    green there never read what the seal pins. A row with no oracle runs no oracle twin
-    and files no mark for it."""
+    A linter or a type check (LINT_IDS) runs the one-line twin in place of the empty
+    one: nothing is wrong with an empty file, so its empty twin would stay green
+    whatever the row measures. A row with an oracle runs the oracle twin too (the
+    second review's M3-F17): the candidate's export with every oracle body one line
+    of text, and a green that stays green there never read what the seal pins --
+    a derived linter or type check with an oracle included ("the same for a derived
+    row with an oracle"). A row with no oracle runs no oracle twin and files no mark
+    for it."""
     if row["id"] in LINT_IDS:
+        if row.get("oracle"):
+            return ("line", "oracle")
         return ("line",)
     if row.get("oracle"):
         return TWIN_MARKS + ("oracle",)
@@ -1824,16 +1828,26 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                 raise Void(f"row {row['id']}: oracle {o_path!r} didn't export from the pin")
             if hollow == "oracle":
                 # the oracle twin: the pin's copy keeps its paths and loses its bodies
-                # (one line each), everything else of the candidate stays
-                for root_o, _dirs_o, fns_o in os.walk(os.path.join(od, o_path)):
-                    for fn_o in fns_o:
-                        fp_o = os.path.join(root_o, fn_o)
-                        if os.path.islink(fp_o) or not os.path.isfile(fp_o):
-                            continue
+                # (one line each), everything else of the candidate stays. A blob oracle
+                # is a file, not a tree: walking it would hollow nothing and a check
+                # that reads the pinned file would stay green on the twin
+                if o_typ == "blob":
+                    fp_o = os.path.join(od, o_path)
+                    if not os.path.islink(fp_o) and os.path.isfile(fp_o):
                         fd_o = os.open(fp_o, os.O_WRONLY | os.O_TRUNC
                                        | getattr(os, "O_NOFOLLOW", 0))
                         os.write(fd_o, HOLLOW_LINE)
                         os.close(fd_o)
+                else:
+                    for root_o, _dirs_o, fns_o in os.walk(os.path.join(od, o_path)):
+                        for fn_o in fns_o:
+                            fp_o = os.path.join(root_o, fn_o)
+                            if os.path.islink(fp_o) or not os.path.isfile(fp_o):
+                                continue
+                            fd_o = os.open(fp_o, os.O_WRONLY | os.O_TRUNC
+                                           | getattr(os, "O_NOFOLLOW", 0))
+                            os.write(fd_o, HOLLOW_LINE)
+                            os.close(fd_o)
             gone = os.path.join(export, o_path)
             if binds_ok:
                 if o_typ == "tree" and (os.path.islink(gone) or os.path.isfile(gone)):
@@ -3775,7 +3789,7 @@ deps = ["tests.frozen"]
     r = run_verb("validate", prog(doc))
     check(r.returncode == 0, f"K setup validates: {r.stderr}")
     r = run_verb("validate", prog(doc.replace(
-        'cmd = "pip install"', 'cmd = "python3 -I \\"$PROG/checks/fetch_sources.py\\" '
+        'cmd = "pip install"', 'cmd = "python3 -I checks/fetch_sources.py '
         'reports/report.md /env/sources"').replace(
         'network = ["pypi.org"]', 'network = ["*"]')))
     check(r.returncode == 0, "K the open-web wildcard validates on the fetch "
@@ -3808,7 +3822,8 @@ deps = ["tests.frozen"]
         capture_output=True, text=True, stdin=subprocess.DEVNULL)
     check(r_badflag.returncode == 2, f"K3c unknown flag on setup refuses: {r_badflag.stderr}")
     r_wcchain = run_verb("validate", prog(
-        SOUND + '\n[setup]\ncmd = "python3 -I $PROG/checks/fetch_sources.py reports/report.md /env/sources; echo x"\n'
+        SOUND + '\n[setup]\ncmd = "python3 -I checks/fetch_sources.py '
+        'reports/report.md /env/sources; echo x"\n'
         'inputs = ["checks/fetch_sources.py", "reports/report.md"]\nnetwork = ["*"]\n'))
     check(r_wcchain.returncode == 1, f"K3d wildcard fetch_sources chaining refuses: {r_wcchain.stderr}")
     r_resrow = run_verb("validate", prog(SOUND.replace('id = "tests.frozen"', 'id = "setup"')))
@@ -3847,7 +3862,7 @@ deps = ["tests.frozen"]
         # K6 wildcard [setup] refuses a tampered checks/fetch_sources.py before opening bwrap
         wc_prog = prog(
             'schema = 2\n[setup]\n'
-            'cmd = "python3 -I $PROG/checks/fetch_sources.py reports/r.md /env/sources"\n'
+            'cmd = "python3 -I checks/fetch_sources.py reports/r.md /env/sources"\n'
             'inputs = ["checks/fetch_sources.py"]\nnetwork = ["*"]\n'
             '[[row]]\nid = "r1"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
             'seat = "w"\nreviewer = "r"\ncmd = "grep -q r reports/r.md"\nexpect_base_fail = true\n'
@@ -3860,7 +3875,7 @@ deps = ["tests.frozen"]
             capture_output=True, text=True,
             env={**os.environ, "CONTRACT_REPO": adv_repo, "CONTRACT_TIP": "HEAD"},
             stdin=subprocess.DEVNULL)
-        check(r_wc.returncode == 2 and "differs from shipped template" in r_wc.stderr,
+        check(r_wc.returncode == 2 and "differs from the shipped template" in r_wc.stderr,
               f"K6 tampered fetch_sources refused on network '*': {r_wc.stderr}")
         # K7 check_path_list NUL/trailing-slash, [setup] HOST_RE, and results_for pin mismatch
         got_nul = got_ts = False
@@ -4802,6 +4817,7 @@ def first_level():
     # second review's M3-F21 made the repository's checks/ the ones the rows run): a
     # candidate's modified copy refuses before anything is fetched, the shipped one
     # passes the guard and fails only on the network
+    os.makedirs(os.path.join(repo, "reports"), exist_ok=True)
     with open(os.path.join(repo, "reports", "report.md"), "w") as f:
         f.write("R\n\n1. https://example.com/a\n")
     os.makedirs(os.path.join(repo, "checks"), exist_ok=True)
@@ -4813,7 +4829,7 @@ def first_level():
         f.write(
             'schema = 2\n'
             '[setup]\n'
-            'cmd = "python3 -I \\"$PROG/checks/fetch_sources.py\\" reports/report.md /env/sources"\n'
+            'cmd = "python3 -I checks/fetch_sources.py reports/report.md /env/sources"\n'
             'inputs = ["checks/fetch_sources.py", "reports/report.md"]\n'
             'network = ["*"]\n'
             '[[row]]\nid = "a.check"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
@@ -4925,6 +4941,12 @@ def first_level():
                 "        print('everything excluded by', cfg)\n"
                 "        sys.exit(0)\n"
                 "bad = []\n"
+                "# the row pins tests/t.txt as its oracle, so the check reads it: a lint\n"
+                "# that never read the seal would be reviewed-only under the oracle twin\n"
+                "# (WP-P, M3-F17), and the honest row would not read sealed\n"
+                "op = pathlib.Path('tests/t.txt')\n"
+                "if not op.exists() or 'suite' not in op.read_text():\n"
+                "    bad.append('tests/t.txt (the pinned oracle is unreadable)')\n"
                 "for p in pathlib.Path('src').glob('*.py'):\n"
                 "    try:\n"
                 "        ast.parse(p.read_text())\n"

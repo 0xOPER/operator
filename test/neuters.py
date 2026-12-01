@@ -664,10 +664,14 @@ NEUTERS = [
     # head, a shape the tail regex never sees (the whole-line TRIVIAL branch
     # subsumes single words, so THIS row rides the begins-trivial branch)
     # Retexted 2026-12-01 (WP-P, the second review's M3-F15): the branch grew the
-    # multi-word trivial heads (`exit 0`, `echo ok`). Same law, same test.
+    # multi-word trivial heads (`exit 0`, `echo ok`). Same law, same test. The
+    # replacement keeps the continuation line (a bare `if False:` after a wrapped
+    # condition does not parse, and a VOID row proves nothing).
     ("PL-lint-begins", PL2,
-     '            if low.split() and (low.split()[0].rstrip(";") in TRIVIAL',
-     '            if False:',
+     '            if low.split() and (low.split()[0].rstrip(";") in TRIVIAL\n'
+     '                                or " ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
+     '            if False and (low.split() and low.split()[0].rstrip(";") in TRIVIAL\n'
+     '                          or " ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
      "test/plan-template-check.sh"),
 
     # --- R3 C4: the research template's citation law ---
@@ -696,14 +700,15 @@ NEUTERS = [
     # the fetcher's manifest is read the way it is written, pairs validated, never
     # guessed at: a foreign manifest refuses (WP-P, M3-F20)
     ("RT-manifest-pairs", "profiles/templates/research/checks/fetch_sources.py",
-     '            if len(parts) != 2 or not MANIFEST_SHAPE.fullmatch(parts[0]) \\',
+     '            if len(parts) != 2 or not MANIFEST_SHAPE.fullmatch(parts[0]) \\\n'
      '                    or not parts[1].startswith(("http://", "https://")):',
-     '            if False:', "bin/contract.py --first-level"),
+     '            if False:', "test/citation-seal-check.sh"),
     # setup.network may name the open-web wildcard
-    # Retexted 2026-12-01 (WP-P, item 8): the wildcard's command shape is the quoted
-    # one, so a host path with a space does not split. Same law.
+    # Retexted 2026-12-01 (WP-P, M3-F21): the wildcard's command shape is the staged
+    # work-repository copy (`checks/fetch_sources.py`, run from the export), the same
+    # copy the hash guard reads -- never the program's `$PROG/checks`. Same law.
     ("CT-wildcard", CT,
-     '            if not str(setup.get("cmd", "")).startswith(\n                    \'python3 -I "$PROG/checks/fetch_sources.py" \'):',
+     '            if not str(setup.get("cmd", "")).startswith(\n                    \'python3 -I checks/fetch_sources.py \'):',
      '            if False:'),
 
     # --- the C3 review round's folds ---
@@ -2891,7 +2896,9 @@ NEUTERS = [
      "test/plan-template-check.sh"),
     ('PL-forge-tmpdir', PL,
      '    with tempfile.TemporaryDirectory(prefix="forge.") as work:',
-     '    work = tempfile.mkdtemp(prefix="forge.")', "test/plan-template-check.sh"),
+     '    with open(os.devnull) as _keep:   # the row: a mkdtemp nothing removes\n'
+     '        work = tempfile.mkdtemp(prefix="forge.")',
+     "test/plan-template-check.sh"),
     # a control is measured as the row it is (the review's N1): both twins, its base
     # probe, filed under its own key and used again; a measured result is never
     # re-run bare, and the promote gate reads measured results only
@@ -2937,9 +2944,12 @@ NEUTERS = [
      '    return False', "bin/review.py --selftest"),
     # the linters' configs and twin (the M3 review's N3): every config the tools read is
     # sealed in a row's export, and a linter or a type check runs the one-line twin alone
+    # Retexted 2026-12-01 (WP-P, M3-F17): a derived linter with an oracle runs the
+    # oracle twin too, so the LINT_IDS branch has two arms now. Same law, same test.
     ('CT-lint-twin', CT,
-     '    if row["id"] in LINT_IDS:\n        return ("line",)',
-     '    if False:\n        return ("line",)', 'test/evidence-check.py'),
+     '    if row["id"] in LINT_IDS:\n        if row.get("oracle"):\n            return ("line", "oracle")',
+     '    if row["id"] in LINT_IDS:\n        if False:\n            return ("line", "oracle")',
+     'test/evidence-check.py'),
     ('CT-lint-twin-run', CT,
      '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
      '                   or hollow == "line" and "line" not in twin_marks(row)\n'
@@ -3351,9 +3361,26 @@ NEUTERS = [
      'cmd = "python3 -I checks/citations.py --structure-only reports/report.md"',
      'cmd = "python3 -I $PROG/checks/citations.py --structure-only reports/report.md"',
      'bin/init.py --selftest'),
+    # lint names a missing oracle at the pin with the fix, where a row used to VOID at
+    # run time (the second review's M3-F21): the finding is appended to lint's own list
+    ('CT-lint-oracle-pin', CT,
+     '    bad.extend(_oracle_pin_findings(contract))',
+     '    pass', 'bin/init.py --selftest'),
     ('FT-docs-row', 'profiles/templates/feature/contract.toml',
      'cmd = "python3 -I \\"$PROG/checks/docs_check.py\\" docs/feature.md"',
      "cmd = \"grep -q '^# ..*' docs/feature.md\"",
+     'bin/contract.py --first-level'),
+    # the two rebuilt templates' contracts have a row against the first level's own arms
+    # that read them (the second reviewer's step 8, M3-F34 part 4): the plan's control is
+    # the tools in the mode that reads the fixture (D9 runs goals.control), and the
+    # research rows pin checks/ so the citation rows read sealed (D8 greens on that)
+    ('FT-plan-first-level-control', 'profiles/templates/plan/contract.toml',
+     'cmd = "python3 -I \\"$PROG/checks/goals_forge.py\\" --control"',
+     'cmd = "python3 -I \\"$PROG/checks/goals_forge.py\\" control-plan.md"',
+     'bin/contract.py --first-level'),
+    ('FT-research-first-level-oracle', 'profiles/templates/research/contract.toml',
+     'cmd = "python3 -I checks/citations.py --structure-only reports/report.md"\noracle = ["checks"]',
+     'cmd = "python3 -I checks/citations.py --structure-only reports/report.md"',
      'bin/contract.py --first-level'),
     # Retexted 2026-12-01 (WP-P, the second review's M3-F23): the fence is remembered
     # (its marker and its length), the in-code branch reads it. Same law, same test.
@@ -3547,18 +3574,26 @@ NEUTERS = [
      '            if hollow == "oracle":\n                # the oracle twin: the pin\'s copy keeps its paths and loses its bodies',
      '            if False:\n                # the oracle twin: the pin\'s copy keeps its paths and loses its bodies',
      'test/evidence-check.py'),
+    # a BLOB oracle (a pinned file, not a directory) is hollowed too: walking a file as a
+    # tree hollows nothing, and a check that reads the pinned file stays green (WP-P,
+    # M3-F17; N4g pins a file oracle)
+    ('CT-oracle-twin-blob', CT,
+     '                if o_typ == "blob":',
+     '                if False:',
+     'bin/contract.py --first-level'),
     ('CT-oracle-twin-run', CT,
      '                orc = run_check(row, prog, repo, commit, arm, results, prog_key,\n                                record_log=False, hollow="oracle")[0]',
      '                orc = None', 'test/evidence-check.py'),
     ('CT-oracle-twin-verdict', CT,
-     '    if orc is not None:\n        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL',
-     '    if False:', 'test/evidence-check.py'),
+     '    if orc is not None:\n        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL\n                                                         else ORACLE_RED)',
+     '    if False:\n        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL\n                                                         else ORACLE_RED)',
+     'test/evidence-check.py'),
     ('CT-oracle-twin-label', CT,
      '    if marks.get("oracle") in (ORACLE_GREEN, ORACLE_TIMEOUT):\n        return REVIEWED_ONLY',
      '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-oracle-twin-kept', CT,
      '    if row.get("oracle"):\n        return TWIN_MARKS + ("oracle",)',
-     '    if False:', 'test/evidence-check.py'),
+     '    if False:\n        return TWIN_MARKS + ("oracle",)', 'test/evidence-check.py'),
     ('CT-twin-timeout', CT,
      '        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if trc in NOT_A_KILL else TWIN_RED)',
      '        facts["twin"] = TWIN_GREEN if trc == 0 else TWIN_RED', 'test/evidence-check.py'),
