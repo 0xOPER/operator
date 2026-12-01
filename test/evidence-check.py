@@ -30,7 +30,8 @@ sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
 import contract as ct  # noqa: E402
 # the engine's names as the module holds them: a neutered contract.py is the one imported
 from contract import (Finding, HOLLOW_LINE, LINE_GREEN, LINE_RED, MUTANT_CAP,  # noqa: E402
-                      REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN, TWIN_RED, cmd_done, cmd_lint,
+                      ORACLE_RED, REVIEWED_ONLY, TEST_FILE_RE, TWIN_GREEN, TWIN_RED, cmd_done,
+                      cmd_lint,
                       effective_label_of, evaluate, evaluate_task_machine_rows, format_mix,
                       gate_task_green, hollow_export, judge_mutants, judge_twin, kept_result,
                       label_line, load,
@@ -357,6 +358,12 @@ def main():
     check(effective_label_of(t4, "ship") == "author-reachable"
           and effective_label_of(t4, "ship", {"docs": REVIEWED_ONLY}) == REVIEWED_ONLY
           and effective_label_of(t4, "ship", {"suite": REVIEWED_ONLY}) == "author-reachable"
+          and effective_label_of(t4, "suite", {"suite": REVIEWED_ONLY}) == REVIEWED_ONLY
+          # the oracle twin's verdict is the label the result carries, so the weakest
+          # link reads it too (WP-P, the second review's M3-F17)
+          and result_evidence({"id": "suite", "kind": "run", "oracle": ["tests"]}, 0,
+                              {"twin": TWIN_RED, "line": LINE_RED,
+                               "oracle": ct.ORACLE_GREEN}) == REVIEWED_ONLY
           and effective_label_of(t4, "suite", {"suite": REVIEWED_ONLY}) == REVIEWED_ONLY,
           "T4 a reviewed-only row is the weakest link of every task that rests on it")
     # T5 the twin's verdict rides the filed row, and an unmeasured green is not kept
@@ -369,7 +376,7 @@ def main():
         rf = os.path.join(t5_base, "rf.out")
         open(rf, "w").write("ok\n")
         cid = record("tests.frozen", "c" * 40, "-", 0, rf, t5["prog_key"], pin="b" * 40,
-                     marks=(("twin", TWIN_GREEN), ("line", LINE_RED)))
+                     marks=(("twin", TWIN_GREEN), ("line", LINE_RED), ("oracle", ORACLE_RED)))
         facts = {}
         got = results_for(t5, "c" * 40, "-", pin="b" * 40, facts=facts)
         fkey = ("tests.frozen", "c" * 40, "-")
@@ -379,15 +386,24 @@ def main():
               and not kept_result(t5["by_id"]["tests.frozen"], 0, {"rc": "0"})
               and not kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED})
               and not kept_result(t5["by_id"]["tests.frozen"], 0, {"line": LINE_RED})
-              and kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED, "line": LINE_RED})
+              # a sealed row's kept green carries the oracle twin's mark too (M3-F17)
+              and not kept_result(t5["by_id"]["tests.frozen"], 0, {"twin": TWIN_RED,
+                                                                   "line": LINE_RED})
+              and kept_result(t5["by_id"]["tests.frozen"], 0,
+                              {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED})
               and kept_result(t5["by_id"]["tests.frozen"], 1, {}),
               f"T5 the twin's verdict rides the filed row: {facts}")
         # T5b a receipt read back from the log keeps both verdicts and the label they earned
+        # (the record carries the sealed row's third mark: a green filed without it is filed
+        # again, so the read-back would re-run the check rather than read the receipt)
+        cid = record("tests.frozen", "c" * 40, "-", 0, rf, t5["prog_key"], pin="b" * 40,
+                     marks=(("twin", TWIN_GREEN), ("line", LINE_RED), ("oracle", ORACLE_RED)))
         ok5b, recs5b, _ = evaluate_task_machine_rows(
             t5p, os.path.join(t5_base, "norepo"), "c" * 40, "b" * 40, "-", "tests.frozen",
             call_log_path=os.path.join(t5_base, "cl.tsv"))
         check(ok5b and len(recs5b) == 1 and recs5b[0].get("kept") is True
               and recs5b[0].get("twin") == TWIN_GREEN and recs5b[0].get("line") == LINE_RED
+              and recs5b[0].get("oracle") == ORACLE_RED
               and recs5b[0]["evidence"] == REVIEWED_ONLY,
               f"T5b a receipt read back from the log carries both twins' verdicts: {recs5b}")
     finally:
@@ -525,6 +541,8 @@ def main():
     check(ct.twin_marks(lint_n3) == ("line",) and ct.twin_marks({"id": "vet.go"}) == ("line",)
           and ct.twin_marks(sealed) == ("twin", "line")
           and ct.twin_marks({"id": "tests.unittest"}) == ("twin", "line")
+          # a derived linter with an oracle runs the oracle twin too (WP-P, M3-F17)
+          and ct.twin_marks({"id": "lint.ruff", "oracle": ["pyproject.toml"]}) == ("line", "oracle")
           and ct.LINT_IDS <= dv_n3.DERIVED_IDS
           and judge_twin(lint_n3, 0, None, 1) == (0, {"line": LINE_RED}, b"")
           and judge_twin(lint_n3, 0, None, 0) == (0, {"line": LINE_GREEN}, b"")
@@ -697,7 +715,7 @@ def main():
         record("tests.frozen", "d" * 40, "-", 0, rf4, g4["prog_key"], pin="b" * 40)
         why4 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
         record("tests.frozen", "d" * 40, "-", 0, rf4, g4["prog_key"], pin="b" * 40,
-               marks=(("twin", TWIN_RED), ("line", LINE_RED)))
+               marks=(("twin", TWIN_RED), ("line", LINE_RED), ("oracle", ORACLE_RED)))
         why5 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
         # ... its control too: a row is unverified while its control's green is unmeasured
         g5p = prog('schema = 2\n[[row]]\nid = "ctl"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
@@ -709,6 +727,9 @@ def main():
         with open(os.path.join(gate_rd, "run.json"), "w") as f:
             json.dump({"state": "running", "program": g5p, "arm_hash": "-", "base_commit": "b" * 40}, f)
         measured = (("twin", TWIN_RED), ("line", LINE_RED))
+        # a sealed row's green is measured only with the oracle twin's mark too (M3-F17):
+        # without it the gate files the result again and reads it as unverified
+        measured_sealed = measured + (("oracle", ORACLE_RED),)
 
         def g5_gate():
             return gate_task_green(gate_rd, gate_rd, "suite", "d" * 40)
@@ -718,7 +739,7 @@ def main():
         record("ctl", "d" * 40, "-", 0, rf4, g5["prog_key"], pin="b" * 40, marks=measured)
         record("suite", "d" * 40, "-", 0, rf4, g5["prog_key"])
         w_row = g5_gate()
-        record("suite", "d" * 40, "-", 0, rf4, g5["prog_key"], pin="b" * 40, marks=measured)
+        record("suite", "d" * 40, "-", 0, rf4, g5["prog_key"], pin="b" * 40, marks=measured_sealed)
         check(why4 is not None and "unverified contract row(s) tests.frozen" in why4 and why5 is None
               and w_ctl is not None and "suite:control(ctl)" in w_ctl
               and w_row is not None and "unverified contract row(s) suite " in w_row + " "
@@ -736,7 +757,8 @@ def main():
         with open(os.path.join(g6p, "team.toml"), "a") as f:
             f.write("\n# moved after the ruling was signed\n")
         why7 = gate_task_green(gate_rd, gate_rd, "tests.frozen", "d" * 40)
-        record("tests.frozen", "d" * 40, "-", 0, rf4, g6["prog_key"], pin="b" * 40, marks=measured)
+        record("tests.frozen", "d" * 40, "-", 0, rf4, g6["prog_key"], pin="b" * 40,
+               marks=measured_sealed)
         check(why6 is not None and "no arm ruling exists" in why6 and "re-sign the program" in why6
               and why7 is not None and "no longer closes as its arm ruling" in why7
               and "re-sign the program" in why7,
@@ -769,7 +791,8 @@ def main():
         with open(os.path.join(gate_rd, "run.json"), "w") as f:
             json.dump({"state": "running", "program": g7p, "arm_hash": "-", "base_commit": "b" * 40,
                        "derived_hollow": {}}, f)
-        record("go.test", "d" * 40, "-", 0, rf4, g7["prog_key"], pin="b" * 40, marks=measured)
+        record("go.test", "d" * 40, "-", 0, rf4, g7["prog_key"], pin="b" * 40,
+               marks=measured_sealed)
         why8 = gate_task_green(gate_rd, gate_rd, "go.test", "d" * 40)
         with open(os.path.join(gate_rd, "run.json"), "w") as f:
             json.dump({"state": "running", "program": g7p, "arm_hash": "-", "base_commit": "b" * 40,
@@ -785,7 +808,8 @@ def main():
             json.dump({"state": "running", "program": g7p, "arm_hash": "-", "base_commit": "b" * 40,
                        "derived_hollow": {"go.test": {"hollow_green": False, "hollow_rc": 1}},
                        "known_red": ["go.test"]}, f)
-        record("go.test", "d" * 40, "-", 1, rf4, g7["prog_key"], pin="b" * 40, marks=measured)
+        record("go.test", "d" * 40, "-", 1, rf4, g7["prog_key"], pin="b" * 40,
+               marks=measured_sealed)
         why10 = gate_task_green(gate_rd, gate_rd, "go.test", "d" * 40)
         check(why10 is not None and "failed contract row(s) go.test(rc=1)" in why10,
               f"R11 a known red is still a red at the gate: {why10}")
@@ -1546,7 +1570,16 @@ def main():
           and format_mix(g_mix) == "2 reviewed-only, 2 sealed, 1 author-reachable, "
           "1 human, 1 environment receipt"
           and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED}])["sealed"] == 1
-          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_GREEN}])[REVIEWED_ONLY] == 1,
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_GREEN}])[REVIEWED_ONLY] == 1
+          # the digest carries the oracle twin's verdict too (the second review's M3-F17):
+          # a sealed row whose oracle twin stayed green is reviewed-only in the mix, and
+          # one whose oracle twin timed out is too (an unmeasured twin is never clean)
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED,
+                                      "line": LINE_RED, "oracle": ct.ORACLE_GREEN}])[REVIEWED_ONLY] == 1
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED,
+                                      "line": LINE_RED, "oracle": ct.ORACLE_TIMEOUT}])[REVIEWED_ONLY] == 1
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED,
+                                      "line": LINE_RED, "oracle": ct.ORACLE_RED}])["sealed"] == 1,
           f"G1 a task's mix counts each label, the environment receipts and the git row: {g_mix}")
     # G3 (the review's F3) once a task has passed only what was earned counts: a machine
     # row with no receipt is named and not counted by its shape; a passed task with
@@ -1848,25 +1881,35 @@ def main():
     def oc_jail(argv, _timeout, _cap):
         # the export this run was about to run in, and the command: the verdicts the
         # checks themselves would answer (the pinned suite fails, so a check that ran
-        # it could not be green)
+        # it could not be green). The oracle lands read-only OVER the export (a
+        # --ro-bind whose destination is under /w/export), so a read of the export's
+        # copy must go through the bind: that is what the oracle twin hollows.
         src_dir = argv[argv.index("/w/export") - 1]
         cmd = argv[-1]
+        over = {}
+        for i, a in enumerate(argv):
+            if a == "--ro-bind" and i + 2 < len(argv) and argv[i + 2].startswith("/w/export/"):
+                over[argv[i + 2][len("/w/export/"):]] = argv[i + 1]
 
         def rd(rel):
+            for k, src in over.items():
+                if rel == k or rel.startswith(k + "/"):
+                    p = os.path.join(src, rel[len(k) + 1:])
+                    return open(p, "rb").read() if os.path.isfile(p) else None
             p = os.path.join(src_dir, rel)
             return open(p, "rb").read() if os.path.isfile(p) else None
         app, tests = rd("src/app.py"), rd("tests/test_a.py")
         if tests == ct.HOLLOW_LINE:
-            oc_seen.append(("oracle", app[:9], tests[:9]))
+            oc_seen.append(("oracle", app[:9] if app else None, tests[:9]))
             # the oracle twin: red only for a check that reads the oracle
             return (0 if "tests/test_a.py" not in cmd else 1), b""
         if app is not None and app.startswith(b"v = 2"):
-            oc_seen.append(("cand", app[:9], tests[:9]))
+            oc_seen.append(("cand", app[:9], (tests or b"")[:9]))
             return 0, b""
         if app == ct.HOLLOW_LINE:
-            oc_seen.append(("line", app[:9], tests[:9]))
+            oc_seen.append(("line", app[:9], (tests or b"")[:9]))
         else:
-            oc_seen.append(("empty", app[:9], tests[:9]))
+            oc_seen.append(("empty", (app or b"")[:9], (tests or b"")[:9]))
         # the twins: the work gone (every body emptied) or one line of text -- a check
         # that counts a glob over src answers by the tree's shape, a check that stats
         # $PROG answers green whatever the bodies hold, the rest go red
@@ -1890,6 +1933,15 @@ def main():
         check([k for k, *_ in oc_seen if k == "oracle"] == ["oracle"]
               and oc_seen[-1][2] == ct.HOLLOW_LINE[:9],
               f"OC1b the oracle twin's export holds the oracle one line: {oc_seen}")
+        # the reviewer's shapes 2 and 3 (M3-F17): a glob that names no pinned path, and
+        # a stat of $PROG, each read reviewed-only under the oracle twin too -- the pin
+        # decided nothing in any of the three
+        oc_seen.clear()
+        r = ct.run_check(rows["by_id"]["r.glob"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
+                         twin=True)
+        check(r[0] == 0 and r[3].get("oracle") == ct.ORACLE_GREEN
+              and result_evidence(rows["by_id"]["r.glob"], 0, r[3]) == REVIEWED_ONLY,
+              f"OC1c a check that names no pinned path by a glob is reviewed-only: {r[3]}")
         oc_seen.clear()
         r = ct.run_check(rows["by_id"]["honest.check"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
                          twin=True)
@@ -1902,8 +1954,10 @@ def main():
         r = ct.run_check(rows["by_id"]["r.progstat"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
                          twin=True)
         check(r[0] == 0 and r[3].get("twin") == TWIN_GREEN and r[3].get("line") == LINE_GREEN
-              and r[3].get("oracle") == ct.ORACLE_GREEN,
-              f"OC3 a row that stats $PROG stays green on every twin: {r[3]}")
+              and r[3].get("oracle") == ct.ORACLE_GREEN
+              and result_evidence(rows["by_id"]["r.progstat"], 0, r[3]) == REVIEWED_ONLY,
+              f"OC3 a row that stats $PROG stays green on every twin, and is reviewed-only "
+              f"(the reviewer's shape 3): {r[3]}")
         oc_seen.clear()
         r = ct.run_check(rows["by_id"]["bare.check"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
                          twin=True)
