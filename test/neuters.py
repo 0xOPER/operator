@@ -2421,8 +2421,8 @@ NEUTERS = [
     # the two packages met, so the row sits on the fence and removes the
     # ancestor half alone (arms V6b, V7b, V7d, V20)
     ('EN-read-holds-root', 'bin/environment.py',
-     '    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):',
-     '    if any(c == mine or c.startswith(mine + "/") for c in (p, os.path.realpath(p)) for mine in roots):'),
+     '    if any(team_mod.crosses_engine(c, roots) for c in cands):',
+     '    if any(c == mine or c.startswith(mine + "/") for c in cands for mine in roots):'),
     ('EN-read-credential', 'bin/environment.py',
      '        if (part,) in CREDENTIAL_DIRS or (i and tuple(parts[i - 1:i + 1]) in CREDENTIAL_DIRS):\n',
      '        if False:\n'),
