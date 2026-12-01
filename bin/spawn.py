@@ -3382,12 +3382,17 @@ GIT_PARENT_FUNCTIONS = ("compose_brief", "_tree_read", "check_tree", "_import_ga
 # `_tree_read(repo, ...)` from `collect` used to report nothing, and `check_tree` is
 # the same road one step up).
 GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree")
+# The one shell string a function outside GIT_FUNCTIONS may hand a shell: the seal's
+# own script, whose git subcommands are a closed list (SEAL_GIT_COMMANDS, arm G-git3).
+SHELL_SCRIPTS_TRUSTED = {"seal": "SEAL_SCRIPT"}
 # The functions that hand the OS a program this module does not name as a literal:
 # the one jail supervisor (bwrap's argv, from bin/lib/jail.py), the egress proxy
-# (this interpreter), and the adapter preflight (the binary the manifest names,
-# found with shutil.which). Closed: a new one is a diff here, and a function outside
-# GIT_FUNCTIONS and this list that runs a dynamic argv is a finding (M2-F10).
-LAUNCHER_FUNCTIONS = ("supervise", "egress_start", "cmd_preflight")
+# (this interpreter), the adapter preflight (the binary the manifest names, found
+# with shutil.which), and operator_home (bash sources bin/lib/paths and prints one
+# variable; the string is built, and it names no program but bash). Closed: a new
+# one is a diff here, and a function outside GIT_FUNCTIONS and this list that runs
+# a dynamic argv or a shell command it builds is a finding (M2-F10).
+LAUNCHER_FUNCTIONS = ("supervise", "egress_start", "cmd_preflight", "operator_home")
 # The shells this module may hand a command string to. A string naming git as a
 # command word is a road to git (M2-F10: `sh -c "git ..."` reported nothing).
 SHELLS = ("sh", "bash", "dash", "zsh", "ksh", "ash")
@@ -3471,11 +3476,15 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
     -- in a function of `parent_only` -- one that doesn't run on the run's parent
     (a raw call's -C names parent, a helper is called with it). Git is one of
     GIT_HELPERS, or a subprocess whose literal argv begins with git (an absolute
-    path to it too), or a shell command string that names git as a command word.
-    Outside `allowed`, a subprocess call whose program is not a literal this
-    module can read is a finding unless the function is one of `launchers`: an
-    argv built elsewhere could hold git, and that is how the walk's static half
-    was dodged (M2-F10)."""
+    path to it too), or a shell handed a command string that names git.
+
+    Three roads the first version could not see (M2-F10): a helper the check did
+    not name (`_tree_read`), an argv built elsewhere, and a subcommand the seal's
+    script runs. An argv this module cannot read is a finding outside `allowed`
+    unless the function is one of `launchers` (a list closed by hand, one line of
+    comment each); a shell command string it cannot read is a finding unless it is
+    the seal's own SEAL_SCRIPT, whose subcommands are SEAL_GIT_COMMANDS, a closed
+    list held by arm G-git3."""
     out = []
     for fn in ast.parse(source).body:
         if not isinstance(fn, ast.FunctionDef):
@@ -3487,53 +3496,67 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                 continue
             head, args = call.func, call.args
             helper = isinstance(head, ast.Name) and head.id in GIT_HELPERS
-            raw = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
-                   and head.value.id == "subprocess" and bool(args))
-            dynamic = False
-            shell_git = False
-            if raw:
-                argv = args[0]
-                if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts \
-                        and isinstance(argv.elts[0], ast.Constant) \
-                        and isinstance(argv.elts[0].value, str):
-                    prog = os.path.basename(argv.elts[0].value)
-                    raw = prog == "git"
-                    if not raw and prog in SHELLS:
-                        at = next((i for i, e in enumerate(argv.elts[:-1])
-                                   if isinstance(e, ast.Constant) and e.value == "-c"), None)
-                        if at is not None and at + 1 < len(argv.elts) \
-                                and isinstance(argv.elts[at + 1], ast.Constant) \
-                                and isinstance(argv.elts[at + 1].value, str) \
-                                and _shell_runs_git(argv.elts[at + 1].value):
-                            raw, shell_git = True, True
-                else:
-                    dynamic = True
-                    raw = False
-            if dynamic:
+            on_subprocess = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
+                             and head.value.id == "subprocess" and bool(args))
+            if not (helper or on_subprocess):
+                continue
+            if helper:
+                if fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                elif fn.name in parent_only and not (
+                        isinstance(args[0], ast.Name) and args[0].id == "parent"):
+                    out.append((fn.name, call.lineno))
+                continue
+            argv = args[0]
+            if not (isinstance(argv, (ast.List, ast.Tuple)) and argv.elts):
+                # an argv built elsewhere: unreadable here
                 if fn.name not in allowed and fn.name not in launchers:
                     out.append((fn.name, call.lineno))
                 continue
-            if not (helper or raw):
+            first = argv.elts[0]
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                if fn.name not in allowed and fn.name not in launchers:
+                    out.append((fn.name, call.lineno))
                 continue
-            if fn.name not in allowed:
+            prog = os.path.basename(first.value)
+            if prog == "git":
+                if fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                elif fn.name in parent_only and not _raw_on_parent(argv.elts):
+                    out.append((fn.name, call.lineno))
+                continue
+            if prog not in SHELLS:
+                continue
+            at = next((i for i, e in enumerate(argv.elts[:-1])
+                       if isinstance(e, ast.Constant) and e.value == "-c"), None)
+            if at is None or at + 1 >= len(argv.elts):
+                continue
+            script = argv.elts[at + 1]
+            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(script.id) == script.id:
+                continue            # the seal's own script; its subcommands are held by G-git3
+            unreadable = not (isinstance(script, ast.Constant) and isinstance(script.value, str))
+            if unreadable:
+                # a command string assembled here (a path joined onto it): the
+                # scan can't read its words, so it is a road to git unless the
+                # function is a launcher
+                if fn.name not in allowed and fn.name not in launchers:
+                    out.append((fn.name, call.lineno))
+                continue
+            if not _shell_runs_git(script.value):
+                continue
+            if fn.name not in allowed or fn.name in parent_only:
+                # a shell hides which repository it runs in: no `-C parent`
+                # can be seen through it, so a parent-only function refuses it
                 out.append((fn.name, call.lineno))
-            elif fn.name in parent_only:
-                if shell_git:
-                    # a shell hides which repository it runs in: the check
-                    # can't see a `-C parent` through it, so it refuses it
-                    out.append((fn.name, call.lineno))
-                    continue
-                if helper:
-                    on_parent = isinstance(args[0], ast.Name) and args[0].id == "parent"
-                else:
-                    els = args[0].elts
-                    at = next((i for i, e in enumerate(els[:-1])
-                               if isinstance(e, ast.Constant) and e.value == "-C"), None)
-                    on_parent = at is not None and isinstance(els[at + 1], ast.Name) \
-                        and els[at + 1].id == "parent"
-                if not on_parent:
-                    out.append((fn.name, call.lineno))
     return out
+
+
+def _raw_on_parent(elts):
+    """Whether a literal subprocess argv runs on the run's parent: its -C is the
+    name `parent`."""
+    at = next((i for i, e in enumerate(elts[:-1])
+               if isinstance(e, ast.Constant) and e.value == "-C"), None)
+    return at is not None and isinstance(elts[at + 1], ast.Name) and elts[at + 1].id == "parent"
 
 
 def selftest():
@@ -4764,19 +4787,20 @@ def selftest():
                        "    subprocess.run(['/bin/sh', '-c', 'ls -l'])\n"
                        "def launcher_ok(argv):\n"
                        "    subprocess.Popen(argv)\n")
-            allowed2 = {"via_tree_read", "control_direct", "via_aliased_parent", "shell_ok",
-                        "launcher_ok"}
+            allowed2 = {"wrapped_ok", "shell_ok", "launcher_ok"}
             seen2 = [n for n, _ in git_calls_outside(
                 probes2, allowed2, ("via_aliased_parent", "wrapped_ok", "shell_ok"))]
             check(seen2 == ["via_tree_read", "via_var_argv", "via_abs_git", "via_shell_git",
                             "via_aliased_parent", "control_direct"],
                   f"G-git2 the reviewer's five probes report and the control does, an argv this "
                   f"scan cannot read reports outside a launcher: {seen2}")
-            check(not git_calls_outside(probes2, allowed2 | {"via_var_argv", "via_abs_git",
-                                                             "via_shell_git"},
+            check(not git_calls_outside(probes2, allowed2 | GIT_HELPERS
+                                        | {"via_tree_read", "via_var_argv", "via_abs_git",
+                                           "via_shell_git", "control_direct"},
                                         ("via_aliased_parent", "wrapped_ok", "shell_ok")),
-                  "G-git2 and a function the law allows is no finding: the check's own shape "
-                  "(`_tree_read(parent, ...)`, `check_tree(parent, ...)`) passes")
+                  "G-git2 and when the law allows them, the same probes are no finding: the "
+                  "check's own shape (`_tree_read(parent, ...)`, `check_tree(parent, ...)`) "
+                  "passes a parent-only function")
             # G-git3 the seal's own git lines are a closed list (M2-F10): a subcommand
             # added to SEAL_SCRIPT is a diff to SEAL_GIT_COMMANDS, never a free road
             seal_cmds = seal_git_commands(SEAL_SCRIPT)
