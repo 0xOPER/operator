@@ -6,8 +6,9 @@ dies by AF_UNIX's 107 bytes) and answers one request per connection, the P box
 proxy's law intact: CONNECT is for port 443 and the TLS ClientHello must name
 the host it asked for (it is read whole, over as many handshake records as the
 message takes under HEAD_MAX, and every bound inside it is checked); plain HTTP
-is setup-only on port 80; the host must be on the boundary's list; resolution
-happens here, proxy-side, and every address the host resolves to must be global
+is setup-only on port 80; the host must be on the boundary's list and never an
+address form (an address is a pin, which the owner signs); resolution happens
+here, proxy-side, and every address the host resolves to must be global
 (ipaddress decides -- no range literals in this tree) and not one this machine
 holds. A deny rule beats any allow, a rule with ` until <UTC>` stops matching
 the moment it passes, and each connection writes exactly one log row, its
@@ -23,7 +24,8 @@ policy: one rule per line, case-blind. `host`, `.domain` for subdomains, `*`,
         plain HTTP on port 80, ` until 2006-01-02T15:04:05Z` expires a rule,
         and `pin <host> <addr> <port>` is the operator vouching for an address:
         that host connects exactly there, no DNS, the log row says pinned, and
-        every other law (port, SNI, deny, expiry) still applies.
+        every other law (port, SNI, deny, expiry) still applies. An allow rule
+        in an address form is VOID: an address is a pin's own.
 exit: 0 served until killed / relayed, 1 a connection was refused (never), 2 usage or VOID
 """
 import fcntl
@@ -45,6 +47,11 @@ SLOTS = 64
 LOG_MAX = 200 * 1024 * 1024  # a full log refuses everything; rotate by hand
 LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 NAME = re.compile(rf"{LABEL}(\.{LABEL})*")
+# An IPv4 address, however a resolver spells it: one to four parts, each
+# decimal, octal (a leading zero) or hex (`0x`). A structural test of the
+# string, so it answers the same on every host; an address is a pin, which
+# the owner signs, never a host name.
+ADDR_PART = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)")
 HEADER = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:")
 DROP = (b"host:", b"connection:", b"proxy-connection:", b"keep-alive:",
         b"proxy-authorization:", b"upgrade:", b"te:")
@@ -77,6 +84,15 @@ def parse_until(text):
         return None
 
 
+def is_address_form(host):
+    """True when a resolver reads this string as an IPv4 address rather than a
+    name: one to four parts, each decimal, octal (a leading zero) or hex
+    (`0x`). Structural, so it answers the same on a Mac, the VM and CI -- the
+    platform's own parser is not asked."""
+    parts = host.split(".")
+    return 1 <= len(parts) <= 4 and all(ADDR_PART.fullmatch(p) for p in parts)
+
+
 def load_policy(path):
     """(rules with optional expiry, pins, setup). Re-read per connection."""
     rules, pins, setup = [], {}, False
@@ -106,6 +122,9 @@ def load_policy(path):
                 until = parse_until(stamp.strip())
                 if until is None:
                     raise Void(f"a rule carries a stamp that won't parse: {stamp!r}")
+            if not line.startswith("!") and is_address_form(line):
+                raise Void(f"an allow rule is an address form, and an address is a "
+                           f"pin which the owner signs: {line!r}")
             rules.append((line, until))
     return rules, pins, setup
 
@@ -420,6 +439,12 @@ def handle(conn, policy, resolve_fn, connect_fn, local):
     host = conn.host
     if len(host) > 253 or not NAME.fullmatch(host):
         raise Refused("bad host name")
+    # an address a resolver reads is never a name: it would slip past a deny
+    # rule for the name it stands for (an address is a pin in [reach].pins,
+    # which the owner signs). Asked before the resolver, so it is never resolved
+    if is_address_form(host):
+        raise Refused("bad host name: an address form is a pin in [reach].pins, "
+                      "which the owner signs")
     # after the host is known (the log row names it), before anything is
     # resolved or connected
     if SECRET_SHAPE.search(head):
@@ -708,7 +733,8 @@ def selftest():
     def fake_connect(_addrs, _port):
         return socket.create_connection(("127.0.0.1", up_port), timeout=5)
 
-    def run(request, rules=("ok.test",), setup=False, local=lambda a: False):
+    def run(request, rules=("ok.test",), setup=False, local=lambda a: False,
+            resolve_fn=fake_resolve):
         rules = [(r, None) if isinstance(r, str) else r for r in rules]
         a, b = socket.socketpair()
         conn = Conn(a)
@@ -716,7 +742,7 @@ def selftest():
         b.shutdown(socket.SHUT_WR)
         try:
             out = ("allowed",) + tuple(handle(conn, (list(rules), {}, setup),
-                                              fake_resolve, fake_connect, local))
+                                              resolve_fn, fake_connect, local))
         except Refused as e:
             out = ("refused", str(e))
             reply(conn, b"403 Forbidden", str(e))
@@ -907,6 +933,52 @@ def selftest():
     except Refused as e:
         check("runs past the message" in str(e),
               f"K2 a message length past what arrived is refused: {e}")
+
+    # L an address is never a host name (review M2-F16): a resolver reads these
+    # as IPv4 addresses, so under `*` a deny rule for the name it stands for
+    # would not hold. Spell them from parts: this tree carries no literals
+    quad = ".".join(("1",) * 4)
+    for cand in (quad, "0x%08x" % 0x01010101, str(0x01010101),
+                 ".".join(("1", "1")), ".".join(("0177", "0", "0", "1"))):
+        asked = []
+
+        def counting(h, p, _asked=asked):
+            _asked.append(h)
+            return fake_resolve(h, p)
+
+        v, _ = run(b"CONNECT %s:443 HTTP/1.1\r\n\r\n" % cand.encode() + hello(cand),
+                   rules=("*", "!denied.example"), resolve_fn=counting)
+        check(v[0] == "refused" and "an address form is a pin" in v[1] and not asked,
+              f"L {cand} is refused as a name and never resolved: {v} asked={asked}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello("ok.test"),
+               rules=("*", "!denied.example"))
+    check(v[0] == "allowed", f"L ok.test still passes under allow-all: {v}")
+    v, _ = run(b"CONNECT a_b.test:443 HTTP/1.1\r\n\r\n" + hello("a_b.test"), rules=("*",))
+    check(v[0] == "refused" and "bad host name" in v[1],
+          f"L a name outside the label law is refused as a name: {v}")
+    v, _ = run(b"CONNECT sub.ok.test:443 HTTP/1.1\r\n\r\n" + hello("sub.ok.test"),
+               rules=(".ok.test",))
+    check(v[0] == "allowed", f"L a leading-dot rule still covers subdomains: {v}")
+    v, _ = run(b"CONNECT 0x%08x:443 HTTP/1.1\r\n\r\n" % 0x01010101, rules=("*",))
+    check(v[0] == "refused" and "an address form is a pin" in v[1],
+          f"L an address form is refused before the ClientHello is read: {v}")
+    addr_dir = tempfile.mkdtemp(prefix="eg-addr.")
+    try:
+        pol_addr = os.path.join(addr_dir, "policy")
+        with open(pol_addr, "w") as f:
+            f.write(f"ok.test\n{quad}\n")
+        try:
+            load_policy(pol_addr)
+            check(False, "L an allow rule in an address form makes the policy Void")
+        except Void as e:
+            check("address form" in str(e) and "pin" in str(e),
+                  f"L an allow rule in an address form makes the policy Void: {e}")
+        with open(pol_addr, "w") as f:
+            f.write(f"ok.test\n!{quad}\n")
+        check(load_policy(pol_addr)[0][1:] == [(f"!{quad}", None)],
+              "L a deny rule in an address form is harmless")
+    finally:
+        _sh.rmtree(addr_dir, ignore_errors=True)
 
     # a credential shape in the request head refuses before anything connects:
     # a harvested or forged key riding a header or a query is never forwarded.
