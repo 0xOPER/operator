@@ -4135,4 +4135,20 @@ NEUTERS = [
     ('RC-policy-broken-log', RC,
      '            lines.append(f"# {break_notice(broken)}")\n',
      '            pass\n'),
+    # M2-F37: logged() is silent only on FileNotFoundError (any other OSError
+    # is named once on stderr with the basename), and declared_of() rejects a
+    # present but malformed `at` instead of falling back to row_ts
+    ('RC-log-oserror', RC,
+     '    except FileNotFoundError:\n'
+     '        return []\n'
+     '    except OSError as e:\n'
+     '        name = os.path.basename(path.rstrip(os.sep)) or path\n'
+     '        print(f"reach: call log ({name}) could not be read: {e.strerror or e}; "\n'
+     '              "ignoring declarations", file=sys.stderr)\n'
+     '        return []\n',
+     '    except OSError:\n'
+     '        return []\n'),
+    ('RC-declared-at-present', RC,
+     '        if "at" not in d:   # a row from before the row carried `at` is dated by its own time\n',
+     '        if _key_epoch(d.get("at")) is None:   # a row from before the row carried `at` is dated by its own time\n'),
 ]
