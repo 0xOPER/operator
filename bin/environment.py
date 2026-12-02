@@ -526,7 +526,14 @@ def _credential_home_link_refusal(host, homes=None, links=True):
             return (f"{host!r} names a credential or SSH directory "
                     f"({'/'.join([''] + parts[:i + 1])}): a seat never reads one")
     me = os.getuid()
-    for uid, home in ([(e.pw_uid, e.pw_dir) for e in pwd.getpwall()] if homes is None else homes):
+    if homes is None:
+        db = [(e.pw_uid, e.pw_dir) for e in pwd.getpwall()]
+        env_home = os.environ.get("HOME", "")
+        if env_home.startswith("/"):
+            db.append((me, env_home))
+    else:
+        db = homes
+    for uid, home in db:
         # each home, normalised and resolved, asked in both directions (M2-F3):
         # where /home is a link (/home -> /var/home, as Fedora Silverblue,
         # CoreOS and ostree hosts make it) the real ancestor of every home
