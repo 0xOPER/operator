@@ -1769,6 +1769,31 @@ def selftest():
                   f"H plain HTTP GET with body refuses: {rep_s[:80]}")
         finally:
             end(p_smug)
+        # H Transfer-Encoding is a request body too
+        smug_te_pol = os.path.join(base, "smug-te.pol")
+        open(smug_te_pol, "w").write("setup\nallowed.test\n")
+        smug_te_log = os.path.join(base, "smug-te.log")
+        smug_te_dir = os.path.join(base, "smugtesock")
+        p_te = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__),
+                                 "serve", smug_te_dir, smug_te_pol, smug_te_log],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        kids.append(p_te)
+        try:
+            for _ in range(40):
+                if os.path.exists(os.path.join(smug_te_dir, "proxy.sock")):
+                    break
+                time.sleep(0.05)
+            cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cs.settimeout(10)
+            cs.connect(os.path.join(smug_te_dir, "proxy.sock"))
+            cs.sendall(b"GET http://allowed.test/p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+            cs.shutdown(socket.SHUT_WR)
+            rep_te = cs.recv(4096)
+            cs.close()
+            check(rep_te.startswith(b"HTTP/1.1 403") and b"body" in rep_te,
+                  f"H plain HTTP GET with Transfer-Encoding refuses: {rep_te[:80]!r}")
+        finally:
+            end(p_te)
         # I unmocked is_local, port-80 setup vs worker gate, Proxy-Authorization strip, and SLOTS ceiling
         check(is_local("127.0.0.1") is True and is_local(PUB) is False,
               "I1 is_local binds loopback and rejects non-local global IP")

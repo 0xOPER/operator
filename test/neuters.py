@@ -4181,4 +4181,15 @@ NEUTERS = [
      "    if not NAME.fullmatch(host):"),
     ("EP-hostname-name", EP, "    if len(host) > 253 or not NAME.fullmatch(host):",
      "    if len(host) > 253:"),
+    # EP-http-nobody's compound needle: Content-Length and Transfer-Encoding
+    ("EP-http-nobody-cl", EP,
+     '        if any(ln.lower().startswith((b"content-length:", b"transfer-encoding:"))\n'
+     '               for ln in lines[1:]):',
+     '        if any(ln.lower().startswith((b"transfer-encoding",))\n'
+     '               for ln in lines[1:]):'),
+    ("EP-http-nobody-te", EP,
+     '        if any(ln.lower().startswith((b"content-length:", b"transfer-encoding:"))\n'
+     '               for ln in lines[1:]):',
+     '        if any(ln.lower().startswith((b"content-length:",))\n'
+     '               for ln in lines[1:]):'),
 ]
