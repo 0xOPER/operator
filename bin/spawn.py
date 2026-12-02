@@ -7183,6 +7183,7 @@ def first_level():
                         "    os.environ.get('HTTPS_PROXY'), os.environ.get('NO_PROXY')))\n")
             with open(os.path.join(ad_sn, "stub.toml"), "w") as f:
                 f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'tested_classes = ["network"]\n'
                         'argv = ["python3", "-I", "/w/repo/egress_probe.py"]\n')
             os.environ.update({"OPERATOR_ADAPTERS": ad_sn,
                                "OPERATOR_BROKER": os.path.join(rd, "broker-test.sock"),
