@@ -1610,6 +1610,12 @@ def read_binds(attempt, meta, fds=None):
             reach_mod.check_read(prog, paths)
         except (reach_mod.Finding, env_mod.Finding) as e:
             raise Refused(f"the seat's read grant isn't inside the charter's directories: {e}")
+        granted = seat["read"] if isinstance(seat.get("read"), list) else ()
+        for p in paths:
+            if not any(p == r or p.startswith(r + "/") for r in granted):
+                raise Refused(f"seat {meta.get('seat')!r} no longer holds {p!r} in "
+                              "team.toml's read grant, so this turn binds none: rebuild "
+                              "the attempt for today's team, or restore the grant in team.toml")
         if meta.get("network"):
             rule_of_two(attempt, meta, "a read grant")
     except Exception:
@@ -1922,8 +1928,9 @@ def egress_plan(attempt, meta):
         if "network" not in (adapter_manifest(seat.get("adapter") or "stub")
                              .get("tested_classes") or []):
             return None
-    except (Void, Refused, ValueError):
-        return None
+    except (Void, ValueError) as e:
+        raise Refused(f"the seat's network grant can't be read from the ruled team, so no "
+                      f"egress opens: {e}")
     import reach as reach_mod
     edir = os.path.join(attempt, "egress")
     os.makedirs(edir, exist_ok=True)
@@ -2564,17 +2571,19 @@ def cmd_adapter(attempt, timeout):
             # the seat's reach: the proxy runs host-side for this turn, its
             # socket binds into the jail, an in-jail relay gives it a loopback
             # face, and the standard proxy variables point every CLI at it
-            proc_e, sock_e, room_e = egress_start(*egress_plan(attempt, meta))
-            if sock_e is None:
-                egress_stop(proc_e, room_e)
-                raise Void("the egress proxy never bound for this attempt")
-            egress = (proc_e, room_e)
-            extra_binds += egress_binds(sock_e)
-            setenvs += egress_env()
-            with open(os.path.join(attempt, "compiled", "run-with-egress.sh"), "w") as f:
-                f.write(egress_wrapper("/w/compiled/run-with-relay.sh" if broker_argv
-                                       else "/engine/run-adapter.sh"))
-            argv = ["/bin/sh", "/w/compiled/run-with-egress.sh", *argv]
+            plan = egress_plan(attempt, meta)
+            if plan is not None:
+                proc_e, sock_e, room_e = egress_start(*plan)
+                if sock_e is None:
+                    egress_stop(proc_e, room_e)
+                    raise Void("the egress proxy never bound for this attempt")
+                egress = (proc_e, room_e)
+                extra_binds += egress_binds(sock_e)
+                setenvs += egress_env()
+                with open(os.path.join(attempt, "compiled", "run-with-egress.sh"), "w") as f:
+                    f.write(egress_wrapper("/w/compiled/run-with-relay.sh" if broker_argv
+                                           else "/engine/run-adapter.sh"))
+                argv = ["/bin/sh", "/w/compiled/run-with-egress.sh", *argv]
         binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn")),
                               fds=read_fds) + extra_binds
         nproc = NPROC + int(manifest.get("nproc_headroom", 0))
@@ -4263,6 +4272,71 @@ def selftest():
                 # a meta with no program gets none either
                 check(egress_plan(a_narrow, {**meta_load(a_narrow), "prog": None}) is None,
                       "S-net2 an attempt with no program gets no egress files")
+                # M2-F24: cmd_adapter runs a jail with no egress (never TypeError)
+                # when egress_plan returns None, and egress_plan raises Refused
+                # (never None) when today's charter or team is broken or expired
+                real_sup = globals()["supervise"]
+                seen_argv = []
+
+                def _stub_sup(full, *_a, **_kw):
+                    seen_argv.append(list(full))
+                    return dict(rc=0, cost=None, session=None)
+
+                keep_brk = os.environ.get("OPERATOR_BROKER")
+                os.environ.pop("OPERATOR_BROKER", None)
+                globals()["supervise"] = _stub_sup
+                try:
+                    with contextlib_redirect():
+                        rc_none = cmd_adapter(a_none, 30)
+                        rc_plain = cmd_adapter(a_plain, 30)
+                    check(rc_none == 0 and rc_plain == 0 and len(seen_argv) == 2
+                          and not any(x == "/egress.sock" or x == "HTTPS_PROXY"
+                                      for av in seen_argv for x in av),
+                          f"S-net2 cmd_adapter builds a networkless jail when egress_plan "
+                          f"returns None: rc=({rc_none},{rc_plain})")
+                finally:
+                    globals()["supervise"] = real_sup
+                    if keep_brk is not None:
+                        os.environ["OPERATOR_BROKER"] = keep_brk
+                with open(os.path.join(p_narrow, "charter.toml"), "rb") as f:
+                    ch_keep = f.read()
+                try:
+                    with open(os.path.join(p_narrow, "charter.toml"), "w") as f:
+                        f.write('schema = 1\nname = "st"\n\n[standing]\n'
+                                'not_after = "2020-01-01T00:00:00Z"\n\n[reach]\nprofile = "dev"\n')
+                    try:
+                        egress_plan(a_narrow, meta_load(a_narrow))
+                        exp_err = None
+                    except Refused as e:
+                        exp_err = str(e)
+                    check(exp_err is not None and "not_after has passed" in exp_err,
+                          f"S-net2 an expired charter refuses at egress_plan: {exp_err!r}")
+                finally:
+                    with open(os.path.join(p_narrow, "charter.toml"), "wb") as f:
+                        f.write(ch_keep)
+                with open(os.path.join(p_narrow, "team.toml"), "rb") as f:
+                    tm_keep = f.read()
+                try:
+                    with open(os.path.join(p_narrow, "team.toml"), "w") as f:
+                        f.write("not valid = [\n")
+                    try:
+                        egress_plan(a_narrow, meta_load(a_narrow))
+                        bad_err = None
+                    except Refused as e:
+                        bad_err = str(e)
+                    check(bad_err is not None and "doesn't parse" in bad_err,
+                          f"S-net2 an unparseable team file refuses at egress_plan: {bad_err!r}")
+                    os.remove(os.path.join(p_narrow, "team.toml"))
+                    try:
+                        egress_plan(a_narrow, meta_load(a_narrow))
+                        void_err = None
+                    except Refused as e:
+                        void_err = str(e)
+                    check(void_err is not None and "can't be read from the ruled team" in void_err,
+                          f"S-net2 a missing team file refuses at egress_plan: {void_err!r}")
+                finally:
+                    with open(os.path.join(p_narrow, "team.toml"), "wb") as f:
+                        f.write(tm_keep)
                 for a_n in (a_none, a_plain, a_narrow):
                     shutil.rmtree(a_n, ignore_errors=True)
             finally:
@@ -6140,6 +6214,31 @@ def selftest():
         finally:
             with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
                 f.write(team_keep)
+        # M2-F23: a narrowed read grant in team.toml binds no revoked path from
+        # attempt.json, even when charter.toml still covers the wider tree
+        rd_y = os.path.join(rd_ds, "y")
+        rd_x2 = os.path.join(rd_ds, "x2")
+        rd_xsub = os.path.join(rd_x, "sub")
+        for _d in (rd_y, rd_x2, rd_xsub):
+            os.makedirs(_d, exist_ok=True)
+        with open(os.path.join(rd_prog, "charter.toml"), "rb") as f:
+            charter_keep = f.read()
+        try:
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                        f'read = ["{rd_ds}"]\n')
+            r_nar = read_jail(read=[rd_x, rd_y])
+            check(isinstance(r_nar, str) and "team.toml's read grant" in r_nar and rd_y in r_nar,
+                  f"R-fd a narrowed read grant in team.toml refuses the revoked path: {str(r_nar)[:200]}")
+            r_pfx = read_jail(read=[rd_x2])
+            check(isinstance(r_pfx, str) and "team.toml's read grant" in r_pfx and rd_x2 in r_pfx,
+                  f"R-fd today's read coverage is by whole path segment: {str(r_pfx)[:200]}")
+            r_sub = read_jail(read=[rd_xsub])
+            check(isinstance(r_sub, list) and r_sub.count(rd_xsub) == 1,
+                  f"R-fd a subdirectory inside today's read grant still binds: {str(r_sub)[:120]}")
+        finally:
+            with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
+                f.write(charter_keep)
         with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
             f.write('schema = 2\nname = "stub"\ntested_classes = ["write"]\nargv = ["true"]\n')
         r_jail = read_jail(read=[rd_x])
@@ -7197,6 +7296,38 @@ def first_level():
             alive = subprocess.run(["pgrep", "-f", f"serve .* {re.escape(pol_sn)}"],
                                    capture_output=True, text=True).stdout.split()
             check(not alive, f"S-net (adapter) the turn's proxy is gone with the turn: pids {alive}")
+            # M2-F24: re-driving the attempt after team.toml drops network or the
+            # manifest drops the network class runs the jail with no egress
+            with open(os.path.join(ad_sn, "repo", "no_egress_probe.py"), "w") as f:
+                f.write("import os\n"
+                        "open('/w/out/no-egress.txt', 'w').write('proxy=%s sock=%s' % (\n"
+                        "    os.environ.get('HTTPS_PROXY'), os.path.exists('/egress.sock')))\n")
+            with open(os.path.join(fl_prog_sn, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                        'role = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n')
+            with open(os.path.join(ad_sn, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'tested_classes = ["network"]\n'
+                        'argv = ["python3", "-I", "/w/repo/no_egress_probe.py"]\n')
+            with contextlib_redirect():
+                rc_drop = cmd_adapter(ad_sn, 120)
+            net_drop = open(os.path.join(ad_sn, "out", "no-egress.txt")).read().strip()
+            check(rc_drop == 0 and net_drop == "proxy=None sock=False",
+                  f"S-net (adapter) dropped team network runs without egress: rc={rc_drop} {net_drop!r}")
+            with open(os.path.join(fl_prog_sn, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                        'role = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        'network = ["allowed.test"]\n')
+            with open(os.path.join(ad_sn, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'tested_classes = ["write"]\n'
+                        'argv = ["python3", "-I", "/w/repo/no_egress_probe.py"]\n')
+            os.remove(os.path.join(ad_sn, "out", "no-egress.txt"))
+            with contextlib_redirect():
+                rc_cls = cmd_adapter(ad_sn, 120)
+            net_cls = open(os.path.join(ad_sn, "out", "no-egress.txt")).read().strip()
+            check(rc_cls == 0 and net_cls == "proxy=None sock=False",
+                  f"S-net (adapter) unproved network class runs without egress: rc={rc_cls} {net_cls!r}")
         finally:
             for k, v in old_sn.items():
                 if v is None:

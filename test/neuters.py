@@ -2579,12 +2579,12 @@ NEUTERS = [
      "        if False:\n            # the seat's reach: the proxy runs host-side for this turn, its",
      'bin/spawn.py --first-level'),
     ('SP-net-adapter-env', 'bin/spawn.py',
-     '            setenvs += egress_env()',
-     '            pass',
+     '                setenvs += egress_env()',
+     '                pass',
      'bin/spawn.py --first-level'),
     ('SP-net-adapter-bind', 'bin/spawn.py',
-     '            extra_binds += egress_binds(sock_e)',
-     '            pass',
+     '                extra_binds += egress_binds(sock_e)',
+     '                pass',
      'bin/spawn.py --first-level'),
     ('SP-net-adapter-kill', 'bin/spawn.py',
      '        if egress is not None:\n            egress_stop(*egress)',
@@ -5154,4 +5154,57 @@ NEUTERS = [
      'if [ "$author_id" != "$WANT_ID" ] || [ "$committer_id" != "$WANT_ID" ]; then',
      'if [ "$author_id" != "$WANT_ID" ]; then',
      'scripts/setup-hooks.sh --selftest'),
+    # M2-F22: _mountinfo_refusal finds the longest-prefix covering mount
+    # (ancestor binds and overmounts included) and refuses pseudo filesystems
+    # and roots already mounted elsewhere (arm V20m, L8b)
+    ("EN-mountinfo-ancestor", EN,
+     '        covers = (point == "/" or point in (real, host)\n'
+     '                  or (point != "/" and (real.startswith(point + "/")\n'
+     '                                        or host.startswith(point + "/"))))',
+     '        covers = point == "/" or point in (real, host)'),
+    ("EN-mountinfo-longest", EN,
+     '            if best is None or len(point) >= len(best[0]):',
+     '            if best is None:'),
+    ("EN-mountinfo-overmount", EN,
+     '            if best is None or len(point) >= len(best[0]):',
+     '            if best is None or len(point) > len(best[0]):'),
+    ("EN-mountinfo-pseudofs", EN,
+     '    if bfstype in PSEUDO_FS:',
+     '    if False:'),
+    ("EN-mountinfo-bind-root", EN,
+     '    if bpoint != "/" and (broot not in ("/", "")\n'
+     '                          or first_point.get((bdev, broot)) != bpoint):',
+     '    if bpoint != "/" and (first_point.get((bdev, broot)) != bpoint):'),
+    ("EN-mountinfo-bind-slash", EN,
+     '    if bpoint != "/" and (broot not in ("/", "")\n'
+     '                          or first_point.get((bdev, broot)) != bpoint):',
+     '    if bpoint != "/" and (broot not in ("/", "")):'),
+    # M2-F23: read_binds checks every meta["read"] path against today's
+    # seat["read"] in team.toml, by whole path segment (arm R-fd)
+    ("SP-read-today-cover", SP,
+     '            if not any(p == r or p.startswith(r + "/") for r in granted):',
+     '            if False:'),
+    ("SP-read-today-prefix", SP,
+     '            if not any(p == r or p.startswith(r + "/") for r in granted):',
+     '            if not any(p == r or p.startswith(r) for r in granted):'),
+    # M2-F24: cmd_adapter guards a None egress_plan (running the jail without
+    # egress instead of crashing with TypeError), and egress_plan raises
+    # Refused when today's charter or team fails to load (arms S-net2, S-net)
+    ("SP-adapter-egress-none", SP,
+     '            if plan is not None:\n'
+     '                proc_e, sock_e, room_e = egress_start(*plan)',
+     '            if True:\n'
+     '                proc_e, sock_e, room_e = egress_start(*plan)'),
+    ("SP-egress-plan-refuse", SP,
+     '    except (Void, ValueError) as e:\n'
+     '        raise Refused(f"the seat\'s network grant can\'t be read from the ruled team, so no "\n'
+     '                      f"egress opens: {e}")',
+     '    except (Void, Refused, ValueError):\n'
+     '        return None'),
+    ("SP-egress-plan-void", SP,
+     '    except (Void, ValueError) as e:\n'
+     '        raise Refused(f"the seat\'s network grant can\'t be read from the ruled team, so no "\n'
+     '                      f"egress opens: {e}")',
+     '    except (Void, ValueError):\n'
+     '        return None'),
 ]
