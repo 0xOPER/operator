@@ -859,6 +859,17 @@ NEUTERS = [
      '            if len(parts) != 2 or not MANIFEST_SHAPE.fullmatch(parts[0]) \\\n'
      '                    or not parts[1].startswith(("http://", "https://")):',
      '            if False:', "test/citation-seal-check.sh"),
+    # --- M2-F33: fetch_sources refuses alternate IPv4 address forms under proxy,
+    # refuses cross-host redirects, and checks proxy_bypass per host ---
+    ("RT-fetch-addr-form", "profiles/templates/research/checks/fetch_sources.py",
+     '    elif is_address_form(host):',
+     '    elif False:'),
+    ("RT-fetch-cross-host", "profiles/templates/research/checks/fetch_sources.py",
+     '        if dst_host != src_host:',
+     '        if False:'),
+    ("RT-fetch-proxy-bypass", "profiles/templates/research/checks/fetch_sources.py",
+     '    if host and urllib.request.proxy_bypass(host):',
+     '    if os.environ.get("NO_PROXY") or os.environ.get("no_proxy"):'),
     # setup.network may name the open-web wildcard
     # Retexted 2026-12-01 (WP-P, M3-F21): the wildcard's command shape is the staged
     # work-repository copy (`checks/fetch_sources.py`, run from the export), the same
