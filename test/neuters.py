@@ -1687,9 +1687,11 @@ NEUTERS = [
      '    if _BASE_FAIL_CACHE[ck] == 0:',
      '    if False:',
      "bin/contract.py --first-level"),
+    # Re-anchored 2026-12-02 (the second lint package, M3-F15's residue): the `||` short-circuit
+    # is refused by _lint_or_fallback now; same replacement, the guard off
     ("CT-lint-shortcircuit", CT,
-     '        elif re.search(r"\\|\\|\\s*(?:true|:|exit\\s+0)\\s*$", cmd_s) or re.match(r"^(?:true|:)\\s*\\|\\|", cmd_s):',
-     '        elif False:'),
+     '            why_or = None if why_head else _lint_or_fallback(cmd_s)',
+     '            why_or = None'),
     # Retexted 2026-12-01 (WP-P, the second review's M3-F21): the wildcard's hash guard
     # follows the copy that actually runs -- the one the inputs staged (the work
     # repository's when it carries one). Its arm is the first level's N3b.
