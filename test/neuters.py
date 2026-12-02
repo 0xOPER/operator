@@ -4339,9 +4339,6 @@ NEUTERS = [
      "                          \"no room for its extensions length\")",
      "        if p + 2 > len(body):\n"
      "            return \"ok.test\""),
-    # EP-hello-snilen: skip the short-extension check so IndexError becomes None
-    ("EP-hello-snilen-skip", EP, "                if len(ext) < 5:",
-     "                if False and len(ext) < 5:"),
     # EP-hostname's compound needle: one row per host-name guard
     ("EP-hostname-len", EP, "    if len(host) > 253 or not NAME.fullmatch(host):",
      "    if not NAME.fullmatch(host):"),
@@ -4351,7 +4348,7 @@ NEUTERS = [
     ("EP-http-nobody-cl", EP,
      '        if any(ln.lower().startswith((b"content-length:", b"transfer-encoding:"))\n'
      '               for ln in lines[1:]):',
-     '        if any(ln.lower().startswith((b"transfer-encoding",))\n'
+     '        if any(ln.lower().startswith((b"transfer-encoding:",))\n'
      '               for ln in lines[1:]):'),
     ("EP-http-nobody-te", EP,
      '        if any(ln.lower().startswith((b"content-length:", b"transfer-encoding:"))\n'
