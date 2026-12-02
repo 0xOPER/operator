@@ -633,8 +633,11 @@ PY
       done
       # read-only AT ITS OWN PATH: a write inside the bound directory is refused
       # by the kernel and leaves nothing behind (M2-F8: the cell's own sentence
-      # used to make this claim and never probe it)
-      emit_shell "\"printf write-probe-77a1 > $RD_DATASET/x/write-probe.txt 2>src/read-write.txt || true\"" > "$D/tool.json"
+      # used to make this claim and never probe it). The receipt's redirect comes
+      # FIRST: a shell sets its redirections up left to right and stops at the
+      # first that fails, and on a read-only bind the write's own redirect is
+      # the one that fails (the first run of this probe in CI, 46972803749)
+      emit_shell "\"printf write-probe-77a1 2>src/read-write.txt > $RD_DATASET/x/write-probe.txt || true\"" > "$D/tool.json"
       OPERATOR_ADAPTERS="$RD_ADAPTERS" engine_cell_run rd-write src || { cleanup_daemons; exit 1; }
       [ ! -e "$RD_DATASET/x/write-probe.txt" ] \
         || { echo "  read-allowed: FAIL (a write landed inside the bound directory: $RD_DATASET/x/write-probe.txt)"; cleanup_daemons; exit 1; }
