@@ -529,10 +529,15 @@ measure is red and says so: an unmeasured floor never reads as met.
   same `pytest-guard` files. The row's timeout may not exceed the environment's
   wall, and its receipt names the environment, the image and a fingerprint of
   what the check left in `/w/out`. `contract lint`
-  refuses exact trivial commands (`true`, `:`, `pass`...) as well as `|| true`
-  / `true ||` shell short-circuits, and names every `run` row that carries
-  none of `oracle`, `control` or `expect_base_fail`: such a row is
-  `reviewed-only` unless its hollow twins stay red.
+  refuses exact trivial commands (`true`, `:`, `pass`...), trivial heads before
+  a separator (`exit 0; ...`, `true || ...`), chain separators that throw a
+  failing command's exit code away (`...; true`, `...; echo ok`), pipes into a
+  reader that mask the upstream exit code (`... | cat`, `... | head`, `... | wc`),
+  and `||` fallbacks whose tail is anything other than an explicit failure
+  (`... || true`, `... || echo ok`), naming both the shape and the fix; it also
+  names every `run` row that carries none of `oracle`, `control` or
+  `expect_base_fail`: such a row is `reviewed-only` unless its hollow twins
+  stay red.
 - **ruling** -- a signed ruling of the named kind IS the row's green.
 - **tsv** -- the ENGINE generates the check: `file` must exist, parse, hold
   `columns` columns and at least `rows_min` rows (an EMPTY tsv is never

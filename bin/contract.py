@@ -2759,6 +2759,132 @@ def cmd_forge(repo_dir, out):
 
 _TOOL_CONTROL_PREFIXES = ("$PROG/", "${PROG}/")
 _TOOL_CONTROL_SEP = frozenset((";", "|", "||", "&", "&&"))
+LINT_TRIVIAL_HEADS = ("exit 0", "exit 1", "echo ok")
+LINT_OPERATORS = (";", "&&", "||", "|", "\n")
+LINT_READERS = ("cat", "head", "tail", "wc", "stat", "file", "du", "ls", "readlink",
+                "realpath", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum")
+
+
+def _lint_shell_words(cmd):
+    try:
+        lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n<>")
+        lx.whitespace_split = True
+        return list(lx)
+    except ValueError:
+        return None
+
+
+def _lint_strip_redirs(parts):
+    argv, skip = [], False
+    for w in parts:
+        if skip:
+            skip = False
+        elif w.startswith(">") or w.startswith("<"):
+            skip = True
+        else:
+            argv.append(w)
+    return argv
+
+
+def _lint_trivial_head(cmd_s):
+    """A trivial head before `;`, `||`, `&&`, or newline (`exit 0; ...`, `true || ...`)."""
+    words = cmd_s.lower().split()
+    if not words:
+        return None
+    if words[0].rstrip(";") in TRIVIAL_CMDS or " ".join(words[:2]).rstrip(";") in LINT_TRIVIAL_HEADS:
+        return (f"cmd begins with a trivial command ({cmd_s!r}); "
+                "the fix: remove the leading trivial command so the real check decides the exit code")
+    return None
+
+
+def _lint_is_failure(argv):
+    if not argv:
+        return False
+    name = os.path.basename(argv[0])
+    if name == "false":
+        return True
+    if name == "exit" and len(argv) >= 2:
+        try:
+            return int(argv[1]) != 0
+        except ValueError:
+            return False
+    return False
+
+
+def _lint_or_fallback(cmd_s):
+    """`|| <anything but an explicit failure>` masks a failing check (`|| true`, `|| echo ok`)."""
+    words = _lint_shell_words(cmd_s)
+    if not words or "||" not in words:
+        return None
+    segs, cur, op_before = [], [], None
+    for w in words:
+        if w in LINT_OPERATORS:
+            segs.append((op_before, _lint_strip_redirs(cur)))
+            cur, op_before = [], w
+        else:
+            cur.append(w)
+    segs.append((op_before, _lint_strip_redirs(cur)))
+    for i, (op, argv) in enumerate(segs):
+        if op != "||":
+            continue
+        if argv and argv[0] == "{":
+            inner = [argv[1:]]
+            j = i + 1
+            while j < len(segs):
+                inner.append(segs[j][1])
+                if "}" in segs[j][1]:
+                    break
+                j += 1
+            last = [t for t in inner[-1] if t != "}"] if inner else []
+            if not last and len(inner) >= 2:
+                last = inner[-2]
+            if not _lint_is_failure(last):
+                return (f"cmd has a '||' fallback short-circuit that masks failure ({cmd_s!r}); "
+                        "the fix: remove '|| ...' or end the fallback with a non-zero exit (false / exit 1)")
+        elif not _lint_is_failure(argv):
+            return (f"cmd has a '||' fallback short-circuit that masks failure ({cmd_s!r}); "
+                    "the fix: remove '|| ...' or end the fallback with a non-zero exit (false / exit 1)")
+    return None
+
+
+def _lint_trivial_tail(cmd_s):
+    """A chain separator (`;`, `&&`, newline) before a trivial or echoing tail (`...; true`)."""
+    for m in re.finditer(r"(?:;|&&|\n)\s*([^\s;&|`][^;&|`]*)", cmd_s):
+        words = m.group(1).split()
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        joined = " ".join(words[:2]).lower()
+        if head in ("true", ":", "false", "pass") or joined in LINT_TRIVIAL_HEADS or head == "echo":
+            sep = m.group(0).split()[0]
+            return (f"cmd throws a failing command's exit code away after {sep!r} ({cmd_s!r}); "
+                    "the fix: remove the trailing command so the real check decides the exit code")
+    return None
+
+
+def _lint_pipe_reader(cmd_s):
+    """A pipe into a reader (`... | cat`, `... | head`, `... | wc`) masks the upstream exit code."""
+    words = _lint_shell_words(cmd_s)
+    if not words or "|" not in words:
+        return None
+    segs, cur, op_before = [], [], None
+    for w in words:
+        if w in LINT_OPERATORS:
+            segs.append((op_before, _lint_strip_redirs(cur)))
+            cur, op_before = [], w
+        else:
+            cur.append(w)
+    segs.append((op_before, _lint_strip_redirs(cur)))
+    for i, (op, argv) in enumerate(segs):
+        if op != "|" or not argv:
+            continue
+        if i + 1 < len(segs) and segs[i + 1][0] == "|":
+            continue
+        name = os.path.basename(argv[0])
+        if name in LINT_READERS:
+            return (f"cmd pipes into a reader ({name!r}) that masks the upstream exit code ({cmd_s!r}); "
+                    "the fix: run the check directly without piping its output into a reader")
+    return None
 
 
 def _is_prog_path(tok):
@@ -2894,8 +3020,14 @@ def cmd_lint(prog):
         cmd_s = row["cmd"].strip()
         if cmd_s in TRIVIAL_CMDS:
             bad.append(f"row {row['id']}: cmd is trivial ({cmd_s!r})")
-        elif re.search(r"\|\|\s*(?:true|:|exit\s+0)\s*$", cmd_s) or re.match(r"^(?:true|:)\s*\|\|", cmd_s):
-            bad.append(f"row {row['id']}: cmd has an always-true short-circuit ({cmd_s!r})")
+        else:
+            why_head = _lint_trivial_head(cmd_s)
+            why_or = None if why_head else _lint_or_fallback(cmd_s)
+            why_tail = None if (why_head or why_or) else _lint_trivial_tail(cmd_s)
+            why_pipe = None if (why_head or why_or or why_tail) else _lint_pipe_reader(cmd_s)
+            why_shape = why_head or why_or or why_tail or why_pipe
+            if why_shape:
+                bad.append(f"row {row['id']}: {why_shape}")
         if row["oracle"] and _is_unexercised_oracle_stat(cmd_s, row["oracle"]):
             bad.append(f"row {row['id']}: bare test/[ stat never exercises declared oracle {row['oracle']}")
         ctl = row.get("control")
@@ -3877,6 +4009,32 @@ deps = ["tests.frozen"]
             else:
                 os.environ[k] = v
         shutil.rmtree(wt35_base, ignore_errors=True)
+    # H2f (M3-F15 residue) lint refuses all four bypass shapes statically, each naming the
+    # shape and the fix, without false-positiving on explicit failure fallbacks or pipes
+    # into non-reader matchers
+    p_f15 = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "r.pipe"\nstage = "s"\ndesc = "pipe swallow"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest | cat"\n'
+        '[[row]]\nid = "r.semi"\nstage = "s"\ndesc = "semicolon true"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest; true"\n'
+        '[[row]]\nid = "r.head"\nstage = "s"\ndesc = "exit 0 head"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "exit 0; python3 -m unittest"\n'
+        '[[row]]\nid = "r.orecho"\nstage = "s"\ndesc = "or echo ok"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest || echo ok"\n'
+    )
+    rc_f15, out_f15 = _lint_inproc(p_f15)
+    p_f15_ok = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "r.fail"\nstage = "s"\ndesc = "explicit fail"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest || exit 1"\n'
+        '[[row]]\nid = "r.grep"\nstage = "s"\ndesc = "pipe to grep"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "cat src/a.py | grep -qx expected"\n'
+    )
+    rc_f15_ok, out_f15_ok = _lint_inproc(p_f15_ok)
+    check(rc_f15 == 1 and "findings=4" in out_f15
+          and "pipes into a reader" in out_f15
+          and "throws a failing command's exit code away" in out_f15
+          and "begins with a trivial command" in out_f15
+          and "fallback short-circuit" in out_f15
+          and out_f15.count("the fix:") >= 4
+          and rc_f15_ok == 0 and "findings=0" in out_f15_ok,
+          f"H2f lint refuses all four M3-F15 bypass shapes with fixes and keeps honest rows clean: "
+          f"bad=({rc_f15},{out_f15!r}) ok=({rc_f15_ok},{out_f15_ok!r})")
     dummy_or = (
         'schema = 2\n'
         '[[row]]\nid = "r1"\nstage = "s"\ndesc = "dummy"\nkind = "run"\nseat = "x"\nreviewer = "y"\n'
