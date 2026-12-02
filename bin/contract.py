@@ -2736,11 +2736,12 @@ def cmd_forge(repo_dir, out):
 def _tool_control(cmd):
     """A control that runs the program's own tools (`$PROG/...`): it can fail only
     when the tools fail or are sabotaged, never on the work's shape, so its green is
-    the tools' own and its result reads reviewed-only (the second review's M3-F16:
-    the plan template's control is the two tools over a fixture the program holds,
-    never a goal of the work's plan). Anything else that anchors by control needs an
-    oracle or expect_base_fail: a control neither can fail on hollow work nor names
-    the program proves nothing."""
+    the tools' own and its result reads reviewed-only once its hollow twin is
+    measured green, as any row's does (the second review's M3-F16: the plan
+    template's control is the two tools over a fixture the program holds, never a
+    goal of the work's plan). Anything else that anchors by control needs an oracle
+    or expect_base_fail: a control neither can fail on hollow work nor names the
+    program proves nothing."""
     return "$PROG" in cmd
 
 

@@ -451,10 +451,11 @@ counts a measured result only, a control's as a row's. A control target
 without an oracle or `expect_base_fail` must be the program's own tools
 (`$PROG/...`): it can fail only when the tools fail or are sabotaged, never on
 the work's shape, so its green is the tools' own and its result reads
-`reviewed-only` -- the plan template's control runs the lint and the forge
-over a control plan the program ships, green exactly when the tools run, and
-nothing in that template requires a goal's check to pass before its goal is
-met (the second review's M3-F16). Alternatively, setting
+`reviewed-only` once its hollow twin is measured green, as any row's does --
+the plan template's control runs the lint and the forge over a control plan the
+program ships, green exactly when the tools run, and nothing in that template
+requires a goal's check to pass before its goal is met (the second review's
+M3-F16). Alternatively, setting
 `expect_base_fail = true` on a `run` row enforces a two-point differential
 gate: the engine runs `cmd` on `CONTRACT_PIN` first and refuses as vacuous if
 it exits 0 on the unmodified base commit before requiring exit 0 on the

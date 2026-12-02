@@ -15,7 +15,9 @@
 # two tools themselves over the control plan the program holds beside them
 # (checks/control-plan.md): it is green exactly when the tools run, reads no
 # goal of the work's plan, and never requires a goal's check to pass before
-# its goal is met -- an honest plan's checks fail until the work is done.
+# its goal is met -- an honest plan's checks fail until the work is done. Its
+# declared `author-reachable` is the label before measurement; once its hollow
+# twin is measured green, its result reads `reviewed-only`, as any row's does.
 schema = 2
 
 [[row]]
