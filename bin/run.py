@@ -1020,6 +1020,8 @@ def _operator_net_allow(prog, act):
         e = reach_mod.allow(prog, seat, host, by="op")
     except reach_mod.Refused as e:
         return _op_refusal("E_REACH", f"REFUSED net.allow: {e}")
+    except reach_mod.Locked as e:
+        return _op_refusal("E_UNLOGGED", f"REFUSED net.allow: {e}")
     except (reach_mod.Void, OSError) as e:
         return _op_refusal("E_VOID", f"REFUSED net.allow: VOID {e}")
     return f"net.allow {e['host']} for {e['seat']}: ok until {e['until']}"
@@ -4816,6 +4818,25 @@ def selftest():
         check(_n_edge == 1 and _n_after == 1,
               "OP4q an unbound human ruling inside the grace, or after the start, "
               f"counts: {_n_edge} {_n_after}")
+        # OP4r (M2-F38) a busy call log (reach.Locked) answers E_UNLOGGED naming
+        # the lock instead of escaping _operator_net_allow as generic E_VOID
+        _orig_allow = _reach_mod.allow
+
+        def _locked_allow(*a, **kw):
+            raise _reach_mod.Locked("the call log is locked")
+
+        _reach_mod.allow = _locked_allow
+        try:
+            try:
+                _r_lck = _execute_operator_action(
+                    _opd, "rx", {"verb": "net.allow", "seat": "w", "host": "busy.example.net"}, _opd_prog)
+            except Exception as _e_lck:
+                _r_lck = f"ESCAPED {type(_e_lck).__name__}: {_e_lck}"
+            check(getattr(_r_lck, "code", None) == "E_UNLOGGED" and "locked" in str(_r_lck),
+                  f"OP4r busy call log answers E_UNLOGGED naming the lock: "
+                  f"{getattr(_r_lck, 'code', None)!r} {_r_lck!r}")
+        finally:
+            _reach_mod.allow = _orig_allow
         # OP4b _auto_resolve_on_promote archives matching resolvable escalations (leaving protected ones)
         # and cmd_loop does not trip circuit breaker on notified=True when no unresolvable escalation exists
         ar_rd = os.path.join(home, "runs", "ar-test")
