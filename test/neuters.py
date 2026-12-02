@@ -4152,4 +4152,11 @@ NEUTERS = [
      "                          \"no room for a session id\")",
      "        if p + 1 > len(body):\n"
      "            return \"ok.test\""),
+    # EP-hello-suites: return a name instead of refusing (not fall into compression)
+    ("EP-hello-suites-return", EP,
+     "        if p + 2 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its cipher suites\")",
+     "        if p + 2 > len(body):\n"
+     "            return \"ok.test\""),
 ]
