@@ -3132,6 +3132,22 @@ NEUTERS = [
     ('GL-glob-multistar', PL2,
      '    while any("*" in s or "?" in s for s in out):',
      '    if any("*" in s or "?" in s for s in out):'),
+    # --- M2-F34: goals_lint --only <gid>, O(N) _plant_forge, _relint TimeoutExpired catch ---
+    ('GL-only-goal', PL2,
+     '            if only_gid is not None and gid != only_gid:\n                continue',
+     '            if False:\n                continue'),
+    ('GF-relint-only', PL,
+     '    if only is not None:\n        cmd += ["--only", only]',
+     '    if False:\n        cmd += ["--only", only]'),
+    ('GF-relint-timeout', PL,
+     '    except subprocess.TimeoutExpired:',
+     '    except FileNotFoundError:'),
+    ('GF-relint-budget', PL,
+     '    return max(1, goals_count) * 2 * MEASURE_TIMEOUT + 15',
+     '    return 60'),
+    ('GF-plant-timeout-fail', PL,
+     '            if r == 124:\n                print(out, file=sys.stderr)\n                return 1',
+     '            if False:\n                print(out, file=sys.stderr)\n                return 1'),
     # a control is measured as the row it is (the review's N1): both twins, its base
     # probe, filed under its own key and used again; a measured result is never
     # re-run bare, and the promote gate reads measured results only
