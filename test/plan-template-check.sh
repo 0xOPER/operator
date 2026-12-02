@@ -107,6 +107,18 @@ fi
 if ! grep -q 'run the forge through contract.py' "$B/err"; then
   echo "plan-jail: the forge's refusal does not name how to run it"; exit 1
 fi
+# ... and a UTS-only bwrap (hostname engine-jail with rw root) is refused too (M2-F30):
+# a model-written plan command must never execute with host write access
+if command -v bwrap > /dev/null 2>&1; then
+  printf '# P\n\n## g.uts\n\ndesc: x\ncheck: %spython3 -c "open(\x27%s/uts-marker\x27, \x27w\x27).write(\x27pwn\x27); raise SystemExit(1)"%s\n' \
+    "$tick" "$B" "$tick" > "$B/uts.md"
+  bwrap --dev-bind / / --unshare-uts --hostname engine-jail -- python3 -I "$LINT" "$B/uts.md" 2>"$B/uts.err"
+  rc_uts=$?
+  if [ "$rc_uts" -ne 1 ] || ! grep -q 'run only inside the check jail' "$B/uts.err" \
+     || [ -e "$B/uts-marker" ]; then
+    echo "plan-jail: UTS-only bwrap was accepted (rc=$rc_uts) or wrote a marker"; cat "$B/uts.err"; exit 1
+  fi
+fi
 # ... and the same for --control: it runs the tools, so it refuses too, before any
 # command of the control plan runs
 (cd "$B" && python3 -I "$FORGE" --control) 2>"$B/err2"

@@ -22,10 +22,12 @@ the author can't swap the forge; no oracle pins it, and the rows read
 author-reachable.
 
 Both modes run commands (the tools, and through them the plan's checks in
-their synthetic trees), so they refuse outside the check jail -- a UTS
-namespace named engine-jail -- naming how to run them: through contract.py,
-the row's check, or the room a suite builds (bwrap --unshare-uts --hostname
-engine-jail ...). Reading a plan needs no jail; running its commands does.
+their synthetic trees), so they refuse outside the check jail -- UTS hostname
+engine-jail, zero effective capabilities, and a read-only root mount -- naming
+how to run them: through contract.py, the row's check, or the room a suite
+builds (bwrap --ro-bind / / --unshare-net --cap-drop ALL --unshare-uts
+--hostname engine-jail --dev /dev --proc /proc --tmpfs /tmp ...). Reading a
+plan needs no jail; running its commands does.
 """
 import os
 import re
@@ -33,21 +35,16 @@ import subprocess
 import sys
 import tempfile
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from goals_lint import NOT_JAILED, in_check_jail  # noqa: E402
+
 # every known hollow: the always-true word, the existence check, and the one-byte
 # shapes the M3 review ran past the engine (each is met by any file with a body)
 ONE_BYTE = ('grep -q . src/works', '[ -n "$(cat src/works)" ]', "wc -c < src/works",
             "python3 -c \"raise SystemExit(open('src/works').read().count('x') == 0)\"")
 HOLLOWS = ("true", "test -f src/works") + ONE_BYTE
-
-
-def in_check_jail():
-    """True inside a check jail: a UTS namespace named engine-jail (bin/lib/jail.py,
-    bwrap_args). No environment variable can say it; the jail itself does."""
-    try:
-        with open("/proc/sys/kernel/hostname", encoding="utf-8") as f:
-            return f.read().strip() == "engine-jail"
-    except OSError:
-        return False
 
 
 def goal_spans(text):
@@ -108,9 +105,7 @@ def main(argv):
     lint = os.path.join(here, "goals_lint.py")
     if not in_check_jail():
         # both modes run commands (the tools, and the plan's checks in their trees)
-        print("goals_forge: a plan's commands run only inside the check jail: run the "
-              "forge through contract.py -- the row's check -- or in the room a suite "
-              "builds: bwrap --unshare-uts --hostname engine-jail ...", file=sys.stderr)
+        print("goals_forge: " + NOT_JAILED("the forge"), file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="forge.") as work:
         if mode == "--control":
