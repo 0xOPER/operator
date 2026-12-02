@@ -4472,8 +4472,10 @@ def selftest():
                 f.write("ok\n")
 
         mix_attempt("mix-001", [
-            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
-            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
              "env": "tests"}])
         mix_attempt("mix-002", [
             {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
@@ -4705,8 +4707,10 @@ def selftest():
         ADDED = ('[[row]]\nid = "added-later"\nstage = "s"\ndesc = "added after the pass"\nkind = "run"\n'
                  'seat = "w"\nreviewer = "r"\ncmd = "true"\noracle = ["README.md"]\n')
         WEAK = [{"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}]
-        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
-                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
                    "env": "tests"}]
         # OP4d (the review's F3) the digest reads what the results earned, never the contract
         # as it stands: a passed task whose receipts are gone counts nothing and its line

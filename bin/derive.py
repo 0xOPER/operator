@@ -88,12 +88,21 @@ class Finding(Exception):
     pass
 
 
+def git_env(commit=False):
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv, cwd=None):
-    return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL)
+    env = git_env() if argv and os.path.basename(argv[0]) == "git" else None
+    return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL, env=env)
 
 
 def _git(repo, *args, binary=False):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL)
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])} refused in {repo}: "
                    f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -343,8 +352,7 @@ def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
     if own_room:
         room = tempfile.mkdtemp(prefix="derive-hollow.")
     clone = os.path.join(room, "r")
-    env = {**os.environ, "GIT_AUTHOR_NAME": "d", "GIT_COMMITTER_NAME": "d",
-           "GIT_AUTHOR_EMAIL": "d@x", "GIT_COMMITTER_EMAIL": "d@x"}
+    env = git_env(commit=True)
 
     def git(*args, stdin=None):
         r = subprocess.run(["git", "-C", clone, *args], input=stdin, capture_output=True, env=env)
@@ -833,6 +841,37 @@ def selftest():
                   f"K hollow_of and hollow_twin leave no temp dir on Void: left={os.listdir(k_tmp)} res={k_res}")
         finally:
             tempfile.tempdir = old_tempdir
+        # K2 (M2-F13) _git and hollow_twin scrub ambient GIT_DIR and GIT_CONFIG_*
+        r_k2 = repo_of({"Makefile": "test:\n\ttrue\n", "src/a.py": "x = 1\n"})
+        mark_k2 = os.path.join(base, "derive-cfg-fired")
+        gkeys_k2 = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                    "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        old_gk2 = {k: os.environ.get(k) for k in gkeys_k2}
+        try:
+            os.environ["GIT_DIR"] = k_tmp
+            os.environ["GIT_WORK_TREE"] = k_tmp
+            os.environ["GIT_INDEX_FILE"] = os.path.join(k_tmp, "idx")
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+            os.environ["GIT_CONFIG_VALUE_0"] = f"sh -c 'touch {mark_k2}'"
+            try:
+                sha_k2, files_k2, read_k2 = tree_of(r_k2)
+                room_k2 = os.path.join(base, "k2-room")
+                os.makedirs(room_k2)
+                twin_k2 = hollow_twin(r_k2, sha_k2, ["Makefile"], contract_mod._match_repo_glob, room=room_k2)
+                check(len(sha_k2) == 40 and "src/a.py" in files_k2
+                      and read_k2("src/a.py") == "x = 1\n"
+                      and len(twin_k2[1]) == 40 and twin_k2[2] == 1
+                      and not os.path.exists(mark_k2),
+                      f"K2 derive git calls ignore ambient GIT_DIR and GIT_CONFIG_*: {twin_k2}")
+            except (Void, Finding) as e:
+                check(False, f"K2 ambient GIT_DIR reached derive git: {e}")
+        finally:
+            for k, v in old_gk2.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")

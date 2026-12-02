@@ -158,3 +158,17 @@ def run_capped(argv, timeout, cap):
             p.kill()
             p.wait()
         return 124, bytes(kept)
+
+
+GIT_IDENTITY = (("GIT_AUTHOR_NAME", "engine"), ("GIT_AUTHOR_EMAIL", "engine@operator.invalid"),
+                ("GIT_COMMITTER_NAME", "engine"), ("GIT_COMMITTER_EMAIL", "engine@operator.invalid"))
+
+
+def engine_env(commit=False):
+    """The env allowlist for engine git: no operator config, no filters, no hooks."""
+    e = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
+         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+         "GIT_TERMINAL_PROMPT": "0"}
+    if commit:
+        e.update(GIT_IDENTITY)
+    return e

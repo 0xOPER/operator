@@ -207,7 +207,48 @@ PY
     fi
     [ -n "${PHW_KEEP:-}" ] || rm -rf -- "$S"
   done
+  sabotage_more || rc_all=1
   exit $rc_all
+}
+
+sabotage_more() {
+  local name S rc_m=0 rc target
+  for name in reviewpack panelrender; do
+    S=$(mktemp -d "${TMPDIR:-/tmp}/phw-sab.XXXX") || die "no scratch"
+    [ -n "${PHW_KEEP:-}" ] || trap 'rm -rf "${S:?}"' EXIT
+    mkdir -p "$S/engine"
+    (cd "$ROOT" && tar --exclude=.git -cf - .) | (cd "$S/engine" && tar -xf -)
+    target="$S/engine/bin/review.py"
+    [ "$name" = panelrender ] && target="$S/engine/bin/panel.py"
+    if ! python3 -I - "$target" "$name" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); t = p.read_text()
+if sys.argv[2] == "reviewpack":
+    old = "def pack(attempt):\n"
+    new = old + ("    import subprocess as _s  # SABOTAGE: git inside the attempt, on the host\n"
+                 "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
+                 "           capture_output=True, env=spawn_mod.engine_env())\n")
+else:
+    old = "    for adir in run_mod.attempt_dirs(rd):\n"
+    new = old + ("        subprocess.run([\"git\", \"-C\", os.path.join(adir, \"repo\"), \"status\", \"--short\"],\n"
+                 "                       capture_output=True, env=spawn_mod.engine_env())\n")
+assert t.count(old) == 1, f"the walk's sabotage anchor moved: {old!r}"
+p.write_text(t.replace(old, new))
+PY
+    then die "the doctoring didn't take"; fi
+    PLANTED_HOOK_ENGINE="$S/engine" bash "$ME" > "$S/walk.out" 2>&1
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      echo "sabotage($name): FAIL (the walk passed against an engine whose $name runs git in the attempt on the host)"
+      sed 's/^/    /' "$S/walk.out"; rc_m=1
+    elif grep -q "ran host-side" "$S/walk.out"; then
+      echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+    else
+      echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_m=1
+    fi
+    [ -n "${PHW_KEEP:-}" ] || rm -rf -- "$S"
+  done
+  return $rc_m
 }
 
 [ "${1:-}" = --selftest ] && selftest
@@ -369,3 +410,29 @@ if [ ! -s "$D/host/HOOK-RAN" ] || [ ! -s "$D/host/CFG-RAN" ]; then fail "the con
 grep -q "fsmonitor" "$D/host/CFG-RAN" || fail "the control never fired the clone's fsmonitor: the clone leg proves nothing"
 echo "  control: git run in those repositories on the host fires the plants (the detection is live)"
 echo "planted-hook-walk: OK (neither the chain, nor the engine's own verb, nor the seal of a clone runs git in the attempt; the plants are live)"
+
+walk_review_pack() {
+  rm -rf -- "$D/host" && mkdir -p "$D/host"
+  python3 "$ENGINE/bin/review.py" pack "$ADIR" > "$D/pack1.out" 2>&1 || fail "review.py pack failed on the attempt: $(tail -n 1 "$D/pack1.out")"
+  [ -s "$ADIR/review/pack.md" ] || fail "review.py pack wrote no pack on the attempt"
+  python3 "$ENGINE/bin/review.py" pack "$ADIR2" > "$D/pack2.out" 2>&1 || fail "review.py pack failed on the clone: $(tail -n 1 "$D/pack2.out")"
+  [ -s "$ADIR2/review/pack.md" ] || fail "review.py pack wrote no pack on the clone"
+  if [ -n "$(find "$D/host" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    fail "a planted hook or config command ran host-side through review.py pack: $(grep -h . "$D/host"/* 2>/dev/null | sort -u | tr '\n' ' ')"
+  fi
+  echo "  review-pack: review.py pack on both turned attempts -- no hook and no config command ran on the host"
+}
+
+walk_panel() {
+  rm -rf -- "$D/host" && mkdir -p "$D/host"
+  printf '{"schema":1,"run":"phw1","state":"running","autonomy":"attended","program":"%s"}\n' "$PROG" > "$RD/run.json"
+  python3 "$ENGINE/bin/panel.py" render --run phw1 --out "$D/panel.html" > "$D/panel.out" 2>&1 || fail "panel.py render failed: $(tail -n 1 "$D/panel.out")"
+  grep -q "phw-clone" "$D/panel.html" || fail "panel.py render never rendered the turned attempts: the leg proves nothing"
+  if [ -n "$(find "$D/host" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    fail "a planted hook or config command ran host-side through panel.py: $(grep -h . "$D/host"/* 2>/dev/null | sort -u | tr '\n' ' ')"
+  fi
+  echo "  panel: panel.py render over the run and its turned attempts -- no hook and no config command ran on the host"
+}
+
+walk_review_pack
+walk_panel

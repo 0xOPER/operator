@@ -202,7 +202,14 @@ def die(msg, code):
     sys.exit(code)
 
 
+def git_env(commit=False):
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git" and "env" not in kw:
+        kw["env"] = git_env()
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
@@ -377,7 +384,7 @@ def changed_source(repo, base, commit, keep):
     [(path, bytes)], in path order."""
     r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames",
                         "--name-only", base, commit],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git diff-tree {base[:12]}..{commit[:12]} failed")
     out = []
@@ -386,7 +393,7 @@ def changed_source(repo, base, commit, keep):
         if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):
             continue
         blob = subprocess.run(["git", "-C", repo, "show", f"{commit}:{rel}"],
-                              capture_output=True, stdin=subprocess.DEVNULL)
+                              capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
         if blob.returncode == 0:
             out.append((rel, blob.stdout))
     return out
@@ -1039,8 +1046,8 @@ def result_evidence(row, rc, facts=None):
         return label_of(row)
     marks = facts or {}
     # allow-list on twin verdicts: a twinnable green earns its label only when
-    # twin marks were filed and every twin mark carried is its *_RED (M2-F31)
-    if not any(m in marks for m in twin_marks(row)):
+    # every expected twin mark is present and its *_RED (M2-F31; item 6)
+    if not all(m in marks for m in twin_marks(row)):
         return REVIEWED_ONLY
     if "twin" in marks and marks["twin"] != TWIN_RED:
         return REVIEWED_ONLY
@@ -1349,7 +1356,7 @@ def resolve():
 def export_commit(repo, commit, dest):
     verify_export_attrs(repo)
     p1 = subprocess.Popen(["git", "-C", repo, "archive", commit], stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=git_env())
     p2 = subprocess.Popen(["tar", "-x", "-C", dest], stdin=p1.stdout, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL)
     p1.stdout.close()
@@ -1532,7 +1539,7 @@ def _assert_no_symlink_ancestors(root_dir, rel_path, ctx):
 
 def _git_ls_entries(repo, rev):
     r = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-t", "-z", rev],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git ls-tree failed on {rev[:12]}")
     entries = {}
@@ -1602,7 +1609,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
     if pin == commit:
         return
     r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames", "-z", pin, commit],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"row {row_id}: git diff-tree {pin[:12]}..{commit[:12]} failed")
     tokens = [t for t in r.stdout.split(b"\0") if t]
@@ -1642,7 +1649,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
                     raise Finding(f"row {row_id}: candidate planted forbidden mode {new_mode} at {rel_path!r}")
                 # Oracle symlinks are overwritten when binds_ok is True; materialize for vacuous-proof mode
                 blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", new_oid],
-                                      capture_output=True, stdin=subprocess.DEVNULL)
+                                      capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
                 _assert_no_symlink_ancestors(export, rel_path, f"row {row_id}")
                 _mkdir_parent_or_finding(dst, f"row {row_id}")
                 if os.path.isdir(dst) and not os.path.islink(dst):
@@ -1659,7 +1666,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
             elif os.path.lexists(dst):
                 os.unlink(dst)
             blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", new_oid],
-                                  capture_output=True, stdin=subprocess.DEVNULL)
+                                  capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
             if blob.returncode != 0:
                 raise Void(f"row {row_id}: missing blob {new_oid[:12]} for {rel_path!r}")
             with open(dst, "wb") as wf:
@@ -1914,7 +1921,8 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             os.makedirs(td_arch, exist_ok=True)
             for tp_path, tp_typ in tp_resolved:
                 arch = subprocess.Popen(["git", "-C", repo, "archive", cand_sha, "--", tp_path],
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL, env=git_env())
                 untar = subprocess.Popen(["tar", "-x", "-C", td_arch], stdin=arch.stdout,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 arch.stdout.close()
@@ -1931,7 +1939,8 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                 _copy_transplanted(src_tp, dst_tp, tp_typ == "tree")
         for o_path, o_typ in resolved_oracles:
             arch = subprocess.Popen(["git", "-C", repo, "archive", pin, "--", o_path],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, env=git_env())
             untar = subprocess.Popen(["tar", "-x", "-C", od], stdin=arch.stdout,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             arch.stdout.close()
@@ -2011,7 +2020,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                     pinfo = pin_entries.get(rel_cfg)
                     if pinfo and pinfo[1] == "blob" and pinfo[0] not in ("120000", "160000"):
                         blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", pinfo[2]],
-                                              capture_output=True, stdin=subprocess.DEVNULL)
+                                              capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
                         if blob.returncode == 0:
                             _assert_no_symlink_ancestors(export, rel_cfg, f"row {row['id']}")
                             _mkdir_parent_or_finding(cand_cfg, f"row {row['id']}")
@@ -4647,6 +4656,56 @@ deps = ["tests.frozen"]
               and rc13_void is not None and "holds a symlink" in rc13_void,
               f"K13b nested symlinks under ro directory refuse via read_root_refusal: "
               f"{why13_1!r} / {why13_2!r} / {rc13_void!r}")
+        # K14 (M2-F13) every host git call in contract.py scrubs GIT_DIR, GIT_WORK_TREE,
+        # GIT_INDEX_FILE and GIT_CONFIG_* through git_env
+        os.makedirs(os.path.join(repo12, "src"), exist_ok=True)
+        with open(os.path.join(repo12, "src", "m.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+        subprocess.run(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
+        subprocess.run(["git", "-C", repo12, "commit", "-qm", "second"], capture_output=True, env=e12)
+        sha14 = subprocess.run(["git", "-C", repo12, "rev-parse", "HEAD"],
+                               capture_output=True, text=True).stdout.strip()
+        bogus_gd14 = os.path.join(tmp12, "not-a-git-dir")
+        os.makedirs(bogus_gd14)
+        mark14 = os.path.join(tmp12, "cfg-fired")
+        exp14 = os.path.join(tmp12, "exp14")
+        diff14 = os.path.join(tmp12, "diff14")
+        os.makedirs(exp14)
+        os.makedirs(diff14)
+        gkeys14 = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                   "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        old_g14 = {k: os.environ.get(k) for k in gkeys14}
+        try:
+            os.environ["GIT_DIR"] = bogus_gd14
+            os.environ["GIT_WORK_TREE"] = bogus_gd14
+            os.environ["GIT_INDEX_FILE"] = os.path.join(bogus_gd14, "idx")
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+            os.environ["GIT_CONFIG_VALUE_0"] = f"sh -c 'touch {mark14}'"
+            try:
+                ok_repo14 = _is_git_repo(repo12)
+                head14 = git(repo12, "rev-parse", "HEAD")
+                cs14 = changed_source(repo12, sha12, sha14, ((), ()))
+                export_commit(repo12, sha14, exp14)
+                ls14 = _git_ls_entries(repo12, sha14)
+                export_commit(repo12, sha12, diff14)
+                _apply_candidate_diff(repo12, sha12, sha14, diff14, ["src/**"], [], "r14")
+                check(ok_repo14 and head14 == sha14
+                      and [p for p, _ in cs14] == ["src/m.py"]
+                      and os.path.isfile(os.path.join(exp14, "src", "m.py"))
+                      and "src/m.py" in ls14
+                      and os.path.isfile(os.path.join(diff14, "src", "m.py"))
+                      and not os.path.exists(mark14),
+                      f"K14 contract host git calls ignore ambient GIT_DIR and GIT_CONFIG_*: "
+                      f"ok={ok_repo14} head={head14} cs={cs14}")
+            except (Void, Finding) as e:
+                check(False, f"K14 ambient GIT_DIR reached contract git: {e}")
+        finally:
+            for k, v in old_g14.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         os.urandom = orig_urandom12
         globals()["DISK_FLOOR"] = orig_dfloor12

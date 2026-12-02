@@ -161,11 +161,12 @@ def main():
     reach = {"id": "docs", "kind": "run", "evidence": "author-reachable"}
     check(result_evidence(reach, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
-          and result_evidence(sealed, 0, {"twin": TWIN_RED}) == "sealed"
+          and result_evidence(sealed, 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_RED}) == "sealed"
           and result_evidence(sealed, 0, None) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {}) == REVIEWED_ONLY
           and result_evidence(sealed, 1, {"twin": TWIN_GREEN}) == "sealed",
-          "T3 a green is reviewed-only unless twin marks were filed and went red")
+          "T3 a green is reviewed-only unless every expected twin mark was filed and went red")
     check(result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_GREEN}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_GREEN, "line": LINE_RED}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_RED}) == "sealed"
@@ -298,7 +299,8 @@ def main():
         for shape, rec15 in (("absent", {}), ("contradicting itself", {"tests.unittest": {"hollow_green": True,
                                                                                         "hollow_rc": 1}})):
             r15 = load(n15_pu, hollow=rec15)["by_id"]["tests.unittest"]
-            n15_lab[shape] = (r15["pin_twin"], ct.label_of(r15), result_evidence(r15, 0, {"twin": TWIN_RED}),
+            n15_lab[shape] = (r15["pin_twin"], ct.label_of(r15),
+                              result_evidence(r15, 0, {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED}),
                               ct.unrun_rows([r15]))
         rc_d, out_d = n15_verb(ct.cmd_done, n15_pu)
         rc_a, out_a = n15_verb(ct.cmd_advance, n15_pu)
@@ -313,7 +315,8 @@ def main():
         # ... a known row among them: the verb goes on and closes on the weakest label,
         # naming the row whose twin did not run (the run row's check is scripted, as in P5;
         # the git row needs no jail)
-        ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"], {"twin": TWIN_RED})
+        ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"],
+                                               {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED})
         os.environ.update(CONTRACT_REPO=n5_repo, CONTRACT_TIP=n5_sha(), CONTRACT_PIN=n5_pin,
                           CONTRACT_ARM="n15", CALL_LOG_FILE=os.path.join(n15_home, "cl.tsv"))
         rc_m, out_m = n15_verb(ct.cmd_done, n15_pm)
@@ -426,7 +429,8 @@ def main():
         # as run_check: a verdict exists only when the caller asked for the twin
         seen.append((row["id"], kw.get("twin", False)))
         green = row["id"] == "docs"  # the docs row cannot fail on wrong work
-        facts = ({"twin": TWIN_GREEN if green else TWIN_RED, "line": LINE_GREEN if green else LINE_RED}
+        facts = ({"twin": TWIN_GREEN if green else TWIN_RED, "line": LINE_GREEN if green else LINE_RED,
+                  **(({"oracle": ct.ORACLE_GREEN if green else ORACLE_RED}) if row.get("oracle") else {})}
                  if kw.get("twin") else {})
         return 0, "stub.out", "c-" + row["id"], facts
 
@@ -1595,15 +1599,15 @@ def main():
         {"id": "paths", "kind": "git", "evidence": "author-reachable", "require": ["docs/**"]},
         {"id": "sign", "kind": "ruling", "evidence": "human"},
     ]
-    g_rec = [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED},
-             {"id": "lint", "rc": 0, "twin": TWIN_RED, "line": LINE_RED, "env": "tests"},
+    g_rec = [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED},
+             {"id": "lint", "rc": 0, "twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED, "env": "tests"},
              {"id": "docs", "rc": 0, "twin": TWIN_GREEN}, {"id": "paths", "rc": 0}]
     g_mix = task_mix(g_rows, g_rec)
     check(g_mix == {REVIEWED_ONLY: 2, "sealed": 2, "author-reachable": 1, "human": 1,
                     "environment_receipts": 1, "reviewed_only_only": False}
           and format_mix(g_mix) == "2 reviewed-only, 2 sealed, 1 author-reachable, "
           "1 human, 1 environment receipt"
-          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED}])["sealed"] == 1
+          and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_RED}])[REVIEWED_ONLY] == 1
           and task_mix([g_rows[0]], [{"id": "suite", "rc": 0, "twin": TWIN_RED, "line": LINE_GREEN}])[REVIEWED_ONLY] == 1
           # the digest carries the oracle twin's verdict too (the second review's M3-F17):
           # a sealed row whose oracle twin stayed green is reviewed-only in the mix, and
@@ -1657,6 +1661,9 @@ def main():
           and label_line(lab7.values()) == "1 reviewed-only, 1 human"
           and result_labels(t7, "c" * 7, "-", {}, {})["tests.frozen"] == "sealed"
           and result_labels(t7, "c" * 7, "-", {key7: (0, "c1")}, {key7: {"twin": TWIN_RED}})[
+              "tests.frozen"] == REVIEWED_ONLY
+          and result_labels(t7, "c" * 7, "-", {key7: (0, "c1")},
+                            {key7: {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED}})[
               "tests.frozen"] == "sealed"
           and label_line([]) == "no rows",
           f"G2 the CLI's label mix wears the label each result earned: {lab7}")
@@ -1695,13 +1702,16 @@ def main():
     p2 = load(prog(p_body), hollow=p_rec)
     b2 = p2["by_id"]
     check(ct.label_of(b2["make.test"]) == REVIEWED_ONLY
-          and result_evidence(b2["make.test"], 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
+          and result_evidence(b2["make.test"], 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                                   "oracle": ORACLE_RED}) == REVIEWED_ONLY
           and result_evidence(b2["make.test"], 1, {}) == REVIEWED_ONLY
           and ct.label_of(b2["make.lint"]) == REVIEWED_ONLY
-          and result_evidence(b2["make.lint"], 0, {"twin": TWIN_RED, "line": LINE_RED}) == REVIEWED_ONLY
+          and result_evidence(b2["make.lint"], 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                                   "oracle": ORACLE_RED}) == REVIEWED_ONLY
           and result_evidence(b2["make.lint"], 1, {}) == REVIEWED_ONLY
           and ct.label_of(b2["make.check"]) == "sealed"
-          and result_evidence(b2["make.check"], 0, {"twin": TWIN_RED}) == "sealed"
+          and result_evidence(b2["make.check"], 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                                    "oracle": ORACLE_RED}) == "sealed"
           and ct.label_of(b2["own"]) == "sealed" and "pin_twin" not in b2["own"]
           and b2["make.test"]["pin_twin"] == TWIN_GREEN and b2["make.lint"]["pin_twin"] is None,
           "P2 a derived row whose twin stayed green at the pin, or did not run, is reviewed-only "
@@ -1746,7 +1756,7 @@ def main():
     # result earned (run_check is scripted here, as in T6)
     real_check5 = ct.run_check
     ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"],
-                                           {"twin": TWIN_RED, "line": LINE_RED})
+                                           {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED})
     try:
         ok5, recs5, sum5 = evaluate_task_machine_rows(
             p5p := prog(p_body), os.path.join(tempfile.gettempdir(), "norepo-p5"), "d" * 40,
@@ -1771,7 +1781,7 @@ def main():
     rec_u = {"go.test": {"hollow_green": None, "hollow_rc": None, "hollow_why": "the jail refused"},
              "make.test": rec(True, 0), "make.check": rec(False, 1)}
     ct.run_check = lambda row, *_a, **_k: (0, "stub.out", "c-" + row["id"],
-                                           {"twin": TWIN_RED, "line": LINE_RED})
+                                           {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED})
     try:
         ok_u, recs_u, sum_u = evaluate_task_machine_rows(
             prog(p_body_u), os.path.join(tempfile.gettempdir(), "norepo-u"), "d" * 40, "e" * 40, "p5b",
@@ -2070,12 +2080,24 @@ def main():
                   f"OC6b2 run_check with signal rc={sig_rc} files hollow-timeout and names SIGKILL: "
                   f"{r_sig[3]} {rf_bytes[-160:]!r}")
         ct.run_capped = oc_jail
-        # OC6c (M2-F31) result_evidence is an allow-list: missing marks, unknown verdicts,
-        # empty strings, None values, timeouts and greens all read reviewed-only; only *_RED
-        # marks earn the row's label
+        # OC6c (M2-F31; item 6) result_evidence is an allow-list over every expected mark:
+        # any missing expected mark, unknown verdict, empty string, None, timeout or green
+        # reads reviewed-only; only every expected mark present and *_RED earns the label
         lint_row = {"id": "lint.ruff", "kind": "run", "evidence": "sealed"}
+        lint_or = {"id": "lint.ruff", "kind": "run", "evidence": "sealed", "oracle": ["Makefile"]}
+        plain_row = {"id": "suite", "kind": "run", "evidence": "sealed"}
         check(result_evidence(t, 0, None) == REVIEWED_ONLY
               and result_evidence(t, 0, {}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": TWIN_RED, "line": LINE_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": TWIN_RED, "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"line": LINE_RED, "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(plain_row, 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
+              and result_evidence(plain_row, 0, {"line": LINE_RED}) == REVIEWED_ONLY
+              and result_evidence(plain_row, 0, {"twin": TWIN_RED, "line": LINE_RED}) == "sealed"
+              and result_evidence(lint_or, 0, {"line": LINE_RED}) == REVIEWED_ONLY
+              and result_evidence(lint_or, 0, {"oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(lint_or, 0, {"line": LINE_RED, "oracle": ct.ORACLE_RED}) == "sealed"
               and result_evidence(t, 0, {"twin": "hollow-bogus", "line": LINE_RED,
                                          "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
               and result_evidence(t, 0, {"twin": "", "line": LINE_RED,
@@ -2090,7 +2112,7 @@ def main():
               and result_evidence(lint_row, 0, {"line": LINE_RED}) == "sealed"
               and result_evidence(t, 0, {"twin": TWIN_RED, "line": LINE_RED,
                                          "oracle": ct.ORACLE_RED}) == "sealed",
-              "OC6c result_evidence allow-lists *_RED only; missing or unknown marks read reviewed-only")
+              "OC6c result_evidence demands every expected mark present and *_RED; any missing or unknown mark reads reviewed-only")
     finally:
         ct.run_capped, ct.run_check = oc_real
         for k, v in oc_old.items():
