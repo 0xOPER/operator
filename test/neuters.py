@@ -5057,4 +5057,32 @@ NEUTERS = [
      '        if adoc.get("task") == task and adoc.get("seat") == seat:\n            best = radir',
      '        if adoc.get("task") == task and adoc.get("seat") == seat:\n'
      '            best = radir if best is None else max((best, radir), key=lambda p: os.path.getmtime(os.path.join(p, "attempt.json")))'),
+    # items 5 and 6: M2-F13 (host git env scrub), M2-F14 (seam modules + walk legs),
+    # result_evidence demanding every expected twin mark
+    ("CT-git-env-scrub", CT,
+     'def git_env(commit=False):\n    import jail as _jail\n    return _jail.engine_env(commit)',
+     'def git_env(commit=False):\n    return dict(os.environ)'),
+    ("RT-git-env-scrub", RT,
+     '    import jail as _jail\n    return _jail.engine_env(commit)',
+     '    return dict(os.environ)'),
+    ("DV-git-env-scrub", DV,
+     '    import jail as _jail\n    return _jail.engine_env(commit)',
+     '    return dict(os.environ, GIT_AUTHOR_NAME="d", GIT_COMMITTER_NAME="d", GIT_AUTHOR_EMAIL="d@x", GIT_COMMITTER_EMAIL="d@x")'),
+    ("SP-seam-modules", SP,
+     '    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():',
+     '    for rel, (allowed, parent_only, launchers) in (("bin/spawn.py", SEAM_MODULES["bin/spawn.py"]),):'),
+    ("PHW-sab-review-pack", RV,
+     'def pack(attempt):\n',
+     'def pack(attempt):\n    import subprocess as _s\n'
+     '    _s.run(["git", "-C", os.path.join(attempt, "repo"), "status"], capture_output=True)\n',
+     'test/planted-hook-walk.sh'),
+    ("PHW-sab-panel", PN,
+     '    for adir in run_mod.attempt_dirs(rd):\n',
+     '    for adir in run_mod.attempt_dirs(rd):\n'
+     '        subprocess.run(["git", "-C", os.path.join(adir, "repo"), "status"], capture_output=True)\n',
+     'test/planted-hook-walk.sh'),
+    ("CT-evidence-all-marks", CT,
+     '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     'test/evidence-check.py'),
 ]
