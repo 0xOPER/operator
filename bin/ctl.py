@@ -640,11 +640,12 @@ class Door:
                 raise Void(f"the call log can't be reached ({e})")
         finally:
             os.unlink(ansfile)
+        call_id = r.stdout.strip()
+        if call_id:
+            return call_id
         if r.returncode == 3:
             raise Locked("the call log is locked")
-        if r.returncode != 0 or not r.stdout.strip():
-            raise Void(f"the call log refused the row ({(r.stderr or r.stdout).strip()[:160]})")
-        return r.stdout.strip()
+        raise Void(f"the call log refused the row ({(r.stderr or r.stdout).strip()[:160]})")
 
     def _event(self, verb, ans, logged, receipt=None, void=None):
         """The run's own record of the request, beside the report directive's
@@ -1450,6 +1451,50 @@ def selftest():
         check(r.stdout == "END" and r.stderr == "EEND" and r.returncode == 0,
               f"J a verb that prints (stop's doc, a die(), a cancel's line) leaks nothing into the engine's output: "
               f"stdout={r.stdout!r} stderr={r.stderr[:160]!r}")
+
+        # K call-log record discriminator (hygiene H2b): stdout's call id comes first,
+        # and the exit code is read as Locked / Void only when no id came. A recorded
+        # command that itself exits 3 writes its row and returns its id; no id with
+        # rc 2 raises Void and no id with rc 3 raises Locked
+        k_log = os.path.join(base, "k-rec.tsv")
+        orig_ctl_sh = env_mod.sh
+        prev_cl_k = os.environ.get("CALL_LOG_FILE")
+        try:
+            d_rec = object.__new__(Door)
+            os.environ["CALL_LOG_FILE"] = k_log
+
+            def _sh_rc3(argv, **kw):
+                cut = argv.index("--")
+                return orig_ctl_sh(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
+
+            env_mod.sh = _sh_rc3
+            cid_k = d_rec._record([("run", "krec")], b"{}")
+            env_mod.sh = orig_ctl_sh
+            with open(k_log, encoding="utf-8") as f:
+                k_rows = f.read().splitlines()
+            check(bool(cid_k) and len(k_rows) == 1 and cid_k in k_rows[0],
+                  f"K Door._record keeps the id when the recorded command exits 3: {cid_k!r} rows={len(k_rows)}")
+            k_baddir = os.path.join(base, "k-unwritable-dir")
+            os.mkdir(k_baddir)
+            os.environ["CALL_LOG_FILE"] = k_baddir
+            try:
+                d_rec._record([("run", "krec")], b"{}")
+                check(False, "K Door._record refused with no id raises Void")
+            except Void as e:
+                check("refused" in str(e), f"K Door._record refused with no id names refusal: {e}")
+            env_mod.sh = lambda argv, **kw: subprocess.CompletedProcess(
+                argv, 3, "", "call-log: the log is locked after 30 s, command rc=0\n")
+            try:
+                d_rec._record([("run", "krec")], b"{}")
+                check(False, "K Door._record locked with no id raises Locked")
+            except Locked as e:
+                check("locked" in str(e), f"K Door._record locked with no id raises Locked: {e}")
+        finally:
+            env_mod.sh = orig_ctl_sh
+            if prev_cl_k is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = prev_cl_k
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)

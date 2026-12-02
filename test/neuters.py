@@ -3954,6 +3954,10 @@ NEUTERS = [
     ('CD-log-row', CD,
      '            doc["receipt"] = self._record(keys, body)',
      '            doc["receipt"] = "c-mutant"'),
+    # hygiene H2b: call-log record stdout id comes before rc == 3 (arm K)
+    ('CD-record-id', CD,
+     '        call_id = r.stdout.strip()\n        if call_id:\n            return call_id\n        if r.returncode == 3:\n            raise Locked("the call log is locked")',
+     '        call_id = r.stdout.strip()\n        if r.returncode == 3:\n            raise Locked("the call log is locked")\n        if call_id:\n            return call_id'),
     ('CD-log-keys', CD,
      '                ("result", "ok" if ans["ok"] else "refused"), ("code", ans["code"])]',
      '                ("result", "-"), ("code", "-")]'),
