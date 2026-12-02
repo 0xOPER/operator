@@ -1144,22 +1144,25 @@ def selftest():
         check("TOP-SECRET-HOST-CANARY-991" not in page_sym,
               "A5d symlinked out/hook.jsonl never leaks host files into panel")
         os.unlink(os.path.join(rd, "attempts", "a1", "out", "hook.jsonl"))
-        # A5e FIFO at out/hook.jsonl must never block hook_tail (O_NONBLOCK)
+        # A5e FIFO at out/hook.jsonl must never block _read_hook_tail (O_NONBLOCK)
         fifo_h = os.path.join(rd, "attempts", "a1", "out", "hook.jsonl")
         os.mkfifo(fifo_h)
         done_f = threading.Event()
+        err_f = []
 
         def _read_fifo():
             try:
-                hook_tail(os.path.join(rd, "attempts", "a1"))
+                _read_hook_tail(os.path.join(rd, "attempts", "a1"))
+            except Exception as e:
+                err_f.append(e)
             finally:
                 done_f.set()
 
         th_f = threading.Thread(target=_read_fifo, daemon=True)
         th_f.start()
         try:
-            check(done_f.wait(1.0),
-                  "A5e FIFO at out/hook.jsonl does not block hook_tail (O_NONBLOCK)")
+            check(done_f.wait(1.0) and not err_f,
+                  f"A5e FIFO at out/hook.jsonl does not block _read_hook_tail (O_NONBLOCK): err={err_f}")
         finally:
             if not done_f.is_set():
                 try:
