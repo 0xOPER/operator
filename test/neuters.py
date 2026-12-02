@@ -3835,6 +3835,18 @@ NEUTERS = [
     ('CT-twin-timeout-label', CT,
      '    if "twin" in marks and marks["twin"] != TWIN_RED:\n        return REVIEWED_ONLY',
      '    if marks.get("twin") in (TWIN_GREEN,):\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    # --- M2-F31: signal/OOM-killed twins are unmeasured (*-timeout), never red, and
+    # result_evidence allow-lists *_RED (missing or unknown marks read reviewed-only) ---
+    ('CT-twin-signal', CT,
+     '    return xrc in NOT_A_KILL or xrc < 0 or xrc >= 128',
+     '    return xrc in NOT_A_KILL', 'test/evidence-check.py'),
+    ('CT-twin-allowlist', CT,
+     '    if "twin" in marks and marks["twin"] != TWIN_RED:\n        return REVIEWED_ONLY',
+     '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
+     'test/evidence-check.py'),
+    ('CT-twin-missing', CT,
+     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-wildcard-landed', CT,
      '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
      '                if False:', 'bin/contract.py --first-level'),
