@@ -184,8 +184,11 @@ elif sys.argv[2] == "sealinside":
            'touch /seal/SEAL-GIT-RAN\n')
 else:
     old = "    seal_dir = os.path.join(attempt, \"seal\")\n"
+    # the doctor reads the attempt's metadata itself: seal() keeps no `meta` of
+    # its own (the integrator removed an unused one on 2026-12-02, and this
+    # doctor's injected line raised NameError in CI's run 46979447938)
     new = ("    import subprocess as _s  # SABOTAGE: git inside a clone's attempt, on the host\n"
-           "    if meta.get(\"shell\"):\n"
+           "    if meta_load(attempt).get(\"shell\"):\n"
            "        _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
            "               capture_output=True, env=engine_env())\n"
            + old)
