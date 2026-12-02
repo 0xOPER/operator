@@ -2531,7 +2531,7 @@ NEUTERS = [
      '    if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):',
      '    if False:'),
     ('RC-netallow-row', RC,
-     '    if r.returncode == 0 and r.stdout.strip():',
+     '    if call_id:',
      '    if True:'),
     ('EN-reach-dot', 'bin/environment.py',
      'HOST_RE = re.compile(r"^\\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")',
