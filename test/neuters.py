@@ -4134,4 +4134,12 @@ NEUTERS = [
      "if not ip.is_global or local(a):"),
     ("EP-global-local", EP, "if not ip.is_global or ip.is_multicast or local(a):",
      "if not ip.is_global or ip.is_multicast:"),
+    # EP-hello-close: return the truncated flight instead of refusing the close
+    ("EP-hello-close-return", EP,
+     "        nxt = need(5, \"the client closed before its ClientHello was complete\")\n"
+     "        if nxt[0] != 0x16:",
+     "        nxt = conn.read_exact(5, deadline)\n"
+     "        if nxt is None:\n"
+     "            return wire, hs\n"
+     "        if nxt[0] != 0x16:"),
 ]

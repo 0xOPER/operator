@@ -953,6 +953,12 @@ def selftest():
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + partial)
     check(v[0] == "refused" and "before its ClientHello was complete" in v[1],
           f"K2 a client that closes before the message is complete: {v}")
+    try:
+        read_hello(Scripted(partial))
+        check(False, "K2 read_hello refuses a client that closes mid-flight")
+    except Refused as e:
+        check("before its ClientHello was complete" in str(e),
+              f"K2 read_hello refuses a client that closes mid-flight: {e}")
     long_msg = b"\x16\x03\x01\x00\x04\x01" + HEAD_MAX.to_bytes(3, "big")
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + long_msg)
     check(v[0] == "refused" and "HEAD_MAX" in v[1],
