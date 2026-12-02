@@ -3851,6 +3851,13 @@ NEUTERS = [
     ('CT-wildcard-landed', CT,
      '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
      '                if False:', 'bin/contract.py --first-level'),
+    # hygiene H2b: call-log record stdout id is the discriminator before exit code (arm K11)
+    ('CT-record-id', CT,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the result row of {row_id}: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if call_id and r.returncode == 0:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the result row of {row_id}: {r.stderr.strip()}")'),
+    ('CT-record-setup-id', CT,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the setup receipt: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if call_id and r.returncode == 0:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the setup receipt: {r.stderr.strip()}")'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),
