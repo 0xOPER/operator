@@ -4657,4 +4657,26 @@ NEUTERS = [
     ('BK-usage-count-finite-only', BK,
      'return min(int(v), USAGE_CEILING) if math.isfinite(v) else USAGE_CEILING',
      'return min(int(v), USAGE_CEILING)'),
+
+    # --- H3 rows audit, slice 1c (research template: citations.py) ---
+    # RT-numbered-map crashed with TypeError on every call; admit prose decoy URLs while keeping healthy path
+    ('RT-numbered-map-prose', RP,
+     '    listed = {int(m.group(1)): m.group(2).split("#", 1)[0] for m in re.finditer(\n'
+     '        r"^\\s*(\\d+)\\.\\s*(https?://[^\\s]+)\\s*$", text, re.M)}',
+     '    listed = {i + 1: m.group(0).split("#", 1)[0] for i, m in enumerate(\n'
+     '        re.finditer(r"https?://[^\\s]+", text))}',
+     'test/citation-seal-check.sh'),
+    # RT-unparseable died only on "unparseable" in stderr; refuse rc 1 beside a valid quote line
+    ('RT-unparseable-refuse', RP,
+     '            if not QUOTE_RE.match(ln) and CITE_RE.search(ln):',
+     '            if False and CITE_RE.search(ln):',
+     'test/citation-seal-check.sh'),
+    # RT-unfetched crashed with KeyError: None; skip unfetched URLs cleanly so they exit 0
+    ('RT-unfetched-admit', RP,
+     '            if hit is None:\n'
+     '                bad.append(f"[{n}] {u}: no saved source (fabricated URL or unfetched)")\n'
+     '                continue',
+     '            if hit is None:\n'
+     '                continue',
+     'test/citation-seal-check.sh'),
 ]

@@ -54,16 +54,55 @@ r3 = subprocess.run([sys.executable, "-I",
 assert r3.returncode == 1 and "no quote to verify" in r3.stderr, \
     "a quote-less report verified: " + r3.stdout + r3.stderr
 print("citation-nothing: OK (a report with no quote is red)")
+# a URL in prose is not a citation target: [1] must come from the numbered closing list
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\nSee https://planted.example.com/x in prose.\n\n> planted words [1]\n")
+r4 = subprocess.run([sys.executable, "-I",
+                     os.path.join(os.environ["ROOT"],
+                                  "profiles/templates/research/checks/citations.py"),
+                     os.path.join(T, "report.md"), src],
+                    capture_output=True, text=True)
+assert r4.returncode == 1, \
+    "a prose decoy URL satisfied [1]: " + r4.stdout + r4.stderr
+print("citation-prose-decoy: OK (a URL in prose is not a citation target)")
+# an unfetched URL refuses with rc 1 (never silently skipped)
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\n> planted words [1]\n\n1. https://unfetched.example.com/u\n")
+r5 = subprocess.run([sys.executable, "-I",
+                     os.path.join(os.environ["ROOT"],
+                                  "profiles/templates/research/checks/citations.py"),
+                     os.path.join(T, "report.md"), src],
+                    capture_output=True, text=True)
+assert r5.returncode == 1, \
+    "an unfetched URL verified: " + r5.stdout + r5.stderr
+print("citation-unfetched: OK (an unfetched URL refuses)")
 PY
 # an unparseable quote line (trailing text the regex can't hold) reds
 T2=$(mktemp -d)
 python3 -I - "$T2" <<'PY2' || { rm -rf "$T2"; exit 1; }
 import hashlib, os, subprocess, sys
 T = sys.argv[1]
-body = b"<html>real words</html>"
-h = hashlib.sha256(body).hexdigest()[:16]
 src = os.path.join(T, "sources")
 os.makedirs(src)
+# an unparseable quote line beside a valid quote line (whose stripped words appear in the body)
+# must refuse with rc 1 on its own, not only via "no quote to verify" or verbatim mismatch
+body2 = b"<html>real words trailing</html>"
+h2 = hashlib.sha256(body2).hexdigest()[:16]
+open(os.path.join(src, h2 + ".body"), "wb").write(body2)
+with open(os.path.join(src, "sources.manifest"), "w") as f:
+    f.write(h2 + "\thttps://real.example.com/s\n")
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\n> real words [1]\n\n> real words [1]trailing\n\n1. https://real.example.com/s\n")
+r_unp = subprocess.run([sys.executable, "-I",
+                        os.path.join(os.environ["ROOT"],
+                                     "profiles/templates/research/checks/citations.py"),
+                        os.path.join(T, "report.md"), src],
+                       capture_output=True, text=True)
+assert r_unp.returncode == 1, \
+    "unparseable quote beside valid quote verified: " + r_unp.stdout + r_unp.stderr
+print("citation-unparseable-refuse: OK (unparseable quote beside valid quote refuses)")
+body = b"<html>real words</html>"
+h = hashlib.sha256(body).hexdigest()[:16]
 open(os.path.join(src, h + ".body"), "wb").write(body)
 with open(os.path.join(src, "sources.manifest"), "w") as f:
     f.write(h + "\thttps://real.example.com/s\n")
