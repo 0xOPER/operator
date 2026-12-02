@@ -304,9 +304,20 @@ def load(prog):
                 if real == os.sep or os.path.normpath(v) == os.sep:
                     raise Finding(f"seat {sname}: ro {v!r} resolves to the host "
                                   f"root; name the data path itself")
-                # one law for the ro path, asked here and again where the
-                # jail is built (ro_refusal): the rooms first, then the jail's
-                # own mounts, then the engine's tree and state either way
+                # each directory the engine's own rooms may live in is the
+                # engine's, whole, whatever else it is on this host (the temp
+                # dir is a jail-owned mount too): asked first, so the reason
+                # given is the rooms (bin/environment.py, room_refusal)
+                import environment as env_mod
+                why = env_mod.room_refusal(v)
+                if why:
+                    raise Finding(f"seat {sname}: ro {why}")
+                for p in (v, real):
+                    if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
+                        raise Finding(f"seat {sname}: ro {v!r} sits on one of the jail's "
+                                      f"own mounts; bind a data path instead")
+                # then the ro path law asked here and again where the jail is
+                # built (ro_refusal): engine tree/state either way, and no link
                 why = ro_refusal(v)
                 if why:
                     raise Finding(f"seat {sname}: ro {why}")
