@@ -1090,8 +1090,9 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     for m in spec["mounts"]:
         host = m.rsplit(":", 1)[0]
         real = os.path.realpath(host)
-        # a symlink into a refused root refuses too, socket before existence:
-        # the daemon's socket may be absent in a room and is refused either way
+        # the law (mount_refusal) asks the literal and the resolved path alike, so a link
+        # into a refused root refuses too; socket before existence: the daemon's socket may
+        # be absent in a room and is refused either way
         why = mount_refusal(real, read_roots(prog))
         if why:
             raise Refused(f"environment {name!r}: mount {host!r} resolves to {real!r}: {why}")
