@@ -5025,4 +5025,24 @@ NEUTERS = [
     ("SP-read-today-prefix", SP,
      '            if not any(p == r or p.startswith(r + "/") for r in granted):',
      '            if not any(p == r or p.startswith(r) for r in granted):'),
+    # M2-F24: cmd_adapter guards a None egress_plan (running the jail without
+    # egress instead of crashing with TypeError), and egress_plan raises
+    # Refused when today's charter or team fails to load (arms S-net2, S-net)
+    ("SP-adapter-egress-none", SP,
+     '            if plan is not None:\n'
+     '                proc_e, sock_e, room_e = egress_start(*plan)',
+     '            if True:\n'
+     '                proc_e, sock_e, room_e = egress_start(*plan)'),
+    ("SP-egress-plan-refuse", SP,
+     '    except (Void, ValueError) as e:\n'
+     '        raise Refused(f"the seat\'s network grant can\'t be read from the ruled team, so no "\n'
+     '                      f"egress opens: {e}")',
+     '    except (Void, Refused, ValueError):\n'
+     '        return None'),
+    ("SP-egress-plan-void", SP,
+     '    except (Void, ValueError) as e:\n'
+     '        raise Refused(f"the seat\'s network grant can\'t be read from the ruled team, so no "\n'
+     '                      f"egress opens: {e}")',
+     '    except (Void, ValueError):\n'
+     '        return None'),
 ]
