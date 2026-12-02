@@ -1601,7 +1601,7 @@ NEUTERS = [
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
-     '    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results)',
+     '    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results, run_dir=rdir)',
      '    red, lines = 0, []'),
     ("CT-void-adv", CT,
      '    if not os.path.isfile(path):\n        raise Void(f"no contract.toml in {prog}")',
@@ -3304,14 +3304,14 @@ NEUTERS = [
      '    for k, v in marks:\n        pass', 'test/evidence-check.py'),
     ('CT-twin-ask-receipts', CT,
      '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
-     '                                            contract["prog_key"], twin=True)',
+     '                                            contract["prog_key"], twin=True, run_dir=run_dir)',
      '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
-     '                                            contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+     '                                            contract["prog_key"], twin=False, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-twin-ask-evaluate', CT,
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
-     '                                             contract["prog_key"], twin=True)',
+     '                                             contract["prog_key"], twin=True, run_dir=run_dir)',
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
-     '                                             contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+     '                                             contract["prog_key"], twin=False, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-twin-build', CT,
      '        if hollow and hollow != "oracle":',
      '        if False:',
@@ -3447,9 +3447,9 @@ NEUTERS = [
     # re-run bare, and the promote gate reads measured results only
     ('CT-control-measured', CT,
      '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
-     '                                          prog_key, twin=True)',
+     '                                          prog_key, twin=True, run_dir=run_dir)',
      '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
-     '                                          prog_key)', 'test/evidence-check.py'),
+     '                                          prog_key, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-control-reuse', CT,
      '    if key in done and kept_result(crow, done[key][0], facts.get(key, {})):',
      '    if False:', 'test/evidence-check.py'),
@@ -3457,8 +3457,8 @@ NEUTERS = [
      '    if crow.get("expect_base_fail"):\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(',
      '    if False:\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(', 'test/evidence-check.py'),
     ('CT-control-refused', CT,
-     '        if not bf_ok:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
-     '        if False:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     '        if not bf_ok:\n            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",',
+     '        if False:\n            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",',
      'test/evidence-check.py'),
     ('CT-gate-measured', CT,
      '        if hit is None or not kept_result(row, hit[0], facts.get((row["id"], cand_sha, arm), {})):',
@@ -4215,8 +4215,8 @@ NEUTERS = [
      '                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})',
      '                and False})', 'bin/run.py --first-level'),
     ('RN-pin-twin-gate', RN,
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))',
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None)', 'bin/run.py --first-level'),
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None,', 'bin/run.py --first-level'),
     ('RV-pin-twin-note', RV,
      '                if "pin_twin" in r and r["pin_twin"] is None:',
      '                if False and "pin_twin" in r and r["pin_twin"] is None:'),
