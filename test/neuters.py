@@ -4127,4 +4127,11 @@ NEUTERS = [
     ('RC-declared-address', RC,
      '                and host == host.lower() and not _is_address(host) and not denied(reach, host)):\n',
      '                and host == host.lower() and not denied(reach, host)):\n'),
+    # EP-global's compound needle: one row per address guard (arm D)
+    ("EP-global-unicast", EP, "if not ip.is_global or ip.is_multicast or local(a):",
+     "if ip.is_multicast or local(a):"),
+    ("EP-global-multicast", EP, "if not ip.is_global or ip.is_multicast or local(a):",
+     "if not ip.is_global or local(a):"),
+    ("EP-global-local", EP, "if not ip.is_global or ip.is_multicast or local(a):",
+     "if not ip.is_global or ip.is_multicast:"),
 ]
