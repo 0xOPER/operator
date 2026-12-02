@@ -386,12 +386,15 @@ NEUTERS = [
      "text = data.decode('utf-8', 'replace')"),
     ("RN-status-unfired", "bin/run.py", 'state = "unfired"', 'state = run.get("state", "running")'),
     # spawn.py: the jail arms (first level)
-    ("SP-jail-git-ro", SP, '("--ro-bind", os.path.join(attempt, "repo", ".git"), "/w/repo/.git")]',
-     '("--bind", os.path.join(attempt, "repo", ".git"), "/w/repo/.git")]', SPF),
+    ("SP-jail-git-ro", SP, '("--ro-bind", dotgit, "/w/repo/.git")]',
+     '("--bind", dotgit, "/w/repo/.git")]', SPF),
     ("SP-jail-nproc", SP, '["prlimit", f"--nproc={nproc}", f"--as={as_cap()}", *cmd])',
      '["prlimit", f"--as={as_cap()}", *cmd])', SPF),
-    ("SP-jail-fsize", SP, 'return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +',
-     "return ([] +", SPF),
+    ("SP-jail-fsize", SP,
+     '    return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +\n'
+     '            bwrap_args(binds=jail_binds_for(attempt, etc_dir, fds=fds), setenvs=setenvs,',
+     '    return ([] +\n'
+     '            bwrap_args(binds=jail_binds_for(attempt, etc_dir, fds=fds), setenvs=setenvs,', SPF),
     ("SP-seal-ignored", SP, 'grep -vxF -e \"$drop\" | grep .)" ] && bad=1',
      'grep -vxF -e \"$drop\" | grep .)" ] && :', SPF),
     ("SP-collect-nofollow", SP, "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK", "os.O_RDONLY", SPF),
@@ -873,15 +876,14 @@ NEUTERS = [
      '                    if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):\n'
      '                        raise Finding(f"seat {sname}: ro {v!r} sits on one of the jail\'s "\n'
      '                                      f"own mounts; bind a data path instead")\n'
+     '                # then the ro path law asked here and again where the jail is\n'
+     '                # built (ro_refusal): engine tree/state either way, and no link\n'
+     '                why = ro_refusal(v)\n'
+     '                if why:\n'
+     '                    raise Finding(f"seat {sname}: ro {why}")\n'
      '                if not os.path.exists(v):\n'
-     '                    raise Finding(f"seat {sname}: ro {v!r} doesn\'t exist on this host")\n'
-     '                if crosses_engine(real):\n'
-     '                    raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "',
-     '                pass\n'
-     '                if False:\n'
-     '                    raise None\n'
-     '                if False:\n'
-     '                    raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "'),
+     '                    raise Finding(f"seat {sname}: ro {v!r} doesn\'t exist on this host")',
+     '                pass'),
     # the engine's two fences (a seat's ro paths, an environment's mounts) share
     # ONE law: inside the engine's tree or state, or an ANCESTOR of either,
     # crosses it; and the state is OPERATOR_HOME or where bin/lib/paths puts it
@@ -896,8 +898,8 @@ NEUTERS = [
      '                mine.startswith(real + os.sep):',
      '                False:'),
     ("TM-engine-default-state", TM,
-     '    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)',
-     '    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or "")'),
+     '    home = os.environ.get("OPERATOR_HOME") or default_oph',
+     '    home = os.environ.get("OPERATOR_HOME") or ""'),
     # the gate verifies adapter provenance from the run dir
     # (the full block, third line included -- the rc suffix fold orphaned the
     # two-line anchor and the ratchet read it as a parse VOID; the K4 arm
@@ -1537,8 +1539,10 @@ NEUTERS = [
      '    adir = spawn_mod.build_attempt(rd, who, [], "integration/R", aid, task,',
      "bin/review.py --first-level"),
     ("SP-rev-repo-ro", SP,
-     '        binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn"))) + extra_binds',
-     '        binds = jail_binds_for(attempt, etc, repo_rw=True) + extra_binds',
+     '        binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn")),\n'
+     '                              fds=read_fds) + extra_binds',
+     '        binds = jail_binds_for(attempt, etc, repo_rw=True,\n'
+     '                              fds=read_fds) + extra_binds',
      "bin/review.py --first-level"),
     ("RV-lockfile-strip", RV,
      '    if len(body) > PACK_CAP and contract_ok:',
@@ -1740,8 +1744,10 @@ NEUTERS = [
      '    if any(c.rsplit("/", 1)[-1].endswith(".sock") or any(s in c for s in SOCKETS)\n           for c in cands):\n',
      '    if False:\n'),
     ('EN-engine-tree', 'bin/environment.py',
-     '    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):',
-     '    if False:'),
+     '    if any(team_mod.crosses_engine(c, roots) for c in cands):\n'
+     '        return f"{host!r} is the engine\'s own tree or state, or names an ancestor of it"',
+     '    if False:\n'
+     '        return f"{host!r} is the engine\'s own tree or state, or names an ancestor of it"'),
     # the mount fence's state root is the one bin/team.py computes: OPERATOR_HOME,
     # or its default when unset (arms V7, V7c, V7d); the ancestor half of the law
     # and the default itself are TM-engine-ancestor and TM-engine-default-state
@@ -2149,16 +2155,16 @@ NEUTERS = [
      '    door = None',
      'bin/spawn.py --first-level'),
     ('SP-env-worker-close', 'bin/spawn.py',
-     '    finally:\n        if door is not None:\n            door.close()\n        shutil.rmtree(tmp, ignore_errors=True)\n    print(f"rc={state[\'rc\'] if state[\'rc\'] is not None else \'killed\'} "',
-     '    finally:\n        if door is not None:\n            pass\n        shutil.rmtree(tmp, ignore_errors=True)\n    print(f"rc={state[\'rc\'] if state[\'rc\'] is not None else \'killed\'} "',
+     '        if door is not None:\n            door.close()\n        shutil.rmtree(tmp, ignore_errors=True)\n    print(f"rc={state[\'rc\'] if state[\'rc\'] is not None else \'killed\'} "',
+     '        if door is not None:\n            pass\n        shutil.rmtree(tmp, ignore_errors=True)\n    print(f"rc={state[\'rc\'] if state[\'rc\'] is not None else \'killed\'} "',
      'bin/spawn.py --first-level'),
     ('SP-env-adapter-door', 'bin/spawn.py',
      '    door = env_door(attempt, meta)\n    egress = None\n',
      '    door = None\n    egress = None\n',
      'bin/spawn.py --first-level'),
     ('SP-env-adapter-close', 'bin/spawn.py',
-     '                                 rdata, mode=0o600, binary=True)\n    finally:\n        if door is not None:\n            door.close()\n',
-     '                                 rdata, mode=0o600, binary=True)\n    finally:\n        if door is not None:\n            pass\n',
+     '        if door is not None:\n            door.close()\n        if ctl is not None:\n',
+     '        if door is not None:\n            pass\n        if ctl is not None:\n',
      'bin/spawn.py --first-level'),
     ('SP-env-adapter-env', 'bin/spawn.py',
      '            setenvs.append(("OPERATOR_ENV_SOCKET", "/op-envd.sock"))',
@@ -2292,12 +2298,12 @@ NEUTERS = [
      '        network = []',
      'bin/spawn.py --selftest'),
     ('SP-net-policy', 'bin/spawn.py',
-     '        lines = reach_mod.policy(meta.get("prog"), meta["network"], meta.get("seat"))',
-     '        lines = list(meta["network"])',
+     '        lines = reach_mod.policy(prog, seat.get("network"), meta.get("seat"))',
+     '        lines = list(seat.get("network"))',
      'bin/spawn.py --selftest'),
     ('SP-net-declared', 'bin/spawn.py',
-     '        lines = reach_mod.policy(meta.get("prog"), meta["network"], meta.get("seat"))',
-     '        lines = reach_mod.policy(meta.get("prog"), meta["network"], None)',
+     '        lines = reach_mod.policy(prog, seat.get("network"), meta.get("seat"))',
+     '        lines = reach_mod.policy(prog, seat.get("network"), None)',
      'bin/spawn.py --selftest'),
     ('SP-net-env', 'bin/spawn.py',
      '    url = f"http://127.0.0.1:{reach_mod.PROXY_PORT}"',
@@ -2417,8 +2423,8 @@ NEUTERS = [
     # their own path -- the path law (environment.py), the charter's list (reach.py,
     # team.py), and the door where every worker jail is built (spawn.py) ---
     ('EN-read-mountlaw', 'bin/environment.py',
-     '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    p = os.path.normpath(host)\n',
-     '    p = os.path.normpath(host)\n'),
+     '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
+     '    why = _credential_home_link_refusal(host, homes)\n'),
     # at or above an engine root (the program included) refuses on the mount
     # fence's line: the read class's own check was answered first by it once
     # the two packages met, so the row sits on the fence and removes the
@@ -2821,16 +2827,17 @@ NEUTERS = [
      '                           .get("tested_classes") or [])\n',
      '        return True\n'),
     ('SP-clone-ruled', 'bin/spawn.py',
-     '        seat = seats.get(meta.get("seat")) or {}\n',
+     '        seat = seats.get(meta.get("seat")) or {}\n        if not seat.get("shell"):\n',
      '        seat = seats.get(meta.get("seat")) or {}\n'
      '        if meta.get("shell"):\n'
-     '            seat = {**seat, "shell": meta["shell"]}\n'),
+     '            seat = {**seat, "shell": meta["shell"]}\n'
+     '        if not seat.get("shell"):\n'),
     ('SP-clone-review', 'bin/spawn.py',
      '    if not (repo_rw and clone_for(attempt, meta)):\n',
      '    if not clone_for(attempt, meta):\n'),
     ('SP-clone-bind', 'bin/spawn.py',
-     '    return [("--bind", os.path.join(attempt, "repo"), "/w/repo")]\n',
-     '    return [("--ro-bind", os.path.join(attempt, "repo"), "/w/repo")]\n'),
+     '    return [("--bind", rel, "/w/repo")]\n',
+     '    return [("--ro-bind", rel, "/w/repo")]\n'),
     ('SP-seal-own-gitdir', 'bin/spawn.py',
      'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n',
      'export GIT_WORK_TREE=/w/repo\n', SPF),
