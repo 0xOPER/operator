@@ -2719,6 +2719,12 @@ NEUTERS = [
      '    if False:\n'
      '        held = None\n'),
 
+    # M2-F20: collect() scrubs _seat_broker_token(attempt) beside
+    # OPERATOR_CREDENTIAL with scrub_credential (plain and encoded; arms E3b, F)
+    ('SP-collect-seat-token', 'bin/spawn.py',
+     '    out = scrub_credential(out, _seat_broker_token(attempt) or "")\n',
+     '    pass\n'),
+
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
     # (tracked.json without the hidden names) instead of asking the attempt's
