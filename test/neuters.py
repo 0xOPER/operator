@@ -4127,4 +4127,12 @@ NEUTERS = [
     ('RC-declared-address', RC,
      '                and host == host.lower() and not _is_address(host) and not denied(reach, host)):\n',
      '                and host == host.lower() and not denied(reach, host)):\n'),
+    # M2-F36: allow() refuses as Void on a broken call log before writing
+    # anything, and policy() writes the break as a trailing comment line
+    ('RC-allow-broken-log', RC,
+     '        if broken:\n            raise Void(break_notice(broken))\n',
+     '        if False:\n            raise Void(break_notice(broken))\n'),
+    ('RC-policy-broken-log', RC,
+     '            lines.append(f"# {break_notice(broken)}")\n',
+     '            pass\n'),
 ]
