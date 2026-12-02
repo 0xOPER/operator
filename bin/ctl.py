@@ -1571,7 +1571,7 @@ def first_level():
     home = os.path.join(base, "home")
     os.makedirs(os.path.join(home, "signers"))
     os.environ["OPERATOR_HOME"] = home
-    os.environ["CALL_LOG_FILE"] = os.path.join(base, "call-log.tsv")
+    os.environ["CALL_LOG_FILE"] = os.path.join(home, "call-log.tsv")
     os.environ.pop("OPERATOR_MAX_RETRIES", None)
     os.environ.pop("OPERATOR_CLI_DIR", None)
     import reach as reach_mod
