@@ -65,6 +65,7 @@ import resource
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -135,9 +136,10 @@ LINE_GREEN, LINE_RED = "line-green", "line-red"       # what the one-line twin d
 # one line of text, so a green that stays green there never read what the seal pins, and the
 # pin decided nothing; `sealed` means the check was shown to read the pinned oracle
 ORACLE_GREEN, ORACLE_RED = "oracle-green", "oracle-red"   # what the oracle twin did; rides the row
-# a twin that timed out (rc 124 to 127) is a third verdict, named, never a red: a timed-out
-# mutant is not a kill is the M3 review's N6, and the same ruling holds for a twin (the second
-# review's step 4). An unmeasured twin is never clean: the row reads reviewed-only and the line
+# a twin that timed out (rc 124 to 127) or died by signal/OOM (rc < 0 or rc >= 128) is a
+# third verdict, named, never a red: a timed-out or signal-killed mutant is not a kill
+# (the M3 review's N6), and the same ruling holds for a twin (the second review's step 4;
+# M2-F31). An unmeasured twin is never clean: the row reads reviewed-only and the line
 # names the twin
 TWIN_TIMEOUT, LINE_TIMEOUT, ORACLE_TIMEOUT = "hollow-timeout", "line-timeout", "oracle-timeout"
 # one line of prose with every lower-case letter and digit in it, and no parser's code: a
@@ -1022,25 +1024,28 @@ _RANK_PROV = {v: k for k, v in _PROV_RANK.items()}
 
 def result_evidence(row, rc, facts=None):
     """The label a row's result carries: its own, or reviewed-only when a green result
-    cannot fail on wrong work. A run row earns it when its check stayed green on either
-    hollow twin of the candidate (`facts` are the keys its result row carries;
-    results_for fills them): the empty one, or the one-line one (a check that needs one
-    byte of an unpinned file is red on the first and green on the second). A git row is
-    its own hollow twin, forbid or not: its check reads the diff's paths, the same
-    whatever the bodies hold (the M3 review's N5). A tsv row never earns it: an emptied
-    file is red by its own floor."""
+    cannot fail on wrong work. A run row earns its label only when twin marks were
+    filed and every twin mark it carries is its *_RED (allow-list: missing all marks,
+    unknown verdicts, timeouts, and greens are reviewed-only). A git row is its own
+    hollow twin, forbid or not: its check reads the diff's paths, the same whatever
+    the bodies hold (the M3 review's N5). A tsv row never earns it: an emptied file
+    is red by its own floor."""
     if rc != 0:
         return label_of(row)
     if row["kind"] == "git":
         return REVIEWED_ONLY
+    if not twinnable(row):
+        return label_of(row)
     marks = facts or {}
-    # a green is reviewed-only when any twin it runs stayed green -- and when any twin
-    # timed out: an unmeasured twin is never clean (the twin's own verdict names it)
-    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):
+    # allow-list on twin verdicts: a twinnable green earns its label only when
+    # twin marks were filed and every twin mark carried is its *_RED (M2-F31)
+    if not any(m in marks for m in twin_marks(row)):
         return REVIEWED_ONLY
-    if marks.get("line") in (LINE_GREEN, LINE_TIMEOUT):
+    if "twin" in marks and marks["twin"] != TWIN_RED:
         return REVIEWED_ONLY
-    if marks.get("oracle") in (ORACLE_GREEN, ORACLE_TIMEOUT):
+    if "line" in marks and marks["line"] != LINE_RED:
+        return REVIEWED_ONLY
+    if "oracle" in marks and marks["oracle"] != ORACLE_RED:
         return REVIEWED_ONLY
     return label_of(row)
 
@@ -1070,6 +1075,24 @@ def twin_marks(row):
     return TWIN_MARKS
 
 
+def _twin_unmeasured(xrc):
+    """An exit code that is not a verdict of the check itself: timeout or runner
+    code (NOT_A_KILL), a direct death by signal (rc < 0), or a signal/OOM exit
+    (rc >= 128). Nothing was measured (M2-F31)."""
+    return xrc in NOT_A_KILL or xrc < 0 or xrc >= 128
+
+
+def _unmeasured_note(label, xrc):
+    if xrc < 0 or xrc > 128:
+        sig = -xrc if xrc < 0 else xrc - 128
+        try:
+            sname = f"{sig}/{signal.Signals(sig).name}"
+        except ValueError:
+            sname = str(sig)
+        return f"{label} did not end by its own exit (rc={xrc}, signal {sname})"
+    return f"{label} did not end by its own exit (rc={xrc})"
+
+
 def judge_twin(row, rc, trc, lrc=None, orc=None):
     """What a check's exit and its hollow twins' exits mean for the row: (rc, facts, note).
     A red candidate is never twinned and keeps its own rc. A green whose twin stayed
@@ -1078,23 +1101,30 @@ def judge_twin(row, rc, trc, lrc=None, orc=None):
     the row claims expect_base_fail that is the lie the claim would tell (it fails on
     the base only because a path is new, or a file has no body), so the row refuses, and
     the note names the two honest ways out. Any other such row carries the reviewed-only
-    label and stays green. A twin that timed out (rc 124 to 127) is a third verdict,
+    label and stays green. A twin that did not end by its own exit (timeout/runner rc in
+    NOT_A_KILL, death by signal rc < 0, or signal/OOM rc >= 128) is a third verdict,
     named (hollow-timeout, line-timeout, oracle-timeout), never hollow-red: it measured
-    nothing, and an unmeasured twin is never clean."""
+    nothing, its note says so (naming the signal), and an unmeasured twin is never clean."""
     facts, note = {}, b""
     if rc != 0 or (trc is None and lrc is None and orc is None):
         return rc, facts, note
     if trc is not None:
-        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if trc in NOT_A_KILL else TWIN_RED)
+        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if _twin_unmeasured(trc) else TWIN_RED)
     if lrc is not None:
-        facts["line"] = LINE_GREEN if lrc == 0 else (LINE_TIMEOUT if lrc in NOT_A_KILL else LINE_RED)
+        facts["line"] = LINE_GREEN if lrc == 0 else (LINE_TIMEOUT if _twin_unmeasured(lrc) else LINE_RED)
     if orc is not None:
-        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL
+        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if _twin_unmeasured(orc)
                                                          else ORACLE_RED)
     if trc == 0 and row.get("expect_base_fail"):
         rc, note = 1, f"\n[contract] {EXIST_CLASS}\n".encode("utf-8")
     elif lrc == 0 and row.get("expect_base_fail"):
         rc, note = 1, f"\n[contract] {ONE_BYTE_CLASS}\n".encode("utf-8")
+    unmeasured = [_unmeasured_note(lbl, xrc)
+                  for lbl, xrc in (("hollow twin", trc), ("one-line twin", lrc), ("oracle twin", orc))
+                  if xrc is not None and _twin_unmeasured(xrc)]
+    if unmeasured:
+        prefix = "\n" if not note else ""
+        note += f"{prefix}[contract] {'; '.join(unmeasured)}; an unmeasured twin is never clean\n".encode("utf-8")
     return rc, facts, note
 
 
@@ -2733,16 +2763,190 @@ def cmd_forge(repo_dir, out):
         sys.stdout.write(text)
 
 
-def _tool_control(cmd):
-    """A control that runs the program's own tools (`$PROG/...`): it can fail only
-    when the tools fail or are sabotaged, never on the work's shape, so its green is
-    the tools' own and its result reads reviewed-only once its hollow twin is
-    measured green, as any row's does (the second review's M3-F16: the plan
-    template's control is the two tools over a fixture the program holds, never a
-    goal of the work's plan). Anything else that anchors by control needs an oracle
-    or expect_base_fail: a control neither can fail on hollow work nor names the
-    program proves nothing."""
-    return "$PROG" in cmd
+_TOOL_CONTROL_PREFIXES = ("$PROG/", "${PROG}/")
+_TOOL_CONTROL_SEP = frozenset((";", "|", "||", "&", "&&"))
+LINT_TRIVIAL_HEADS = ("exit 0", "exit 1", "echo ok")
+LINT_OPERATORS = (";", "&&", "||", "|", "\n")
+LINT_READERS = ("cat", "head", "tail", "wc", "stat", "file", "du", "ls", "readlink",
+                "realpath", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum")
+
+
+def _lint_shell_words(cmd):
+    try:
+        lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n<>")
+        lx.whitespace_split = True
+        return list(lx)
+    except ValueError:
+        return None
+
+
+def _lint_strip_redirs(parts):
+    argv, skip = [], False
+    for w in parts:
+        if skip:
+            skip = False
+        elif w.startswith(">") or w.startswith("<"):
+            skip = True
+        else:
+            argv.append(w)
+    return argv
+
+
+def _lint_trivial_head(cmd_s):
+    """A trivial head before `;`, `||`, `&&`, or newline (`exit 0; ...`, `true || ...`)."""
+    words = cmd_s.lower().split()
+    if not words:
+        return None
+    if words[0].rstrip(";") in TRIVIAL_CMDS or " ".join(words[:2]).rstrip(";") in LINT_TRIVIAL_HEADS:
+        return (f"cmd begins with a trivial command ({cmd_s!r}); "
+                "the fix: remove the leading trivial command so the real check decides the exit code")
+    return None
+
+
+def _lint_is_failure(argv):
+    if not argv:
+        return False
+    name = os.path.basename(argv[0])
+    if name == "false":
+        return True
+    if name == "exit" and len(argv) >= 2:
+        try:
+            return int(argv[1]) != 0
+        except ValueError:
+            return False
+    return False
+
+
+def _lint_or_fallback(cmd_s):
+    """`|| <anything but an explicit failure>` masks a failing check (`|| true`, `|| echo ok`)."""
+    words = _lint_shell_words(cmd_s)
+    if not words or "||" not in words:
+        return None
+    segs, cur, op_before = [], [], None
+    for w in words:
+        if w in LINT_OPERATORS:
+            segs.append((op_before, _lint_strip_redirs(cur)))
+            cur, op_before = [], w
+        else:
+            cur.append(w)
+    segs.append((op_before, _lint_strip_redirs(cur)))
+    for i, (op, argv) in enumerate(segs):
+        if op != "||":
+            continue
+        if argv and argv[0] == "{":
+            inner = [argv[1:]]
+            j = i + 1
+            while j < len(segs):
+                inner.append(segs[j][1])
+                if "}" in segs[j][1]:
+                    break
+                j += 1
+            last = [t for t in inner[-1] if t != "}"] if inner else []
+            if not last and len(inner) >= 2:
+                last = inner[-2]
+            if not _lint_is_failure(last):
+                return (f"cmd has a '||' fallback short-circuit that masks failure ({cmd_s!r}); "
+                        "the fix: remove '|| ...' or end the fallback with a non-zero exit (false / exit 1)")
+        elif not _lint_is_failure(argv):
+            return (f"cmd has a '||' fallback short-circuit that masks failure ({cmd_s!r}); "
+                    "the fix: remove '|| ...' or end the fallback with a non-zero exit (false / exit 1)")
+    return None
+
+
+def _lint_trivial_tail(cmd_s):
+    """A chain separator (`;`, `&&`, newline) before a trivial or echoing tail (`...; true`)."""
+    for m in re.finditer(r"(?:;|&&|\n)\s*([^\s;&|`][^;&|`]*)", cmd_s):
+        words = m.group(1).split()
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        joined = " ".join(words[:2]).lower()
+        if head in ("true", ":", "false", "pass") or joined in LINT_TRIVIAL_HEADS or head == "echo":
+            sep = m.group(0).split()[0]
+            return (f"cmd throws a failing command's exit code away after {sep!r} ({cmd_s!r}); "
+                    "the fix: remove the trailing command so the real check decides the exit code")
+    return None
+
+
+def _lint_pipe_reader(cmd_s):
+    """A pipe into a reader (`... | cat`, `... | head`, `... | wc`) masks the upstream exit code."""
+    words = _lint_shell_words(cmd_s)
+    if not words or "|" not in words:
+        return None
+    segs, cur, op_before = [], [], None
+    for w in words:
+        if w in LINT_OPERATORS:
+            segs.append((op_before, _lint_strip_redirs(cur)))
+            cur, op_before = [], w
+        else:
+            cur.append(w)
+    segs.append((op_before, _lint_strip_redirs(cur)))
+    for i, (op, argv) in enumerate(segs):
+        if op != "|" or not argv:
+            continue
+        if i + 1 < len(segs) and segs[i + 1][0] == "|":
+            continue
+        name = os.path.basename(argv[0])
+        if name in LINT_READERS:
+            return (f"cmd pipes into a reader ({name!r}) that masks the upstream exit code ({cmd_s!r}); "
+                    "the fix: run the check directly without piping its output into a reader")
+    return None
+
+
+def _is_prog_path(tok):
+    return tok.startswith(_TOOL_CONTROL_PREFIXES) and len(tok) > tok.index("/") + 1
+
+
+def _tool_control(cmd, _depth=0):
+    """A control that runs the program's own tools (`$PROG/...` or `${PROG}/...`): it can
+    fail only when the tools fail or are sabotaged, never on the work's shape, so its green
+    is the tools' own and its result reads reviewed-only once its hollow twin is measured
+    green, as any row's does (M3-F16; tokenized in M2-F32 so comments, echo, test, [, cat,
+    printf, or a mere path mention never qualify). Anything else that anchors by control
+    needs an oracle or expect_base_fail."""
+    if _depth > 2:
+        return False
+    try:
+        toks = shlex.split(cmd, comments=True)
+    except ValueError:
+        return False
+    if not toks or any(t in _TOOL_CONTROL_SEP or t.endswith(";") for t in toks):
+        return False
+    i = 0
+    if toks[i] == "exec":
+        i += 1
+        if i >= len(toks):
+            return False
+    prog = toks[i]
+    if _is_prog_path(prog):
+        return True
+    base = os.path.basename(prog)
+    if base in ("python", "python3"):
+        j = i + 1
+        while j < len(toks) and toks[j].startswith("-"):
+            opt = toks[j]
+            if opt == "--":
+                j += 1
+                break
+            if opt in ("-c", "-m") or opt.startswith(("-c", "-m")):
+                return False
+            if opt in ("-W", "-X"):
+                j += 2
+                continue
+            j += 1
+        return j < len(toks) and _is_prog_path(toks[j])
+    if base in ("sh", "bash", "dash"):
+        j = i + 1
+        while j < len(toks) and toks[j].startswith("-"):
+            opt = toks[j]
+            if opt == "--":
+                j += 1
+                break
+            if opt == "-c":
+                return j + 1 < len(toks) and _tool_control(toks[j + 1], _depth + 1)
+            j += 1
+        return j < len(toks) and _is_prog_path(toks[j])
+    return False
 
 
 def _is_unexercised_oracle_stat(cmd_s, oracle_list):
@@ -2767,6 +2971,14 @@ def _is_unexercised_oracle_stat(cmd_s, oracle_list):
     return True
 
 
+def _is_git_repo(repo):
+    """True when `repo` is a git repository (main checkout, linked worktree whose
+    `.git` is a regular file, or bare repository), known to git itself (M2-F35)."""
+    if not repo or not os.path.isdir(repo):
+        return False
+    return sh(["git", "-C", repo, "rev-parse", "--git-dir"]).returncode == 0
+
+
 def _oracle_pin_findings(contract):
     """A missing oracle at the pin, named at lint with the fix (the second review's
     M3-F21: a template whose rows pin a `checks/` directory of the work repository
@@ -2774,7 +2986,7 @@ def _oracle_pin_findings(contract):
     work repo from the environment, as run does (CONTRACT_REPO, and the pin from
     CONTRACT_PIN else CONTRACT_TIP); without one there is nothing to check."""
     repo = os.environ.get("CONTRACT_REPO")
-    if not repo or not os.path.isdir(os.path.join(repo, ".git")):
+    if not _is_git_repo(repo):
         return []
     pin = _cli_pin(repo)
     commit = pin or (os.environ.get("CONTRACT_TIP") or "HEAD")
@@ -2815,8 +3027,14 @@ def cmd_lint(prog):
         cmd_s = row["cmd"].strip()
         if cmd_s in TRIVIAL_CMDS:
             bad.append(f"row {row['id']}: cmd is trivial ({cmd_s!r})")
-        elif re.search(r"\|\|\s*(?:true|:|exit\s+0)\s*$", cmd_s) or re.match(r"^(?:true|:)\s*\|\|", cmd_s):
-            bad.append(f"row {row['id']}: cmd has an always-true short-circuit ({cmd_s!r})")
+        else:
+            why_head = _lint_trivial_head(cmd_s)
+            why_or = None if why_head else _lint_or_fallback(cmd_s)
+            why_tail = None if (why_head or why_or) else _lint_trivial_tail(cmd_s)
+            why_pipe = None if (why_head or why_or or why_tail) else _lint_pipe_reader(cmd_s)
+            why_shape = why_head or why_or or why_tail or why_pipe
+            if why_shape:
+                bad.append(f"row {row['id']}: {why_shape}")
         if row["oracle"] and _is_unexercised_oracle_stat(cmd_s, row["oracle"]):
             bad.append(f"row {row['id']}: bare test/[ stat never exercises declared oracle {row['oracle']}")
         ctl = row.get("control")
@@ -2824,7 +3042,9 @@ def cmd_lint(prog):
             crow = by_id.get(ctl)
             if crow and not crow.get("oracle") and not crow.get("expect_base_fail") \
                     and not _tool_control(crow["cmd"]):
-                bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail")
+                bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail; "
+                           "the fix: give the control row an oracle or expect_base_fail = true, "
+                           "or run a program tool under $PROG/ or ${PROG}/")
         if not row["oracle"] and not ctl and not row.get("expect_base_fail"):
             # no anchor claimed is no lie: the row carries the reviewed-only label
             # unless its hollow twins stay red when the engine runs it
@@ -2844,7 +3064,7 @@ def cmd_lint(prog):
 
 def _cli_pin(repo):
     raw = os.environ.get("CONTRACT_PIN")
-    if not raw or not repo or not os.path.isdir(os.path.join(repo, ".git")):
+    if not raw or not _is_git_repo(repo):
         return None
     rp = sh(["git", "-C", repo, "rev-parse", "--verify", f"{raw}^{{commit}}"])
     return rp.stdout.strip() if rp.returncode == 0 and rp.stdout.strip() else raw
@@ -3700,8 +3920,128 @@ deps = ["tests.frozen"]
         '[[row]]\nid = "c1"\nstage = "s"\ndesc = "ctl"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 ctl.py"\n'
     )
     r_mv = run_verb("lint", prog(mut_vac))
-    check(r_mv.returncode == 1 and "lacks oracle or expect_base_fail" in r_mv.stdout,
-          f"H2b mutual-vacuity control target rejected by lint: {r_mv.stdout}")
+    check(r_mv.returncode == 1 and "lacks oracle or expect_base_fail" in r_mv.stdout
+          and "the fix:" in r_mv.stdout,
+          f"H2b mutual-vacuity control target rejected by lint with fix: {r_mv.stdout}")
+    # H2b2 (M2-F32) _tool_control tokenizes with shlex(comments=True): executed program
+    # must live under $PROG/ or ${PROG}/, never a comment, echo, test, [, cat, printf, or
+    # a non-executed mention
+    check(not _tool_control("python3 -c pass # $PROG")
+          and not _tool_control("echo $PROG")
+          and not _tool_control("echo $PROG/checks/goals_forge.py")
+          and not _tool_control("test -f $PROG/contract.toml")
+          and not _tool_control("[ -f $PROG/contract.toml ]")
+          and not _tool_control("cat $PROG/contract.toml")
+          and not _tool_control("printf '%s\\n' $PROG/checks/x")
+          and not _tool_control("grep -q x $PROG/contract.toml")
+          and not _tool_control('python3 -I other.py "$PROG/checks/goals_forge.py"')
+          and not _tool_control("sh -c 'echo $PROG/checks/x'")
+          and _tool_control('python3 -I "$PROG/checks/goals_forge.py" --control')
+          and _tool_control('python3 -I "${PROG}/checks/goals_forge.py" --control')
+          and _tool_control('python3 -I "$PROG/checks/goals_forge.py" --control # || true')
+          and _tool_control('"$PROG/checks/run.sh" --control')
+          and _tool_control('exec "${PROG}/checks/run.sh" --control')
+          and _tool_control('sh -c \'"$PROG/checks/run.sh" --control\''),
+          "H2b2 _tool_control accepts executed $PROG/ and ${PROG}/ tools and refuses comments/non-exec")
+    import contextlib as _cl2
+    import io as _io2
+    def _lint_inproc(pdir):
+        buf = _io2.StringIO()
+        lrc = 0
+        try:
+            with _cl2.redirect_stdout(buf):
+                cmd_lint(pdir)
+        except SystemExit as ex:
+            lrc = ex.code or 0
+        return lrc, buf.getvalue()
+    p_cmtb = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "fake.ctl"\nstage = "s"\ndesc = "ctl"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -c pass # $PROG"\n'
+        '[[row]]\nid = "r1"\nstage = "s"\ndesc = "check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 check.py"\ncontrol = "fake.ctl"\n'
+    )
+    rc_cmtb, out_cmtb = _lint_inproc(p_cmtb)
+    p_braced = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "real.ctl"\nstage = "s"\ndesc = "ctl"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -I \\"${PROG}/checks/goals_forge.py\\" --control"\n'
+        '[[row]]\nid = "r1"\nstage = "s"\ndesc = "check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 check.py"\ncontrol = "real.ctl"\n'
+    )
+    rc_braced, out_braced = _lint_inproc(p_braced)
+    check(rc_cmtb == 1 and "lacks oracle or expect_base_fail" in out_cmtb and "the fix:" in out_cmtb
+          and rc_braced == 0 and "findings=0" in out_braced,
+          f"H2b2 lint refuses # $PROG control bypass and accepts braced ${{PROG}} control: "
+          f"cmtb=({rc_cmtb},{out_cmtb!r}) braced=({rc_braced},{out_braced!r})")
+    # H2e (M2-F35) a linked git worktree (.git regular file, not a directory) lints with
+    # the same oracle-pin findings and resolves _cli_pin identically to the main repository
+    wt35_base = tempfile.mkdtemp(prefix="wt35.")
+    old35 = {k: os.environ.get(k) for k in ("CONTRACT_REPO", "CONTRACT_PIN")}
+    try:
+        main35 = os.path.join(wt35_base, "main")
+        wt35 = os.path.join(wt35_base, "linked")
+        os.makedirs(main35)
+        ge35 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        subprocess.run(["git", "-C", main35, "init", "-q"], check=True, capture_output=True, env=ge35)
+        with open(os.path.join(main35, "README.md"), "w") as f:
+            f.write("hi\n")
+        subprocess.run(["git", "-C", main35, "add", "-A"], check=True, capture_output=True, env=ge35)
+        subprocess.run(["git", "-C", main35, "commit", "-qm", "base"], check=True, capture_output=True, env=ge35)
+        pin35 = subprocess.run(["git", "-C", main35, "rev-parse", "HEAD"], check=True,
+                               capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", main35, "worktree", "add", "-q", "-b", "wt", wt35, "HEAD"],
+                       check=True, capture_output=True, env=ge35)
+        p35 = prog(
+            'schema = 2\n'
+            '[[row]]\nid = "report.write"\nstage = "s"\ndesc = "write"\nkind = "run"\nseat = "x"\n'
+            'reviewer = "y"\ncmd = "python3 -I checks/citations.py reports/r.md"\noracle = ["checks"]\n'
+            '[[row]]\nid = "report.check"\nstage = "s"\ndesc = "check"\nkind = "run"\nseat = "x"\n'
+            'reviewer = "y"\ncmd = "python3 -I checks/fetch_sources.py reports/r.md"\noracle = ["checks"]\n'
+        )
+        os.environ["CONTRACT_PIN"] = "HEAD"
+        os.environ["CONTRACT_REPO"] = main35
+        rc_m35, out_m35 = _lint_inproc(p35)
+        pin_m35 = _cli_pin(main35)
+        os.environ["CONTRACT_REPO"] = wt35
+        rc_w35, out_w35 = _lint_inproc(p35)
+        pin_w35 = _cli_pin(wt35)
+        check(os.path.isfile(os.path.join(wt35, ".git"))
+              and pin_m35 == pin35 and pin_w35 == pin35
+              and rc_m35 == 1 and rc_w35 == 1
+              and out_m35 == out_w35 and "findings=2" in out_w35,
+              f"H2e linked worktree lints with the same oracle-pin findings and pin as main repo: "
+              f"pin=({pin_m35},{pin_w35}) rc=({rc_m35},{rc_w35}) wt={out_w35!r}")
+    finally:
+        for k, v in old35.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(wt35_base, ignore_errors=True)
+    # H2f (M3-F15 residue) lint refuses all four bypass shapes statically, each naming the
+    # shape and the fix, without false-positiving on explicit failure fallbacks or pipes
+    # into non-reader matchers
+    p_f15 = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "r.pipe"\nstage = "s"\ndesc = "pipe swallow"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest | cat"\n'
+        '[[row]]\nid = "r.semi"\nstage = "s"\ndesc = "semicolon true"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest; true"\n'
+        '[[row]]\nid = "r.head"\nstage = "s"\ndesc = "exit 0 head"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "exit 0; python3 -m unittest"\n'
+        '[[row]]\nid = "r.orecho"\nstage = "s"\ndesc = "or echo ok"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest || echo ok"\n'
+    )
+    rc_f15, out_f15 = _lint_inproc(p_f15)
+    p_f15_ok = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "r.fail"\nstage = "s"\ndesc = "explicit fail"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -m unittest || exit 1"\n'
+        '[[row]]\nid = "r.grep"\nstage = "s"\ndesc = "pipe to grep"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "cat src/a.py | grep -qx expected"\n'
+    )
+    rc_f15_ok, out_f15_ok = _lint_inproc(p_f15_ok)
+    check(rc_f15 == 1 and "findings=4" in out_f15
+          and "pipes into a reader" in out_f15
+          and "throws a failing command's exit code away" in out_f15
+          and "begins with a trivial command" in out_f15
+          and "fallback short-circuit" in out_f15
+          and out_f15.count("the fix:") >= 4
+          and rc_f15_ok == 0 and "findings=0" in out_f15_ok,
+          f"H2f lint refuses all four M3-F15 bypass shapes with fixes and keeps honest rows clean: "
+          f"bad=({rc_f15},{out_f15!r}) ok=({rc_f15_ok},{out_f15_ok!r})")
     dummy_or = (
         'schema = 2\n'
         '[[row]]\nid = "r1"\nstage = "s"\ndesc = "dummy"\nkind = "run"\nseat = "x"\nreviewer = "y"\n'
@@ -4603,6 +4943,22 @@ def first_level():
         lt_rows = [ln for ln in f.read().splitlines() if "row=lint.ruff" in ln and "arm=tw5" in ln]
     check(len(lt_rows) == 1 and "line=line-red" in lt_rows[0] and "twin=" not in lt_rows[0],
           f"TWIN-LT its filed row carries the one-line twin's verdict alone: {lt_rows}")
+    # TWIN-SIG (M2-F31) a hollow twin killed by a signal (kill -9 $$ -> 137) is filed as
+    # hollow-timeout (never hollow-red), the row reads reviewed-only, and its runfile
+    # note names the signal
+    prog_with("grep -qx 'v = 1' src/a.py || kill -9 $$")
+    r = run_row(arm="twsig")
+    check(r.returncode == 0 and "evidence=reviewed-only" in r.stdout,
+          f"TWIN-SIG a signal-killed twin reads reviewed-only: {r.stdout}{r.stderr}")
+    with open(os.path.join(base, "cl.tsv")) as f:
+        sig_rows = [ln for ln in f.read().splitlines() if "row=a.check" in ln and "arm=twsig" in ln]
+    sig_rf = sorted(f for f in os.listdir(runfile) if f.startswith("a.check.") and f.endswith(".out"))[-1]
+    with open(os.path.join(runfile, sig_rf), encoding="utf-8", errors="replace") as f:
+        sig_out = f.read()
+    check(len(sig_rows) == 1 and "twin=hollow-timeout" in sig_rows[0]
+          and "line=line-timeout" in sig_rows[0]
+          and "did not end by its own exit" in sig_out and "SIGKILL" in sig_out,
+          f"TWIN-SIG files hollow-timeout and names SIGKILL in the runfile: {sig_rows} {sig_out[-200:]!r}")
     # G the gpu row: on a GPU host the nodes land inside the check jail (their
     # own dev mounts past the fresh /dev); on a gpu-less host the row Voids
     # with the fix named -- never a mysterious CUDA init failure

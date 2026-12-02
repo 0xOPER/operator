@@ -30,13 +30,14 @@ trees are the twins the engine measures a candidate against, so a check that
 beats them beats the engine's own measurement too; that weakness rides the
 review, as it does for a row.
 
-The check's commands run only inside the check jail (a UTS namespace named
-engine-jail, bin/lib/jail.py, bwrap_args): a plan is model-written, and its
-commands are the work's, never this linter's. Reading a plan and refusing it
-by shape needs no jail and stays possible anywhere; the measurement and the
-forge refuse outside it, naming how to run them (through contract.py, the
-row's check, or the room a suite builds: bwrap --unshare-uts --hostname
-engine-jail ...).
+The check's commands run only inside the check jail (UTS hostname engine-jail,
+zero effective capabilities, and a read-only root mount; bin/lib/jail.py,
+bwrap_args): a plan is model-written, and its commands are the work's, never
+this linter's. Reading a plan and refusing it by shape needs no jail and stays
+possible anywhere; the measurement and the forge refuse outside it, naming how
+to run them (through contract.py, the row's check, or the room a suite builds:
+bwrap --ro-bind / / --unshare-net --cap-drop ALL --unshare-uts --hostname
+engine-jail --dev /dev --proc /proc --tmpfs /tmp ...).
 """
 import os
 import re
@@ -67,21 +68,57 @@ HOLLOW_LINE = "hollow twin 0123456789 the quick brown fox jumps over the lazy do
 MEASURE_TIMEOUT = int(os.environ.get("OPERATOR_LINT_MEASURE_TIMEOUT") or 30)
 
 
-def in_check_jail():
-    """True inside a check jail: a UTS namespace named engine-jail (bin/lib/jail.py,
-    bwrap_args). No environment variable can say it; the jail itself does."""
+def _has_zero_caps(status_path="/proc/self/status"):
     try:
-        with open("/proc/sys/kernel/hostname", encoding="utf-8") as f:
-            return f.read().strip() == "engine-jail"
+        with open(status_path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    val = line.split(":", 1)[1].strip()
+                    return bool(val) and set(val) == {"0"}
     except OSError:
         return False
+    return False
+
+
+def _root_is_ro(mountinfo_path="/proc/self/mountinfo"):
+    root_opts = None
+    try:
+        with open(mountinfo_path, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 6 and parts[4] == "/":
+                    root_opts = parts[5].split(",")
+    except OSError:
+        return False
+    return root_opts is not None and "ro" in root_opts
+
+
+def in_check_jail(hostname_path="/proc/sys/kernel/hostname",
+                  status_path="/proc/self/status",
+                  mountinfo_path="/proc/self/mountinfo"):
+    """True inside a check jail: UTS hostname is engine-jail, zero effective
+    capabilities (CapEff all zeros in /proc/self/status), and a read-only root
+    mount (ro in /proc/self/mountinfo; M2-F30). No environment variable can say
+    it; the jail itself does."""
+    try:
+        with open(hostname_path, encoding="utf-8") as f:
+            if f.read().strip() != "engine-jail":
+                return False
+    except OSError:
+        return False
+    if not _has_zero_caps(status_path):
+        return False
+    if not _root_is_ro(mountinfo_path):
+        return False
+    return True
 
 
 def NOT_JAILED(cmd_name):
     return (f"a plan's commands run only inside the check jail (this is the check jail's "
             f"own law, not an option): run {cmd_name} through contract.py -- the row's "
-            f"check -- or in the room a suite builds: bwrap --unshare-uts --hostname "
-            f"engine-jail ...")
+            f"check -- or in the room a suite builds: bwrap --ro-bind / / --unshare-net "
+            f"--cap-drop ALL --unshare-uts --hostname engine-jail --dev /dev --proc /proc "
+            f"--tmpfs /tmp ...")
 
 
 def existence_class(cmd):
@@ -189,8 +226,15 @@ PATH_LIKE = re.compile(r"\w+\.\w+$")   # code), the globs among them
 
 def _plant(work, rel, body):
     """One path in the synthetic tree: a file holding `body` (a directory when the
-    word ends in /). A word the file system will not take as a name is nothing."""
-    fp = os.path.join(work, rel)
+    word ends in /). Refuses any `..` part or any path whose resolved location
+    leaves `work` (M2-F30). A word the file system will not take as a name is nothing."""
+    parts = [p for p in rel.replace("\\", "/").split("/") if p]
+    if not parts or ".." in parts or os.path.isabs(rel):
+        return False
+    work_real = os.path.realpath(work)
+    fp = os.path.realpath(os.path.join(work_real, *parts))
+    if not fp.startswith(work_real + os.sep):
+        return False
     try:
         if rel.endswith("/"):
             os.makedirs(fp, exist_ok=True)
@@ -199,15 +243,38 @@ def _plant(work, rel, body):
             with open(fp, "w", encoding="utf-8") as f:
                 f.write(body)
     except (OSError, ValueError):
-        pass
+        return False
+    return True
+
+
+def _expand_glob(w, limit=16):
+    """Expand every `*` and `?` wildcard in `w` into concrete names (two choices per
+    wildcard, capped at `limit`), never leaving literal `*` or `?` in planted paths."""
+    out = [w]
+    while any("*" in s or "?" in s for s in out):
+        nxt = []
+        for s in out:
+            idxs = [i for i in (s.find("*"), s.find("?")) if i >= 0]
+            if not idxs:
+                nxt.append(s)
+                continue
+            pos = min(idxs)
+            for ch in "ab":
+                nxt.append(s[:pos] + ch + s[pos + 1:])
+                if len(nxt) >= limit:
+                    break
+            if len(nxt) >= limit:
+                break
+        out = nxt
+    return [s for s in out if "*" not in s and "?" not in s]
 
 
 def hollow_tree(cmd, work, body):
     """Every path the check names, holding `body`: a word that is not an option,
     an assignment or a command of the path is taken for a path; inside a word
     that is not one thing (a one-liner's code), every piece with a directory or
-    a file's extension is. A glob gets matches: two names per `*`, so
-    `cat src/* | wc -l` has something to count."""
+    a file's extension is. A glob gets matches: every `*` and `?` expanded into
+    concrete names, so `cat src/* | wc -l` and `src/*/*.py` have something to match."""
     words = shell_words(cmd)
 
     def plant(w):
@@ -216,9 +283,8 @@ def hollow_tree(cmd, work, body):
                 or shutil.which(w)):
             return
         if "*" in w or "?" in w:
-            # a glob: two concrete names per `*` (the trees have something to match)
-            for n in "ab":
-                _plant(work, w.replace("*", n, 1).replace("?", n, 1), body)
+            for expanded in _expand_glob(w):
+                _plant(work, expanded, body)
             return
         _plant(work, w, body)
 
@@ -242,19 +308,144 @@ def hollow_green(cmd, work, body):
     return r.returncode == 0
 
 
-def main(argv):
-    if len(argv) != 2:
-        print("usage: goals_lint.py <plan.md>", file=sys.stderr)
-        return 2
+def selftest():
+    ok, bad = [0], [0]
+
+    def check(cond, msg):
+        if cond:
+            ok[0] += 1
+        else:
+            bad[0] += 1
+            print(f"FAIL {msg}", file=sys.stderr)
+
+    base = tempfile.mkdtemp(prefix="gl-selftest.")
     try:
-        with open(argv[1], encoding="utf-8", errors="replace") as f:
+        # J1 in_check_jail requires hostname engine-jail, zero CapEff, and read-only /
+        h_ok = os.path.join(base, "h_ok")
+        h_bad = os.path.join(base, "h_bad")
+        s_ok = os.path.join(base, "s_ok")
+        s_bad = os.path.join(base, "s_bad")
+        m_ro = os.path.join(base, "m_ro")
+        m_rw = os.path.join(base, "m_rw")
+        m_over = os.path.join(base, "m_over")
+        open(h_ok, "w").write("engine-jail\n")
+        open(h_bad, "w").write("hostbox\n")
+        open(s_ok, "w").write("Name:\tpython3\nCapEff:\t0000000000000000\n")
+        open(s_bad, "w").write("Name:\tpython3\nCapEff:\t0000000000000001\n")
+        open(m_ro, "w").write("279 219 0:45 /newroot / ro,nosuid,nodev - tmpfs tmpfs rw\n")
+        open(m_rw, "w").write("279 219 253:1 / / rw,nosuid,nodev - ext4 /dev/root rw\n")
+        open(m_over, "w").write(
+            "279 219 0:45 /newroot / ro,nosuid - tmpfs tmpfs rw\n"
+            "280 279 253:1 / / rw,nosuid - ext4 /dev/root rw\n"
+        )
+        check(in_check_jail(h_ok, s_ok, m_ro) is True, "J1 all three jail conditions hold")
+        check(in_check_jail(h_bad, s_ok, m_ro) is False, "J1b wrong hostname refused")
+        check(in_check_jail(h_ok, s_bad, m_ro) is False, "J1c non-zero CapEff refused")
+        check(in_check_jail(h_ok, s_ok, m_rw) is False, "J1d UTS-only rw root refused")
+        check(in_check_jail(h_ok, s_ok, m_over) is False, "J1e overmounted rw root refused")
+        check("--ro-bind / / --unshare-net --cap-drop ALL --unshare-uts --hostname engine-jail"
+              in NOT_JAILED("goals_lint.py"),
+              "J1f NOT_JAILED names the three-property bwrap command")
+
+        # P1 _plant refuses internal .. and symlink escapes outside work
+        work = os.path.join(base, "work")
+        outside = os.path.join(base, "outside")
+        os.makedirs(work)
+        os.makedirs(outside)
+        hollow_tree("grep -q foo a/../../ESCAPED.txt", work, "planted\n")
+        check(not os.path.exists(os.path.join(base, "ESCAPED.txt"))
+              and _plant(work, "a/../../ESCAPED.txt", "x") is False
+              and _plant(work, "a/../inside.txt", "x") is False
+              and not os.path.exists(os.path.join(work, "inside.txt")),
+              "P1 inner .. is refused and writes nothing outside or across work")
+        os.symlink(outside, os.path.join(work, "link"))
+        check(_plant(work, "link/escape.txt", "x") is False
+              and not os.path.exists(os.path.join(outside, "escape.txt")),
+              "P1b symlink escape outside work is refused by realpath")
+        check(_plant(work, "src/ok.py", "body\n") is True
+              and os.path.isfile(os.path.join(work, "src/ok.py")),
+              "P1c normal relative path still plants inside work")
+
+        # G1 multi-star / ? globs expand every wildcard with no literal * or ? left
+        work2 = os.path.join(base, "work2")
+        os.makedirs(work2)
+        hollow_tree("python3 -m unittest src/*/*.py pkg/*/t?.py", work2, "planted\n")
+        planted = []
+        for root_d, _, files in os.walk(work2):
+            for fn in files:
+                planted.append(os.path.relpath(os.path.join(root_d, fn), work2))
+        check(all("*" not in p and "?" not in p for p in planted)
+              and {"src/a/a.py", "src/a/b.py", "src/b/a.py", "src/b/b.py",
+                   "pkg/a/ta.py", "pkg/b/tb.py"} <= set(planted),
+              f"G1 multi-star and ? globs expand every wildcard: {sorted(planted)}")
+
+        # O1 --only <gid> lints the whole plan's shape once and measures only <gid> (M2-F34)
+        marker = os.path.join(base, "sibling.ran")
+        p_only = os.path.join(base, "only.md")
+        with open(p_only, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.one\n\ndesc: first\n"
+                    "check: `python3 -c \"raise SystemExit(1)\"`\n\n"
+                    "## g.two\n\ndesc: second\n"
+                    f"check: `python3 -c \"open({marker!r}, 'a').write('x'); raise SystemExit(1)\"`\n")
+        p_shape = os.path.join(base, "only_shape.md")
+        with open(p_shape, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.one\n\ndesc: first\n"
+                    "check: `python3 -c \"raise SystemExit(1)\"`\n\n"
+                    "## g.two\n\ndesc: bad shape\ncheck: `true`\n")
+        real_jail = globals()["in_check_jail"]
+        globals()["in_check_jail"] = lambda *_a, **_k: True
+        try:
+            rc_o1 = main(["goals_lint.py", p_only, "--only", "g.one"])
+            rc_o2 = main(["goals_lint.py", p_only, "--only", "g.missing"])
+            rc_o3 = main(["goals_lint.py", p_shape, "--only", "g.one"])
+        finally:
+            globals()["in_check_jail"] = real_jail
+        check(rc_o1 == 0 and not os.path.exists(marker),
+              f"O1 --only g.one skips measuring sibling g.two: rc={rc_o1} ran={os.path.exists(marker)}")
+        check(rc_o2 == 1, f"O1b unknown --only goal refuses: rc={rc_o2}")
+        check(rc_o3 == 1, f"O1c --only still lints the whole plan's shape: rc={rc_o3}")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
+    return 0 if ok[0] and not bad[0] else 1
+
+
+def main(argv):
+    if len(argv) == 2 and argv[1] == "--selftest":
+        return selftest()
+    args = argv[1:]
+    only_gid = None
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--only":
+            if i + 1 >= len(args) or only_gid is not None:
+                print("usage: goals_lint.py <plan.md> [--only <goal-id>] | --selftest", file=sys.stderr)
+                return 2
+            only_gid = args[i + 1]
+            i += 2
+        elif args[i].startswith("--"):
+            print("usage: goals_lint.py <plan.md> [--only <goal-id>] | --selftest", file=sys.stderr)
+            return 2
+        else:
+            pos.append(args[i])
+            i += 1
+    if len(pos) != 1:
+        print("usage: goals_lint.py <plan.md> [--only <goal-id>] | --selftest", file=sys.stderr)
+        return 2
+    plan_path = pos[0]
+    try:
+        with open(plan_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except OSError as e:
-        print(f"goals_lint: {argv[1]} can't be read: {e}", file=sys.stderr)
+        print(f"goals_lint: {plan_path} can't be read: {e}", file=sys.stderr)
         return 1
     heads = list(re.finditer(r"^## ([a-z0-9][a-z0-9._-]{0,63})$", text, re.M))
     if not heads:
         print("goals_lint: no '## <id>' goal sections in the plan", file=sys.stderr)
+        return 1
+    if only_gid is not None and not any(h.group(1) == only_gid for h in heads):
+        print(f"goals_lint: unknown goal id for --only: {only_gid}", file=sys.stderr)
         return 1
     bad = []
     needs_jail = False
@@ -302,6 +493,8 @@ def main(argv):
             if why:
                 bad.append(f"{gid}: check {why}; run the goal's work instead, its tests "
                            "or its command")
+                continue
+            if only_gid is not None and gid != only_gid:
                 continue
             if not in_check_jail():
                 # the measurement runs the plan's command: inside the check jail only

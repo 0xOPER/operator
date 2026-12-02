@@ -154,18 +154,18 @@ def main():
             check(False, f"T2 the label cannot be forged through {shape}")
         except Finding as e:
             check(needle in str(e), f"T2 the label cannot be forged through {shape}: {e}")
-    # T3 the label is the twin's verdict: a green is reviewed-only exactly when its
-    # hollow twin stayed green; a red, an unmeasured result and a twin that went red
-    # keep the row's own label
+    # T3 the label is the twin's verdict: a twinnable green earns its label only when
+    # twin marks were filed and every twin mark carried is *_RED; missing all marks,
+    # green, timeout or unknown marks read reviewed-only; a red result keeps its label
     sealed = {"id": "suite", "kind": "run", "evidence": "sealed"}
     reach = {"id": "docs", "kind": "run", "evidence": "author-reachable"}
     check(result_evidence(reach, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_GREEN}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_RED}) == "sealed"
-          and result_evidence(sealed, 0, None) == "sealed"
-          and result_evidence(sealed, 0, {}) == "sealed"
+          and result_evidence(sealed, 0, None) == REVIEWED_ONLY
+          and result_evidence(sealed, 0, {}) == REVIEWED_ONLY
           and result_evidence(sealed, 1, {"twin": TWIN_GREEN}) == "sealed",
-          "T3 a green is reviewed-only exactly when its hollow twin stayed green")
+          "T3 a green is reviewed-only unless twin marks were filed and went red")
     check(result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_GREEN}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_GREEN, "line": LINE_RED}) == REVIEWED_ONLY
           and result_evidence(sealed, 0, {"twin": TWIN_RED, "line": LINE_RED}) == "sealed"
@@ -1988,6 +1988,69 @@ def main():
                                          "oracle": ct.ORACLE_RED}) == "sealed",
               "OC6 a twin that timed out is a third verdict, named, never a red, and an "
               "unmeasured twin is never clean")
+        # OC6b (M2-F31) a twin killed by a signal (rc < 0) or OOM / shell signal (rc >= 128)
+        # is filed as *-timeout (never *-red), its note says it did not end by its own exit
+        # and names the signal, and result_evidence reads reviewed-only
+        sig_cases = [(-9, b"SIGKILL"), (-11, b"SIGSEGV"), (137, b"SIGKILL"), (139, b"SIGSEGV")]
+        sig_ok = True
+        for src, sname in sig_cases:
+            _, sf, sn = ct.judge_twin(t, 0, src, src, src)
+            if not (sf == {"twin": ct.TWIN_TIMEOUT, "line": ct.LINE_TIMEOUT,
+                           "oracle": ct.ORACLE_TIMEOUT}
+                    and result_evidence(t, 0, sf) == REVIEWED_ONLY
+                    and b"did not end by its own exit" in sn and sname in sn):
+                sig_ok = False
+        _, sf128, sn128 = ct.judge_twin(t, 0, 128, 1, 1)
+        _, sf124, sn124 = ct.judge_twin(t, 0, 124, 1, 1)
+        check(sig_ok
+              and sf128.get("twin") == ct.TWIN_TIMEOUT and b"did not end by its own exit" in sn128
+              and sf124.get("twin") == ct.TWIN_TIMEOUT and b"did not end by its own exit" in sn124
+              and ct.judge_twin(t, 0, 1, 1, 1) == (0, {"twin": TWIN_RED, "line": LINE_RED,
+                                                       "oracle": ct.ORACLE_RED}, b""),
+              "OC6b a signal-killed or OOM twin is filed as *-timeout with its signal named")
+        # OC6b2 end-to-end through run_check: a twin that dies with SIGKILL (-9) or OOM (137)
+        # files hollow-timeout, reads reviewed-only, and writes the signal note to its runfile
+        for sig_rc in (-9, 137):
+            def _sig_jail(argv, _to, _cap, _sr=sig_rc):
+                src_p = argv[argv.index("/w/export") - 1]
+                with open(os.path.join(src_p, "src", "app.py"), "rb") as _f:
+                    body = _f.read()
+                if body == b"" or body.startswith(ct.HOLLOW_LINE[:9]):
+                    return _sr, b""
+                return 0, b"ok\n"
+            ct.run_capped = _sig_jail
+            r_sig = ct.run_check(rows["by_id"]["honest.check"], oc_prog, oc_repo, oc_tip,
+                                 f"sig{abs(sig_rc)}", {}, "k", twin=True)
+            with open(r_sig[1], "rb") as _rf:
+                rf_bytes = _rf.read()
+            check(r_sig[0] == 0 and r_sig[3].get("twin") == ct.TWIN_TIMEOUT
+                  and r_sig[3].get("line") == ct.LINE_TIMEOUT
+                  and result_evidence(rows["by_id"]["honest.check"], 0, r_sig[3]) == REVIEWED_ONLY
+                  and b"did not end by its own exit" in rf_bytes and b"SIGKILL" in rf_bytes,
+                  f"OC6b2 run_check with signal rc={sig_rc} files hollow-timeout and names SIGKILL: "
+                  f"{r_sig[3]} {rf_bytes[-160:]!r}")
+        ct.run_capped = oc_jail
+        # OC6c (M2-F31) result_evidence is an allow-list: missing marks, unknown verdicts,
+        # empty strings, None values, timeouts and greens all read reviewed-only; only *_RED
+        # marks earn the row's label
+        lint_row = {"id": "lint.ruff", "kind": "run", "evidence": "sealed"}
+        check(result_evidence(t, 0, None) == REVIEWED_ONLY
+              and result_evidence(t, 0, {}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": "hollow-bogus", "line": LINE_RED,
+                                         "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": "", "line": LINE_RED,
+                                         "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": None, "line": LINE_RED,
+                                         "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": TWIN_RED, "line": "line-bogus",
+                                         "oracle": ct.ORACLE_RED}) == REVIEWED_ONLY
+              and result_evidence(t, 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                         "oracle": "oracle-bogus"}) == REVIEWED_ONLY
+              and result_evidence(lint_row, 0, {"twin": TWIN_RED}) == REVIEWED_ONLY
+              and result_evidence(lint_row, 0, {"line": LINE_RED}) == "sealed"
+              and result_evidence(t, 0, {"twin": TWIN_RED, "line": LINE_RED,
+                                         "oracle": ct.ORACLE_RED}) == "sealed",
+              "OC6c result_evidence allow-lists *_RED only; missing or unknown marks read reviewed-only")
     finally:
         ct.run_capped, ct.run_check = oc_real
         for k, v in oc_old.items():

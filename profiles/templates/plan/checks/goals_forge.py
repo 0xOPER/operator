@@ -22,10 +22,12 @@ the author can't swap the forge; no oracle pins it, and the rows read
 author-reachable.
 
 Both modes run commands (the tools, and through them the plan's checks in
-their synthetic trees), so they refuse outside the check jail -- a UTS
-namespace named engine-jail -- naming how to run them: through contract.py,
-the row's check, or the room a suite builds (bwrap --unshare-uts --hostname
-engine-jail ...). Reading a plan needs no jail; running its commands does.
+their synthetic trees), so they refuse outside the check jail -- UTS hostname
+engine-jail, zero effective capabilities, and a read-only root mount -- naming
+how to run them: through contract.py, the row's check, or the room a suite
+builds (bwrap --ro-bind / / --unshare-net --cap-drop ALL --unshare-uts
+--hostname engine-jail --dev /dev --proc /proc --tmpfs /tmp ...). Reading a
+plan needs no jail; running its commands does.
 """
 import os
 import re
@@ -33,21 +35,16 @@ import subprocess
 import sys
 import tempfile
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from goals_lint import MEASURE_TIMEOUT, NOT_JAILED, in_check_jail  # noqa: E402
+
 # every known hollow: the always-true word, the existence check, and the one-byte
 # shapes the M3 review ran past the engine (each is met by any file with a body)
 ONE_BYTE = ('grep -q . src/works', '[ -n "$(cat src/works)" ]', "wc -c < src/works",
             "python3 -c \"raise SystemExit(open('src/works').read().count('x') == 0)\"")
 HOLLOWS = ("true", "test -f src/works") + ONE_BYTE
-
-
-def in_check_jail():
-    """True inside a check jail: a UTS namespace named engine-jail (bin/lib/jail.py,
-    bwrap_args). No environment variable can say it; the jail itself does."""
-    try:
-        with open("/proc/sys/kernel/hostname", encoding="utf-8") as f:
-            return f.read().strip() == "engine-jail"
-    except OSError:
-        return False
 
 
 def goal_spans(text):
@@ -59,16 +56,31 @@ def goal_spans(text):
             for i, m in enumerate(heads)]
 
 
-def _relint(lint, plan_path):
-    r = subprocess.run([sys.executable, "-I", lint, plan_path],
-                       capture_output=True, text=True, timeout=60)
+def relint_timeout(goals_count=1):
+    """Subprocess timeout derived from goals_lint.MEASURE_TIMEOUT (two trees per
+    measured goal plus process slack), never a second hardcoded number (M2-F34)."""
+    return max(1, goals_count) * 2 * MEASURE_TIMEOUT + 15
+
+
+def _relint(lint, plan_path, only=None, goals_count=1):
+    cmd = [sys.executable, "-I", lint, plan_path]
+    if only is not None:
+        cmd += ["--only", only]
+    budget = relint_timeout(1 if only is not None else goals_count)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=budget,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        target = only or os.path.basename(plan_path)
+        return 124, f"goals_forge: lint timed out after {budget}s on {target}"
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
 def _plant_forge(lint, work, plan_path):
-    """Every goal, hollowed once with each known hollow, re-linted each time: the
-    first hollow that survives the lint reds the forge. `work` holds the forged
-    plans; the caller removes it."""
+    """Every goal, hollowed once with each known hollow, re-linted each time with
+    `--only <gid>` (O(N), never re-measuring sibling goals): a timeout or a hollow
+    that survives the lint reds the forge. `work` holds the forged plans; the caller
+    removes it."""
     with open(plan_path, encoding="utf-8", errors="replace") as f:
         text = f.read()
     goals = goal_spans(text)
@@ -85,7 +97,10 @@ def _plant_forge(lint, work, plan_path):
         for hollow in HOLLOWS:
             with open(forged_path, "w", encoding="utf-8") as f:
                 f.write(text[:s] + hollow + text[e:])
-            r, out = _relint(lint, forged_path)
+            r, out = _relint(lint, forged_path, only=gid)
+            if r == 124:
+                print(out, file=sys.stderr)
+                return 1
             if r == 0:
                 print(f"goals_forge: the hollowed check {hollow!r} still passed the lint "
                       f"in {gid} -- the plan's checks are hollow\n{out}", file=sys.stderr)
@@ -95,8 +110,86 @@ def _plant_forge(lint, work, plan_path):
     return 0
 
 
+def selftest():
+    import contextlib
+    import io
+    ok, bad = [0], [0]
+
+    def check(cond, msg):
+        if cond:
+            ok[0] += 1
+        else:
+            bad[0] += 1
+            print(f"FAIL {msg}", file=sys.stderr)
+
+    with tempfile.TemporaryDirectory(prefix="gf-selftest.") as base:
+        # F1 _plant_forge passes --only <gid> to goals_lint on every planted hollow (M2-F34)
+        log_path = os.path.join(base, "calls.log")
+        stub_lint = os.path.join(base, "stub_lint.py")
+        with open(stub_lint, "w", encoding="utf-8") as f:
+            f.write(f"import json, sys\nopen({log_path!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\nsys.exit(1)\n")
+        plan_p = os.path.join(base, "plan.md")
+        with open(plan_p, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.alpha\n\ndesc: a\ncheck: `python3 -m unittest a`\n\n"
+                    "## g.beta\n\ndesc: b\ncheck: `python3 -m unittest b`\n")
+        work = os.path.join(base, "w")
+        os.makedirs(work)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc1 = _plant_forge(stub_lint, work, plan_p)
+        import json
+        calls = [json.loads(ln) for ln in open(log_path, encoding="utf-8").read().splitlines()]
+        want_gids = ["g.alpha"] * len(HOLLOWS) + ["g.beta"] * len(HOLLOWS)
+        got_gids = [c[c.index("--only") + 1] if "--only" in c else None for c in calls]
+        check(rc1 == 0 and got_gids == want_gids,
+              f"F1 _plant_forge passes --only <gid> on every hollow: rc={rc1} got={got_gids}")
+
+        # F2 _relint catches TimeoutExpired and fails naming the goal (M2-F34)
+        slow_lint = os.path.join(base, "slow_lint.py")
+        with open(slow_lint, "w", encoding="utf-8") as f:
+            f.write("import time\ntime.sleep(5)\n")
+        real_to = globals()["relint_timeout"]
+        globals()["relint_timeout"] = lambda _n=1: 0.2
+        try:
+            rc2, out2 = _relint(slow_lint, plan_p, only="g.slow")
+            err3 = io.StringIO()
+            with contextlib.redirect_stderr(err3):
+                rc3 = _plant_forge(slow_lint, work, plan_p)
+        finally:
+            globals()["relint_timeout"] = real_to
+        check(rc2 == 124 and "timed out" in out2 and "g.slow" in out2,
+              f"F2 _relint catches TimeoutExpired and names the goal: rc={rc2} out={out2!r}")
+        check(rc3 == 1 and "timed out" in err3.getvalue() and "g.alpha" in err3.getvalue(),
+              f"F3 _plant_forge fails on lint timeout instead of treating it as caught: rc={rc3} err={err3.getvalue()!r}")
+
+        # F4 relint_timeout derives from MEASURE_TIMEOUT (never a hardcoded 60)
+        check(relint_timeout(1) == 2 * MEASURE_TIMEOUT + 15
+              and relint_timeout(1) > 2 * MEASURE_TIMEOUT
+              and relint_timeout(3) == 6 * MEASURE_TIMEOUT + 15,
+              f"F4 relint_timeout derives from MEASURE_TIMEOUT ({MEASURE_TIMEOUT}): "
+              f"{relint_timeout(1)}, {relint_timeout(3)}")
+
+        # F5 in_check_jail refuses UTS-only (rw root) and accepts all-3 valid
+        h_ok = os.path.join(base, "h_ok")
+        s_ok = os.path.join(base, "s_ok")
+        m_ro = os.path.join(base, "m_ro")
+        m_rw = os.path.join(base, "m_rw")
+        open(h_ok, "w").write("engine-jail\n")
+        open(s_ok, "w").write("CapEff:\t0000000000000000\n")
+        open(m_ro, "w").write("1 0 0:1 / / ro,nosuid - tmpfs tmpfs rw\n")
+        open(m_rw, "w").write("1 0 0:1 / / rw,nosuid - ext4 /dev/root rw\n")
+        check(in_check_jail(h_ok, s_ok, m_ro) is True
+              and in_check_jail(h_ok, s_ok, m_rw) is False,
+              "F5 goals_forge uses the three-property jail check")
+
+    print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
+    return 0 if ok[0] and not bad[0] else 1
+
+
 def main(argv):
-    usage = "usage: goals_forge.py --control | goals_forge.py <plan.md> --plant-forge"
+    if len(argv) == 2 and argv[1] == "--selftest":
+        return selftest()
+    usage = "usage: goals_forge.py --control | goals_forge.py <plan.md> --plant-forge | --selftest"
     args = argv[1:]
     mode = next((a for a in args if a in ("--control", "--plant-forge")), None)
     plan = next((a for a in args if not a.startswith("--")), None)
@@ -108,16 +201,18 @@ def main(argv):
     lint = os.path.join(here, "goals_lint.py")
     if not in_check_jail():
         # both modes run commands (the tools, and the plan's checks in their trees)
-        print("goals_forge: a plan's commands run only inside the check jail: run the "
-              "forge through contract.py -- the row's check -- or in the room a suite "
-              "builds: bwrap --unshare-uts --hostname engine-jail ...", file=sys.stderr)
+        print("goals_forge: " + NOT_JAILED("the forge"), file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="forge.") as work:
         if mode == "--control":
             # the control of the lint and forge rows: both tools over the control
             # plan the program holds beside them (never a goal of the work's plan)
             fixture = os.path.join(here, "control-plan.md")
-            r1, out1 = _relint(lint, fixture)
+            try:
+                fcount = len(goal_spans(open(fixture, encoding="utf-8", errors="replace").read()))
+            except OSError:
+                fcount = 1
+            r1, out1 = _relint(lint, fixture, goals_count=fcount)
             if r1 != 0:
                 print(f"goals_forge: control: the lint refused the control plan: {out1}",
                       file=sys.stderr)
