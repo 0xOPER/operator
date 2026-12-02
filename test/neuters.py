@@ -3422,11 +3422,13 @@ NEUTERS = [
     # a git row is reviewed-only, forbid or not (the M3 review's N5): a dummy forbid used to
     # read author-reachable, evaluate printed the shape's label for a require-only row, and
     # `done`'s effective count counted distinct labels, not rows
+    # Re-anchored 2026-12-02 (the second lint package, M2-F31): a line was added below the
+    # git row's return; same replacement, the declared label instead of reviewed-only
     ('CT-git-reviewed', CT,
-     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    marks = facts or {}',
+     '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    if not twinnable(row):',
      '    if row["kind"] == "git":\n'
      '        return row.get("evidence")\n'
-     '    marks = facts or {}', 'test/evidence-check.py'),
+     '    if not twinnable(row):', 'test/evidence-check.py'),
     ('CT-git-shape', CT,
      '    if row["kind"] == "git":\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
      '    if False:\n        return REVIEWED_ONLY\n    # a derived row whose hollow twin',
