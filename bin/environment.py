@@ -497,13 +497,28 @@ def read_refusal(host, roots=(), homes=None, walk=True):
     return None
 
 
-def _credential_home_link_refusal(host, homes=None):
+def _path_link_refusal(host):
+    """No link anywhere on `host`'s path: a link moves what is bound off what was
+    checked. Asked by _credential_home_link_refusal (a seat's read) and by
+    cli_prefix_refusal (every adapter jail's CLI tree, M2-F19)."""
+    parts = os.path.normpath(host).split("/")[1:]
+    for i in range(1, len(parts) + 1):
+        cur = "/".join([""] + parts[:i])
+        if os.path.islink(cur):
+            return f"{host!r} has a link on its path ({cur!r}): name the real directory"
+        if not os.path.lexists(cur):
+            break
+    return None
+
+
+def _credential_home_link_refusal(host, homes=None, links=True):
     """The read class's own half that needs no descriptor and reads nothing: never
     a credential or SSH directory; never a home directory or anything above one;
-    never inside another user's home; and no link anywhere on the path. Asked by
-    read_refusal (a seat's read), and by cli_prefix_refusal (every adapter jail's
-    CLI tree, M2-F19), because both bind a host directory whole, read-only, and
-    neither may carry a home, a credential tree or a link's target into the jail."""
+    never inside another user's home; and (when `links` is true) no link anywhere
+    on the path. Asked by read_refusal (a seat's read), and by cli_prefix_refusal
+    (every adapter jail's CLI tree, M2-F19), because both bind a host directory
+    whole, read-only, and neither may carry a home, a credential tree or a link's
+    target into the jail."""
     p = os.path.normpath(host)
     parts = p.split("/")[1:]
     for i, part in enumerate(parts):
@@ -527,13 +542,7 @@ def _credential_home_link_refusal(host, homes=None):
                         "directory in a home would ride the bind")
             if uid != me and p.startswith(h + "/"):
                 return f"{host!r} is inside another user's home ({h}): a seat never reads one"
-    for i in range(1, len(parts) + 1):
-        cur = "/".join([""] + parts[:i])
-        if os.path.islink(cur):
-            return f"{host!r} has a link on its path ({cur!r}): name the real directory"
-        if not os.path.lexists(cur):
-            break
-    return None
+    return _path_link_refusal(host) if links else None
 
 
 # what a read root may HOLD (M2-F4, M2-F5): bwrap --ro-bind is a recursive bind,
