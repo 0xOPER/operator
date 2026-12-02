@@ -2087,6 +2087,7 @@ def selftest():
             (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
         finally:
             os.environ.pop("FAKE_OOM_EVENTLESS", None)
+            os.environ.pop("FAKE_FAST", None)   # the fixture's own speed again (a review by Grok Build)
         check(rc == 137 and meta["oom"] is True,
               f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on the second read: {meta}")
         # D3e the witness read never loses the witness to its own bound (the CI flake

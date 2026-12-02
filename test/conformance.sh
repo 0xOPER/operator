@@ -469,8 +469,9 @@ PY
       OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-declared-expired || { cleanup_daemons; exit 1; }
       [ -e "$ADIR/repo/src/decl-exp.txt" ] && { echo "  net-allowed: FAIL (expired declared host landed a file)"; cleanup_daemons; exit 1; }
       { ! grep -q '^expiring\.test until ' "$ADIR/egress/policy" 2>/dev/null \
+          && ! grep -q '^declared\.test until ' "$ADIR/egress/policy" 2>/dev/null \
           && grep -q "refused expiring\.test:443 .*not on the boundary" "$ADIR/egress/egress.log" 2>/dev/null; } \
-        || { echo "  net-allowed: FAIL (expired declared host still rode the boundary)"; cleanup_daemons; exit 1; }
+        || { echo "  net-allowed: FAIL (expired declared host still rode the boundary, or a declaration outlived today's ttl)"; cleanup_daemons; exit 1; }
       # M2-F18 (not run locally): an address form against a deny list under `*`, refused at the proxy
       cat > "$PROG/charter.toml" <<TOML
 schema = 1
