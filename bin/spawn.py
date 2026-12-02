@@ -1610,6 +1610,12 @@ def read_binds(attempt, meta, fds=None):
             reach_mod.check_read(prog, paths)
         except (reach_mod.Finding, env_mod.Finding) as e:
             raise Refused(f"the seat's read grant isn't inside the charter's directories: {e}")
+        granted = seat["read"] if isinstance(seat.get("read"), list) else ()
+        for p in paths:
+            if not any(p == r or p.startswith(r + "/") for r in granted):
+                raise Refused(f"seat {meta.get('seat')!r} no longer holds {p!r} in "
+                              "team.toml's read grant, so this turn binds none: rebuild "
+                              "the attempt for today's team, or restore the grant in team.toml")
         if meta.get("network"):
             rule_of_two(attempt, meta, "a read grant")
     except Exception:
@@ -6140,6 +6146,31 @@ def selftest():
         finally:
             with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
                 f.write(team_keep)
+        # M2-F23: a narrowed read grant in team.toml binds no revoked path from
+        # attempt.json, even when charter.toml still covers the wider tree
+        rd_y = os.path.join(rd_ds, "y")
+        rd_x2 = os.path.join(rd_ds, "x2")
+        rd_xsub = os.path.join(rd_x, "sub")
+        for _d in (rd_y, rd_x2, rd_xsub):
+            os.makedirs(_d, exist_ok=True)
+        with open(os.path.join(rd_prog, "charter.toml"), "rb") as f:
+            charter_keep = f.read()
+        try:
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                        f'read = ["{rd_ds}"]\n')
+            r_nar = read_jail(read=[rd_x, rd_y])
+            check(isinstance(r_nar, str) and "team.toml's read grant" in r_nar and rd_y in r_nar,
+                  f"R-fd a narrowed read grant in team.toml refuses the revoked path: {str(r_nar)[:200]}")
+            r_pfx = read_jail(read=[rd_x2])
+            check(isinstance(r_pfx, str) and "team.toml's read grant" in r_pfx and rd_x2 in r_pfx,
+                  f"R-fd today's read coverage is by whole path segment: {str(r_pfx)[:200]}")
+            r_sub = read_jail(read=[rd_xsub])
+            check(isinstance(r_sub, list) and r_sub.count(rd_xsub) == 1,
+                  f"R-fd a subdirectory inside today's read grant still binds: {str(r_sub)[:120]}")
+        finally:
+            with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
+                f.write(charter_keep)
         with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
             f.write('schema = 2\nname = "stub"\ntested_classes = ["write"]\nargv = ["true"]\n')
         r_jail = read_jail(read=[rd_x])
