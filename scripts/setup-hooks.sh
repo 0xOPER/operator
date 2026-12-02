@@ -27,7 +27,7 @@ selftest() {
   # the room that step reads "already inside cleanroom" and skips itself.
   local mode=${1:-} label=selftest fl=0
   [ "$mode" = --first-level ] && { label=first-level; fl=1; }
-  local T rc=0 out r sample hook_path
+  local T rc=0 out r sample hook_path sub_sha
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
   T=$(mktemp -d) || exit 2
   trap 'rm -rf "${T:?}"' EXIT
@@ -105,6 +105,18 @@ selftest() {
   [ "$r" -eq 0 ] || { echo "FAIL 1b --configure-identity: rc=$r $out" >&2; rc=1; }
   out=$(wgit commit -m "add note with valid identity" 2>&1); r=$?
   [ "$r" -eq 0 ] || { echo "FAIL 1c valid identity commit failed: rc=$r $out" >&2; rc=1; }
+  # 1d. Wrong author with valid committer refused; 1e. Wrong committer with valid author refused
+  printf 'id-check\n' > "$T/work/note.txt"
+  wgit add note.txt
+  out=$(GIT_AUTHOR_NAME="Wrong Author" GIT_AUTHOR_EMAIL="wrong-a@example.com" \
+        GIT_COMMITTER_NAME="$WANT_NAME" GIT_COMMITTER_EMAIL="$WANT_EMAIL" \
+        wgit commit -m "wrong author only" 2>&1); r=$?
+  [ "$r" -ne 0 ] || { echo "FAIL 1d wrong author with valid committer not refused: rc=$r $out" >&2; rc=1; }
+  out=$(GIT_AUTHOR_NAME="$WANT_NAME" GIT_AUTHOR_EMAIL="$WANT_EMAIL" \
+        GIT_COMMITTER_NAME="Wrong Committer" GIT_COMMITTER_EMAIL="wrong-c@example.com" \
+        wgit commit -m "wrong committer only" 2>&1); r=$?
+  [ "$r" -ne 0 ] || { echo "FAIL 1e wrong committer with valid author not refused: rc=$r $out" >&2; rc=1; }
+  wgit checkout -q HEAD -- note.txt
 
   # 2. File missing from keep-list refused, then accepted once listed
   printf 'unlisted\n' > "$T/work/unlisted.txt"
@@ -134,6 +146,19 @@ selftest() {
   wgit add badlink keep-list
   out=$(wgit commit -m "replace symlink with regular file" 2>&1); r=$?
   [ "$r" -eq 0 ] || { echo "FAIL 3b regular file replacement failed: rc=$r $out" >&2; rc=1; }
+  # 3c. Gitlink (mode 160000 submodule entry) refused, then cleaned up
+  sub_sha=$(wgit rev-parse HEAD)
+  printf 'submod\n' >> "$T/work/keep-list"
+  LC_ALL=C sort -u -o "$T/work/keep-list" "$T/work/keep-list"
+  wgit add keep-list
+  wgit update-index --add --cacheinfo "160000,$sub_sha,submod"
+  out=$(wgit commit -m "add gitlink" 2>&1); r=$?
+  { [ "$r" -ne 0 ] && printf '%s' "$out" | grep -q 'gitlink'; } || {
+    echo "FAIL 3c gitlink not refused: rc=$r $out" >&2; rc=1
+  }
+  wgit rm -q --cached submod
+  grep -vx 'submod' "$T/work/keep-list" > "$T/work/keep-list.tmp" && mv "$T/work/keep-list.tmp" "$T/work/keep-list"
+  wgit add keep-list
 
   # 4. Co-authored-by trailer refused by commit-msg, then accepted without trailer.
   #    The note is rewritten to a length of its own, and the staged text must be

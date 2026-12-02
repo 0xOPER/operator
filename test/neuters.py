@@ -4793,4 +4793,24 @@ NEUTERS = [
     ('AM-skip-funcs-firstlevel', AM,
      'SKIP_FUNCS = frozenset({"selftest", "first_level", "_stop_namespace"})',
      'SKIP_FUNCS = frozenset({"selftest", "_stop_namespace"})'),
+
+    # --- H3 rows audit, slice 1c (git hooks: .githooks/pre-commit) ---
+    # HK-symlink dropped 120000 (symlink) and 160000 (gitlink) together; isolate each
+    ('HK-symlink-link', '.githooks/pre-commit',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="120000" || $1=="160000" {print $4}\')',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="160000" {print $4}\')',
+     'scripts/setup-hooks.sh --selftest'),
+    ('HK-symlink-gitlink', '.githooks/pre-commit',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="120000" || $1=="160000" {print $4}\')',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="120000" {print $4}\')',
+     'scripts/setup-hooks.sh --selftest'),
+    # HK-identity dropped author and committer identity checks together; isolate each
+    ('HK-identity-author', '.githooks/pre-commit',
+     'if [ "$author_id" != "$WANT_ID" ] || [ "$committer_id" != "$WANT_ID" ]; then',
+     'if [ "$committer_id" != "$WANT_ID" ]; then',
+     'scripts/setup-hooks.sh --selftest'),
+    ('HK-identity-committer', '.githooks/pre-commit',
+     'if [ "$author_id" != "$WANT_ID" ] || [ "$committer_id" != "$WANT_ID" ]; then',
+     'if [ "$author_id" != "$WANT_ID" ]; then',
+     'scripts/setup-hooks.sh --selftest'),
 ]
