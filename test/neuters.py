@@ -5003,4 +5003,19 @@ NEUTERS = [
     ("EN-oom-note-mem", EN,
      '        note = ("killed by its memory limit" if meta["oom"] else',
      '        note = ("" if meta["oom"] else'),
+    # item 2: call-log record stdout id comes before exit code in receipt() and reap_row() (arms R1, R2)
+    ("EN-receipt-record-id", EN,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n'
+     '    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    if call_id:\n        return call_id\n'
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")'),
+    ("EN-reap-record-id", EN,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n'
+     '    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    if call_id:\n        return call_id\n'
+     '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")'),
 ]
