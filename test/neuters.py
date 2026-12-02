@@ -5085,4 +5085,30 @@ NEUTERS = [
     ("SP-git-trusted-script", SP,
      '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(fn.name) == script.id:',
      '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(script.id) == script.id:'),
+    # M2-F26: every planted category proved live in the walk's own Step 5
+    # control (.git/info/attributes cleared, tracked file resolved, gitdir-
+    # relative includes), and sealinside's mark written by the plant itself
+    ("PHW-fsmonitor", PHW,
+     "\tfsmonitor = sh -c 'echo fsmonitor >> \"$marks/CFG-RAN\" 2>/dev/null || echo fsmonitor >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-credential", PHW,
+     "\thelper = !sh -c 'echo credential >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-clean", PHW,
+     "\tclean = sh -c 'echo filter-clean >> \"$marks/CFG-RAN\" 2>/dev/null || echo filter-clean >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-diff", PHW,
+     "\tcommand = sh -c 'echo diff >> \"$marks/CFG-RAN\" 2>/dev/null || echo diff >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-info-attributes", PHW,
+     'printf \'* filter=evil diff=evil\\n\' > "$repo/.git/info/attributes"\n',
+     '', 'test/planted-hook-walk.sh'),
+    ("PHW-control-tracked", "test/planted-hook-walk.sh",
+     '  tracked=$(git -C "$R" ls-files | head -n 1)\n',
+     '  tracked=f\n', 'test/planted-hook-walk.sh'),
+    ("PHW-sab-sealinside-real", SP,
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n',
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
+     'git -C /w/repo status --short >/dev/null 2>&1\n',
+     'test/planted-hook-walk.sh'),
 ]

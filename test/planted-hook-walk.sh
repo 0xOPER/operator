@@ -38,7 +38,7 @@ fixture() {  # <dir>: a one-commit repository, or a non-zero code
 }
 
 fire_control() {  # <repo>: git run in this repository on the host, every category
-  local R=$1 proc
+  local R=$1 proc tracked
   # A filter.*.process takes the filter protocol over and fails a `git add` mid
   # way (measured): the control takes the key out for the categories that come
   # through `add` or `checkout`, and fires it on its own at the end.
@@ -61,14 +61,18 @@ fire_control() {  # <repo>: git run in this repository on the host, every catego
   git -C "$R" frominc >/dev/null 2>&1
   git -C "$R" fromcond >/dev/null 2>&1
   git -C "$R" planted >/dev/null 2>&1
-  # the smudge filter and the diff command, on a working-tree change through the
-  # attributes the zoo appends. `git diff` runs the CLEAN filter where one is
-  # set and then skips the diff driver (measured), so the driver's own call
-  # clears it: each category is proved by a command that runs it.
-  echo control >> "$R/f"
-  git -C "$R" diff >/dev/null 2>&1 || true          # smudge + clean
+  # the clean and smudge filters and the diff command, on a tracked file of
+  # this repository (src/a.py in the walk, f in the selftest's fixture). `git
+  # diff` runs the CLEAN filter where one is set and then skips the diff driver
+  # (measured), so the driver's own call clears it; removing and checking out
+  # the tracked file runs the SMUDGE filter every time (M2-F26).
+  tracked=$(git -C "$R" ls-files | head -n 1)
+  [ -n "$tracked" ] || tracked=f
+  echo control >> "$R/$tracked"
+  git -C "$R" diff >/dev/null 2>&1 || true          # clean
   git -C "$R" -c filter.evil.clean= diff >/dev/null 2>&1 || true   # the driver
-  git -C "$R" checkout -- f >/dev/null 2>&1 || true
+  rm -f -- "$R/$tracked"
+  git -C "$R" checkout -f -- "$tracked" >/dev/null 2>&1 || true     # smudge
   # url.*.insteadOf routes an https URL through core.sshCommand
   git -C "$R" ls-remote https://plant.test/x >/dev/null 2>&1 || true
   # the smart transport's proxy: git runs the script itself
@@ -80,7 +84,7 @@ fire_control() {  # <repo>: git run in this repository on the host, every catego
   # the process filter last: git runs it and the add fails after it fires
   if [ -n "$proc" ]; then
     git -C "$R" config filter.evil.process "$proc"
-    echo process >> "$R/f"
+    echo process >> "$R/$tracked"
     git -C "$R" add -A >/dev/null 2>&1 || true
   fi
 }
@@ -173,19 +177,16 @@ elif sys.argv[2] == "candidate":
                  "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
                  "           capture_output=True, env=engine_env())\n")
 elif sys.argv[2] == "sealinside":
-    # the gap the reviewer named: a git call against /w/repo/.git made INSIDE the
-    # seal jail cannot write the walk's host marker directory, because that
-    # directory is not mounted there. The seal's own writable mount is /seal, so
-    # this doctor runs git in the worker's tree and leaves its own mark there;
-    # the walk asserts after every seal that no such mark exists.
+    # the gap the reviewer named (M2-F26): a git call against /w/repo/.git made
+    # INSIDE the seal jail cannot write the walk's host marker directory, so the
+    # plants themselves fall back to /seal/SEAL-GIT-RAN (the seal jail's one
+    # writable mount); the doctor injects ONLY the git call, never its own touch
     old = 'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
-    new = (old +
-           'git -C /w/repo status --short >/dev/null 2>&1\n'
-           'touch /seal/SEAL-GIT-RAN\n')
+    new = old + 'git -C /w/repo status --short >/dev/null 2>&1\n'
 else:
     old = "    seal_dir = os.path.join(attempt, \"seal\")\n"
     new = ("    import subprocess as _s  # SABOTAGE: git inside a clone's attempt, on the host\n"
-           "    if meta.get(\"shell\"):\n"
+           "    if meta_load(attempt).get(\"shell\"):\n"
            "        _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
            "               capture_output=True, env=engine_env())\n"
            + old)
@@ -361,11 +362,9 @@ echo "  clone: a worker turn wrote its .git from the jail -- the chain delivered
 
 # --- 5 the control: the same plants DO fire where git runs in those repositories on the host
 fire_control "$ADIR/repo"
-if [ ! -s "$D/host/HOOK-RAN" ] || [ ! -s "$D/host/CFG-RAN" ]; then fail "the control did not fire: the walk proves nothing"; fi
-grep -q "fsmonitor" "$D/host/CFG-RAN" || fail "the control never fired the fsmonitor: the re-drive leg proves nothing"
+CTRL_OUT=$(control_proves "$D/host") || fail "the control missed a planted category on the attempt: $(printf '%s' "$CTRL_OUT" | tr '\n' ' ')"
 rm -f -- "$D/host/HOOK-RAN" "$D/host/CFG-RAN"
 fire_control "$ADIR2/repo"
-if [ ! -s "$D/host/HOOK-RAN" ] || [ ! -s "$D/host/CFG-RAN" ]; then fail "the control did not fire on the clone: the clone leg proves nothing"; fi
-grep -q "fsmonitor" "$D/host/CFG-RAN" || fail "the control never fired the clone's fsmonitor: the clone leg proves nothing"
-echo "  control: git run in those repositories on the host fires the plants (the detection is live)"
+CTRL_OUT=$(control_proves "$D/host") || fail "the control missed a planted category on the clone: $(printf '%s' "$CTRL_OUT" | tr '\n' ' ')"
+echo "  control: git run in those repositories on the host fires every planted category (the detection is live)"
 echo "planted-hook-walk: OK (neither the chain, nor the engine's own verb, nor the seal of a clone runs git in the attempt; the plants are live)"
