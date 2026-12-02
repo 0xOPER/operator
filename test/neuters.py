@@ -4992,4 +4992,29 @@ NEUTERS = [
      '               for ln in lines[1:]):',
      '        if any(ln.lower().startswith((b"content-length:",))\n'
      '               for ln in lines[1:]):'),
+    # M2-F22: _mountinfo_refusal finds the longest-prefix covering mount
+    # (ancestor binds and overmounts included) and refuses pseudo filesystems
+    # and roots already mounted elsewhere (arm V20m, L8b)
+    ("EN-mountinfo-ancestor", EN,
+     '        covers = (point == "/" or point in (real, host)\n'
+     '                  or (point != "/" and (real.startswith(point + "/")\n'
+     '                                        or host.startswith(point + "/"))))',
+     '        covers = point == "/" or point in (real, host)'),
+    ("EN-mountinfo-longest", EN,
+     '            if best is None or len(point) >= len(best[0]):',
+     '            if best is None:'),
+    ("EN-mountinfo-overmount", EN,
+     '            if best is None or len(point) >= len(best[0]):',
+     '            if best is None or len(point) > len(best[0]):'),
+    ("EN-mountinfo-pseudofs", EN,
+     '    if bfstype in PSEUDO_FS:',
+     '    if False:'),
+    ("EN-mountinfo-bind-root", EN,
+     '    if bpoint != "/" and (broot not in ("/", "")\n'
+     '                          or first_point.get((bdev, broot)) != bpoint):',
+     '    if bpoint != "/" and (first_point.get((bdev, broot)) != bpoint):'),
+    ("EN-mountinfo-bind-slash", EN,
+     '    if bpoint != "/" and (broot not in ("/", "")\n'
+     '                          or first_point.get((bdev, broot)) != bpoint):',
+     '    if bpoint != "/" and (broot not in ("/", "")):'),
 ]
