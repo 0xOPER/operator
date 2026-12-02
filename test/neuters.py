@@ -4145,4 +4145,11 @@ NEUTERS = [
     # EP-hello-max: raise the cap so a complete past-HEAD_MAX hello is allowed
     ("EP-hello-max-complete", EP, "            if want > HEAD_MAX:",
      "            if want > HEAD_MAX * 2:"),
+    # EP-hello-sid: return a name instead of refusing the short body
+    ("EP-hello-sid-return", EP,
+     "        if p + 1 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for a session id\")",
+     "        if p + 1 > len(body):\n"
+     "            return \"ok.test\""),
 ]

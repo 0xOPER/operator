@@ -1327,6 +1327,12 @@ def selftest():
         check(v[0] == "refused" and "says more than it carries" in v[1] and want in v[1],
               f"K2 a ClientHello with {label} is refused: {v}")
     try:
+        sni(msg_of(head))
+        check(False, "K2 sni refuses a ClientHello with no room for a session id")
+    except Refused as e:
+        check("no room for a session id" in str(e),
+              f"K2 sni refuses a ClientHello with no room for a session id: {e}")
+    try:
         sni(b"\x01" + (100).to_bytes(3, "big") + b"\x03\x03" + b"\x00" * 40)
         check(False, "K2 a message length past what arrived is refused")
     except Refused as e:
