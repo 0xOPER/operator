@@ -953,10 +953,36 @@ def selftest():
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + partial)
     check(v[0] == "refused" and "before its ClientHello was complete" in v[1],
           f"K2 a client that closes before the message is complete: {v}")
+    try:
+        read_hello(Scripted(partial))
+        check(False, "K2 read_hello refuses a client that closes mid-flight")
+    except Refused as e:
+        check("before its ClientHello was complete" in str(e),
+              f"K2 read_hello refuses a client that closes mid-flight: {e}")
     long_msg = b"\x16\x03\x01\x00\x04\x01" + HEAD_MAX.to_bytes(3, "big")
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + long_msg)
     check(v[0] == "refused" and "HEAD_MAX" in v[1],
           f"K2 a ClientHello over HEAD_MAX is refused: {v}")
+    def oversized_hello(want):
+        name = b"ok.test"
+        sni_e = (b"\x00\x00" + (5 + len(name)).to_bytes(2, "big")
+                 + (3 + len(name)).to_bytes(2, "big") + b"\x00"
+                 + len(name).to_bytes(2, "big") + name)
+        # body: ver(2)+rand(32)+sid(1)+suites(4)+comp(2)+extlen(2)+ext
+        fixed = 2 + 32 + 1 + 4 + 2 + 2
+        pad = want - 4 - fixed - len(sni_e)
+        pad_e = b"\x00\x17" + (pad - 4).to_bytes(2, "big") + b"\x00" * (pad - 4)
+        ext = sni_e + pad_e
+        body = (b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext)
+        msg = b"\x01" + len(body).to_bytes(3, "big") + body
+        cut = RECORD_MAX
+        return (b"\x16\x03\x01" + cut.to_bytes(2, "big") + msg[:cut]
+                + b"\x16\x03\x01" + (len(msg) - cut).to_bytes(2, "big") + msg[cut:])
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + oversized_hello(HEAD_MAX + 16))
+    check(v[0] == "refused",
+          f"K2 a complete ClientHello past HEAD_MAX is refused: {v}")
 
     # L1 the flight's own bounds (M2-F22): a record's 16-bit length is refused at
     # its five-byte header, before its body is read; the whole wire and the
@@ -1301,6 +1327,18 @@ def selftest():
         check(v[0] == "refused" and "says more than it carries" in v[1] and want in v[1],
               f"K2 a ClientHello with {label} is refused: {v}")
     try:
+        sni(msg_of(head))
+        check(False, "K2 sni refuses a ClientHello with no room for a session id")
+    except Refused as e:
+        check("no room for a session id" in str(e),
+              f"K2 sni refuses a ClientHello with no room for a session id: {e}")
+    try:
+        sni(msg_of_ext(b"\x00\x00\x00\x02\x00\x00"))
+        check(False, "K2 sni refuses a server name extension that is too short")
+    except Refused as e:
+        check("too short" in str(e),
+              f"K2 sni refuses a server name extension that is too short: {e}")
+    try:
         sni(b"\x01" + (100).to_bytes(3, "big") + b"\x03\x03" + b"\x00" * 40)
         check(False, "K2 a message length past what arrived is refused")
     except Refused as e:
@@ -1392,6 +1430,13 @@ def selftest():
     v, _ = run(b"CONNECT a_b.test:443 HTTP/1.1\r\n\r\n" + hello("a_b.test"), rules=("*",))
     check(v[0] == "refused" and "bad host name" in v[1],
           f"L a name outside the label law is refused as a name: {v}")
+    long_host = ("a" * 63 + ".") * 3 + "a" * 62
+    check(len(long_host) == 254 and NAME.fullmatch(long_host),
+          f"L 254-char host fixture: len={len(long_host)}")
+    v, _ = run(b"CONNECT %s:443 HTTP/1.1\r\n\r\n" % long_host.encode() + hello(long_host),
+               rules=("*",))
+    check(v[0] == "refused" and "bad host name" in v[1],
+          f"L a host name longer than 253 is refused as a name: {v}")
     v, _ = run(b"CONNECT sub.ok.test:443 HTTP/1.1\r\n\r\n" + hello("sub.ok.test"),
                rules=(".ok.test",))
     check(v[0] == "allowed", f"L a leading-dot rule still covers subdomains: {v}")
@@ -1724,6 +1769,31 @@ def selftest():
                   f"H plain HTTP GET with body refuses: {rep_s[:80]}")
         finally:
             end(p_smug)
+        # H Transfer-Encoding is a request body too
+        smug_te_pol = os.path.join(base, "smug-te.pol")
+        open(smug_te_pol, "w").write("setup\nallowed.test\n")
+        smug_te_log = os.path.join(base, "smug-te.log")
+        smug_te_dir = os.path.join(base, "smugtesock")
+        p_te = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__),
+                                 "serve", smug_te_dir, smug_te_pol, smug_te_log],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        kids.append(p_te)
+        try:
+            for _ in range(40):
+                if os.path.exists(os.path.join(smug_te_dir, "proxy.sock")):
+                    break
+                time.sleep(0.05)
+            cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cs.settimeout(10)
+            cs.connect(os.path.join(smug_te_dir, "proxy.sock"))
+            cs.sendall(b"GET http://allowed.test/p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+            cs.shutdown(socket.SHUT_WR)
+            rep_te = cs.recv(4096)
+            cs.close()
+            check(rep_te.startswith(b"HTTP/1.1 403") and b"body" in rep_te,
+                  f"H plain HTTP GET with Transfer-Encoding refuses: {rep_te[:80]!r}")
+        finally:
+            end(p_te)
         # I unmocked is_local, port-80 setup vs worker gate, Proxy-Authorization strip, and SLOTS ceiling
         check(is_local("127.0.0.1") is True and is_local(PUB) is False,
               "I1 is_local binds loopback and rejects non-local global IP")

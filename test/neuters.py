@@ -4293,4 +4293,69 @@ NEUTERS = [
     ("FE-spoofh", FE,
      "r'(?<![-\\w])source=\"",
      "r'(?<!\\w)source=\""),
+    # EP-global's compound needle: one row per address guard (arm D)
+    ("EP-global-unicast", EP, "if not ip.is_global or ip.is_multicast or local(a):",
+     "if ip.is_multicast or local(a):"),
+    ("EP-global-multicast", EP, "if not ip.is_global or ip.is_multicast or local(a):",
+     "if not ip.is_global or local(a):"),
+    ("EP-global-local", EP, "if not ip.is_global or ip.is_multicast or local(a):",
+     "if not ip.is_global or ip.is_multicast:"),
+    # EP-hello-close: return the truncated flight instead of refusing the close
+    ("EP-hello-close-return", EP,
+     "        nxt = need(5, \"the client closed before its ClientHello was complete\")\n"
+     "        if nxt[0] != 0x16:",
+     "        nxt = conn.read_exact(5, deadline)\n"
+     "        if nxt is None:\n"
+     "            return wire, hs\n"
+     "        if nxt[0] != 0x16:"),
+    # EP-hello-max: raise the cap so a complete past-HEAD_MAX hello is allowed
+    ("EP-hello-max-complete", EP, "            if want > HEAD_MAX:",
+     "            if want > HEAD_MAX * 2:"),
+    # EP-hello-sid: return a name instead of refusing the short body
+    ("EP-hello-sid-return", EP,
+     "        if p + 1 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for a session id\")",
+     "        if p + 1 > len(body):\n"
+     "            return \"ok.test\""),
+    # EP-hello-suites: return a name instead of refusing (not fall into compression)
+    ("EP-hello-suites-return", EP,
+     "        if p + 2 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its cipher suites\")",
+     "        if p + 2 > len(body):\n"
+     "            return \"ok.test\""),
+    # EP-hello-compression: return a name instead of refusing via IndexError/None
+    ("EP-hello-compression-return", EP,
+     "        if p + 1 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its compression methods\")",
+     "        if p + 1 > len(body):\n"
+     "            return \"ok.test\""),
+    # EP-hello-extlen: return a name instead of refusing (not fall into ext body)
+    ("EP-hello-extlen-return", EP,
+     "        if p + 2 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its extensions length\")",
+     "        if p + 2 > len(body):\n"
+     "            return \"ok.test\""),
+    # EP-hello-snilen: skip the short-extension check so IndexError becomes None
+    ("EP-hello-snilen-skip", EP, "                if len(ext) < 5:",
+     "                if False and len(ext) < 5:"),
+    # EP-hostname's compound needle: one row per host-name guard
+    ("EP-hostname-len", EP, "    if len(host) > 253 or not NAME.fullmatch(host):",
+     "    if not NAME.fullmatch(host):"),
+    ("EP-hostname-name", EP, "    if len(host) > 253 or not NAME.fullmatch(host):",
+     "    if len(host) > 253:"),
+    # EP-http-nobody's compound needle: Content-Length and Transfer-Encoding
+    ("EP-http-nobody-cl", EP,
+     '        if any(ln.lower().startswith((b"content-length:", b"transfer-encoding:"))\n'
+     '               for ln in lines[1:]):',
+     '        if any(ln.lower().startswith((b"transfer-encoding",))\n'
+     '               for ln in lines[1:]):'),
+    ("EP-http-nobody-te", EP,
+     '        if any(ln.lower().startswith((b"content-length:", b"transfer-encoding:"))\n'
+     '               for ln in lines[1:]):',
+     '        if any(ln.lower().startswith((b"content-length:",))\n'
+     '               for ln in lines[1:]):'),
 ]
