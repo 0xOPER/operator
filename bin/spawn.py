@@ -1644,7 +1644,6 @@ def ro_binds(attempt, meta):
     paths = meta.get("ro") or []
     if not paths:
         return []
-    import environment as env_mod
     import team as team_mod
     for p in paths:
         if not isinstance(p, str) or not p.startswith("/"):
@@ -1662,7 +1661,6 @@ def ro_binds(attempt, meta):
                           "directory: the owner signs the waiver (operator ruling sign "
                           "<dir> --kind arm --waive rule-of-two)")
         rule_of_two(attempt, meta, "an ro path")
-    out = []
     for p in paths:
         try:
             fd = open_read_root(p)
@@ -2807,7 +2805,6 @@ def seal(attempt):
     if the index differs. It reads nothing under /w/repo/.git: the droppings list it
     trusts is the engine's own (compiled/exclude, written before any worker exists),
     bound read-only at /seal-exclude (M2-F9)."""
-    meta = meta_load(attempt)
     seal_dir = os.path.join(attempt, "seal")
     bundle = os.path.join(seal_dir, "attempt.bundle")
     if os.path.exists(bundle):
@@ -3526,7 +3523,7 @@ def seal_git_commands(script):
     subcommands of this script, and a script that runs no git returns ().
     Comments are dropped first: a line of prose naming git runs nothing."""
     seen = set()
-    body = "\n".join(l for l in script.splitlines() if not l.lstrip().startswith("#"))
+    body = "\n".join(ln for ln in script.splitlines() if not ln.lstrip().startswith("#"))
     for chunk in re.split(r"[;&|()`\n\"']+", body):
         toks = chunk.split()
         for i, tok in enumerate(toks[:-1]):
@@ -3583,7 +3580,7 @@ def _parent_rebindings(fn):
                 and not value.keywords:
             continue
         bad.append(line)
-    if "parent" not in params and "parent" not in {l for l, _ in binds}:
+    if "parent" not in params and "parent" not in {ln for ln, _ in binds}:
         # a parent-only function that never binds `parent` at all cannot be
         # asking git about it; it is a finding on its own (no -C parent possible)
         pass
@@ -7387,8 +7384,8 @@ def first_level():
                       os.path.join(a, "seal10.err"))
         finally:
             shutil.rmtree(real_tmp, ignore_errors=True)
-        cwd10 = [l for l in open(os.path.join(a, "seal10.out"), encoding="utf-8",
-                                 errors="replace").read().splitlines() if l.startswith(("cwd=", "after="))]
+        cwd10 = [ln for ln in open(os.path.join(a, "seal10.out"), encoding="utf-8",
+                                  errors="replace").read().splitlines() if ln.startswith(("cwd=", "after="))]
         check(cwd10[:2] == ["cwd=/seal", "after=/seal"],
               f"E10 the seal jail stands in /seal from its first line through the "
               f"GIT_DIR export: {cwd10[:3]}")
