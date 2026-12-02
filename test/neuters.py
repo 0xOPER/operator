@@ -4197,4 +4197,133 @@ NEUTERS = [
      '        if kind == "run" and row.get("driver") == "external" and any(\n'
      '                k in row for k in ("oracle", "oracle_from")):',
      'test/evidence-check.py'),
+
+    # --- H3 rows audit, slice 1a (bin/contract.py, findings 14-15 and 17-25) ---
+    # CT-lint-twin-run removed empty, line and oracle twin-skip clauses together; isolate empty
+    # and oracle (the middle line clause is currently unreachable because every twin_marks includes "line")
+    ('CT-lint-twin-run-empty', CT,
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
+     '    if hollow and (hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
+     'test/evidence-check.py'),
+    ('CT-lint-twin-run-oracle', CT,
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)):',
+     'test/evidence-check.py'),
+    # CT-config-linters collapsed 17 patterns at once; isolate nested ruff, ignore and tsconfig patterns
+    ('CT-config-linters-ruff', CT,
+     '    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",',
+     '    "ruff.toml", ".ruff.toml", "**/.ruff.toml", "**/pyproject.toml",',
+     'test/evidence-check.py'),
+    ('CT-config-linters-ignore', CT,
+     '    ".gitignore", "**/.gitignore", ".ignore", "**/.ignore",',
+     '    ".gitignore", "**/.gitignore", ".ignore",',
+     'test/evidence-check.py'),
+    ('CT-config-linters-tsconfig', CT,
+     '    ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",',
+     '    ".cargo/config.toml", ".cargo/config",',
+     'test/evidence-check.py'),
+    # CT-mut-shape disabled bool, non-number and out-of-range guards together; isolate each
+    ('CT-mut-shape-bool', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     'test/evidence-check.py'),
+    ('CT-mut-shape-type', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if isinstance(mk, bool) or (isinstance(mk, (int, float)) and not 0 <= mk <= 1):',
+     'test/evidence-check.py'),
+    ('CT-mut-shape-range', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)):',
+     'test/evidence-check.py'),
+    # CT-mut-source dropped test-file exclusion and kept-path exclusion together; isolate each
+    ('CT-mut-source-testfile', CT,
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):',
+     '        if not rel.endswith(".py") or _kept(rel, *keep):',
+     'test/evidence-check.py'),
+    ('CT-mut-source-kept', CT,
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):',
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel):',
+     'test/evidence-check.py'),
+    # CT-mut-clock dropped timeout codes 124 and 125 together; isolate each
+    ('CT-mut-clock-124', CT,
+     '        elif rc_m in (124, 125):',
+     '        elif rc_m in (125,):',
+     'test/evidence-check.py'),
+    ('CT-mut-clock-125', CT,
+     '        elif rc_m in (124, 125):',
+     '        elif rc_m in (124,):',
+     'test/evidence-check.py'),
+    # CT-mut-no-runner dropped 126, 127 and negative signal rc together; isolate each
+    ('CT-mut-no-runner-127', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif rc_m in (126,) or rc_m < 0:',
+     'test/evidence-check.py'),
+    ('CT-mut-no-runner-126', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif rc_m in (127,) or rc_m < 0:',
+     'test/evidence-check.py'),
+    ('CT-mut-no-runner-sig', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif rc_m in (126, 127):',
+     'test/evidence-check.py'),
+    # CT-guard-keeps-clock dropped NOT_A_KILL and rc >= 0 together; isolate each
+    ('CT-guard-keeps-clock-code', CT,
+     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok and rc >= 0:',
+     'test/evidence-check.py'),
+    ('CT-guard-keeps-clock-sig', CT,
+     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok and rc not in NOT_A_KILL:',
+     'test/evidence-check.py'),
+    # CT-basefail-codes dropped 2 and 4 together; isolate each
+    ('CT-basefail-codes-2', CT,
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):',
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (4, 5, 126, 127):',
+     'test/evidence-check.py'),
+    ('CT-basefail-codes-4', CT,
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):',
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 5, 126, 127):',
+     'test/evidence-check.py'),
+    # CT-mix-receipt-twin dropped twin, line and oracle together (CT-line-receipt keeps twin);
+    # isolate twin and oracle each
+    ('CT-mix-receipt-twin-mark', CT,
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark != "twin" and mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     'test/evidence-check.py'),
+    ('CT-mix-receipt-oracle-mark', CT,
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark != "oracle" and mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     'test/evidence-check.py'),
+    # CT-pin-twin-verdict dropped type(rc) is int and rc == 0 together; isolate each
+    ('CT-pin-twin-verdict-rc', CT,
+     '    if green is True and type(rc) is int and rc == 0:',
+     '    if green is True and type(rc) is int:',
+     'test/evidence-check.py'),
+    ('CT-pin-twin-verdict-bool', CT,
+     '    if green is True and type(rc) is int and rc == 0:',
+     '    if green is True and rc == 0:',
+     'test/evidence-check.py'),
+    # CT-pin-twin-forged left ROW_KEYS refusing hollow_*/pin_twin; bypass ROW_KEYS for those keys
+    ('CT-pin-twin-forged-admit', CT,
+     '            if k not in ROW_KEYS and ("hollow" in k.lower() or k == "pin_twin"):\n'
+     '                raise Finding(f"row {i} has unknown key {k!r}: the hollow twin\'s verdict at the pin "\n'
+     '                              "is the engine\'s, measured by derive\'s pin and held by the run; "\n'
+     '                              "drop the key: no row writes hollow_green or hollow_rc for itself")\n'
+     '            if k not in ROW_KEYS:',
+     '            if k not in ROW_KEYS and not ("hollow" in k.lower() or k == "pin_twin"):',
+     'test/evidence-check.py'),
 ]
