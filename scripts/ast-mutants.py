@@ -529,6 +529,8 @@ def selftest():
         "        raise ValueError('skip')\n"
         "    return p == 1\n\n"
         "def selftest():\n"
+        "    return 1 == 1\n\n"
+        "def first_level():\n"
         "    return 1 == 1\n"
     )
     ms_s = generate_for_source("bin/fx.py", sample_src)
