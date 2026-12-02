@@ -4271,4 +4271,390 @@ NEUTERS = [
      '    except reach_mod.Locked as e:\n'
      '        return _op_refusal("E_UNLOGGED", f"REFUSED net.allow: {e}")\n',
      ''),
+
+    # --- H3 rows audit, slice 1a (bin/contract.py, findings 1-5 and 7-13) ---
+    # CT-vacuous-proof broke the honest twin via OPERATOR_OVERLAY_OFF; keep the pin always
+    # landing so only _vacuous_proof fails when the overlay refuses to turn off
+    ('CT-vacuous-proof-pin', CT,
+     '    binds_ok = os.environ.get("OPERATOR_OVERLAY_OFF") != "1"',
+     '    binds_ok = True',
+     'test/hollow-battery-check.sh'),
+    # CT-evidence-label dropped direct oracle and inherited oracle_from together; isolate each
+    ('CT-evidence-label-oracle', CT,
+     '        if ev == "author-reachable" and (oracle or row.get("oracle_from") is not None):',
+     '        if ev == "author-reachable" and row.get("oracle_from") is not None:'),
+    ('CT-evidence-label-from', CT,
+     '        if ev == "author-reachable" and (oracle or row.get("oracle_from") is not None):',
+     '        if ev == "author-reachable" and oracle:'),
+    # CT-label-sealed bundled explicit evidence honoring with the oracle default; isolate each
+    ('CT-label-sealed-explicit', CT,
+     '    if ev in EVIDENCE or ev == REVIEWED_ONLY:\n        return ev',
+     '    if False:\n        return ev'),
+    ('CT-label-sealed-default', CT,
+     '    return "sealed" if row.get("oracle") else "author-reachable"',
+     '    return "pinned" if row.get("oracle") else "author-reachable"'),
+    # CT-tsv-symlink left O_NOFOLLOW closing the door; remove both symlink guards together so a
+    # symlink to a valid external TSV passes without refusal
+    ('CT-tsv-symlink-refuse', CT,
+     '        if os.path.islink(p):\n'
+     '            return 1, f"{row[\'file\']} is a symlink at the candidate; refusing to follow"\n'
+     '        if not os.path.isfile(p):\n'
+     '            return 1, f"{row[\'file\']} doesn\'t exist at the candidate"\n'
+     '        try:\n'
+     '            flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)',
+     '        if not os.path.isfile(p):\n'
+     '            return 1, f"{row[\'file\']} doesn\'t exist at the candidate"\n'
+     '        try:\n'
+     '            flags = os.O_RDONLY'),
+    # CT-void-adv fell into open() OSError -> Void; return an empty contract on missing file so
+    # validate exits 0 instead of 2
+    ('CT-void-adv-missing', CT,
+     '    if not os.path.isfile(path):\n        raise Void(f"no contract.toml in {prog}")',
+     '    if not os.path.isfile(path):\n        return {"setup": {}, "rows": [], "by_id": {}, "prog_key": ""}'),
+    # CT-env-declared crashed with KeyError on env_specs[row["env"]]; skip cleanly instead
+    ('CT-env-declared-skip', CT,
+     '            if row["env"] not in env_specs:\n'
+     '                raise Finding(f"row {rid}: env {row[\'env\']!r} names no environment in "\n'
+     '                              f"charter.toml; declare [[environment.{row[\'env\']}]] "\n'
+     '                              "(docs/charter.md), or drop env")\n'
+     '            wall = env_specs[row["env"]]["limits"]["wall"]',
+     '            if row["env"] not in env_specs:\n'
+     '                continue\n'
+     '            wall = env_specs[row["env"]]["limits"]["wall"]',
+     'bin/environment.py --selftest'),
+    # CT-env-kind disabled non-run and external-driver checks together; isolate each
+    ('CT-env-kind-run', CT,
+     '            if kind != "run" or row.get("driver") == "external":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     '            if row.get("driver") == "external":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     'bin/environment.py --selftest'),
+    ('CT-env-kind-external', CT,
+     '            if kind != "run" or row.get("driver") == "external":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     '            if kind != "run":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     'bin/environment.py --selftest'),
+    # CT-env-receipt dropped env, image and work together (CT-env-work isolates work); isolate env and image
+    ('CT-env-receipt-env', CT,
+     '                     extra=(("env", row["env"]), ("image", env_meta["image"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     '                     extra=(("image", env_meta["image"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     'bin/environment.py --selftest'),
+    ('CT-env-receipt-image', CT,
+     '                     extra=(("env", row["env"]), ("image", env_meta["image"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     '                     extra=(("env", row["env"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     'bin/environment.py --selftest'),
+    # CT-twin-forged-key left ROW_KEYS refusing reviewed_* keys; bypass ROW_KEYS for reviewed_* keys
+    ('CT-twin-forged-key-admit', CT,
+     '            if k not in ROW_KEYS:\n'
+     '                raise Finding(f"row {i} has unknown key {k!r}" + (',
+     '            if k not in ROW_KEYS and "reviewed" not in k.lower():\n'
+     '                raise Finding(f"row {i} has unknown key {k!r}" + (',
+     'test/evidence-check.py'),
+    # CT-twin-unmeasured dropped twin marks and mutation floor together; isolate twin marks alone
+    ('CT-twin-unmeasured-marks', CT,
+     '    return (rc != 0 or not twinnable(row) or all(m in keys for m in twin_marks(row))) and (\n'
+     '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
+     '    return rc != 0 or row.get("mutation_floor") is None or "killed" in keys',
+     'test/evidence-check.py'),
+    # CT-gate-control-measured inverted kept_result and broke healthy controls; admit unmeasured control
+    ('CT-gate-control-unmeasured', CT,
+     '            if chit is None or crow is None or not kept_result(\n'
+     '                    crow, chit[0], facts.get((ctl, cand_sha, arm), {})):',
+     '            if chit is None or crow is None:',
+     'test/evidence-check.py'),
+    # CT-external-oracle dropped oracle, oracle_from and evidence together; isolate each key
+    ('CT-external-oracle-key', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from", "evidence")):',
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle_from", "evidence")):',
+     'test/evidence-check.py'),
+    ('CT-external-oracle-from', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from", "evidence")):',
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "evidence")):',
+     'test/evidence-check.py'),
+    ('CT-external-oracle-evidence', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from", "evidence")):',
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from")):',
+     'test/evidence-check.py'),
+
+    # --- H3 rows audit, slice 1a (bin/contract.py, findings 14-15 and 17-25) ---
+    # CT-lint-twin-run removed empty, line and oracle twin-skip clauses together; isolate empty
+    # and oracle (the middle line clause is currently unreachable because every twin_marks includes "line")
+    ('CT-lint-twin-run-empty', CT,
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
+     '    if hollow and (hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
+     'test/evidence-check.py'),
+    ('CT-lint-twin-run-oracle', CT,
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)\n'
+     '                   or hollow == "oracle" and "oracle" not in twin_marks(row)):',
+     '    if hollow and (hollow is True and "twin" not in twin_marks(row)\n'
+     '                   or hollow == "line" and "line" not in twin_marks(row)):',
+     'test/evidence-check.py'),
+    # CT-config-linters collapsed 17 patterns at once; isolate nested ruff, ignore and tsconfig patterns
+    ('CT-config-linters-ruff', CT,
+     '    "ruff.toml", ".ruff.toml", "**/ruff.toml", "**/.ruff.toml", "**/pyproject.toml",',
+     '    "ruff.toml", ".ruff.toml", "**/.ruff.toml", "**/pyproject.toml",',
+     'test/evidence-check.py'),
+    ('CT-config-linters-ignore', CT,
+     '    ".gitignore", "**/.gitignore", ".ignore", "**/.ignore",',
+     '    ".gitignore", "**/.gitignore", ".ignore",',
+     'test/evidence-check.py'),
+    ('CT-config-linters-tsconfig', CT,
+     '    ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",',
+     '    ".cargo/config.toml", ".cargo/config",',
+     'test/evidence-check.py'),
+    # CT-mut-shape disabled bool, non-number and out-of-range guards together; isolate each
+    ('CT-mut-shape-bool', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     'test/evidence-check.py'),
+    ('CT-mut-shape-type', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if isinstance(mk, bool) or (isinstance(mk, (int, float)) and not 0 <= mk <= 1):',
+     'test/evidence-check.py'),
+    ('CT-mut-shape-range', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)):',
+     'test/evidence-check.py'),
+    # CT-mut-source dropped test-file exclusion and kept-path exclusion together; isolate each
+    ('CT-mut-source-testfile', CT,
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):',
+     '        if not rel.endswith(".py") or _kept(rel, *keep):',
+     'test/evidence-check.py'),
+    ('CT-mut-source-kept', CT,
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):',
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel):',
+     'test/evidence-check.py'),
+    # CT-mut-clock dropped timeout codes 124 and 125 together; isolate each
+    ('CT-mut-clock-124', CT,
+     '        elif rc_m in (124, 125):',
+     '        elif rc_m in (125,):',
+     'test/evidence-check.py'),
+    ('CT-mut-clock-125', CT,
+     '        elif rc_m in (124, 125):',
+     '        elif rc_m in (124,):',
+     'test/evidence-check.py'),
+    # CT-mut-no-runner dropped 126, 127 and negative signal rc together; isolate each
+    ('CT-mut-no-runner-127', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif rc_m in (126,) or rc_m < 0:',
+     'test/evidence-check.py'),
+    ('CT-mut-no-runner-126', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif rc_m in (127,) or rc_m < 0:',
+     'test/evidence-check.py'),
+    ('CT-mut-no-runner-sig', CT,
+     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif rc_m in (126, 127):',
+     'test/evidence-check.py'),
+    # CT-guard-keeps-clock dropped NOT_A_KILL and rc >= 0 together; isolate each
+    ('CT-guard-keeps-clock-code', CT,
+     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok and rc >= 0:',
+     'test/evidence-check.py'),
+    ('CT-guard-keeps-clock-sig', CT,
+     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok and rc not in NOT_A_KILL:',
+     'test/evidence-check.py'),
+    # CT-basefail-codes dropped 2 and 4 together; isolate each
+    ('CT-basefail-codes-2', CT,
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):',
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (4, 5, 126, 127):',
+     'test/evidence-check.py'),
+    ('CT-basefail-codes-4', CT,
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 4, 5, 126, 127):',
+     '    if tpaths and _BASE_FAIL_CACHE[ck] in (2, 5, 126, 127):',
+     'test/evidence-check.py'),
+    # CT-mix-receipt-twin dropped twin, line and oracle together (CT-line-receipt keeps twin);
+    # isolate twin and oracle each
+    ('CT-mix-receipt-twin-mark', CT,
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark != "twin" and mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     'test/evidence-check.py'),
+    ('CT-mix-receipt-oracle-mark', CT,
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     '    for mark in TWIN_MARKS + ("oracle",):\n'
+     '        if mark != "oracle" and mark in facts:\n'
+     '            rec[mark] = facts[mark]',
+     'test/evidence-check.py'),
+    # CT-pin-twin-verdict dropped type(rc) is int and rc == 0 together; isolate each
+    ('CT-pin-twin-verdict-rc', CT,
+     '    if green is True and type(rc) is int and rc == 0:',
+     '    if green is True and type(rc) is int:',
+     'test/evidence-check.py'),
+    ('CT-pin-twin-verdict-bool', CT,
+     '    if green is True and type(rc) is int and rc == 0:',
+     '    if green is True and rc == 0:',
+     'test/evidence-check.py'),
+    # CT-pin-twin-forged left ROW_KEYS refusing hollow_*/pin_twin; bypass ROW_KEYS for those keys
+    ('CT-pin-twin-forged-admit', CT,
+     '            if k not in ROW_KEYS and ("hollow" in k.lower() or k == "pin_twin"):\n'
+     '                raise Finding(f"row {i} has unknown key {k!r}: the hollow twin\'s verdict at the pin "\n'
+     '                              "is the engine\'s, measured by derive\'s pin and held by the run; "\n'
+     '                              "drop the key: no row writes hollow_green or hollow_rc for itself")\n'
+     '            if k not in ROW_KEYS:',
+     '            if k not in ROW_KEYS and not ("hollow" in k.lower() or k == "pin_twin"):',
+     'test/evidence-check.py'),
+
+    # --- H3 rows audit, slice 1a (bin/derive.py, bin/review.py, bin/wire.py, bin/census.py) ---
+    # DV-pytest-cfg dropped dedicated pytest config files and pyproject [tool.pytest] together; isolate each
+    ('DV-pytest-cfg-file', DV,
+     '        if cfg or "[tool.pytest" in pyproject:',
+     '        if "[tool.pytest" in pyproject:',
+     'bin/derive.py --selftest'),
+    ('DV-pytest-cfg-pyproject', DV,
+     '        if cfg or "[tool.pytest" in pyproject:',
+     '        if cfg:',
+     'bin/derive.py --selftest'),
+    # DV-scripts-shape dropped non-string and blank script filtering together; isolate each
+    ('DV-scripts-shape-type', DV,
+     '                if isinstance(scripts.get(s), str) and scripts[s].strip():',
+     '                if scripts.get(s) is not None and str(scripts[s]).strip():',
+     'bin/derive.py --selftest'),
+    ('DV-scripts-shape-blank', DV,
+     '                if isinstance(scripts.get(s), str) and scripts[s].strip():',
+     '                if isinstance(scripts.get(s), str):',
+     'bin/derive.py --selftest'),
+    # DV-seat-shape dropped --seat and --reviewer validation together; isolate each
+    ('DV-seat-shape-seat', DV,
+     '        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):',
+     '        if not NAME_RE.fullmatch(reviewer):',
+     'bin/derive.py --selftest'),
+    ('DV-seat-shape-reviewer', DV,
+     '        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):',
+     '        if not NAME_RE.fullmatch(seat):',
+     'bin/derive.py --selftest'),
+    # DV-derived-ids died only in derive.py's own constant-set check; test via contract.py's consumer arm
+    ('DV-derived-ids-consumer', DV,
+     'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
+     'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.check",',
+     'test/evidence-check.py'),
+    # RV-verdict-pack-req fell into exp_cand != cand refusal; set exp_cand = cand so unpacked candidate signs
+    ('RV-verdict-pack-req-admit', RV,
+     '        if not pack_p or not os.path.isfile(pack_p):\n'
+     '            raise Refused(\n'
+     '                f"no review pack rendered for current candidate {cand[:12]} on task "\n'
+     '                f"{task!r}; run review.py pack <attempt> first or pass --attempt"\n'
+     '            )\n'
+     '        exp_cand = _pack_candidate(pack_p)',
+     '        if not pack_p or not os.path.isfile(pack_p):\n'
+     '            exp_cand = cand\n'
+     '        else:\n'
+     '            exp_cand = _pack_candidate(pack_p)'),
+    # RV-sig-malformed left ssh-keygen refusing b"not a signature"; let decode errors escape unhandled
+    ('RV-sig-malformed-uncaught', RV,
+     '    except (ValueError, TypeError) as e:\n'
+     '        return (f"its signature does not decode ({type(e).__name__}: "',
+     '    except OSError as e:\n'
+     '        return (f"its signature does not decode ({type(e).__name__}: "'),
+    # WR-replay-once disabled exact-name and renamed-same-id replay checks together; isolate each
+    ('WR-replay-once-id', WR,
+     '        if os.path.exists(os.path.join(held, name)) or \\\n'
+     '                any(f.endswith("-" + doc["id"] + ".json") for f in os.listdir(held)):',
+     '        if os.path.exists(os.path.join(held, name)):'),
+    ('WR-replay-once-name', WR,
+     '        if os.path.exists(os.path.join(held, name)) or \\\n'
+     '                any(f.endswith("-" + doc["id"] + ".json") for f in os.listdir(held)):',
+     '        if any(f.endswith("-" + doc["id"] + ".json") for f in os.listdir(held)):'),
+    # WR-peer-verify disabled cryptographic verification and principal-to-sender binding together; isolate each
+    ('WR-peer-verify-sig', WR,
+     '            if r.returncode == 0 and ident == sender:\n'
+     '                return None',
+     '            if ident == sender:\n'
+     '                return None'),
+    ('WR-peer-verify-sender', WR,
+     '            if r.returncode == 0 and ident == sender:\n'
+     '                return None',
+     '            if r.returncode == 0:\n'
+     '                return None'),
+    # CE-nolog dropped only the stderr suffix while still refusing; admit when OPERATOR_CENSUS_LOG is unset
+    ('CE-nolog-refuse', CE,
+     '    if not ok:',
+     '    if not ok and log:'),
+    # CE-zcode-review-door dropped review.py and wire.py together; isolate each
+    ('CE-zcode-review-door-review', CE,
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "wire.py")'),
+    ('CE-zcode-review-door-wire', CE,
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py")'),
+
+    # --- H3 rows audit, slice 1a (bin/fixtures.py, bin/lint-spawn.py, bin/panel.py, bin/broker.py) ---
+    # FX-tamper fell into ok != checks refusal; force verdicts[row] = True so tampered content reads green
+    ('FX-tamper-verdict', FX,
+     '                verdicts[row] = "green" in r.stdout',
+     '                verdicts[row] = True',
+     'bin/fixtures.py --first-level'),
+    # FX-receipt sabotaged arm A unconditionally; isolate logged body and x-api-key receipt checks
+    ('FX-receipt-body', FX,
+     '            if rows and rows[0].get("body") == body and \\\n'
+     '                    rows[0].get("headers", {}).get("x-api-key") == "fx-key":',
+     '            if rows and rows[0].get("headers", {}).get("x-api-key") == "fx-key":'),
+    ('FX-receipt-key', FX,
+     '            if rows and rows[0].get("body") == body and \\\n'
+     '                    rows[0].get("headers", {}).get("x-api-key") == "fx-key":',
+     '            if rows and rows[0].get("body") == body:'),
+    # LS-quotes dropped single-quote and double-quote stripping together; isolate each
+    ('LS-quotes-single', LS,
+     'w = word.replace("\'", "").replace(\'"\', "")\n    if not w or w.startswith("-")',
+     'w = word.replace(\'"\', "")\n    if not w or w.startswith("-")'),
+    ('LS-quotes-double', LS,
+     'w = word.replace("\'", "").replace(\'"\', "")\n    if not w or w.startswith("-")',
+     'w = word.replace("\'", "")\n    if not w or w.startswith("-")'),
+    # LS-shapes only mutated the selftest's SHAPES constant; omit "amp" inside cli_of()'s CLIS loop
+    ('LS-shapes-amp', LS,
+     '    for cli in CLIS:',
+     '    for cli in (c for c in CLIS if c != "amp"):'),
+    # PN-verb-whitelist crashed with TypeError on VERB_ARGV.get("gc") == None; actually register gc
+    ('PN-verb-whitelist-gc', PN,
+     'VERB_ARGV = {',
+     'VERB_ARGV = {"gc": lambda b: ["gc", b["run"]],'),
+    # PN-hook-nofollow dropped O_NONBLOCK and symlink guards together; isolate FIFO non-blocking vs symlink refusal
+    ('PN-hook-nofollow-nonblock', PN,
+     '    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)',
+     '    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)'),
+    ('PN-hook-nofollow-symlink', PN,
+     '    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)\n'
+     '    for p in cands:\n'
+     '        if os.path.islink(p):\n'
+     '            continue',
+     '    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)\n'
+     '    for p in cands:\n'
+     '        if False:\n'
+     '            continue'),
+    # BK-attempt-precap dropped input-token, output-token and USD pre-flight caps together; isolate each
+    ('BK-attempt-precap-in', BK,
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):',
+     '            if (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):'),
+    ('BK-attempt-precap-out', BK,
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):',
+     '            if (cap and prev_in >= cap) or (usd_cap > 0 and prev_usd >= usd_cap):'),
+    ('BK-attempt-precap-usd', BK,
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):',
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap):'),
+    # BK-usage-count-finite dropped finiteness and ceiling together (BK-usage-count-ceiling isolates ceiling);
+    # isolate math.isfinite(v) alone
+    ('BK-usage-count-finite-only', BK,
+     'return min(int(v), USAGE_CEILING) if math.isfinite(v) else USAGE_CEILING',
+     'return min(int(v), USAGE_CEILING)'),
 ]

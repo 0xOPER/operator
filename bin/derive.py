@@ -591,6 +591,11 @@ def selftest():
         # a broken package.json is no finding: nothing is derived from it
         r = repo_of({"package.json": "{not json"})
         check(ids(r) == [], "D a package.json that doesn't parse derives nothing")
+        # non-string or blank package.json scripts derive nothing
+        r = repo_of({"package.json": json.dumps({"scripts": {"lint": 123}})})
+        check(ids(r) == [], f"D a non-string package.json script derives nothing: {ids(r)}")
+        r = repo_of({"package.json": json.dumps({"scripts": {"lint": "   "}})})
+        check(ids(r) == [], f"D a blank package.json script derives nothing: {ids(r)}")
         # cargo and go: the suite, and the linter each toolchain ships
         r = repo_of({"Cargo.toml": "[package]\nname = 'x'\n"})
         check(ids(r) == ["cargo.test", "lint.cargo"], f"E a cargo tree: {ids(r)}")

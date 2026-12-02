@@ -3672,6 +3672,11 @@ deps = ["tests.frozen"]
         'oracle = ["tests"]', 'oracle = ["tests"]\nevidence = "author-reachable"', 1)))
     check(r.returncode == 1 and "SEALED" in r.stderr,
           f"D mislabeling an oracle row refuses: {r.stderr}")
+    r = run_verb("validate", prog(SOUND + '\n[[row]]\nid = "bor"\nstage = "s"\ndesc = "d"\n'
+                                  'kind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "true"\n'
+                                  'oracle_from = "tests.frozen"\nevidence = "author-reachable"\n'))
+    check(r.returncode == 1 and "SEALED" in r.stderr,
+          f"D mislabeling an oracle_from row refuses: {r.stderr}")
     r = run_verb("validate", prog(SOUND.replace(
         'kind = "run"', 'kind = "run"\nevidence = "human"', 1)))
     check(r.returncode == 1 and "ruling" in r.stderr,
@@ -3771,6 +3776,19 @@ deps = ["tests.frozen"]
         rc7s, why7s = tsv_check(row7, tmp7, r7, head_sym)
         check(rc7s == 1 and "symlink" in why7s,
               f"D7b symlink tsv refused: rc={rc7s} {why7s}")
+        # D7c a symlinked tsv pointing at a valid external 3-column tsv still refuses
+        ext7 = os.path.join(tmp7, "valid.tsv")
+        with open(ext7, "w") as f:
+            f.write("a\tb\tc\n")
+        os.unlink(os.path.join(r7, "out.tsv"))
+        os.symlink(ext7, os.path.join(r7, "out.tsv"))
+        subprocess.run(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
+        subprocess.run(["git", "-C", r7, "commit", "-qm", "sym-valid"], capture_output=True, env=e7)
+        head_sym_ok = subprocess.run(["git", "-C", r7, "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, env=e7).stdout.strip()
+        rc7v, why7v = tsv_check(row7, tmp7, r7, head_sym_ok)
+        check(rc7v == 1,
+              f"D7c symlink to valid external tsv refused: rc={rc7v} {why7v}")
     finally:
         shutil.rmtree(tmp7, ignore_errors=True)
     # D6b control validation and hollow sealed oracle_from refusal
@@ -4058,6 +4076,10 @@ deps = ["tests.frozen"]
     check(label_of(eff_c["by_id"]["sl"]) == "sealed"
           and effective_label_of(eff_c, "sl") == "author-reachable",
           "H2d effective_label_of computes weakest-link provenance across deps")
+    check(label_of({"kind": "run", "driver": "external", "evidence": REVIEWED_ONLY}) == REVIEWED_ONLY,
+          "H2e label_of honors an explicit reviewed-only label")
+    check(label_of({"kind": "run", "oracle": ["tests"]}) == "sealed",
+          "H2f label_of defaults an oracle row without an evidence key to sealed")
     ok_ebf = 'schema = 2\n[[row]]\nid = "a"\nstage = "s"\ndesc = "real check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "grep -qx v2 src/new.py"\nexpect_base_fail = true\n[[row]]\nid = "ext"\nstage = "s"\ndesc = "external review row"\nkind = "run"\ndriver = "external"\nseat = "x"\nreviewer = "y"\n'
     r_ebf = run_verb("lint", prog(ok_ebf))
     check(r_ebf.returncode == 0 and "findings=0" in r_ebf.stdout and "unanchored=0" in r_ebf.stdout,
