@@ -4995,4 +4995,10 @@ NEUTERS = [
      '               for ln in lines[1:]):',
      '        if any(ln.lower().startswith((b"content-length:",))\n'
      '               for ln in lines[1:]):'),
+    # --- H3 rows audit, slice 1a (finding 16: bin/contract.py) ---
+    # CT-exist-ways-out only altered the refusal text and kept rc=1; keep the sentence and
+    # turn the verdict green so an existence-class row that measured nothing reaches the gate accepted
+    ("CT-exist-ways-out-rc", CT,
+     '        rc, note = 1, f"\\n[contract] {EXIST_CLASS}\\n".encode("utf-8")',
+     '        rc, note = 0, f"\\n[contract] {EXIST_CLASS}\\n".encode("utf-8")'),
 ]

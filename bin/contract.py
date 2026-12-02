@@ -4469,6 +4469,20 @@ deps = ["tests.frozen"]
             os.environ["CALL_LOG_FILE"] = old_cl11
         shutil.rmtree(tmp11, ignore_errors=True)
 
+    # K12 existence-class anchor refusal (rows audit finding 16): a green expect_base_fail
+    # row whose hollow twin stayed green (measured nothing) is refused as red (rc=1) and
+    # never reaches the gate as accepted or sealed; assert the refusal and label, never the note
+    e12_row = {"id": "exist.only", "kind": "run", "expect_base_fail": True}
+    rc12, facts12, _ = judge_twin(e12_row, 0, 0)
+    ev12 = result_evidence(e12_row, rc12, facts12)
+    p12_row = {"id": "exist.plain", "kind": "run"}
+    rc12_p, facts12_p, _ = judge_twin(p12_row, 0, 0)
+    ev12_p = result_evidence(p12_row, rc12_p, facts12_p)
+    check(rc12 == 1 and facts12 == {"twin": TWIN_GREEN} and ev12 != "sealed"
+          and rc12_p == 0 and ev12_p == REVIEWED_ONLY and ev12_p != "sealed",
+          "K12 existence-class row that measured nothing is refused red and never sealed: "
+          f"ebf=({rc12},{facts12},{ev12}) plain=({rc12_p},{facts12_p},{ev12_p})")
+
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
 
