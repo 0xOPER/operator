@@ -233,6 +233,10 @@ def policy(prog, hosts, seat=None):
     allowed_set = set(allowed)
     lines += [f"pin {m.group(1)} {m.group(5)} {m.group(6)}" for p in reach["pins"]
               if env_mod.pin_ok(p) and (m := PIN_RE.fullmatch(p)) and m.group(1) in allowed_set]
+    if seat:
+        broken = log_break()
+        if broken:
+            lines.append(f"# {break_notice(broken)}")
     return lines
 
 
@@ -326,6 +330,26 @@ def logged(label):
         print(f"reach: call log did not verify ({broken}); ignoring that row and everything after it",
               file=sys.stderr)
     return rows
+
+
+def log_break():
+    """The first break's reason in the call log, or None when the log is absent,
+    unreadable, or verifies whole."""
+    path = _call_log_path()
+    if not path:
+        return None
+    try:
+        _, broken = verify_log(path)
+    except OSError:
+        return None
+    return broken
+
+
+def break_notice(broken):
+    """The one sentence naming a broken call log and its fix, shared by
+    allow(), policy() and the operator brief."""
+    return (f"the call log is broken ({broken}); post-break declarations are "
+            "not live; repair or rotate the call log before declaring hosts")
 
 
 def _row_epoch(text):
@@ -518,6 +542,9 @@ def allow(prog, seat, host, by="cli"):
     if covers(reach, host)[0]:
         raise Refused(f"{host} is already inside the charter's reach: nothing to declare")
     with declared_lock(prog):
+        broken = log_break()
+        if broken:
+            raise Void(break_notice(broken))
         live = declared_of(prog)
         for d in live:
             if d["seat"] == seat and d["host"] == host:
@@ -1321,6 +1348,60 @@ def selftest():
             check([d["host"] for d in declared_of(prog)] == ["ok-addr.example"]
                   and e_ok["host"] == "ok-addr.example",
                   f"A ordinary host name still declares and stays live: {e_ok}")
+            # F36 broken call log (M2-F36): allow() refuses as Void before writing
+            # the store or a row, naming the break and the fix; policy() writes the
+            # same sentence as a trailing `#` comment that egress-proxy load_policy
+            # still loads; a sound log declares as before with no comment.
+            f36log = os.path.join(vdir, "f36-broken.tsv")
+            os.environ["CALL_LOG_FILE"] = f36log
+            e_f36 = allow(prog, "w", "f36-ok1.example", by="op")
+            store_f36 = open(store_path, encoding="utf-8").read()
+            with open(f36log, "a", encoding="utf-8") as f:
+                f.write("\t".join([stamp(time.time()), "cBROKEN", "net-allow",
+                                   "host=bad.example,seat=w", "-", "-", "-", "0",
+                                   "BADPREV", "BADSHA"]) + "\n")
+            log_f36_broken = open(f36log, encoding="utf-8").read()
+            try:
+                allow(prog, "w", "f36-after.example", by="op")
+                f36_err = None
+            except Void as e:
+                f36_err = e
+            check(f36_err is not None and "row 2 hash mismatch" in str(f36_err)
+                  and "repair or rotate the call log before declaring hosts" in str(f36_err),
+                  f"F36 allow() refuses on a broken call log as Void naming break and fix: {f36_err!r}")
+            check(open(store_path, encoding="utf-8").read() == store_f36
+                  and open(f36log, encoding="utf-8").read() == log_f36_broken
+                  and e_f36["host"] == "f36-ok1.example",
+                  "F36 refused declaration leaves store and call log unchanged")
+            buf_f36 = io.StringIO()
+            with contextlib.redirect_stderr(buf_f36):
+                f36_live = declared_of(prog)
+                f36_pol = policy(prog, ["api.example.org"], seat="w")
+            want_comment = f"# {break_notice('row 2 hash mismatch')}"
+            check([d["host"] for d in f36_live] == ["f36-ok1.example"]
+                  and f36_pol[-1] == want_comment
+                  and any(ln.startswith("f36-ok1.example until ") for ln in f36_pol)
+                  and not any("f36-after.example" in ln for ln in f36_pol),
+                  f"F36 policy() on broken log ends with break comment and drops post-break hosts: {f36_pol}")
+            pol_file = os.path.join(vdir, "f36-policy")
+            with open(pol_file, "w", encoding="ascii") as f:
+                f.write("\n".join(f36_pol) + "\n")
+            rules_f36, pins_f36, setup_f36 = _proxy_mod().load_policy(pol_file)
+            rule_hosts = [r[0] for r in rules_f36]
+            check(setup_f36 is False and pins_f36 == {}
+                  and "api.example.org" in rule_hosts and "f36-ok1.example" in rule_hosts
+                  and not any(h.startswith("#") for h in rule_hosts),
+                  f"F36 egress-proxy load_policy ignores the trailing break comment: {rules_f36}")
+            f36good = os.path.join(vdir, "f36-good.tsv")
+            os.environ["CALL_LOG_FILE"] = f36good
+            e_g1 = allow(prog, "w", "f36-sound1.example", by="op")
+            e_g2 = allow(prog, "w", "f36-sound2.example", by="op")
+            pol_good = policy(prog, ["api.example.org"], seat="w")
+            check(log_break() is None and e_g1["host"] == "f36-sound1.example"
+                  and e_g2["host"] == "f36-sound2.example"
+                  and [d["host"] for d in declared_of(prog)] == ["f36-sound1.example", "f36-sound2.example"]
+                  and not any("call log is broken" in ln for ln in pol_good),
+                  f"F36 sound log declares as before with no break comment: {pol_good}")
         finally:
             if old_tok is None:
                 os.environ.pop("CALL_LOG_TOKEN", None)
