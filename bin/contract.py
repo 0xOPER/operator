@@ -2838,6 +2838,14 @@ def _is_unexercised_oracle_stat(cmd_s, oracle_list):
     return True
 
 
+def _is_git_repo(repo):
+    """True when `repo` is a git repository (main checkout, linked worktree whose
+    `.git` is a regular file, or bare repository), known to git itself (M2-F35)."""
+    if not repo or not os.path.isdir(repo):
+        return False
+    return sh(["git", "-C", repo, "rev-parse", "--git-dir"]).returncode == 0
+
+
 def _oracle_pin_findings(contract):
     """A missing oracle at the pin, named at lint with the fix (the second review's
     M3-F21: a template whose rows pin a `checks/` directory of the work repository
@@ -2845,7 +2853,7 @@ def _oracle_pin_findings(contract):
     work repo from the environment, as run does (CONTRACT_REPO, and the pin from
     CONTRACT_PIN else CONTRACT_TIP); without one there is nothing to check."""
     repo = os.environ.get("CONTRACT_REPO")
-    if not repo or not os.path.isdir(os.path.join(repo, ".git")):
+    if not _is_git_repo(repo):
         return []
     pin = _cli_pin(repo)
     commit = pin or (os.environ.get("CONTRACT_TIP") or "HEAD")
@@ -2917,7 +2925,7 @@ def cmd_lint(prog):
 
 def _cli_pin(repo):
     raw = os.environ.get("CONTRACT_PIN")
-    if not raw or not repo or not os.path.isdir(os.path.join(repo, ".git")):
+    if not raw or not _is_git_repo(repo):
         return None
     rp = sh(["git", "-C", repo, "rev-parse", "--verify", f"{raw}^{{commit}}"])
     return rp.stdout.strip() if rp.returncode == 0 and rp.stdout.strip() else raw
@@ -3823,6 +3831,52 @@ deps = ["tests.frozen"]
           and rc_braced == 0 and "findings=0" in out_braced,
           f"H2b2 lint refuses # $PROG control bypass and accepts braced ${{PROG}} control: "
           f"cmtb=({rc_cmtb},{out_cmtb!r}) braced=({rc_braced},{out_braced!r})")
+    # H2e (M2-F35) a linked git worktree (.git regular file, not a directory) lints with
+    # the same oracle-pin findings and resolves _cli_pin identically to the main repository
+    wt35_base = tempfile.mkdtemp(prefix="wt35.")
+    old35 = {k: os.environ.get(k) for k in ("CONTRACT_REPO", "CONTRACT_PIN")}
+    try:
+        main35 = os.path.join(wt35_base, "main")
+        wt35 = os.path.join(wt35_base, "linked")
+        os.makedirs(main35)
+        ge35 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        subprocess.run(["git", "-C", main35, "init", "-q"], check=True, capture_output=True, env=ge35)
+        with open(os.path.join(main35, "README.md"), "w") as f:
+            f.write("hi\n")
+        subprocess.run(["git", "-C", main35, "add", "-A"], check=True, capture_output=True, env=ge35)
+        subprocess.run(["git", "-C", main35, "commit", "-qm", "base"], check=True, capture_output=True, env=ge35)
+        pin35 = subprocess.run(["git", "-C", main35, "rev-parse", "HEAD"], check=True,
+                               capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", main35, "worktree", "add", "-q", "-b", "wt", wt35, "HEAD"],
+                       check=True, capture_output=True, env=ge35)
+        p35 = prog(
+            'schema = 2\n'
+            '[[row]]\nid = "report.write"\nstage = "s"\ndesc = "write"\nkind = "run"\nseat = "x"\n'
+            'reviewer = "y"\ncmd = "python3 -I checks/citations.py reports/r.md"\noracle = ["checks"]\n'
+            '[[row]]\nid = "report.check"\nstage = "s"\ndesc = "check"\nkind = "run"\nseat = "x"\n'
+            'reviewer = "y"\ncmd = "python3 -I checks/fetch_sources.py reports/r.md"\noracle = ["checks"]\n'
+        )
+        os.environ["CONTRACT_PIN"] = "HEAD"
+        os.environ["CONTRACT_REPO"] = main35
+        rc_m35, out_m35 = _lint_inproc(p35)
+        pin_m35 = _cli_pin(main35)
+        os.environ["CONTRACT_REPO"] = wt35
+        rc_w35, out_w35 = _lint_inproc(p35)
+        pin_w35 = _cli_pin(wt35)
+        check(os.path.isfile(os.path.join(wt35, ".git"))
+              and pin_m35 == pin35 and pin_w35 == pin35
+              and rc_m35 == 1 and rc_w35 == 1
+              and out_m35 == out_w35 and "findings=2" in out_w35,
+              f"H2e linked worktree lints with the same oracle-pin findings and pin as main repo: "
+              f"pin=({pin_m35},{pin_w35}) rc=({rc_m35},{rc_w35}) wt={out_w35!r}")
+    finally:
+        for k, v in old35.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(wt35_base, ignore_errors=True)
     dummy_or = (
         'schema = 2\n'
         '[[row]]\nid = "r1"\nstage = "s"\ndesc = "dummy"\nkind = "run"\nseat = "x"\nreviewer = "y"\n'
