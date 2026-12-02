@@ -354,8 +354,10 @@ def selftest():
         os.makedirs(outside)
         hollow_tree("grep -q foo a/../../ESCAPED.txt", work, "planted\n")
         check(not os.path.exists(os.path.join(base, "ESCAPED.txt"))
-              and _plant(work, "a/../../ESCAPED.txt", "x") is False,
-              "P1 inner .. is refused and writes nothing outside work")
+              and _plant(work, "a/../../ESCAPED.txt", "x") is False
+              and _plant(work, "a/../inside.txt", "x") is False
+              and not os.path.exists(os.path.join(work, "inside.txt")),
+              "P1 inner .. is refused and writes nothing outside or across work")
         os.symlink(outside, os.path.join(work, "link"))
         check(_plant(work, "link/escape.txt", "x") is False
               and not os.path.exists(os.path.join(outside, "escape.txt")),
