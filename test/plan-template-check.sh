@@ -77,9 +77,17 @@ SUBST="[ -n \"\$(cat src/x.py)\" ]"
 for hollow in 'test -s src/x.py' "$SUBST" 'grep -q . src/x.py' \
               'wc -c < src/x.py' 'true; test -s src/x.py'; do
   plan "$hollow"
-  if python3 -I "$LINT" "$B/plan.md" 2>/dev/null; then
+  if python3 -I "$LINT" "$B/plan.md" 2>"$B/err"; then
     echo "plan-bypass: the one-byte check passed ($hollow)"; exit 1
   fi
+  case "$hollow" in
+    "$SUBST")
+      grep -q 'needs one byte of a file' "$B/err" || { echo "plan-bypass: one-byte test shape not named ($hollow)"; exit 1; } ;;
+    'grep -q . src/x.py')
+      grep -q 'needs one line of a file' "$B/err" || { echo "plan-bypass: one-byte grep shape not named ($hollow)"; exit 1; } ;;
+    'wc -c < src/x.py')
+      grep -q 'only reads a path and exits 0' "$B/err" || { echo "plan-bypass: one-byte reader shape not named ($hollow)"; exit 1; } ;;
+  esac
 done
 # a plan of two goals with the second hollowed reds the lint, and the reason names the
 # second goal (the review's F19: only first.goal used to be tested)
@@ -229,6 +237,28 @@ if python3 -I "$L" d.md 2>d.err; then
   echo "plan-measure: the unmeasured check passed"; exit 1
 fi
 grep -q "not measured, and an unmeasured check is never passed" d.err
+# shape guards whose checks FAIL hollow_green inside the room: each must refuse with
+# rc 1 on its own (never relying on needs_jail or hollow_green)
+m 'true; python3 -m unittest tests.nonexistent' e.md
+if python3 -I "$L" e.md 2>e.err; then
+  echo "plan-measure: the trivial-head check passed"; exit 1
+fi
+m 'python3 -m unittest tests.nonexistent && echo ok' f.md
+if python3 -I "$L" f.md 2>f.err; then
+  echo "plan-measure: the trivial-tail check passed"; exit 1
+fi
+m 'env && test -s /nonexistent/file' g.md
+if python3 -I "$L" g.md 2>g.err; then
+  echo "plan-measure: the one-byte test -s check passed"; exit 1
+fi
+m 'grep -q . /nonexistent/file' h.md
+if python3 -I "$L" h.md 2>h.err; then
+  echo "plan-measure: the one-byte grep -q check passed"; exit 1
+fi
+m 'wc -c /nonexistent/file' i.md
+if python3 -I "$L" i.md 2>i.err; then
+  echo "plan-measure: the one-byte reader check passed"; exit 1
+fi
 ROOM2
 if ! bwrap "${JARGS[@]}" --ro-bind "$B" /scratch "${RO[@]}" -- /bin/sh /scratch/room2.sh; then
   echo "plan-measure: a measured refusal did not hold inside the room"
@@ -284,6 +314,33 @@ if bwrap "${JARGS[@]}" --ro-bind "$S" /sab "${RO[@]}" -- /bin/sh -c \
 fi
 if ! grep -qF "the hollowed check 'test -f src/works' still passed the lint in g.one" "$S/err"; then
   echo "plan-forge: the existence hollow was not the one that failed the forge"; cat "$S/err"; rm -rf "$S"; exit 1
+fi
+rm -rf "$S"
+# the same for the always-true hollow alone: against a lint that blesses only "true"
+# (leaving existence, one-byte shapes, and measurement of other commands whole), a planted
+# "true" must still fail the forge
+S=$(mktemp -d)
+cp "$ROOT/profiles/templates/plan/checks/"*.py "$S/"
+printf '# P\n\n## g.one\n\ndesc: x\ncheck: %senv PYTHONPATH=. python3 -m unittest tests.test_one%s\n' \
+  "$tick" "$tick" > "$S/plan.md"
+python3 -I - "$S/goals_lint.py" <<'PY' || { echo "plan-forge: the true sabotage did not take"; rm -rf "$S"; exit 1; }
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+t_old = 'TRIVIAL = {"true", '
+h_old = '    hollow_tree(cmd, work, body)\n'
+assert text.count(t_old) == 1, t_old
+assert text.count(h_old) == 1, h_old
+text = text.replace(t_old, 'TRIVIAL = {')
+text = text.replace(h_old, '    if cmd == "true":\n        return False\n' + h_old)
+open(path, "w", encoding="utf-8").write(text)
+PY
+if bwrap "${JARGS[@]}" --ro-bind "$S" /sab "${RO[@]}" -- /bin/sh -c \
+     "python3 -I /sab/goals_forge.py /sab/plan.md --plant-forge" 2>"$S/err"; then
+  echo "plan-forge: a 'true' hollow passed a lint that blesses it"; rm -rf "$S"; exit 1
+fi
+if ! grep -qF "the hollowed check 'true' still passed the lint in g.one" "$S/err"; then
+  echo "plan-forge: the 'true' hollow was not the one that failed the forge"; cat "$S/err"; rm -rf "$S"; exit 1
 fi
 rm -rf "$S"
 # the same for the one-byte hollows alone: against a lint that reads no one-byte shape

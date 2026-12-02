@@ -404,6 +404,27 @@ def selftest():
               f"O1 --only g.one skips measuring sibling g.two: rc={rc_o1} ran={os.path.exists(marker)}")
         check(rc_o2 == 1, f"O1b unknown --only goal refuses: rc={rc_o2}")
         check(rc_o3 == 1, f"O1c --only still lints the whole plan's shape: rc={rc_o3}")
+
+        # E1 existence_class catches test/[ directly and main() refuses them even when
+        # hollow_green does not pass (test -d fails on a file planted by hollow_tree)
+        check(existence_class("test -f src/x.py") is True
+              and existence_class("[ -e src/x.py ]") is True
+              and existence_class("test -f src/x.py && python3 -m unittest tests.test_a") is False,
+              "E1 existence_class recognizes bare test/[ and admits chained work")
+        p_ex1 = os.path.join(base, "exist1.md")
+        p_ex2 = os.path.join(base, "exist2.md")
+        with open(p_ex1, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.ex\n\ndesc: exist\ncheck: `test -d src/x.py`\n")
+        with open(p_ex2, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.ex\n\ndesc: exist\ncheck: `[ -d src/x.py ]`\n")
+        globals()["in_check_jail"] = lambda *_a, **_k: True
+        try:
+            rc_e1 = main(["goals_lint.py", p_ex1])
+            rc_e2 = main(["goals_lint.py", p_ex2])
+        finally:
+            globals()["in_check_jail"] = real_jail
+        check(rc_e1 == 1 and rc_e2 == 1,
+              f"E1b main refuses existence checks that fail hollow_green: rc={rc_e1},{rc_e2}")
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")

@@ -4679,4 +4679,39 @@ NEUTERS = [
      '            if hit is None:\n'
      '                continue',
      'test/citation-seal-check.sh'),
+
+    # --- H3 rows audit, slice 1c (plan template: goals_lint.py, goals_forge.py) ---
+    # isolate the measured-green refusal branch (if measured:) from hollow_green and not-measured
+    ('PL-measured-branch', PL2,
+     '                if measured:',
+     '                if False:',
+     'test/plan-template-check.sh'),
+    # PL-forge-hollow broke the healthy path; drop only "true" and prove the forge catches a lint blessing "true"
+    ('PL-forge-true', PL,
+     'HOLLOWS = ("true", "test -f src/works") + ONE_BYTE',
+     'HOLLOWS = ("test -f src/works",) + ONE_BYTE',
+     'test/plan-template-check.sh'),
+    # PL-existence died only on stderr grep and sabotage string-match; refuse in goals_lint --selftest
+    ('PL-existence-refuse', PL2,
+     '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")',
+     '    return False and bool(toks)'),
+    # PL-lint-begins died only on stderr grep outside the jail; drop single-word TRIVIAL head alone
+    ('PL-lint-begins-refuse', PL2,
+     '            if low.split() and (low.split()[0].rstrip(";") in TRIVIAL\n'
+     '                                or " ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
+     '            if low.split() and (" ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
+     'test/plan-template-check.sh'),
+    # PL-one-byte-shapes died only on sabotage string-match; isolate each of the three one_byte_shape branches
+    ('PL-one-byte-test', PL2,
+     '        if name in ("test", "[") and not why:',
+     '        if False:',
+     'test/plan-template-check.sh'),
+    ('PL-one-byte-grep', PL2,
+     '        elif name in ("grep", "egrep", "fgrep") and "q" in "".join(',
+     '        elif False and name in ("grep", "egrep", "fgrep") and "q" in "".join(',
+     'test/plan-template-check.sh'),
+    ('PL-one-byte-reader', PL2,
+     '        elif name in READERS and not why:',
+     '        elif False:',
+     'test/plan-template-check.sh'),
 ]
