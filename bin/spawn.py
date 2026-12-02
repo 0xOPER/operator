@@ -1680,6 +1680,63 @@ def ro_binds(attempt, meta):
     return [x for p in paths for x in ("--ro-bind", p, p)]
 
 
+_CLI_PREFIX_FIX = ("set OPERATOR_CLI_DIR to a dedicated prefix of the engine's own "
+                   "(an nvm prefix, or a directory made for it), given as its real path")
+
+
+def cli_prefix_refusal(prefix, prog=None, homes=None, walk=True):
+    """Why OPERATOR_CLI_DIR may not be bound whole, read-only, at /opt/cli in
+    every adapter jail, or None when it may (M2-F19). The prefix is a host path
+    the engine binds into every jail, so it meets the read law on its literal
+    and its resolved path: never /, a system path or subtree, a container
+    socket, a room root, a credential or SSH directory, a home or anything above
+    one, another user's home, a link anywhere on the path, or a FIFO, socket or
+    foreign mount inside it; and never at, inside or above the engine's state
+    (operator_home()), its own tree (ROOT), the program or any other configured
+    engine root. Unlike read_refusal it does not refuse /opt (the prefix binds
+    at /opt/cli, not at its own host path) and leaves OPERATOR_CLI_DIR itself
+    out of engine_roots() so a dedicated prefix does not cross itself. Every
+    refusal names the fix."""
+    import environment as env_mod
+    import team as team_mod
+    if not isinstance(prefix, str) or not prefix.startswith("/"):
+        return f"OPERATOR_CLI_DIR {prefix!r} is not an absolute host path: {_CLI_PREFIX_FIX}"
+    p = os.path.normpath(prefix)
+    if p != prefix or "//" in prefix:
+        return (f"OPERATOR_CLI_DIR {prefix!r}: write it as one clean absolute path; "
+                f"{_CLI_PREFIX_FIX}")
+    cands = (p, os.path.realpath(p))
+    if any(c in env_mod.SYSTEM_PATHS or env_mod.in_subtree(c, env_mod.SYSTEM_TREES)
+           for c in cands):
+        return (f"OPERATOR_CLI_DIR {prefix!r} is a system path (the host's own tree, "
+                f"never bound into a jail): {_CLI_PREFIX_FIX}")
+    if any(c.rsplit("/", 1)[-1].endswith(".sock") or any(s in c for s in env_mod.SOCKETS)
+           for c in cands):
+        return f"OPERATOR_CLI_DIR {prefix!r} is a container socket: {_CLI_PREFIX_FIX}"
+    # the prefix is checked as a host path the engine binds, not as a seat's read:
+    # leave OPERATOR_CLI_DIR itself out of engine_roots() so a dedicated prefix
+    # passes that one question while every other engine root still refuses
+    roots = team_mod.engine_roots(include_cli=False) + (
+        (os.path.realpath(prog),) if prog else ())
+    if any(team_mod.crosses_engine(c, roots) for c in cands):
+        return (f"OPERATOR_CLI_DIR {prefix!r} touches the engine's own state, tree or "
+                f"program (or holds one of them): {_CLI_PREFIX_FIX}")
+    why = env_mod.room_refusal(prefix)
+    if why:
+        return f"OPERATOR_CLI_DIR {why}; {_CLI_PREFIX_FIX}"
+    why = env_mod._credential_home_link_refusal(prefix, homes, links=False)
+    if why:
+        return f"OPERATOR_CLI_DIR {why}; {_CLI_PREFIX_FIX}"
+    why = env_mod._path_link_refusal(prefix)
+    if why:
+        return f"OPERATOR_CLI_DIR {why}; {_CLI_PREFIX_FIX}"
+    if walk and os.path.isdir(p):
+        held = env_mod.read_root_refusal(p)
+        if held:
+            return f"OPERATOR_CLI_DIR {prefix!r} {held}; {_CLI_PREFIX_FIX}"
+    return None
+
+
 def clone_for(attempt, meta):
     """Whether this attempt's worker may write its repository's .git: the writable
     clone (docs/charter.md section 5). A shell-class feature, asked for by the
@@ -2466,14 +2523,19 @@ def cmd_adapter(attempt, timeout):
                     "exec /engine/run-adapter.sh \"$@\"\n")
         broker_argv = ["/bin/sh", "/w/compiled/run-with-relay.sh", *argv]
     # the CLI tree: the operator names where the adapter binaries live
-    # (OPERATOR_CLI_DIR, a prefix whose bin/ holds them -- an nvm prefix, a
-    # /usr/local). It binds READ-ONLY into the jail and joins the PATH; the
-    # jail's own /usr stays the engine's, not the host's CLI mix.
+    # (OPERATOR_CLI_DIR, a dedicated prefix whose bin/ holds them -- an nvm
+    # prefix or a directory made for it, never /, a system path, a home, a link
+    # or anything holding the engine's state; M2-F19). It binds READ-ONLY into
+    # the jail and joins the PATH; the jail's own /usr stays the engine's, not
+    # the host's CLI mix.
     cli_dir = os.environ.get("OPERATOR_CLI_DIR")
     cli_bins = ""
     if cli_dir:
         if not os.path.isdir(os.path.join(cli_dir, "bin")):
             raise Void(f"OPERATOR_CLI_DIR {cli_dir!r} carries no bin/")
+        why = cli_prefix_refusal(cli_dir, meta.get("prog"))
+        if why:
+            raise Refused(why)
         extra_binds += ["--ro-bind", cli_dir, "/opt/cli"]
         cli_bins = "/opt/cli/bin:"
     door = env_door(attempt, meta)
@@ -5392,6 +5454,182 @@ def selftest():
             else:
                 os.environ["OPERATOR_HOME"] = old_home_q
 
+        # Q2 the CLI prefix meets the read law (M2-F19): OPERATOR_CLI_DIR binds
+        # whole at /opt/cli in every adapter jail, so it must refuse /, every
+        # system path or subtree, a home or anything above one, a credential or
+        # SSH directory, another user's home, any link on its path, a FIFO or
+        # socket inside it, and anything touching the engine's state, tree or
+        # program -- while a dedicated prefix (including one inside the user's
+        # own home, the CI runner's layout, and even while OPERATOR_CLI_DIR is
+        # itself an engine root) passes. Refusals fire before any jail is built
+        q2_root = tempfile.mkdtemp(prefix="spawn-cli.")
+        old_q2 = {_k: os.environ.get(_k) for _k in ("OPERATOR_HOME", "OPERATOR_CLI_DIR",
+                                                    "OPERATOR_ADAPTERS", "OPERATOR_BROKER",
+                                                    "OPERATOR_CREDENTIAL")}
+        try:
+            import socket as _sock_mod
+            import team as team_mod
+            q2_local = os.path.join(q2_root, "local")
+            os.makedirs(os.path.join(q2_local, "bin"))
+            q2_state = os.path.join(q2_local, "state", "operator")
+            os.makedirs(os.path.join(q2_state, "signers"))
+            os.environ["OPERATOR_HOME"] = q2_state
+            os.environ.pop("OPERATOR_CLI_DIR", None)
+            os.environ.pop("OPERATOR_BROKER", None)
+            os.environ["OPERATOR_CREDENTIAL"] = "fixture-key"
+            rdq2, _, _ = _world(q2_state, "q2-cli", {"src/a.py": "v=1\n"})
+            progq2 = _program(q2_state, "q2prog")
+            aq2 = build_attempt(rdq2, "w", ["src/**"], "integration/R",
+                                "q2-cli", "impl", progq2, ["w", "r"])
+            adpt_q2 = os.path.join(q2_root, "adapters")
+            os.makedirs(adpt_q2)
+            with open(os.path.join(adpt_q2, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'argv = ["true"]\n')
+            os.environ["OPERATOR_ADAPTERS"] = adpt_q2
+
+            q2_ded = os.path.join(q2_root, "dedicated")
+            os.makedirs(os.path.join(q2_ded, "bin"))
+            q2_nobin = os.path.join(q2_root, "nobin")
+            os.makedirs(q2_nobin)
+            q2_link = os.path.join(q2_root, "cli-link")
+            os.symlink(q2_ded, q2_link)
+            q2_parent = os.path.join(q2_root, "real-parent")
+            q2_sub = os.path.join(q2_parent, "cli")
+            os.makedirs(os.path.join(q2_sub, "bin"))
+            q2_plink = os.path.join(q2_root, "parent-link")
+            os.symlink(q2_parent, q2_plink)
+            q2_usr_link = os.path.join(q2_root, "usr-link")
+            os.symlink("/usr/local", q2_usr_link)
+            q2_fifo = os.path.join(q2_root, "with-fifo")
+            os.makedirs(os.path.join(q2_fifo, "bin"))
+            os.mkfifo(os.path.join(q2_fifo, "pipe"))
+            q2_sock = os.path.join(q2_root, "with-sock")
+            os.makedirs(os.path.join(q2_sock, "bin"))
+            _s1 = _sock_mod.socket(_sock_mod.AF_UNIX, _sock_mod.SOCK_STREAM)
+            _s1.bind(os.path.join(q2_sock, ".s.PGSQL.5432"))
+            _s1.close()
+            q2_sock2 = os.path.join(q2_root, "with-sock2")
+            os.makedirs(os.path.join(q2_sock2, "bin"))
+            _s2 = _sock_mod.socket(_sock_mod.AF_UNIX, _sock_mod.SOCK_STREAM)
+            _s2.bind(os.path.join(q2_sock2, "s.sock"))
+            _s2.close()
+
+            # (1) engine state, tree, program, and the engine-root self-exclusion
+            w_st = cli_prefix_refusal(q2_local, progq2)
+            check(w_st and "state" in w_st and "dedicated prefix" in w_st,
+                  f"Q2 prefix holding OPERATOR_HOME refuses naming state and fix: {w_st!r}")
+            check(cli_prefix_refusal(q2_state, progq2) and "state" in cli_prefix_refusal(q2_state, progq2),
+                  "Q2 OPERATOR_HOME itself refuses")
+            check(cli_prefix_refusal(ROOT, progq2) is not None, "Q2 engine ROOT refuses")
+            check(cli_prefix_refusal(progq2, progq2) is not None, "Q2 program dir refuses")
+            os.environ["OPERATOR_CLI_DIR"] = q2_ded
+            check(team_mod.crosses_engine(os.path.realpath(q2_ded)),
+                  "Q2 a dedicated OPERATOR_CLI_DIR is an engine root for a seat's read")
+            check(cli_prefix_refusal(q2_ded, progq2) is None,
+                  f"Q2 yet passes cli_prefix_refusal itself: {cli_prefix_refusal(q2_ded, progq2)!r}")
+            os.environ["OPERATOR_CLI_DIR"] = q2_state
+            check(cli_prefix_refusal(q2_state, progq2) is not None,
+                  "Q2 setting OPERATOR_CLI_DIR to OPERATOR_HOME still refuses")
+            os.environ.pop("OPERATOR_CLI_DIR", None)
+
+            # (2) system paths, subtrees, rooms, relative/unclean paths
+            for spath in ("/", "/usr", "/usr/local", "/etc", "/etc/ssl", "/var", "/bin",
+                          "/sbin", "/lib", "/boot", "/proc", "/sys", "/dev", "/run"):
+                w_sys = cli_prefix_refusal(spath, progq2, walk=False)
+                check(w_sys and "system path" in w_sys and "dedicated prefix" in w_sys,
+                      f"Q2 system path {spath} refuses: {w_sys!r}")
+            check(cli_prefix_refusal(q2_usr_link, progq2, walk=False)
+                  and "system path" in cli_prefix_refusal(q2_usr_link, progq2, walk=False),
+                  "Q2 symlink resolving to /usr/local refuses as system path")
+            check(cli_prefix_refusal("/tmp", progq2, walk=False) is not None,
+                  "Q2 room root /tmp refuses")
+            check(cli_prefix_refusal("relative/cli", progq2, walk=False) is not None
+                  and cli_prefix_refusal(q2_ded + "/", progq2, walk=False) is not None,
+                  "Q2 relative and unclean prefixes refuse")
+
+            # (3) homes, ancestors, credentials, other user's home, and CI runner layout
+            fake_users = os.path.join(q2_root, "users")
+            fake_home = os.path.join(fake_users, "alice")
+            other_home = os.path.join(fake_users, "bob")
+            runner_cli = os.path.join(fake_home, "work", "_temp", "cli")
+            os.makedirs(os.path.join(runner_cli, "bin"))
+            os.makedirs(os.path.join(other_home, "cli", "bin"))
+            fake_homes = [(os.getuid(), fake_home), (os.getuid() + 1, other_home)]
+            w_h = cli_prefix_refusal(fake_home, progq2, homes=fake_homes, walk=False)
+            check(w_h and "home directory" in w_h, f"Q2 $HOME refuses: {w_h!r}")
+            w_hp = cli_prefix_refusal(fake_users, progq2, homes=fake_homes, walk=False)
+            check(w_hp and "home directory" in w_hp, f"Q2 $HOME/.. refuses: {w_hp!r}")
+            w_ssh = cli_prefix_refusal(os.path.join(fake_home, ".ssh"), progq2,
+                                       homes=fake_homes, walk=False)
+            w_gh = cli_prefix_refusal(os.path.join(fake_home, ".config", "gh"), progq2,
+                                      homes=fake_homes, walk=False)
+            check(w_ssh and "credential" in w_ssh and w_gh and "credential" in w_gh,
+                  f"Q2 credential dirs refuse: {w_ssh!r} / {w_gh!r}")
+            w_oh = cli_prefix_refusal(os.path.join(other_home, "cli"), progq2,
+                                      homes=fake_homes, walk=False)
+            check(w_oh and "another user's home" in w_oh,
+                  f"Q2 another user's home refuses: {w_oh!r}")
+            check(cli_prefix_refusal(runner_cli, progq2, homes=fake_homes) is None,
+                  "Q2 dedicated prefix inside own home passes")
+            check(cli_prefix_refusal("/home/runner/work/_temp/cli", progq2,
+                                     homes=[(os.getuid(), "/home/runner")], walk=False) is None,
+                  "Q2 CI runner layout (/home/runner/work/_temp/cli) passes")
+            real_home = os.path.expanduser("~")
+            if real_home.startswith("/") and real_home != "/":
+                check(cli_prefix_refusal(real_home, progq2, walk=False) is not None,
+                      f"Q2 host $HOME ({real_home}) refuses")
+                check(cli_prefix_refusal(os.path.dirname(real_home), progq2, walk=False) is not None,
+                      f"Q2 host $HOME/.. ({os.path.dirname(real_home)}) refuses")
+
+            # (4) symlinks on the path (terminal and intermediate)
+            w_lk = cli_prefix_refusal(q2_link, progq2)
+            check(w_lk and "link" in w_lk, f"Q2 symlink prefix refuses: {w_lk!r}")
+            w_plk = cli_prefix_refusal(os.path.join(q2_plink, "cli"), progq2)
+            check(w_plk and "link" in w_plk, f"Q2 link on parent component refuses: {w_plk!r}")
+
+            # (5) what the prefix holds (FIFO, sockets)
+            w_ff = cli_prefix_refusal(q2_fifo, progq2)
+            check(w_ff and "FIFO" in w_ff, f"Q2 prefix holding a FIFO refuses: {w_ff!r}")
+            w_sk1 = cli_prefix_refusal(q2_sock, progq2)
+            w_sk2 = cli_prefix_refusal(q2_sock2, progq2)
+            check(w_sk1 and "socket" in w_sk1 and w_sk2 and "socket" in w_sk2,
+                  f"Q2 prefix holding a socket refuses: {w_sk1!r} / {w_sk2!r}")
+
+            # (6) cmd_adapter enforces bin/ first (Void), then cli_prefix_refusal
+            # (Refused) BEFORE any jail is built
+            os.environ["OPERATOR_CLI_DIR"] = q2_nobin
+            try:
+                with contextlib_redirect():
+                    cmd_adapter(aq2, 30)
+                check(False, "Q2 missing bin/ must Void")
+            except Void as e:
+                check("carries no bin/" in str(e), f"Q2 missing bin/ stays first question: {e}")
+            cases_q2 = [
+                (q2_local, "state", "state under prefix"),
+                (q2_link, "link", "link prefix"),
+                (q2_fifo, "FIFO", "FIFO in prefix"),
+                (q2_sock, "socket", "socket in prefix"),
+            ]
+            if os.path.isdir("/usr/local/bin"):
+                cases_q2.append(("/usr/local", "system path", "/usr/local"))
+            for cdir, want_w, label in cases_q2:
+                os.environ["OPERATOR_CLI_DIR"] = cdir
+                try:
+                    with contextlib_redirect():
+                        cmd_adapter(aq2, 30)
+                    check(False, f"Q2 cmd_adapter {label} must Refuse before any jail")
+                except Refused as e:
+                    check(want_w in str(e) and "dedicated prefix" in str(e),
+                          f"Q2 cmd_adapter refuses {label}: {e}")
+        finally:
+            for _k, _v in old_q2.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            shutil.rmtree(q2_root, ignore_errors=True)
+
         # Z the zcode adapter's mechanics: the engine renders the CLI's
         # provider registry into compiled/ (mode 600, {BROKER}/{CREDENTIAL}
         # substituted, never a bare token left), the static env pointer rides
@@ -7281,6 +7519,74 @@ def first_level():
                 os.environ.pop("OPERATOR_ADAPTERS", None)
             else:
                 os.environ["OPERATOR_ADAPTERS"] = old_ad_g4
+
+        # S-cli the CLI prefix meets the read law in a real bwrap jail (M2-F19):
+        # a dedicated prefix with bin/ binds at /opt/cli so the jail reads its
+        # bin/ and nothing of the host's /usr/local; /usr/local and a prefix
+        # holding OPERATOR_HOME refuse BEFORE any jail runs
+        cli_fl_root = tempfile.mkdtemp(prefix="spawn-fl-cli.")
+        old_cli_fl = {_k: os.environ.get(_k) for _k in ("OPERATOR_CLI_DIR", "OPERATOR_ADAPTERS",
+                                                        "OPERATOR_HOME", "OPERATOR_CREDENTIAL")}
+        try:
+            cli_ok = os.path.join(cli_fl_root, "dedicated-cli")
+            os.makedirs(os.path.join(cli_ok, "bin"))
+            hello_p = os.path.join(cli_ok, "bin", "hello-cli")
+            with open(hello_p, "w") as f:
+                f.write("#!/bin/sh\necho DEDICATED-CLI-OK\n")
+            os.chmod(hello_p, 0o755)
+            cli_ad = os.path.join(cli_fl_root, "adapters")
+            os.makedirs(cli_ad)
+            with open(os.path.join(cli_ad, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'engine_bins = []\n'
+                        'argv = ["python3", "-I", "-c", '
+                        '"import os, shutil, subprocess\\n'
+                        'out = subprocess.check_output([\'hello-cli\'], text=True).strip()\\n'
+                        'ul = sorted(os.listdir(\'/usr/local\')) if os.path.isdir(\'/usr/local\') else []\\n'
+                        'oc = sorted(os.listdir(\'/opt/cli\'))\\n'
+                        'open(\'/w/out/cli.txt\', \'w\').write('
+                        '\'out=%s which=%s ul=%s oc=%s\' % (out, shutil.which(\'hello-cli\'), ul, oc))"]\n')
+            a_cli = build_attempt(rd, "w", ["src/**"], "integration/R", "s-cli-ok", "impl", prog, ["w", "r"])
+            os.environ["OPERATOR_ADAPTERS"] = cli_ad
+            os.environ["OPERATOR_CLI_DIR"] = cli_ok
+            os.environ["OPERATOR_CREDENTIAL"] = "fixture-key"
+            with contextlib_redirect():
+                cmd_adapter(a_cli, 60)
+            cpath = os.path.join(a_cli, "out", "cli.txt")
+            ctxt = open(cpath).read() if os.path.exists(cpath) else ""
+            check("out=DEDICATED-CLI-OK which=/opt/cli/bin/hello-cli ul=[] oc=['bin']" == ctxt.strip(),
+                  f"S-cli dedicated prefix binds at /opt/cli and sees nothing of /usr/local: {ctxt!r}")
+            # a prefix holding OPERATOR_HOME refuses before any jail runs
+            cli_bad_local = os.path.join(cli_fl_root, "local")
+            os.makedirs(os.path.join(cli_bad_local, "bin"))
+            cli_bad_state = os.path.join(cli_bad_local, "state", "operator")
+            os.makedirs(cli_bad_state)
+            a_cli_bad = build_attempt(rd, "w", ["src/**"], "integration/R", "s-cli-bad", "impl", prog, ["w", "r"])
+            os.environ["OPERATOR_HOME"] = cli_bad_state
+            os.environ["OPERATOR_CLI_DIR"] = cli_bad_local
+            try:
+                with contextlib_redirect():
+                    cmd_adapter(a_cli_bad, 30)
+                check(False, "S-cli state under prefix must Refuse before any jail")
+            except Refused as e:
+                check("state" in str(e) and not os.path.exists(os.path.join(a_cli_bad, "supervisor.json")),
+                      f"S-cli state under prefix refused before jail: {e}")
+            if os.path.isdir("/usr/local/bin"):
+                os.environ["OPERATOR_CLI_DIR"] = "/usr/local"
+                try:
+                    with contextlib_redirect():
+                        cmd_adapter(a_cli_bad, 30)
+                    check(False, "S-cli /usr/local must Refuse before any jail")
+                except Refused as e:
+                    check("system path" in str(e) and not os.path.exists(os.path.join(a_cli_bad, "supervisor.json")),
+                          f"S-cli /usr/local refused before jail: {e}")
+        finally:
+            for _k, _v in old_cli_fl.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            shutil.rmtree(cli_fl_root, ignore_errors=True)
 
         print(f"first-level: OK ({ok[0]} checks)" if ok[0] and not bad[0]
               else "first-level: FAIL")
