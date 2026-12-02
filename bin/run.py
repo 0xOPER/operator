@@ -4747,7 +4747,7 @@ def selftest():
             return _compute_autonomy_metrics(
                 p_am, rd_am, load_run(rd_am), [], {"rows": []}, [])["human_interventions"]
 
-        _start = _dt_am.datetime(2026, 12, 1, 12, 0, 0)
+        _start = _dt_am.datetime(2026, 12, 1, 12, 0, 0, tzinfo=_dt_am.timezone.utc)
         _sec = _start.timestamp()
 
         def _ts(delta):

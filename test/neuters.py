@@ -105,22 +105,30 @@ NEUTERS = [
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
     ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
     ("CL-newline-under-lock", CL,
-     '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+     '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
   if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
      '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
     :; fi
-  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
   if [ -s "$LOG" ] && [ -n "$(x)" ]; then'''),
     ("CL-trap-signals", CL,
      """  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP""", "  :"),
+    # review M2-F29: fd 9 closed on failure returns and fast pre-check before command (arm L)
+    ("CL-close-fd9", CL,
+     'exec 9>&-; return 3; fi',
+     'return 3; fi'),
+    ("CL-unterm-precheck", CL,
+     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\
+    && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }''',
+     '  :'),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
     ("CL-verifyfile", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] ||', '[ -r "$LOG" ] ||'),
     ("CL-ctrl", CL, 'case "$label" in *[[:cntrl:]]*)', 'case "$label" in nomatch)'),
     ("CL-usage", CL, '[ $# -ge 2 ] && [ "$1" = "--" ] || {', "true || {"),
     ("CL-idusage", CL, '[ $# -ge 2 ] || { echo "usage: call-log.sh $1 <call_id>" >&2; exit 2; };', ""),
     ("CL-writefail", CL,
-     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }',
-     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 && { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }'),
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }',
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 && { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }'),
     ("FE-markclose", FE, "{neutralise(text)}", "{text}"),
     ("FE-tail", FE, '+ re.sub(r"<(?=[/!?A-Za-z])", "&lt;", text[cut:])', "+ text[cut:]"),
     ("FE-tailall", FE, 're.sub(r"<(?=[/!?A-Za-z])", "&lt;", text[cut:])', 're.sub(r"<", "&lt;", text[cut:])'),
@@ -3378,6 +3386,11 @@ NEUTERS = [
     ('RL-retired-grace-end', RT,
      '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1',
      '    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when'),
+    # a bad signature inside a retired key's window names the signature and retired key,
+    # never claiming signed_at is outside the window (the M2 verification's F28)
+    ('RL-retired-badsig', RT,
+     '                if in_window:',
+     '                if False:'),
     ('RV-retired-grace', RV,
      '            if when and ruling_mod.in_retired_window(when, d0, d1):',
      '            if when and d0 <= when <= d1:'),
@@ -3838,6 +3851,13 @@ NEUTERS = [
     ('CT-wildcard-landed', CT,
      '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
      '                if False:', 'bin/contract.py --first-level'),
+    # hygiene H2b: call-log record stdout id is the discriminator before exit code (arm K11)
+    ('CT-record-id', CT,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the result row of {row_id}: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if call_id and r.returncode == 0:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the result row of {row_id}: {r.stderr.strip()}")'),
+    ('CT-record-setup-id', CT,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the setup receipt: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if call_id and r.returncode == 0:\n        return call_id\n    if r.returncode == 3:\n        raise Void(f"the call log is locked for the setup receipt: {r.stderr.strip()}")'),
     ('RN-pin-twin-record', RN,
      '                             and "hollow_green" in r}',
      '                             and False}', 'bin/run.py --first-level'),
@@ -3934,6 +3954,10 @@ NEUTERS = [
     ('CD-log-row', CD,
      '            doc["receipt"] = self._record(keys, body)',
      '            doc["receipt"] = "c-mutant"'),
+    # hygiene H2b: call-log record stdout id comes before rc == 3 (arm K)
+    ('CD-record-id', CD,
+     '        call_id = r.stdout.strip()\n        if call_id:\n            return call_id\n        if r.returncode == 3:\n            raise Locked("the call log is locked")',
+     '        call_id = r.stdout.strip()\n        if r.returncode == 3:\n            raise Locked("the call log is locked")\n        if call_id:\n            return call_id'),
     ('CD-log-keys', CD,
      '                ("result", "ok" if ans["ok"] else "refused"), ("code", ans["code"])]',
      '                ("result", "-"), ("code", "-")]'),

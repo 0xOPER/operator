@@ -1189,9 +1189,12 @@ def record(row_id, commit, arm, rc, runfile, prog_key, pin=None, overlay_off=Fal
         argv += ["--key", f"{k}={v}"]
     argv += ["--", "cat", runfile]
     r = sh(argv)
-    if r.returncode != 0 or not r.stdout.strip():
-        raise Void(f"the call log refused the result row for {row_id}: {r.stderr.strip()}")
-    return r.stdout.strip()
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
+    if r.returncode == 3:
+        raise Void(f"the call log is locked for the result row of {row_id}: {r.stderr.strip()}")
+    raise Void(f"the call log refused the result row for {row_id}: {r.stderr.strip()}")
 
 
 def record_setup(commit, arm, rc, runfile, prog_key):
@@ -1200,9 +1203,12 @@ def record_setup(commit, arm, rc, runfile, prog_key):
             "--key", f"commit={commit}", "--key", f"arm={arm}",
             "--key", f"rc={rc}", "--", "cat", runfile]
     r = sh(argv)
-    if r.returncode != 0 or not r.stdout.strip():
-        raise Void(f"the call log refused the setup receipt: {r.stderr.strip()}")
-    return r.stdout.strip()
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
+    if r.returncode == 3:
+        raise Void(f"the call log is locked for the setup receipt: {r.stderr.strip()}")
+    raise Void(f"the call log refused the setup receipt: {r.stderr.strip()}")
 
 
 # --- run_check ------------------------------------------------------------------------
@@ -2730,11 +2736,12 @@ def cmd_forge(repo_dir, out):
 def _tool_control(cmd):
     """A control that runs the program's own tools (`$PROG/...`): it can fail only
     when the tools fail or are sabotaged, never on the work's shape, so its green is
-    the tools' own and its result reads reviewed-only (the second review's M3-F16:
-    the plan template's control is the two tools over a fixture the program holds,
-    never a goal of the work's plan). Anything else that anchors by control needs an
-    oracle or expect_base_fail: a control neither can fail on hollow work nor names
-    the program proves nothing."""
+    the tools' own and its result reads reviewed-only once its hollow twin is
+    measured green, as any row's does (the second review's M3-F16: the plan
+    template's control is the two tools over a fixture the program holds, never a
+    goal of the work's plan). Anything else that anchors by control needs an oracle
+    or expect_base_fail: a control neither can fail on hollow work nor names the
+    program proves nothing."""
     return "$PROG" in cmd
 
 
@@ -4047,6 +4054,58 @@ deps = ["tests.frozen"]
               "K10d a transplanted executable file rides for the owner alone")
     finally:
         shutil.rmtree(tmp10, ignore_errors=True)
+
+    # K11 call-log record discriminator (hygiene H2b): stdout's call id comes first,
+    # and the exit code is read as the log's own only when no id came. A recorded
+    # command that itself exits 3 writes its row and returns its id; a refused (rc 2)
+    # or locked (rc 3) call with no id raises Void naming the cause
+    tmp11 = tempfile.mkdtemp(prefix="rec-rc.")
+    orig_sh11 = globals()["sh"]
+    old_cl11 = os.environ.get("CALL_LOG_FILE")
+    try:
+        log11 = os.path.join(tmp11, "call.tsv")
+        os.environ["CALL_LOG_FILE"] = log11
+
+        def sh_cmd_rc3(argv, **kw):
+            cut = argv.index("--")
+            return orig_sh11(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
+
+        globals()["sh"] = sh_cmd_rc3
+        cid11_r = record("r11", "a" * 40, "arm11", 0, "/dev/null", "pk11")
+        cid11_s = record_setup("a" * 40, "arm11", 0, "/dev/null", "pk11")
+        globals()["sh"] = orig_sh11
+        with open(log11, encoding="utf-8") as f:
+            log11_rows = f.read().splitlines()
+        check(bool(cid11_r) and bool(cid11_s) and len(log11_rows) == 2
+              and cid11_r in log11_rows[0] and cid11_s in log11_rows[1],
+              f"K11a record and record_setup keep the id when the recorded command exits 3: "
+              f"{cid11_r!r} {cid11_s!r} rows={len(log11_rows)}")
+        bad_dir11 = os.path.join(tmp11, "unwritable-dir")
+        os.mkdir(bad_dir11)
+        os.environ["CALL_LOG_FILE"] = bad_dir11
+        for label11, fn11 in (("record", lambda: record("r11", "a" * 40, "arm11", 0, "/dev/null", "pk11")),
+                              ("record_setup", lambda: record_setup("a" * 40, "arm11", 0, "/dev/null", "pk11"))):
+            try:
+                fn11()
+                check(False, f"K11b {label11} refused with no id raises Void")
+            except Void as e:
+                check("refused" in str(e), f"K11b {label11} refused with no id names refusal: {e}")
+        globals()["sh"] = lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 3, "", "call-log: the log is locked after 30 s, command rc=0\n")
+        for label11, fn11 in (("record", lambda: record("r11", "a" * 40, "arm11", 0, "/dev/null", "pk11")),
+                              ("record_setup", lambda: record_setup("a" * 40, "arm11", 0, "/dev/null", "pk11"))):
+            try:
+                fn11()
+                check(False, f"K11c {label11} locked with no id raises Void")
+            except Void as e:
+                check("locked" in str(e), f"K11c {label11} locked with no id names lock: {e}")
+    finally:
+        globals()["sh"] = orig_sh11
+        if old_cl11 is None:
+            os.environ.pop("CALL_LOG_FILE", None)
+        else:
+            os.environ["CALL_LOG_FILE"] = old_cl11
+        shutil.rmtree(tmp11, ignore_errors=True)
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1

@@ -51,9 +51,11 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   local rc id prev rowdir ts row   # out and err stay global: the EXIT trap outlives this function
   rowdir=$(dirname -- "$LOG"); mkdir -p "$rowdir"
   (umask 077; : >>"$LOG") 2>/dev/null || { echo "call-log: can't write $LOG, command not run" >&2; return 2; }
-  # The last-row check runs under the lock, not before it: two writers used to pass
-  # it at once, the one that took the lock first could crash mid-row, and the second,
-  # already past the check, glued its row onto the half row (M3-F28).
+  # Fast pre-check before running the command: an already-unterminated log refuses
+  # with no side effect (M2-F29). The locked check below stays the authority, since
+  # another writer can crash mid-row between the two (M3-F28).
+  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \
+    && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }
   out=$(mktemp) || return 2; err=$(mktemp) || { rm -f -- "$out"; return 2; }
   # INT, TERM and HUP end the record through the EXIT trap below, so a killed record
   # leaves no payload temp behind: exit is the conventional code for each (M3-F29)
@@ -66,9 +68,9 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   [ -n "$keys" ] || keys=-
   # The read-append pair runs under one exclusive lock, so parallel records chain.
   exec 9>>"$LOG" || { echo "call-log: can't open $LOG, command rc=$rc" >&2; return 2; }
-  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; return 3; fi
+  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
   if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
-    echo "call-log: the log's last row has no newline, refusing to glue a row onto it" >&2; return 2
+    echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command rc=$rc" >&2; exec 9>&-; return 2
   fi
   prev=$(tail -1 "$LOG" 2>/dev/null | awk -F'\t' '{print $NF}')
   id="c$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
@@ -81,7 +83,7 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   else
     rh=$(printf '%s' "$row" | sha)
   fi
-  printf '%s\t%s\n' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }
+  printf '%s\t%s\n' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }
   exec 9>&-
   echo "$id"
   return "$rc"
@@ -322,9 +324,61 @@ WAIT
     { [ "$krc" = "$want" ] && [ "$kleft" = 0 ] && [ "$knew" = "$krows" ]; } \
       || { echo "K: $sig left rc=$krc (want $want), $kleft payload temp(s), rows $krows->$knew"; rc=1; }
   done
+  # L fast pre-check before running the command, and fd 9 closed on every failure
+  # return (the M2 verification's F29): a corrupt log refuses before any side effect,
+  # and an in-process cmd_record failing on lock or corrupt log leaves no fd 9 open
+  ldir=$tmp/l; mkdir -p "$ldir"
+  llog=$tmp/l.tsv; export CALL_LOG_FILE="$llog"; LOG="$llog"
+  printf 'half-row-no-newline' > "$llog"
+  lerr=$("$self" record pre -- touch "$ldir/sent-bad" 2>&1 >/dev/null); lrc=$?
+  { [ "$lrc" = 2 ] && [ ! -e "$ldir/sent-bad" ] \
+      && printf '%s' "$lerr" | grep -q "no newline" \
+      && printf '%s' "$lerr" | grep -q "command not run"; } \
+    || { echo "L1: corrupt log ran command or wrong message (rc=$lrc sent=$([ -e "$ldir/sent-bad" ] && echo 1 || echo 0) err=$lerr)"; rc=1; }
+  : > "$llog"
+  "$self" record pre-ok -- touch "$ldir/sent-ok" >/dev/null 2>&1; lrc=$?
+  { [ "$lrc" = 0 ] && [ -e "$ldir/sent-ok" ]; } \
+    || { echo "L1: sound log did not run command (rc=$lrc)"; rc=1; }
+  # L2a: in-process cmd_record failing on flock returns 3 and closes fd 9
+  (
+    exec 7>>"$llog"
+    flock -x 7
+    (
+      exec 7>&-
+      flock() { command flock -n 9; }
+      cmd_record fd-lock -- /bin/true >"$ldir/o1" 2>"$ldir/e1"; frc=$?
+      [ "$frc" = 3 ] || exit 11
+      { true >&9; } 2>/dev/null && exit 12
+      [ -e "/proc/$BASHPID/fd/9" ] && exit 13
+      exit 0
+    ); sub=$?
+    exec 7>&-
+    exit "$sub"
+  ); lrc=$?
+  [ "$lrc" = 0 ] || { echo "L2a: lock-busy cmd_record left fd 9 open or wrong rc (sub=$lrc err=$(cat "$ldir/e1" 2>/dev/null))"; rc=1; }
+  # L2b: in-process cmd_record failing on locked corrupt-log check returns 2, names
+  # command rc, closes fd 9 and releases the lock
+  : > "$llog"
+  "$self" record seed -- /bin/true >/dev/null || rc=1
+  cat > "$ldir/half.sh" <<'HALF'
+#!/bin/sh
+printf half >> "$1"
+HALF
+  (
+    cmd_record fd-corrupt -- /bin/sh "$ldir/half.sh" "$llog" >"$ldir/o2" 2>"$ldir/e2"; crc=$?
+    [ "$crc" = 2 ] || exit 21
+    grep -q "no newline" "$ldir/e2" || exit 22
+    grep -q "command rc=0" "$ldir/e2" || exit 23
+    { true >&9; } 2>/dev/null && exit 24
+    [ -e "/proc/$BASHPID/fd/9" ] && exit 25
+    exec 9>>"$llog" && flock -n 9 || exit 26
+    exec 9>&-
+    exit 0
+  ); lrc=$?
+  [ "$lrc" = 0 ] || { echo "L2b: corrupt-log cmd_record left fd 9 open/locked or wrong rc (sub=$lrc err=$(cat "$ldir/e2" 2>/dev/null))"; rc=1; }
   unset CALL_LOG_FILE
   if [ "$rc" -eq 0 ]; then
-    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock, signals)"
+    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock, signals, fd9-close, unterm-precheck)"
   else
     echo "selftest: FAIL (see above)" >&2
   fi

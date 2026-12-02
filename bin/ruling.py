@@ -393,11 +393,13 @@ def verify_one(prog, name, doc, run_name=None):
             when = None
         signer_fp = doc.get("signer", "")
         window = None      # the signer's retired window, whether or not the stamp is in it
+        in_window = False
         for fp, d0, d1, pub in signers_history():
             if fp != signer_fp:
                 continue
             window = (d0, d1)
             if when and in_retired_window(when, d0, d1):
+                in_window = True
                 # the key is gone from allowed_signers; verify against the ONE
                 # retired key by materialising a one-key signers file
                 hs = os.path.join(t, "history-signers")
@@ -420,12 +422,17 @@ def verify_one(prog, name, doc, run_name=None):
                 break
         if not ok:
             if window is not None and when is not None:
+                span = (f"{window[0].strftime('%Y-%m-%dT%H:%M:%SZ')} to "
+                        f"{window[1].strftime('%Y-%m-%dT%H:%M:%SZ')}, "
+                        f"{RETIRED_KEY_GRACE} s of grace at the start")
+                if in_window:
+                    raise Refused(
+                        f"{name}: the signature does not verify with the retired key "
+                        f"{signer_fp} for the window history.tsv records ({span})")
                 # a window it has, but not over this stamp: name the window and the grace
                 raise Refused(
                     f"{name}: the signature doesn't verify, or its signer was rotated out "
-                    f"of the window history.tsv records ({window[0].strftime('%Y-%m-%dT%H:%M:%SZ')} to "
-                    f"{window[1].strftime('%Y-%m-%dT%H:%M:%SZ')}, {RETIRED_KEY_GRACE} s of grace at the "
-                    "start); the ruling's signed_at is outside it")
+                    f"of the window history.tsv records ({span}); the ruling's signed_at is outside it")
             raise Refused(f"{name}: the signature doesn't verify, or its signer was rotated out")
     return doc
 
@@ -891,6 +898,34 @@ def selftest():
     r_g_past = _window(_at(RETIRED_KEY_GRACE + 1), _at(3600), "past-grace")
     check(r_g_past.returncode == 1,
           f"H3 a stamp one second past the grace refuses: {r_g_past.stderr[:100]}")
+    # H4 (M2-F28): a ruling stamped INSIDE a retired window whose signature fails
+    # refuses by naming the signature and the retired key (and still names the
+    # window), never claiming signed_at is outside the window; the outside-window
+    # refusal keeps its sentence
+    check("signed_at is outside it" in r_g_end.stderr,
+          f"H4 outside-window refusal keeps its sentence: {r_g_end.stderr[:160]}")
+    rh_path = rh.stdout.strip()
+    rh_orig = open(rh_path, encoding="utf-8").read()
+    try:
+        bad_doc = json.loads(rh_orig)
+        sig_lines = base64.b64decode(bad_doc["sig"]).splitlines()
+        sig_body = bytearray(sig_lines[2])
+        sig_body[0] = ord("A") if sig_body[0] != ord("A") else ord("B")
+        sig_lines[2] = bytes(sig_body)
+        bad_doc["sig"] = base64.b64encode(b"\n".join(sig_lines) + b"\n").decode("ascii")
+        with open(rh_path, "w", encoding="utf-8") as f:
+            json.dump(bad_doc, f)
+        r_bad_in = _window(_at(-60), _at(3600), "badsig-inside")
+        check(r_bad_in.returncode == 1
+              and "does not verify with the retired key" in r_bad_in.stderr
+              and fp1 in r_bad_in.stderr
+              and _at(-60) in r_bad_in.stderr and _at(3600) in r_bad_in.stderr
+              and "signed_at is outside it" not in r_bad_in.stderr,
+              f"H4 bad signature inside retired window names signature and retired key, "
+              f"not outside-window: rc={r_bad_in.returncode} {r_bad_in.stderr[:200]}")
+    finally:
+        with open(rh_path, "w", encoding="utf-8") as f:
+            f.write(rh_orig)
     with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
         f.write(f"{fp1}\t2020-01-01T00:00:00Z\t2020-01-02T00:00:00Z\n")
 
