@@ -418,7 +418,7 @@ allow = ["allowed.test", ".sub.test"]
 deny = ["denied.test", "bad.sub.test"]
 pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
 declared_max = 2
-declared_ttl = 20
+declared_ttl = 600
 TOML
       emit_shell '"mkdir -p src && curl -s -k -m 10 https://ok.sub.test/x -o src/sub-ok.txt 2>&1 || true"' > "$D/tool.json"
       OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-sub-allowed || { cleanup_daemons; exit 1; }
@@ -439,8 +439,24 @@ TOML
           && grep -q "declared.test" "$ADIR/egress/egress.log" 2>/dev/null \
           && ! grep -qE "refused declared\.test:443 .*(not on the boundary|expired|deny)" "$ADIR/egress/egress.log" 2>/dev/null; } \
         || { echo "  net-allowed: FAIL (live declared host did not pass the boundary)"; cleanup_daemons; exit 1; }
-      # wait until past the declaration's expiry, then prove it no longer rides the policy
-      python3 - "$DECL_OUT" <<'PY'
+      # expiry is a second declaration's, with today's ttl at five seconds: a slow adapter
+      # turn cannot expire the live one before its fetch (the M2 verification's F39), and no
+      # declaration outlives today's ttl, so the live one leaves the policy with this charter
+      cat > "$PROG/charter.toml" <<TOML
+schema = 1
+name = "cell"
+
+[reach]
+profile = "dev"
+allow = ["allowed.test", ".sub.test"]
+deny = ["denied.test", "bad.sub.test"]
+pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
+declared_max = 2
+declared_ttl = 5
+TOML
+      DECL2_OUT=$(python3 "$ROOT/bin/reach.py" allow "$PROG" --seat w --host expiring.test --by op 2>&1) \
+        || { echo "  net-allowed: FAIL (reach allow refused expiring.test: $DECL2_OUT)"; cleanup_daemons; exit 1; }
+      python3 - "$DECL2_OUT" <<'PY'
 import datetime, re, sys, time
 m = re.search(r"until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", sys.argv[1])
 assert m, f"no expiry stamp in reach allow output: {sys.argv[1]!r}"
@@ -449,11 +465,11 @@ wait = until - time.time() + 1.5
 if wait > 0:
     time.sleep(wait)
 PY
-      emit_shell '"mkdir -p src && curl -s -k -m 10 https://declared.test/data -o src/decl-exp.txt 2>&1 || true"' > "$D/tool.json"
+      emit_shell '"mkdir -p src && curl -s -k -m 10 https://expiring.test/data -o src/decl-exp.txt 2>&1 || true"' > "$D/tool.json"
       OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-declared-expired || { cleanup_daemons; exit 1; }
       [ -e "$ADIR/repo/src/decl-exp.txt" ] && { echo "  net-allowed: FAIL (expired declared host landed a file)"; cleanup_daemons; exit 1; }
-      { ! grep -q '^declared\.test until ' "$ADIR/egress/policy" 2>/dev/null \
-          && grep -q "refused declared\.test:443 .*not on the boundary" "$ADIR/egress/egress.log" 2>/dev/null; } \
+      { ! grep -q '^expiring\.test until ' "$ADIR/egress/policy" 2>/dev/null \
+          && grep -q "refused expiring\.test:443 .*not on the boundary" "$ADIR/egress/egress.log" 2>/dev/null; } \
         || { echo "  net-allowed: FAIL (expired declared host still rode the boundary)"; cleanup_daemons; exit 1; }
       # M2-F18 (not run locally): an address form against a deny list under `*`, refused at the proxy
       cat > "$PROG/charter.toml" <<TOML
