@@ -642,6 +642,17 @@ def main():
         red1, lines1 = evaluate(n1c, n1p, n1_norepo, "d" * 40, "n1a", [n1c["by_id"]["suite"]], {}, facts={})
         check(red1 == 0 and ("ctl", True, True) in n1_seen and ("ctl", False, True) not in n1_seen,
               f"N1a a control runs measured, with its twins: {lines1} {n1_seen}")
+        # N1d the row's own run is measured with its twin: the hollow twin's verdict is
+        # filed under the row, whatever label it earns. A missing mark and a green twin
+        # read the same since M2-F31 (both reviewed-only), so the label alone cannot
+        # tell a measured run from one that never asked for its twin.
+        n1_seen.clear()
+        f1d = {}
+        red1d, lines1d = evaluate(n1c, n1p, n1_norepo, "d" * 40, "n1d", [n1c["by_id"]["suite"]], {}, facts=f1d)
+        check(red1d == 0 and ("suite", True, True) in n1_seen and ("suite", False, True) not in n1_seen
+              and f1d[("suite", "d" * 40, "n1d")].get("twin") == TWIN_GREEN
+              and "evidence=reviewed-only" in lines1d[-1],
+              f"N1d the row's own run files its hollow twin's verdict: {lines1d} {n1_seen} {f1d}")
         # N1b a measured control is used again, not re-run; a refused one fails its row
         n1_seen.clear()
         ckey = ("ctl", "d" * 40, "n1b")
