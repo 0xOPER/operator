@@ -3115,6 +3115,23 @@ NEUTERS = [
      '    with open(os.devnull) as _keep:   # the row: a mkdtemp nothing removes\n'
      '        work = tempfile.mkdtemp(prefix="forge.")',
      "test/plan-template-check.sh"),
+    # --- M2-F30: plan lint jail requires hostname + zero CapEff + read-only root;
+    # _plant refuses .. and realpath escapes; hollow_tree expands every * and ? ---
+    ('GL-jail-caps', PL2,
+     '    if not _has_zero_caps(status_path):\n        return False',
+     '    if False:\n        return False'),
+    ('GL-jail-ro-root', PL2,
+     '    if not _root_is_ro(mountinfo_path):\n        return False',
+     '    if False:\n        return False'),
+    ('GL-plant-dotdot', PL2,
+     '    if not parts or ".." in parts or os.path.isabs(rel):',
+     '    if not parts or os.path.isabs(rel):'),
+    ('GL-plant-realpath', PL2,
+     '    if not fp.startswith(work_real + os.sep):',
+     '    if False:'),
+    ('GL-glob-multistar', PL2,
+     '    while any("*" in s or "?" in s for s in out):',
+     '    if any("*" in s or "?" in s for s in out):'),
     # a control is measured as the row it is (the review's N1): both twins, its base
     # probe, filed under its own key and used again; a measured result is never
     # re-run bare, and the promote gate reads measured results only
