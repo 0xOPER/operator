@@ -129,3 +129,4 @@ except OSError:
 print("citation-ssrf: OK (loopback, CGNAT, non-http, and 302 redirect refused)")
 PY3
 rm -rf "$T3"
+python3 -I "$ROOT/profiles/templates/research/checks/fetch_sources.py" --selftest || exit 1
