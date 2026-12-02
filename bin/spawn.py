@@ -3149,6 +3149,17 @@ def scrub_credential(text, cred):
     return out
 
 
+def _scrub_collected_body(body, attempt):
+    """Mask both OPERATOR_CREDENTIAL and this attempt's broker seat token out of
+    a collected body, whichever exist (M2-F20): when the broker holds the real
+    key, the worker's adapter env carries _seat_broker_token(attempt), and a
+    turned worker copying it into out/ must never ride it into the engine-side
+    record."""
+    out = scrub_credential(body, os.environ.get("OPERATOR_CREDENTIAL") or "")
+    out = scrub_credential(out, _seat_broker_token(attempt) or "")
+    return out
+
+
 def collect(attempt):
     """A jail holding only out/ read-only and the collector script. Output crosses on
     a pipe; the engine opens nothing in that directory. Outbox names must be team seats."""
@@ -3183,9 +3194,9 @@ def collect(attempt):
                     and (not seats or who not in seats):
                 doc = {"file": f, "refused": "not a team seat"}
             if isinstance(doc.get("body"), str):
-                # the credential never rides the report channel out of the jail
-                doc["body"] = scrub_credential(doc["body"],
-                                               os.environ.get("OPERATOR_CREDENTIAL") or "")
+                # the credential and the broker's per-attempt seat token never
+                # ride the report channel out of the jail (M2-F20)
+                doc["body"] = _scrub_collected_body(doc["body"], attempt)
             lines.append(doc)
         return lines
     finally:
@@ -3851,6 +3862,36 @@ def selftest():
         check(scrub_credential("hex " + _hexe.hexlify(credx.encode()).decode(), credx)
               .startswith("hex [credential-masked]"),
               "E3 the hex of the key is masked too")
+        # E3b the collector masks _seat_broker_token(attempt) beside
+        # OPERATOR_CREDENTIAL (both, whichever exist; plain and encoded; M2-F20)
+        _old_e3b = {k: os.environ.get(k) for k in ("OPERATOR_CREDENTIAL",
+                                                   "OPERATOR_BROKER_SEAT_KEY")}
+        try:
+            os.environ["OPERATOR_CREDENTIAL"] = credx
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "e3b-seat-hmac-key"
+            _tok = _seat_broker_token(a)
+            check(_tok and _tok.startswith("op-seat:"), f"E3b seat token minted: {_tok!r}")
+            _b64t = _b64e.b64encode(_tok.encode()).decode()
+            _hext = _hexe.hexlify(_tok.encode()).decode()
+            _both = _scrub_collected_body(f"k={credx} t={_tok} b={_b64t} h={_hext}", a)
+            check(credx not in _both and _tok not in _both and _b64t not in _both
+                  and _hext not in _both and _both.count("[credential-masked]") == 4,
+                  f"E3b both credential and seat token (plain/b64/hex) masked: {_both!r}")
+            os.environ.pop("OPERATOR_CREDENTIAL", None)
+            _tok_only = _scrub_collected_body(f"only {_tok} here", a)
+            check(_tok_only == "only [credential-masked] here",
+                  f"E3b seat token masked with OPERATOR_CREDENTIAL unset: {_tok_only!r}")
+            os.environ["OPERATOR_CREDENTIAL"] = credx
+            os.environ.pop("OPERATOR_BROKER_SEAT_KEY", None)
+            _cred_only = _scrub_collected_body(f"only {credx} here", a)
+            check(_cred_only == "only [credential-masked] here",
+                  f"E3b credential masked with seat key unset: {_cred_only!r}")
+        finally:
+            for _k3, _v3 in _old_e3b.items():
+                if _v3 is None:
+                    os.environ.pop(_k3, None)
+                else:
+                    os.environ[_k3] = _v3
         try:
             build_attempt(rd, "w", ["../evil/**"], "integration/R", "e3", None, None, [])
             check(False, "E a traversing grant refuses")
@@ -7405,6 +7446,29 @@ def first_level():
               "F report collected")
         check(docs.get("outbox/r.md", {}).get("body") == "note\n", "F mail collected")
         check(docs.get("memory/n.md", {}).get("body") == "mem\n", "F memory collected")
+        # F-tok collect() masks both OPERATOR_CREDENTIAL and _seat_broker_token(a)
+        # out of a collected report body (M2-F20)
+        _old_ft = {_k: os.environ.get(_k) for _k in ("OPERATOR_CREDENTIAL",
+                                                     "OPERATOR_BROKER_SEAT_KEY")}
+        try:
+            import base64 as _b64f
+            _fcred = "FL-CRED-0123456789abcdef"
+            os.environ["OPERATOR_CREDENTIAL"] = _fcred
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "fl-seat-hmac-key"
+            _ftok = _seat_broker_token(a)
+            _ftok_b64 = _b64f.b64encode(_ftok.encode()).decode()
+            with open(os.path.join(outd, "report.json"), "w") as f:
+                f.write(json.dumps({"c": _fcred, "t": _ftok, "b": _ftok_b64}) + "\n")
+            _fbody = {d.get("file"): d for d in collect(a)}.get("report.json", {}).get("body", "")
+            check(_fcred not in _fbody and _ftok not in _fbody and _ftok_b64 not in _fbody
+                  and _fbody.count("[credential-masked]") == 3,
+                  f"F collect() masks credential and seat token in report body: {_fbody!r}")
+        finally:
+            for _k, _v in _old_ft.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
         os.unlink(os.path.join(outd, "report.json"))
         os.symlink("/etc/passwd", os.path.join(outd, "report.json"))
         docs = {d.get("file"): d for d in collect(a)}
