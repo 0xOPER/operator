@@ -896,6 +896,14 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
             # bounded read of the daemon's event stream after the exit is the witness. With
             # none the run stays killed with its cause unknown, and the front door says so
             oom = oom or memory_kill(cli, target, started)
+            if not oom:
+                # the flag can be set after the exit the poll read, and the event itself can be
+                # lost for a run that dies within half a second of its start (arm L4 on CI: runs
+                # 46619121306, 46661867195, 46693796818 and 84b8fae's on 2026-12-02, a kill at
+                # 0.39 s and no `oom` in ten seconds). Asked once more before the container
+                # goes: the witness the daemon keeps on the container itself, about 20 ms
+                st = runtime_sh([cli, "inspect", "--format", "{{.State.OOMKilled}}", cname])
+                oom = st.returncode == 0 and st.stdout.strip() == "true"
         logs = subprocess.Popen([cli, "logs", cname], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
@@ -2070,6 +2078,17 @@ def selftest():
               and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
               f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
               f"{said.getvalue()[-120:]!r}")
+        # D3f the event can be lost for a run that dies within half a second of its start (arm
+        # L4 on CI, five times): the daemon's flag, set after the exit was read once and read
+        # again before the container goes, is the witness then. Here the stream shows no `oom`
+        # and the first read after the exit says false: the second read says true
+        os.environ.update({"FAKE_OOM_EVENTLESS": "1", "FAKE_FAST": "1"})
+        try:
+            (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+        finally:
+            os.environ.pop("FAKE_OOM_EVENTLESS", None)
+        check(rc == 137 and meta["oom"] is True,
+              f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on the second read: {meta}")
         # D3e the witness read never loses the witness to its own bound (the CI flake
         # of arm L4, run 46509955089): the bound began before the client was started,
         # and on a loaded host the client took most of it to connect. Two clients of
@@ -3010,9 +3029,14 @@ def first_level():
         check(len(ifs) == 1 and ifs[0].strip().startswith("lo:"), f"L2 no network but loopback: {ifs}")
         rc, out, _ = run_env(prog, "t", work, bb("touch /x 2>/dev/null && echo WRITABLE || echo ro"))
         check(rc == 0 and out.strip() == b"ro", f"L3 the rootfs is read-only: {out!r}")
+        # the runaway sleeps a second every fourth doubling and dies about five seconds in: the
+        # daemon's OOM watcher is attached asynchronously, and a run that dies within half a
+        # second of its start can exit before its own event exists (five lost witnesses on CI)
         rc, out, meta = run_env(prog, "t", work, [BB, "sh", "-c",
-                                                  'x=aaaaaaaaaa; while :; do x="$x$x"; done; echo alive'])
-        check(rc == 137 and meta["oom"] is True, f"L4 the memory limit kills a runaway: rc={rc} meta={meta}")
+                                                  f'x=aaaaaaaaaa; i=0; while :; do x="$x$x"; i=$((i+1)); '
+                                                  f'[ $((i % 4)) = 0 ] && {BB} sleep 1; done; echo alive'])
+        check(rc == 137 and meta["oom"] is True,
+              f"L4 the memory limit kills a runaway: rc={rc} secs={meta.get('secs')} oom={meta.get('oom')}")
         # L12 the jail's own limits on disk (review F8): a file the run writes stops at
         # FSIZE (SIGXFSZ: 153), and no core file may be written. The limit is set to
         # one MiB for the arm, at a size it can write past in a moment

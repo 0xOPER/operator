@@ -2234,6 +2234,12 @@ NEUTERS = [
     ('EN-oom-note', 'bin/environment.py',
      '                "killed, cause unknown" if rc == 137 and not meta["aborted"] else "")',
      '                "")'),
+    # the event itself can be lost for a run that dies within half a second of its start (arm
+    # L4 on CI, five times): the daemon's flag, read once more before the container goes, is
+    # the witness then (arm D3f)
+    ('EN-oom-flag', 'bin/environment.py',
+     '                oom = st.returncode == 0 and st.stdout.strip() == "true"',
+     '                oom = False'),
     # review F12: the door's two waits have deadlines, a request that never
     # arrives whole and a runtime call that never answers (arms F3i, F3j)
     ('EN-door-read-deadline', 'bin/environment.py',
