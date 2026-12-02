@@ -4173,4 +4173,7 @@ NEUTERS = [
      "                          \"no room for its extensions length\")",
      "        if p + 2 > len(body):\n"
      "            return \"ok.test\""),
+    # EP-hello-snilen: skip the short-extension check so IndexError becomes None
+    ("EP-hello-snilen-skip", EP, "                if len(ext) < 5:",
+     "                if False and len(ext) < 5:"),
 ]

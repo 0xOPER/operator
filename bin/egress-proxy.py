@@ -1333,6 +1333,12 @@ def selftest():
         check("no room for a session id" in str(e),
               f"K2 sni refuses a ClientHello with no room for a session id: {e}")
     try:
+        sni(msg_of_ext(b"\x00\x00\x00\x02\x00\x00"))
+        check(False, "K2 sni refuses a server name extension that is too short")
+    except Refused as e:
+        check("too short" in str(e),
+              f"K2 sni refuses a server name extension that is too short: {e}")
+    try:
         sni(b"\x01" + (100).to_bytes(3, "big") + b"\x03\x03" + b"\x00" * 40)
         check(False, "K2 a message length past what arrived is refused")
     except Refused as e:
