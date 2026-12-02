@@ -409,6 +409,19 @@ def selftest():
               f"C the unknown peer refuses by name: {refused}")
         check(os.path.isdir(os.path.join(rd, "wire-notes")),
               "C the note landed as run cargo")
+        # C2 wrong key signing as a known peer refuses; C3 another registered peer's key refuses
+        p_bad_sig = send("here/w", "remote1/macseat", "note", bodyf, "r1", None, k2)
+        why_sig = verify_doc(json.load(open(p_bad_sig, encoding="utf-8")))
+        check(why_sig is not None, f"C2 wrong key for known peer remote1 refuses: {why_sig}")
+        pf_path = os.path.join(h, "signers", "wire-peers")
+        with open(pf_path, "a", encoding="utf-8") as f:
+            f.write(f'remote2 {open(k2 + ".pub").read().strip()}\n')
+        p_wrong_sender = send("here/w", "remote2/macseat", "note", bodyf, "r1", None, k1)
+        why_sender = verify_doc(json.load(open(p_wrong_sender, encoding="utf-8")))
+        check(why_sender is not None,
+              f"C3 valid signature by remote1 cannot vouch for from=remote2: {why_sender}")
+        with open(pf_path, "w", encoding="utf-8") as f:
+            f.write(f'remote1 {open(k1 + ".pub").read().strip()}\n')
         # a REQUEST queues a pending-note (the reply path), never an answer
         reqf = os.path.join(base, "q.md")
         with open(reqf, "w") as f:
@@ -434,6 +447,25 @@ def selftest():
         check(replay_held and not re_landed and n_after_second == n_after_first,
               f"E a replay is held as a replay, never re-landed: "
               f"{taken3} ({n_after_first}->{n_after_second})")
+        # E2 renamed replay with the same message id is held by id match
+        doc2 = json.load(open(pr2, encoding="utf-8"))
+        sh(["cp", pr2, os.path.join(inbox, f"renamed-{doc2['id']}.json")])
+        taken_e2, _ = receive()
+        n_after_e2 = len(os.listdir(os.path.join(rd, "wire-notes")))
+        check(any("replay held" in f for _, f in taken_e2) and n_after_e2 == n_after_first,
+              f"E2 renamed replay with same id is held, never re-landed: "
+              f"{taken_e2} ({n_after_first}->{n_after_e2})")
+        # E3 exact-name replay when held filename does not end in -<id>.json is held by name match
+        pr3 = send("here/w", "remote1/box", "note", bodyf, "r1", None, k1)
+        sh(["cp", pr3, os.path.join(inbox, "copy.json")])
+        taken_e3a, _ = receive()
+        n_e3_first = len(os.listdir(os.path.join(rd, "wire-notes")))
+        sh(["cp", pr3, os.path.join(inbox, "copy.json")])
+        taken_e3b, _ = receive()
+        n_e3_second = len(os.listdir(os.path.join(rd, "wire-notes")))
+        check(taken_e3a and any("replay held" in f for _, f in taken_e3b) and n_e3_second == n_e3_first,
+              f"E3 exact-name replay without -<id> suffix is held, never re-landed: "
+              f"{taken_e3b} ({n_e3_first}->{n_e3_second})")
         # the git relay: push to a bare remote, pull as another system
         relay = os.path.join(base, "relay.git")
         sh(["git", "init", "-q", "--bare", relay])
