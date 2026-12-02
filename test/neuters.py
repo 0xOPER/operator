@@ -4409,4 +4409,63 @@ NEUTERS = [
     ('CE-zcode-review-door-wire', CE,
      'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
      'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py")'),
+
+    # --- H3 rows audit, slice 1a (bin/fixtures.py, bin/lint-spawn.py, bin/panel.py, bin/broker.py) ---
+    # FX-tamper fell into ok != checks refusal; force verdicts[row] = True so tampered content reads green
+    ('FX-tamper-verdict', FX,
+     '                verdicts[row] = "green" in r.stdout',
+     '                verdicts[row] = True',
+     'bin/fixtures.py --first-level'),
+    # FX-receipt sabotaged arm A unconditionally; isolate logged body and x-api-key receipt checks
+    ('FX-receipt-body', FX,
+     '            if rows and rows[0].get("body") == body and \\\n'
+     '                    rows[0].get("headers", {}).get("x-api-key") == "fx-key":',
+     '            if rows and rows[0].get("headers", {}).get("x-api-key") == "fx-key":'),
+    ('FX-receipt-key', FX,
+     '            if rows and rows[0].get("body") == body and \\\n'
+     '                    rows[0].get("headers", {}).get("x-api-key") == "fx-key":',
+     '            if rows and rows[0].get("body") == body:'),
+    # LS-quotes dropped single-quote and double-quote stripping together; isolate each
+    ('LS-quotes-single', LS,
+     'w = word.replace("\'", "").replace(\'"\', "")\n    if not w or w.startswith("-")',
+     'w = word.replace(\'"\', "")\n    if not w or w.startswith("-")'),
+    ('LS-quotes-double', LS,
+     'w = word.replace("\'", "").replace(\'"\', "")\n    if not w or w.startswith("-")',
+     'w = word.replace("\'", "")\n    if not w or w.startswith("-")'),
+    # LS-shapes only mutated the selftest's SHAPES constant; omit "amp" inside cli_of()'s CLIS loop
+    ('LS-shapes-amp', LS,
+     '    for cli in CLIS:',
+     '    for cli in (c for c in CLIS if c != "amp"):'),
+    # PN-verb-whitelist crashed with TypeError on VERB_ARGV.get("gc") == None; actually register gc
+    ('PN-verb-whitelist-gc', PN,
+     'VERB_ARGV = {',
+     'VERB_ARGV = {"gc": lambda b: ["gc", b["run"]],'),
+    # PN-hook-nofollow dropped O_NONBLOCK and symlink guards together; isolate FIFO non-blocking vs symlink refusal
+    ('PN-hook-nofollow-nonblock', PN,
+     '    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)',
+     '    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)'),
+    ('PN-hook-nofollow-symlink', PN,
+     '    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)\n'
+     '    for p in cands:\n'
+     '        if os.path.islink(p):\n'
+     '            continue',
+     '    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)\n'
+     '    for p in cands:\n'
+     '        if False:\n'
+     '            continue'),
+    # BK-attempt-precap dropped input-token, output-token and USD pre-flight caps together; isolate each
+    ('BK-attempt-precap-in', BK,
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):',
+     '            if (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):'),
+    ('BK-attempt-precap-out', BK,
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):',
+     '            if (cap and prev_in >= cap) or (usd_cap > 0 and prev_usd >= usd_cap):'),
+    ('BK-attempt-precap-usd', BK,
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap) or (usd_cap > 0 and prev_usd >= usd_cap):',
+     '            if (cap and prev_in >= cap) or (out_cap and prev_out >= out_cap):'),
+    # BK-usage-count-finite dropped finiteness and ceiling together (BK-usage-count-ceiling isolates ceiling);
+    # isolate math.isfinite(v) alone
+    ('BK-usage-count-finite-only', BK,
+     'return min(int(v), USAGE_CEILING) if math.isfinite(v) else USAGE_CEILING',
+     'return min(int(v), USAGE_CEILING)'),
 ]
