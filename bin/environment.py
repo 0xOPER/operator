@@ -1343,12 +1343,13 @@ def receipt(name, meta, runfile):
         argv += ["--key", "workcap=1"]
     argv += ["--", "cat", runfile]
     r = sh(argv)
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
     if r.returncode == 3:
         raise Locked("the call log is locked")
-    if r.returncode != 0 or not r.stdout.strip():
-        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")
-        raise Void(LOG_REFUSED)
-    return r.stdout.strip()
+    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")
+    raise Void(LOG_REFUSED)
 
 
 def run_recorded(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
@@ -1488,11 +1489,12 @@ def reap_row(labels, mine, cid, name, state):
         r = sh(argv)
     finally:
         os.unlink(runfile)
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
     if r.returncode == 3:
         raise Locked("the call log is locked")
-    if r.returncode != 0 or not r.stdout.strip():
-        raise Void(f"the call log refused the reap's row: {r.stderr.strip()}")
-    return r.stdout.strip()
+    raise Void(f"the call log refused the reap's row: {r.stderr.strip()}")
 
 
 def reap(prog):
@@ -3416,6 +3418,65 @@ def selftest():
                 os.environ.pop("OPERATOR_REQUIRE_LIVE", None)
             else:
                 os.environ["OPERATOR_REQUIRE_LIVE"] = old_live
+        # R1/R2 call-log record discriminator (hygiene H2b part B): stdout's call id
+        # comes first in receipt() and reap_row(); rc 3 is Locked and any other non-id
+        # exit is Void only when no id came. A recorded command exiting 3 writes its row
+        # and returns its id
+        r_log = os.path.join(base, "r-rec.tsv")
+        orig_sh_r = globals()["sh"]
+        prev_cl_r = os.environ.get("CALL_LOG_FILE")
+        r_meta = {"image": "a" * 16, "argv": "b" * 16, "rc": 0, "secs": 1,
+                  "runtime": "docker", "work": "c" * 16}
+        r_lab = {L_ENV: "t", L_RUN: "-", L_ATTEMPT: "-"}
+        try:
+            os.environ["CALL_LOG_FILE"] = r_log
+
+            def _sh_cmd_rc3(argv, **kw):
+                cut = argv.index("--")
+                return orig_sh_r(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
+
+            globals()["sh"] = _sh_cmd_rc3
+            cid_r1 = receipt("t", r_meta, "/dev/null")
+            cid_r2 = reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+            globals()["sh"] = orig_sh_r
+            with open(r_log, encoding="utf-8") as f:
+                r_rows = f.read().splitlines()
+            check(bool(cid_r1) and len(r_rows) == 2 and cid_r1 in r_rows[0],
+                  f"R1 receipt keeps the id when the recorded command exits 3: {cid_r1!r} rows={len(r_rows)}")
+            check(bool(cid_r2) and len(r_rows) == 2 and cid_r2 in r_rows[1],
+                  f"R2 reap_row keeps the id when the recorded command exits 3: {cid_r2!r} rows={len(r_rows)}")
+            r_baddir = os.path.join(base, "r-unwritable-dir")
+            os.mkdir(r_baddir)
+            os.environ["CALL_LOG_FILE"] = r_baddir
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    receipt("t", r_meta, "/dev/null")
+                    check(False, "R1 receipt refused with no id raises Void")
+                except Void as e:
+                    check(str(e) == LOG_REFUSED, f"R1 receipt refused with no id raises LOG_REFUSED: {e}")
+                try:
+                    reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+                    check(False, "R2 reap_row refused with no id raises Void")
+                except Void as e:
+                    check("refused" in str(e), f"R2 reap_row refused with no id names refusal: {e}")
+            globals()["sh"] = lambda argv, **kw: subprocess.CompletedProcess(
+                argv, 3, "", "call-log: the log is locked after 30 s, command rc=0\n")
+            try:
+                receipt("t", r_meta, "/dev/null")
+                check(False, "R1 receipt locked with no id raises Locked")
+            except Locked as e:
+                check("locked" in str(e), f"R1 receipt locked with no id raises Locked: {e}")
+            try:
+                reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+                check(False, "R2 reap_row locked with no id raises Locked")
+            except Locked as e:
+                check("locked" in str(e), f"R2 reap_row locked with no id raises Locked: {e}")
+        finally:
+            globals()["sh"] = orig_sh_r
+            if prev_cl_r is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = prev_cl_r
     finally:
         for k, v in old.items():
             if v is None:
