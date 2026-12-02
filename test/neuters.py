@@ -5021,4 +5021,8 @@ NEUTERS = [
     ("RC-record-id", RC,
      '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id',
      '    call_id = r.stdout.strip()\n    if r.returncode == 0 and call_id:\n        return call_id'),
+    # item 3: call-log record closes fd 9 on write failure alone (arm L2c)
+    ("CL-close-fd9-writefail", CL,
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }',
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }'),
 ]
