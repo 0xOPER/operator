@@ -4176,4 +4176,9 @@ NEUTERS = [
     # EP-hello-snilen: skip the short-extension check so IndexError becomes None
     ("EP-hello-snilen-skip", EP, "                if len(ext) < 5:",
      "                if False and len(ext) < 5:"),
+    # EP-hostname's compound needle: one row per host-name guard
+    ("EP-hostname-len", EP, "    if len(host) > 253 or not NAME.fullmatch(host):",
+     "    if not NAME.fullmatch(host):"),
+    ("EP-hostname-name", EP, "    if len(host) > 253 or not NAME.fullmatch(host):",
+     "    if len(host) > 253:"),
 ]

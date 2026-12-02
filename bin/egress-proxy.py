@@ -1430,6 +1430,13 @@ def selftest():
     v, _ = run(b"CONNECT a_b.test:443 HTTP/1.1\r\n\r\n" + hello("a_b.test"), rules=("*",))
     check(v[0] == "refused" and "bad host name" in v[1],
           f"L a name outside the label law is refused as a name: {v}")
+    long_host = ("a" * 63 + ".") * 3 + "a" * 62
+    check(len(long_host) == 254 and NAME.fullmatch(long_host),
+          f"L 254-char host fixture: len={len(long_host)}")
+    v, _ = run(b"CONNECT %s:443 HTTP/1.1\r\n\r\n" % long_host.encode() + hello(long_host),
+               rules=("*",))
+    check(v[0] == "refused" and "bad host name" in v[1],
+          f"L a host name longer than 253 is refused as a name: {v}")
     v, _ = run(b"CONNECT sub.ok.test:443 HTTP/1.1\r\n\r\n" + hello("sub.ok.test"),
                rules=(".ok.test",))
     check(v[0] == "allowed", f"L a leading-dot rule still covers subdomains: {v}")
