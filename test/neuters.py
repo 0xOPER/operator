@@ -1729,6 +1729,13 @@ NEUTERS = [
      '            if crow and not crow.get("oracle") and not crow.get("expect_base_fail") \\\n'
      '                    and not _tool_control(crow["cmd"]):',
      '            if False:'),
+    # --- M2-F32: _tool_control tokenizes with shlex(comments=True) and accepts ${PROG}/ ---
+    ("CT-tool-control-comment", CT,
+     '        toks = shlex.split(cmd, comments=True)',
+     '        return "$PROG" in cmd'),
+    ("CT-tool-control-braced", CT,
+     '_TOOL_CONTROL_PREFIXES = ("$PROG/", "${PROG}/")',
+     '_TOOL_CONTROL_PREFIXES = ("$PROG/",)'),
     ("CT-transplant-base", CT,
      '        tp_arg = (commit, list(tpaths)) if tpaths else None',
      '        tp_arg = None', "bin/contract.py --first-level"),
