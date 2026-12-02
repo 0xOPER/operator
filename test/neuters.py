@@ -4166,4 +4166,11 @@ NEUTERS = [
      "                          \"no room for its compression methods\")",
      "        if p + 1 > len(body):\n"
      "            return \"ok.test\""),
+    # EP-hello-extlen: return a name instead of refusing (not fall into ext body)
+    ("EP-hello-extlen-return", EP,
+     "        if p + 2 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its extensions length\")",
+     "        if p + 2 > len(body):\n"
+     "            return \"ok.test\""),
 ]
