@@ -5017,4 +5017,12 @@ NEUTERS = [
      '    if bpoint != "/" and (broot not in ("/", "")\n'
      '                          or first_point.get((bdev, broot)) != bpoint):',
      '    if bpoint != "/" and (broot not in ("/", "")):'),
+    # M2-F23: read_binds checks every meta["read"] path against today's
+    # seat["read"] in team.toml, by whole path segment (arm R-fd)
+    ("SP-read-today-cover", SP,
+     '            if not any(p == r or p.startswith(r + "/") for r in granted):',
+     '            if False:'),
+    ("SP-read-today-prefix", SP,
+     '            if not any(p == r or p.startswith(r + "/") for r in granted):',
+     '            if not any(p == r or p.startswith(r) for r in granted):'),
 ]
