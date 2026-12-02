@@ -4326,4 +4326,87 @@ NEUTERS = [
      '            if k not in ROW_KEYS:',
      '            if k not in ROW_KEYS and not ("hollow" in k.lower() or k == "pin_twin"):',
      'test/evidence-check.py'),
+
+    # --- H3 rows audit, slice 1a (bin/derive.py, bin/review.py, bin/wire.py, bin/census.py) ---
+    # DV-pytest-cfg dropped dedicated pytest config files and pyproject [tool.pytest] together; isolate each
+    ('DV-pytest-cfg-file', DV,
+     '        if cfg or "[tool.pytest" in pyproject:',
+     '        if "[tool.pytest" in pyproject:',
+     'bin/derive.py --selftest'),
+    ('DV-pytest-cfg-pyproject', DV,
+     '        if cfg or "[tool.pytest" in pyproject:',
+     '        if cfg:',
+     'bin/derive.py --selftest'),
+    # DV-scripts-shape dropped non-string and blank script filtering together; isolate each
+    ('DV-scripts-shape-type', DV,
+     '                if isinstance(scripts.get(s), str) and scripts[s].strip():',
+     '                if scripts.get(s) is not None and str(scripts[s]).strip():',
+     'bin/derive.py --selftest'),
+    ('DV-scripts-shape-blank', DV,
+     '                if isinstance(scripts.get(s), str) and scripts[s].strip():',
+     '                if isinstance(scripts.get(s), str):',
+     'bin/derive.py --selftest'),
+    # DV-seat-shape dropped --seat and --reviewer validation together; isolate each
+    ('DV-seat-shape-seat', DV,
+     '        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):',
+     '        if not NAME_RE.fullmatch(reviewer):',
+     'bin/derive.py --selftest'),
+    ('DV-seat-shape-reviewer', DV,
+     '        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):',
+     '        if not NAME_RE.fullmatch(seat):',
+     'bin/derive.py --selftest'),
+    # DV-derived-ids died only in derive.py's own constant-set check; test via contract.py's consumer arm
+    ('DV-derived-ids-consumer', DV,
+     'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
+     'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.check",',
+     'test/evidence-check.py'),
+    # RV-verdict-pack-req fell into exp_cand != cand refusal; set exp_cand = cand so unpacked candidate signs
+    ('RV-verdict-pack-req-admit', RV,
+     '        if not pack_p or not os.path.isfile(pack_p):\n'
+     '            raise Refused(\n'
+     '                f"no review pack rendered for current candidate {cand[:12]} on task "\n'
+     '                f"{task!r}; run review.py pack <attempt> first or pass --attempt"\n'
+     '            )\n'
+     '        exp_cand = _pack_candidate(pack_p)',
+     '        if not pack_p or not os.path.isfile(pack_p):\n'
+     '            exp_cand = cand\n'
+     '        else:\n'
+     '            exp_cand = _pack_candidate(pack_p)'),
+    # RV-sig-malformed left ssh-keygen refusing b"not a signature"; let decode errors escape unhandled
+    ('RV-sig-malformed-uncaught', RV,
+     '    except (ValueError, TypeError) as e:\n'
+     '        return (f"its signature does not decode ({type(e).__name__}: "',
+     '    except OSError as e:\n'
+     '        return (f"its signature does not decode ({type(e).__name__}: "'),
+    # WR-replay-once disabled exact-name and renamed-same-id replay checks together; isolate each
+    ('WR-replay-once-id', WR,
+     '        if os.path.exists(os.path.join(held, name)) or \\\n'
+     '                any(f.endswith("-" + doc["id"] + ".json") for f in os.listdir(held)):',
+     '        if os.path.exists(os.path.join(held, name)):'),
+    ('WR-replay-once-name', WR,
+     '        if os.path.exists(os.path.join(held, name)) or \\\n'
+     '                any(f.endswith("-" + doc["id"] + ".json") for f in os.listdir(held)):',
+     '        if any(f.endswith("-" + doc["id"] + ".json") for f in os.listdir(held)):'),
+    # WR-peer-verify disabled cryptographic verification and principal-to-sender binding together; isolate each
+    ('WR-peer-verify-sig', WR,
+     '            if r.returncode == 0 and ident == sender:\n'
+     '                return None',
+     '            if ident == sender:\n'
+     '                return None'),
+    ('WR-peer-verify-sender', WR,
+     '            if r.returncode == 0 and ident == sender:\n'
+     '                return None',
+     '            if r.returncode == 0:\n'
+     '                return None'),
+    # CE-nolog dropped only the stderr suffix while still refusing; admit when OPERATOR_CENSUS_LOG is unset
+    ('CE-nolog-refuse', CE,
+     '    if not ok:',
+     '    if not ok and log:'),
+    # CE-zcode-review-door dropped review.py and wire.py together; isolate each
+    ('CE-zcode-review-door-review', CE,
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "wire.py")'),
+    ('CE-zcode-review-door-wire', CE,
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py", "wire.py")',
+     'DOOR_FOR["ssh-keygen"] = ("ruling.py", "approvals", "review.py")'),
 ]
