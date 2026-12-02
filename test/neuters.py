@@ -4995,4 +4995,12 @@ NEUTERS = [
      '               for ln in lines[1:]):',
      '        if any(ln.lower().startswith((b"content-length:",))\n'
      '               for ln in lines[1:]):'),
+    # --- hygiene H2b part B ---
+    # item 1: unwitnessed kill before the OOM watcher exists (arms D3f, D3g)
+    ("EN-oom-flag-unwitnessed", EN,
+     '                oom = st.returncode == 0 and st.stdout.strip() == "true"',
+     '                oom = st.returncode == 0'),
+    ("EN-oom-note-mem", EN,
+     '        note = ("killed by its memory limit" if meta["oom"] else',
+     '        note = ("" if meta["oom"] else'),
 ]

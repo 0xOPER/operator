@@ -20,6 +20,17 @@ argv hash, exit code, duration, runtime. A contract row with env = "<name>"
 runs its check through the same door, with the pinned oracle and runner
 configs mounted read-only over the export exactly as the jail binds them.
 
+A 137 exit the door did not cause (neither wall clock nor turn abort) is a
+memory kill only on a witness: State.OOMKilled at the exit, an oom action in
+the daemon's event stream read once after the exit, or State.OOMKilled read
+once more before the container goes (for a kill whose event was lost). When
+any witness says so, meta["oom"] is true and the front door reports
+"(killed by its memory limit)". When the stream is blind and the flag reads
+false on both reads (including a runaway killed before the daemon's OOM
+watcher is attached), the run is reported unwitnessed: rc=137, meta["oom"]
+false, and the front door says "(killed, cause unknown)", never red and never
+claimed as a memory kill.
+
 A seat with env = ["<name>"] gets the door inside its jail as a socket
 (Door here, bin/lib/op-env.py there): the engine serves it, one request at a
 time, grants and budget checked on this side. The turn's end is the run's end.
@@ -2583,15 +2594,40 @@ def selftest():
         # D3f the event can be lost for a run that dies within half a second of its start (arm
         # L4 on CI, five times): the daemon's flag, set after the exit was read once and read
         # again before the container goes, is the witness then. Here the stream shows no `oom`
-        # and the first read after the exit says false: the second read says true
+        # and the first read after the exit says false: the second read says true, and the front
+        # door says "killed by its memory limit". D3g the unwitnessed twin (a runaway killed
+        # before the daemon's OOM watcher is attached): stream blind, flag false on both reads;
+        # reported as rc=137 with meta["oom"] false and "(killed, cause unknown)", never red
         os.environ.update({"FAKE_OOM_EVENTLESS": "1", "FAKE_FAST": "1"})
         try:
             (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
+                    contextlib.redirect_stderr(io.StringIO()) as said_f:
+                fr_f = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c",
+                                "echo __fake_oom__; exit 137"])
         finally:
             os.environ.pop("FAKE_OOM_EVENTLESS", None)
-            os.environ.pop("FAKE_FAST", None)   # the fixture's own speed again (a review by Grok Build)
-        check(rc == 137 and meta["oom"] is True,
-              f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on the second read: {meta}")
+            os.environ.pop("FAKE_FAST", None)
+        check(rc == 137 and meta["oom"] is True and fr_f == 137
+              and "killed by its memory limit" in said_f.getvalue()
+              and "cause unknown" not in said_f.getvalue(),
+              f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on "
+              f"the second read: {meta} {said_f.getvalue()[-120:]!r}")
+        os.environ.update({"FAKE_OOM_EVENTLESS": "blind", "FAKE_FAST": "1"})
+        try:
+            (rc_g, _out_g, meta_g, _cid_g), _dg = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
+                    contextlib.redirect_stderr(io.StringIO()) as said_g:
+                fr_g = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c",
+                                "echo __fake_oom__; exit 137"])
+        finally:
+            os.environ.pop("FAKE_OOM_EVENTLESS", None)
+            os.environ.pop("FAKE_FAST", None)
+        check(rc_g == 137 and meta_g["oom"] is False and fr_g == 137
+              and "killed, cause unknown" in said_g.getvalue()
+              and "memory limit" not in said_g.getvalue() and "wall clock" not in said_g.getvalue(),
+              f"D3g a runaway killed before the watcher exists (stream blind, flag false on both "
+              f"reads) is reported 137 unwitnessed: {meta_g} {said_g.getvalue()[-120:]!r}")
         # D3e the witness read never loses the witness to its own bound (the CI flake
         # of arm L4, run 46509955089): the bound began before the client was started,
         # and on a loaded host the client took most of it to connect. Two clients of
