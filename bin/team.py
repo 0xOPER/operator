@@ -114,7 +114,7 @@ def sh(argv):
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
-def engine_roots():
+def engine_roots(include_cli=True):
     """The engine's own tree and its state, resolved: what no seat's ro path and
     no environment's mount (bin/environment.py) may touch, in either direction.
     The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset.
@@ -127,7 +127,11 @@ def engine_roots():
     own list of trust, its log, or the socket the seat talks to the broker
     through. A variable that is unset adds nothing (its default already sits
     under the engine's tree). crosses_engine walks this list in BOTH
-    directions, so an ancestor of any of them is refused too."""
+    directions, so an ancestor of any of them is refused too.
+
+    `include_cli=False` leaves OPERATOR_CLI_DIR itself out while keeping every
+    other engine root, for cli_prefix_refusal (bin/spawn.py, M2-F19): the CLI
+    prefix is checked as a host path the engine binds, not as a seat's read."""
     default_oph = os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
         "operator")
@@ -137,7 +141,8 @@ def engine_roots():
         out.append(os.path.realpath(os.environ["CONTRACT_REPO"]))
     files = (os.environ.get("OPERATOR_SIGNERS"),
              os.environ.get("CALL_LOG_FILE"))
-    dirs = (os.environ.get("OPERATOR_ADAPTERS"), os.environ.get("OPERATOR_CLI_DIR"))
+    dirs = (os.environ.get("OPERATOR_ADAPTERS"),
+            os.environ.get("OPERATOR_CLI_DIR") if include_cli else None)
     socks = [v for k, v in os.environ.items()
              if k.startswith("OPERATOR_BROKER") and v.startswith("/")]
     for f in files:
