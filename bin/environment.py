@@ -661,13 +661,22 @@ def _read_walk(dfd, host, depth, budget):
     return None, None
 
 
+PSEUDO_FS = frozenset({
+    "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs",
+    "debugfs", "tracefs", "configfs", "pstore", "efivarfs", "bpf",
+    "binfmt_misc", "fusectl", "hugetlbfs", "mqueue", "autofs", "nsfs",
+})
+
+
 def _mountinfo_refusal(host, path="/proc/self/mountinfo"):
-    """Why a read root may not be bound because of a mount (M2-F4), or None. On
-    Linux /proc/self/mountinfo lists every mount of this namespace; its fields
-    are id, parent, major:minor, mount root, mount point, options. A mount point
-    strictly below the root is a foreign tree the recursive bind would carry in;
-    a root whose own covering mount has a mount root other than / is a bind into
-    another tree's subtree, and carries that tree in. The octal escapes (\\040 a
+    """Why a read root may not be bound because of a mount (M2-F4, M2-F22), or
+    None. On Linux /proc/self/mountinfo lists every mount of this namespace; its
+    fields are id, parent, major:minor, mount root, mount point, options, ...,
+    '-', fstype, source, super options. A mount point strictly below the root is
+    a foreign tree the recursive bind would carry in; the longest-prefix mount
+    covering the root (ancestor mounts included) refuses whenever it sits on a
+    kernel or pseudo filesystem, has a mount root other than /, or binds a root
+    already mounted elsewhere (such as a bind of /). The octal escapes (\\040 a
     space, \\011 a tab, \\012 a newline, \\134 a backslash) are decoded before
     comparing. A host without mountinfo (this Mac) has nothing to read. `path` is
     the seam the selftest brings its own listing through, as `clock` and `homes`
@@ -679,19 +688,35 @@ def _mountinfo_refusal(host, path="/proc/self/mountinfo"):
         return None
     real = os.path.realpath(host)
     best = None
+    first_point = {}
     for line in lines:
-        fields = line.split(" ")
+        left, sep, right = line.partition(" - ")
+        fields = left.split(" ")
         if len(fields) < 5:
             continue
+        dev = fields[2]
         mount_root = _mount_unescape(fields[3])
         point = _mount_unescape(fields[4])
-        if point == real or point == host:
-            best = (point, mount_root)
+        fstype = _mount_unescape(right.split(" ", 1)[0]) if sep and right else ""
+        first_point.setdefault((dev, mount_root), point)
+        covers = (point == "/" or point in (real, host)
+                  or (point != "/" and (real.startswith(point + "/")
+                                        or host.startswith(point + "/"))))
+        if covers:
+            if best is None or len(point) >= len(best[0]):
+                best = (point, mount_root, dev, fstype)
         elif point.startswith(real.rstrip("/") + "/"):
             return (f"holds a mount of another tree below it ({point}): the bind is recursive "
                     "and would carry it into the jail")
-    if best is not None and best[1] not in ("/", ""):
-        return (f"is itself a bind of another tree (its covering mount's root is {best[1]!r}): "
+    if best is None:
+        return None
+    bpoint, broot, bdev, bfstype = best
+    if bfstype in PSEUDO_FS:
+        return (f"sits on a kernel or pseudo filesystem ({bfstype!r} at {bpoint!r}): "
+                "a seat reads data, never a kernel interface")
+    if bpoint != "/" and (broot not in ("/", "")
+                          or first_point.get((bdev, broot)) != bpoint):
+        return (f"is itself a bind of another tree (its covering mount's root is {broot!r}): "
                 "name the directory in the tree that holds it")
     return None
 
@@ -2327,6 +2352,40 @@ def selftest():
         got_esc = _mountinfo_refusal("/tmp/a b", path=mi)
         check(got_esc is not None and "is itself a bind" in got_esc and "/real/a b" in got_esc,
               f"V20l an octal-escaped mount point is decoded before comparing: {got_esc}")
+        # V20m M2-F22: the covering mount is the longest prefix (ancestor binds
+        # included), and a covering mount whose root is / still refuses when it
+        # sits on a pseudo filesystem or binds a root already mounted elsewhere
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"24 20 253:9 {base}/elsewhere {base}/mnt rw - ext4 /dev/vdb rw\n")
+        got_anc = _mountinfo_refusal(os.path.join(base, "mnt", "runs"), path=mi)
+        check(got_anc is not None and "is itself a bind" in got_anc,
+              f"V20m a bind mount on an ancestor of the listed root refuses: {got_anc}")
+        check(_mountinfo_refusal(os.path.join(base, "mnt2", "runs"), path=mi) is None,
+              "V20m a sibling sharing a prefix with the mount point passes")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"25 20 0:71 / {base}/mnt rw - tmpfs tmpfs rw\n")
+        check(_mountinfo_refusal(os.path.join(base, "mnt", "runs"), path=mi) is None,
+              "V20m a dedicated non-system data mount covering an ancestor passes")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"25 20 0:71 / {base}/mnt rw - tmpfs tmpfs rw\n"
+                  f"26 25 253:9 {base}/elsewhere {base}/mnt rw - ext4 /dev/vdb rw\n")
+        got_over = _mountinfo_refusal(os.path.join(base, "mnt", "runs"), path=mi)
+        check(got_over is not None and "is itself a bind" in got_over,
+              f"V20m an overmount at the same ancestor wins and refuses: {got_over}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"27 20 0:5 / {base}/datasets rw - proc proc rw\n")
+        got_proc = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        got_proc_sub = _mountinfo_refusal(os.path.join(base, "datasets", "1"), path=mi)
+        check(got_proc is not None and "kernel or pseudo filesystem" in got_proc
+              and got_proc_sub is not None and "kernel or pseudo filesystem" in got_proc_sub,
+              f"V20m procfs mounted at or above the root refuses: {got_proc} / {got_proc_sub}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"28 20 253:1 / {base}/datasets rw - ext4 /dev/root rw\n")
+        got_slash = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        got_slash_sub = _mountinfo_refusal(os.path.join(base, "datasets", "sub"), path=mi)
+        check(got_slash is not None and "is itself a bind" in got_slash
+              and got_slash_sub is not None and "is itself a bind" in got_slash_sub,
+              f"V20m a bind of / at or above the root refuses: {got_slash} / {got_slash_sub}")
         # and the read law reaches it: a grant over a root holding a FIFO refuses
         got_rf = read_refusal(os.path.join(holds, "fifo"), read_roots(prog))
         check(got_rf is not None and "holds a FIFO" in got_rf,
@@ -3775,6 +3834,39 @@ def first_level():
                             capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
         check(r8.returncode == 0,
               f"L8 a worker-shaped jail sees no container socket: rc={r8.returncode} {r8.stderr[-200:]!r}")
+        # L8b live mountinfo ancestor-bind and bind-of-/ proof in a real mount
+        # namespace (M2-F22): the reviewer's HOST_SECRET_VIA_ANCESTOR_BIND probe
+        anc_script = (
+            "import os, subprocess, sys\n"
+            f"sys.path.insert(0, {os.path.join(ROOT, 'bin')!r})\n"
+            "import environment as env\n"
+            "b = sys.argv[1]\n"
+            "sec = os.path.join(b, 'real-oph-like')\n"
+            "os.makedirs(os.path.join(sec, 'runs'), exist_ok=True)\n"
+            "open(os.path.join(sec, 'runs', 'secret.txt'), 'w').write('HOST_SECRET_VIA_ANCESTOR_BIND\\n')\n"
+            "mnt = os.path.join(b, 'mntpoint'); os.makedirs(mnt, exist_ok=True)\n"
+            "subprocess.run(['mount', '--bind', sec, mnt], check=True)\n"
+            "r1 = env.read_refusal(os.path.join(mnt, 'runs'), roots=(sec,))\n"
+            "mnt_e = os.path.join(b, 'mntetc'); os.makedirs(mnt_e, exist_ok=True)\n"
+            "subprocess.run(['mount', '--bind', '/etc', mnt_e], check=True)\n"
+            "sub_e = next(d for d in os.listdir('/etc') if os.path.isdir(os.path.join('/etc', d))\n"
+            "             and not os.path.islink(os.path.join('/etc', d)))\n"
+            "r2 = env.read_refusal(os.path.join(mnt_e, sub_e), roots=())\n"
+            "mnt_s = os.path.join(b, 'mntslash'); os.makedirs(mnt_s, exist_ok=True)\n"
+            "subprocess.run(['mount', '--rbind', '/', mnt_s], check=True)\n"
+            "r3 = env._mountinfo_refusal(os.path.join(mnt_s, 'home'))\n"
+            "assert r1 and 'is itself a bind' in r1, r1\n"
+            "assert r2 and 'is itself a bind' in r2, r2\n"
+            "assert r3 and 'is itself a bind' in r3, r3\n"
+            "print('ANCESTOR-BIND-REFUSED')\n"
+        )
+        anc_dir = os.path.join(base, "anc-probe")
+        os.makedirs(anc_dir, exist_ok=True)
+        r8b = subprocess.run(["unshare", "-Ur", "-m", sys.executable, "-I", "-c", anc_script, anc_dir],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        check(r8b.returncode == 0 and "ANCESTOR-BIND-REFUSED" in r8b.stdout,
+              f"L8b a real ancestor bind mount or bind of / refuses: rc={r8b.returncode} "
+              f"out={r8b.stdout!r} err={r8b.stderr[-200:]!r}")
         # L9 the whole way: a jailed seat's client -> the door -> the real daemon.
         # Signed the documented way (docs/quickstart.md): CONTRACT_REPO exported
         # and no pin, so the ruling closes over a base the engine's environment
