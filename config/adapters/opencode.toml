@@ -10,6 +10,8 @@ tested_classes = ["write", "network", "shell", "read"]
 # (probed 2026-11-19, three entry shapes) -- unfenced, stated; the v2
 # revisit is the plugin line
 tool_fencing = "unfenced"
+# opencode is unfenced and runs its own CLI; bind no engine scripts under /engine (M2-F21)
+engine_bins = []
 argv = [
   "opencode", "run", "--pure", "--format", "json",
   "{BRIEF}",

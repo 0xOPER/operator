@@ -129,8 +129,19 @@ def deny_lines(reach):
 
 
 def reach_of(prog):
-    """The charter's [reach] with its defaults. A program without a charter is closed."""
+    """The charter's [reach] with its defaults. A program without a charter is closed.
+    The charter is law only while it stands and parses (M2-F1 part 3): a charter with
+    any finding -- past [standing].not_after, a malformed [reach].read entry, an
+    unknown key -- refuses here, naming the first, so every door that reads the
+    charter through this one (check_grant, check_read, policy, allow, declared_of)
+    refuses with it. Without this, a charter whose date had passed still bound read
+    directories and opened egress."""
     doc = env_mod.charter(prog)
+    if doc is not None:
+        bad = env_mod.charter_findings(doc, prog)
+        if bad:
+            raise Finding(f"{prog}/charter.toml: {bad[0]}"
+                          + (f" (and {len(bad) - 1} more)" if len(bad) > 1 else ""))
     reach = doc.get("reach") if doc is not None and isinstance(doc.get("reach"), dict) else {}
     max_, ttl = reach.get("declared_max", 0), reach.get("declared_ttl", DEFAULT_TTL)
     return {"profile": reach.get("profile", "closed"),
@@ -200,7 +211,11 @@ def check_grant(prog, hosts):
 def check_read(prog, paths):
     """Refuses a read grant the charter doesn't cover (docs/charter.md, the read
     class): each directory is one the charter lists in [reach].read, or one inside
-    it. Finding names the fix."""
+    it. Finding names the fix. An entry of that list is one clean absolute host
+    directory or the charter is no law here: read_refusal says so (an empty entry
+    made `p.startswith(r + "/")` true for every absolute path, M2-F1 part 3), and
+    reach_of asks the charter's findings before this reads the list, so the one
+    law has one home. A second loop here would be unreachable through every door."""
     listed = reach_of(prog)["read"]
     for p in paths:
         if not any(p == r or p.startswith(r + "/") for r in listed):
@@ -777,23 +792,53 @@ def selftest():
         # R the read class: the charter's [reach].read lists the directories a
         # seat may read, and a grant is one of them or inside one -- never the
         # parent, never a sibling sharing the prefix, and nothing without a list
-        charter('schema = 1\nname = "st"\n[reach]\nread = ["/opt/datasets/x"]\n')
+        charter('schema = 1\nname = "st"\n[reach]\nread = ["/datasets/x"]\n')
         try:
-            covered = (check_read(prog, ["/opt/datasets/x"]) is None
-                       and check_read(prog, ["/opt/datasets/x/y/z"]) is None)
+            covered = (check_read(prog, ["/datasets/x"]) is None
+                       and check_read(prog, ["/datasets/x/y/z"]) is None)
         except (Refused, Finding) as e:
             covered = f"refused: {e}"
         check(covered is True, f"R a listed directory, and one inside it, are covered: {covered}")
-        check(reach_of(prog)["read"] == ["/opt/datasets/x"], "R the charter's list is the reach's")
-        for path in ("/opt/datasets", "/opt/datasets/x2", "/opt/datasets/y", "/opt"):
+        check(reach_of(prog)["read"] == ["/datasets/x"], "R the charter's list is the reach's")
+        for path in ("/datasets", "/datasets/x2", "/datasets/y", "/other"):
             refused(lambda p=path: check_read(prog, [p]), "outside the charter's read directories",
                     f"R {path} is not covered")
-        refused(lambda: check_read(prog, ["/opt/datasets/x", "/opt/other"]),
+        refused(lambda: check_read(prog, ["/datasets/x", "/other"]),
                 "outside the charter's read directories", "R one uncovered path refuses the grant")
         charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n')
         check(reach_of(prog)["read"] == [], "R a charter with no read list covers nothing")
-        refused(lambda: check_read(prog, ["/opt/datasets/x"]), "outside the charter's read directories",
+        refused(lambda: check_read(prog, ["/datasets/x"]), "outside the charter's read directories",
                 "R a profile alone opens no read")
+        # R-standing the charter is law only while it stands and parses
+        # (M2-F1 part 3): every door reads it through reach_of, so a charter
+        # with a finding refuses there, naming it -- past [standing].not_after
+        # the doors bound read directories and opened egress before this
+        charter('schema = 1\nname = "st"\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+                '[reach]\nprofile = "dev"\nread = ["/datasets/x"]\n')
+        refused(lambda: reach_of(prog), "not_after has passed",
+                "R-standing a charter past its not_after refuses at the door that reads it")
+        refused(lambda: policy(prog, ["pypi.org"]), "not_after has passed",
+                "R-standing the policy writer refuses too: no egress under an expired charter")
+        refused(lambda: check_read(prog, ["/datasets/x"]), "not_after has passed",
+                "R-standing and so does the read door")
+        # R-read-empty an entry that is not one clean absolute path refuses by
+        # name, before any grant is compared: the empty entry made every
+        # absolute path covered (M2-F1 part 3). The law lives in read_refusal,
+        # which the charter's findings ask of every entry, and reach_of raises
+        # the first finding, so the refusal reaches every door
+        for entry, why, label in [
+            ('""', "is not an absolute host path", "R-read-empty the empty entry"),
+            ('"relative/dir"', "is not an absolute host path", "R-read-empty a relative entry"),
+            ('"/datasets/x/"', "one clean absolute path", "R-read-empty a trailing slash"),
+            ('"/datasets//x"', "one clean absolute path", "R-read-empty a doubled slash"),
+            ('"/datasets/x/../y"', "one clean absolute path", "R-read-empty a `..` segment"),
+            ('"/"', "is the host's own /", "R-read-empty the host root"),
+        ]:
+            charter(f'schema = 1\nname = "st"\n[reach]\nread = [{entry}]\n')
+            refused(lambda: check_read(prog, ["/any/path"]), why,
+                    f"{label} refuses, and names the shape")
+            refused(lambda: policy(prog, ["pypi.org"]), why,
+                    f"{label} refuses the policy writer too")
         # H the declared rule (docs/charter.md): net.allow widens a grant the
         # seat already holds, inside the charter's number and lifetime; every
         # one is a row in the call log; a denied host, an address, a port and

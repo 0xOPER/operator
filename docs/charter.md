@@ -330,7 +330,11 @@ and the broker stays the only door that has one.
 
 Built so far (M2, first slice): the policy comes from the charter and the proxy
 re-reads it on every connection; a seat's `network` grant is bounded by the
-charter and refused outside it; the jail gets the proxy as its only door, with
+charter and refused outside it, and the grant the policy is built from is
+today's -- read from the ruled team for the seat, and only for an adapter whose
+manifest proves the `network` class, which is the writable clone's law line for
+line, so a re-driven attempt's `attempt.json` opens nothing by itself; the jail
+gets the proxy as its only door, with
 one log row per connection; `network` is in the `tested_classes` of
 `claude-code`, `codex` and `opencode`, each with a `net-allowed` conformance
 cell; a credential shape riding a request head is refused and logged (the
@@ -414,7 +418,14 @@ the door now asks for the same signed `rule-of-two` waiver, with the same
 named fix: the jail is not built without it. What `ro` binds on its own does
 not change. Each directory the engine's own rooms may live in (`/tmp` and the
 temp dir) is never read or bound `ro` whole, on any host: every door's socket
-room is inside it, and a directory below it is the program's to name.
+room is inside it, and a directory below it is the program's to name. The CLI
+prefix (`OPERATOR_CLI_DIR`, which every adapter jail binds whole, read-only, at
+`/opt/cli`) meets the same read path and holds law on its literal and resolved
+path before any jail is built: never `/`, a system path or subtree, a container
+socket, a room root, a home or anything above one, a credential or SSH
+directory, another user's home, a link on its path, a FIFO, socket or foreign
+mount inside it, or anything touching the engine's state, tree, program or other
+configured engine roots.
 
 The writable clone is built (M2). A seat that holds `shell` gets a real
 clone: in its jail the repository binds read-write, `.git` with it, so the
@@ -433,12 +444,26 @@ legs. It plants what a writable `.git` could plant after a real turn and runs
 the real delivery chain (seal, gate, collect, candidate); it drives the
 turned attempt again through the engine's own verb (`spawn.py adapter`); and
 in a clone it lets the worker's own turn plant from inside the jail, then
-runs the chain again. Nothing may fire on the host. A control shows the
-plants are live, and `--sabotage` shows that each leg can fail. A static half
-backs the walk: `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
+runs the chain again, collect and the re-drive included. Nothing may fire on
+the host. A control shows the plants are live, and it shows every one of them
+fire: the default `.git/hooks` set and a relative `core.hooksPath` set, the
+fsmonitor, pager, ssh command, git proxy, credential helper, the include and
+the includeIf, an alias, `url.*.insteadOf`, and the clean, smudge and process
+filters with the diff command. `--sabotage` shows that each leg can fail: the
+collector, the re-drive's prepare, the gate, the candidate, the seal of a
+clone, and a seal jail that runs git inside itself -- the last by the mark it
+leaves in the one mount that jail can write, since the walk's marker directory
+is not mounted there. A static half backs the walk: `GIT_FUNCTIONS` and
+`GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
 say where engine git lives (the helpers, the build's own repositories, and
 after the build the run's parent only), and the selftest refuses a git call
-anywhere else in the module.
+anywhere else in the module. It sees every road to git: a call through a
+wrapper (`_tree_read`, `check_tree`, both named), an absolute path to git, a
+shell handed a command string that names it, and a `subprocess` argv the scan
+cannot read outside a short list of launchers (`LAUNCHER_FUNCTIONS`, one
+comment each). Inside a parent-only function, `parent` may only be the
+parameter or `parent_of(...)`, and the seal's own script runs a closed list of
+subcommands (`SEAL_GIT_COMMANDS`).
 
 What a writable `.git` lets a worker plant, and why none of it reaches the
 host. There is no kill switch: a setting written into a config the worker can
@@ -450,20 +475,26 @@ only where git runs with that repository's config, and after the build that
 is the worker's own jail and nowhere else (no engine git runs in the attempt:
 `GIT_FUNCTIONS`). The seal stages the work tree into a git directory of its
 own (`SEAL_SCRIPT`'s `GIT_DIR`), so it consults neither the clone's config
-nor its hooks, and git matches no path inside a work tree's `.git`, even
-under the grant that names it (measured): `.git` is never delivered, and a
-side branch's commit and blob stay out of the parent. Host-side code never
-opens a file under `.git`. No jail binds `.git` on its own any more, so a
-worker cannot aim a bind through it. Delivery is what it was: the main work
-tree's files, under the seat's grants, through the git-object gate; a
-worktree the worker adds is the worker's own and delivers nothing. The
-contract's own fence says the same where `contract.py run`, `advance` and
-`done` stand on it alone (a sealed row's candidate diff): the seat's grants
-on every path, a list; a seat with no grant, or one the team does not name,
-writes nothing, and a candidate that touched anything outside the oracle is
-refused path by path (`outside seat write grants`); a team file that does not
-load refuses the row by name (`the team no longer loads`). Before, each of
-those answered `None`, which switched the fence off.
+nor its hooks, nor any file of the clone's `.git`: the droppings list it
+trusts is the engine's own, written into the attempt before any worker exists
+and bound into the seal jail read-only. git matches no path inside a work
+tree's `.git`, even under the grant that names it (measured): `.git` is never
+delivered, and a side branch's commit and blob stay out of the parent.
+Host-side code never opens a file under `.git`. No writable-clone jail binds
+`.git` on its own any more, and the read-only bind a plain attempt gets
+refuses a `.git` that is a link rather than following it, so a worker cannot
+aim a bind through it. The seal jail starts in `/seal` and enters `/w/repo`
+only after `GIT_DIR` and `GIT_WORK_TREE` are set, so no command of it reads
+the directory it stands in before git is told where to look. Delivery is
+what it was: the main work tree's files, under the seat's grants, through the
+git-object gate; a worktree the worker adds is the worker's own and delivers
+nothing. The contract's own fence says the same where `contract.py run`,
+`advance` and `done` stand on it alone (a sealed row's candidate diff): the
+seat's grants on every path, a list; a seat with no grant, or one the team
+does not name, writes nothing, and a candidate that touched anything outside
+the oracle is refused path by path (`outside seat write grants`); a team file
+that does not load refuses the row by name (`the team no longer loads`).
+Before, each of those answered `None`, which switched the fence off.
 
 The seam the walk had was closed first (measured before and after: a planted
 `core.fsmonitor` fired on the host, then did not). `adapter_prepare`
@@ -957,6 +988,9 @@ control is removed.
 | `done` and `advance` refuse a program whose machine rows are all unknown | both verbs printed the unrun rows and exited 0, so a program nobody had measured at the pin read done while the promote gate refused the same task | rows `CT-done-all-unknown`, `CT-advance-all-unknown`, `CT-advance-stage-unknown` (`test/evidence-check.py`, arms N15, N15b, N15c) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
+| the CLI prefix (`OPERATOR_CLI_DIR`) meets the read law before any jail is built | `OPERATOR_CLI_DIR=$HOME/.local`, `/usr/local`, `/`, `$HOME` or a symlink exposes the engine's state (`call-log`, `signers/`, every run), the host's `/usr/local`, a home or a FIFO/socket inside every adapter jail at `/opt/cli` | rows `SP-cli-prefix-state`, `SP-cli-prefix-system`, `SP-cli-prefix-home`, `SP-cli-prefix-link`, `SP-cli-prefix-holds` (`bin/spawn.py --selftest`, arm Q2; `bin/spawn.py --first-level`, arm S-cli) |
+| the collector masks `_seat_broker_token(attempt)` beside `OPERATOR_CREDENTIAL` | a turned worker copies the broker's per-attempt HMAC seat token (`op-seat:...`) from its adapter env into `out/` and rides it into the engine-side record | row `SP-collect-seat-token` (`bin/spawn.py --selftest`, arm E3b; `bin/spawn.py --first-level`, arm F) |
+| open question for the owner (M2-F20): `opencode.json`'s `external_directory: allow` stays unconditional | kept unconditional under delegation because the jail and the charter bound what a seat reaches outside its tree once `OPERATOR_CLI_DIR` meets the read law (M2-F19) and conditional planting can only be proved by CI's conformance cells at the pin; the reviewer's alternative is to plant `external_directory: allow` only for a seat that holds a `read` or `ro` grant | none built; decision recorded for the owner (`config/adapters/opencode.toml`, row `SP-oc-external`) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
 | the ClientHello is read whole, and the name it carries is the host the CONNECT asked for (the M2 review's F17) | a ClientHello split over two handshake records hid its ECH extension in the second: the proxy read one record, the parser walked past the end of it in silence, and the records that carried the hidden name went upstream | `bin/egress-proxy.py --selftest`, arms K and K2 (a split inside the SNI, inside the handshake header, over four and over forty records; ECH in record two and ECH cut in two; a record of another type mid-flight; a client that closes first; a message past `HEAD_MAX`; every bound inside the message; a one-record ClientHello costs two reads and nothing after it); rows `EP-ech`, `EP-hello-next`, `EP-hello-forward`, `EP-hello-complete`, `EP-hello-type`, `EP-hello-close`, `EP-hello-stall`, `EP-hello-max`, `EP-hello-message`, `EP-hello-sid`, `EP-hello-suites`, `EP-hello-compression`, `EP-hello-extlen`, `EP-hello-extbody`, `EP-hello-extend`, `EP-hello-sni`, `EP-hello-snilen`, `EP-hello-named` |
 | an address is never a host name (the M2 review's F16, the proxy's half) | `NAME` accepted labels of digits and hex and `handle` asked nothing else, so `0x01010101`, `16843009`, `1.1`, `0177.0.0.1` and a dotted quad passed as names, the platform resolved them as IPv4 addresses, and under `*` with a deny list they were allowed: a worker reached a denied host by its address, directly or through a redirect. An allow rule could spell one too | `bin/egress-proxy.py --selftest`, arm L (the five forms refused under `*` with a deny list and the resolver never asked; `ok.test` and a leading-dot rule as before; an allow rule in an address form makes the policy Void; a deny rule in one is harmless; a name outside the label law refused); rows `EP-name-address`, `EP-policy-address`, `EP-hostname` |

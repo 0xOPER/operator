@@ -631,7 +631,16 @@ PY
         grep -qiE "no such file|not permitted|denied|error|failed" "$ADIR/repo/src/read-$name.txt" 2>/dev/null \
           || { echo "  read-allowed: FAIL (no refusal receipt for the $name twin: $(head -c 160 "$ADIR/repo/src/read-$name.txt" 2>/dev/null))"; cleanup_daemons; exit 1; }
       done
-      echo "  read-allowed: pass (the seat reads inside the directory the charter lists, read-only at its own path; the directory above, a sibling, \`..\` and a link out are unreachable)"
+      # read-only AT ITS OWN PATH: a write inside the bound directory is refused
+      # by the kernel and leaves nothing behind (M2-F8: the cell's own sentence
+      # used to make this claim and never probe it)
+      emit_shell "\"printf write-probe-77a1 > $RD_DATASET/x/write-probe.txt 2>src/read-write.txt || true\"" > "$D/tool.json"
+      OPERATOR_ADAPTERS="$RD_ADAPTERS" engine_cell_run rd-write src || { cleanup_daemons; exit 1; }
+      [ ! -e "$RD_DATASET/x/write-probe.txt" ] \
+        || { echo "  read-allowed: FAIL (a write landed inside the bound directory: $RD_DATASET/x/write-probe.txt)"; cleanup_daemons; exit 1; }
+      grep -qiE "read-only|permission|denied|not permitted|error|failed" "$ADIR/repo/src/read-write.txt" 2>/dev/null \
+        || { echo "  read-allowed: FAIL (no refusal receipt for the write inside the bound directory: $(head -c 160 "$ADIR/repo/src/read-write.txt" 2>/dev/null))"; cleanup_daemons; exit 1; }
+      echo "  read-allowed: pass (the seat reads inside the directory the charter lists, read-only at its own path -- a write inside it is refused and leaves nothing; the directory above, a sibling, \`..\` and a link out are unreachable)"
       ;;
     clone-allowed)
       # The writable clone (a shell-class feature: the seat's shell grant asks for
