@@ -5018,4 +5018,7 @@ NEUTERS = [
      '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
      '    if call_id:\n        return call_id\n'
      '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")'),
+    ("RC-record-id", RC,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 0 and call_id:\n        return call_id'),
 ]
