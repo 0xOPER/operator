@@ -3602,6 +3602,10 @@ NEUTERS = [
     ('CT-lint-oracle-pin', CT,
      '    bad.extend(_oracle_pin_findings(contract))',
      '    pass', 'bin/init.py --selftest'),
+    # --- M2-F35: _oracle_pin_findings and _cli_pin recognize linked worktrees via git ---
+    ('CT-git-repo-worktree', CT,
+     '    return sh(["git", "-C", repo, "rev-parse", "--git-dir"]).returncode == 0',
+     '    return os.path.isdir(os.path.join(repo, ".git"))'),
     ('FT-docs-row', 'profiles/templates/feature/contract.toml',
      'cmd = "python3 -I \\"$PROG/checks/docs_check.py\\" docs/feature.md"',
      "cmd = \"grep -q '^# ..*' docs/feature.md\"",
