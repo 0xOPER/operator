@@ -633,14 +633,18 @@ More power to act needs stronger evidence law, not weaker.
   what the seal pins, and the pin decided nothing, so the row is
   `reviewed-only` with the twin named (`oracle=oracle-green`).
   `sealed` means the check was shown to read the pinned oracle; measured, never
-  by a list of shapes (the second review's M3-F17). A twin that timed out
-  (rc 124 to 127) is a third verdict, named (`hollow-timeout`, `line-timeout`,
-  `oracle-timeout`), never a red -- a timed-out mutant is not a kill is the M3
-  review's N6, and the same ruling holds for a twin -- and an unmeasured twin
-  is never clean: the row reads `reviewed-only` and its line names the twin. A
-  kept green of a row with an oracle carries the third mark, or the engine
-  files the result again; a row with no oracle runs no oracle twin and files
-  no mark for it.
+  by a list of shapes (the second review's M3-F17). A twin that did not end by
+  its own exit -- timed out or missing runner (rc 124 to 127), killed by a
+  signal (rc < 0), or OOM/signal exit (rc >= 128, e.g. 137) -- is a third
+  verdict, named (`hollow-timeout`, `line-timeout`, `oracle-timeout`), never a
+  red -- a timed-out or signal-killed mutant is not a kill (the M3 review's N6),
+  and the same ruling holds for a twin (M2-F31) -- and an unmeasured twin is
+  never clean: the row reads `reviewed-only`, its line names the twin, and its
+  note names the signal. A twinnable green earns its label only by allow-list
+  (`*_RED` on its filed twin marks; missing or unknown marks read
+  `reviewed-only`). A kept green of a row with an oracle carries the third mark,
+  or the engine files the result again; a row with no oracle runs no oracle twin
+  and files no mark for it.
   One class runs the one-line twin in place of the empty one: a linter or a type
   check (the derived `lint.*`, `type.*`, `vet.go`), because nothing is wrong
   with an empty file and its empty twin stayed green whatever it measured; one

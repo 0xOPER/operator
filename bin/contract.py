@@ -65,6 +65,7 @@ import resource
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -135,9 +136,10 @@ LINE_GREEN, LINE_RED = "line-green", "line-red"       # what the one-line twin d
 # one line of text, so a green that stays green there never read what the seal pins, and the
 # pin decided nothing; `sealed` means the check was shown to read the pinned oracle
 ORACLE_GREEN, ORACLE_RED = "oracle-green", "oracle-red"   # what the oracle twin did; rides the row
-# a twin that timed out (rc 124 to 127) is a third verdict, named, never a red: a timed-out
-# mutant is not a kill is the M3 review's N6, and the same ruling holds for a twin (the second
-# review's step 4). An unmeasured twin is never clean: the row reads reviewed-only and the line
+# a twin that timed out (rc 124 to 127) or died by signal/OOM (rc < 0 or rc >= 128) is a
+# third verdict, named, never a red: a timed-out or signal-killed mutant is not a kill
+# (the M3 review's N6), and the same ruling holds for a twin (the second review's step 4;
+# M2-F31). An unmeasured twin is never clean: the row reads reviewed-only and the line
 # names the twin
 TWIN_TIMEOUT, LINE_TIMEOUT, ORACLE_TIMEOUT = "hollow-timeout", "line-timeout", "oracle-timeout"
 # one line of prose with every lower-case letter and digit in it, and no parser's code: a
@@ -1022,25 +1024,28 @@ _RANK_PROV = {v: k for k, v in _PROV_RANK.items()}
 
 def result_evidence(row, rc, facts=None):
     """The label a row's result carries: its own, or reviewed-only when a green result
-    cannot fail on wrong work. A run row earns it when its check stayed green on either
-    hollow twin of the candidate (`facts` are the keys its result row carries;
-    results_for fills them): the empty one, or the one-line one (a check that needs one
-    byte of an unpinned file is red on the first and green on the second). A git row is
-    its own hollow twin, forbid or not: its check reads the diff's paths, the same
-    whatever the bodies hold (the M3 review's N5). A tsv row never earns it: an emptied
-    file is red by its own floor."""
+    cannot fail on wrong work. A run row earns its label only when twin marks were
+    filed and every twin mark it carries is its *_RED (allow-list: missing all marks,
+    unknown verdicts, timeouts, and greens are reviewed-only). A git row is its own
+    hollow twin, forbid or not: its check reads the diff's paths, the same whatever
+    the bodies hold (the M3 review's N5). A tsv row never earns it: an emptied file
+    is red by its own floor."""
     if rc != 0:
         return label_of(row)
     if row["kind"] == "git":
         return REVIEWED_ONLY
+    if not twinnable(row):
+        return label_of(row)
     marks = facts or {}
-    # a green is reviewed-only when any twin it runs stayed green -- and when any twin
-    # timed out: an unmeasured twin is never clean (the twin's own verdict names it)
-    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):
+    # allow-list on twin verdicts: a twinnable green earns its label only when
+    # twin marks were filed and every twin mark carried is its *_RED (M2-F31)
+    if not any(m in marks for m in twin_marks(row)):
         return REVIEWED_ONLY
-    if marks.get("line") in (LINE_GREEN, LINE_TIMEOUT):
+    if "twin" in marks and marks["twin"] != TWIN_RED:
         return REVIEWED_ONLY
-    if marks.get("oracle") in (ORACLE_GREEN, ORACLE_TIMEOUT):
+    if "line" in marks and marks["line"] != LINE_RED:
+        return REVIEWED_ONLY
+    if "oracle" in marks and marks["oracle"] != ORACLE_RED:
         return REVIEWED_ONLY
     return label_of(row)
 
@@ -1070,6 +1075,24 @@ def twin_marks(row):
     return TWIN_MARKS
 
 
+def _twin_unmeasured(xrc):
+    """An exit code that is not a verdict of the check itself: timeout or runner
+    code (NOT_A_KILL), a direct death by signal (rc < 0), or a signal/OOM exit
+    (rc >= 128). Nothing was measured (M2-F31)."""
+    return xrc in NOT_A_KILL or xrc < 0 or xrc >= 128
+
+
+def _unmeasured_note(label, xrc):
+    if xrc < 0 or xrc > 128:
+        sig = -xrc if xrc < 0 else xrc - 128
+        try:
+            sname = f"{sig}/{signal.Signals(sig).name}"
+        except ValueError:
+            sname = str(sig)
+        return f"{label} did not end by its own exit (rc={xrc}, signal {sname})"
+    return f"{label} did not end by its own exit (rc={xrc})"
+
+
 def judge_twin(row, rc, trc, lrc=None, orc=None):
     """What a check's exit and its hollow twins' exits mean for the row: (rc, facts, note).
     A red candidate is never twinned and keeps its own rc. A green whose twin stayed
@@ -1078,23 +1101,30 @@ def judge_twin(row, rc, trc, lrc=None, orc=None):
     the row claims expect_base_fail that is the lie the claim would tell (it fails on
     the base only because a path is new, or a file has no body), so the row refuses, and
     the note names the two honest ways out. Any other such row carries the reviewed-only
-    label and stays green. A twin that timed out (rc 124 to 127) is a third verdict,
+    label and stays green. A twin that did not end by its own exit (timeout/runner rc in
+    NOT_A_KILL, death by signal rc < 0, or signal/OOM rc >= 128) is a third verdict,
     named (hollow-timeout, line-timeout, oracle-timeout), never hollow-red: it measured
-    nothing, and an unmeasured twin is never clean."""
+    nothing, its note says so (naming the signal), and an unmeasured twin is never clean."""
     facts, note = {}, b""
     if rc != 0 or (trc is None and lrc is None and orc is None):
         return rc, facts, note
     if trc is not None:
-        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if trc in NOT_A_KILL else TWIN_RED)
+        facts["twin"] = TWIN_GREEN if trc == 0 else (TWIN_TIMEOUT if _twin_unmeasured(trc) else TWIN_RED)
     if lrc is not None:
-        facts["line"] = LINE_GREEN if lrc == 0 else (LINE_TIMEOUT if lrc in NOT_A_KILL else LINE_RED)
+        facts["line"] = LINE_GREEN if lrc == 0 else (LINE_TIMEOUT if _twin_unmeasured(lrc) else LINE_RED)
     if orc is not None:
-        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if orc in NOT_A_KILL
+        facts["oracle"] = ORACLE_GREEN if orc == 0 else (ORACLE_TIMEOUT if _twin_unmeasured(orc)
                                                          else ORACLE_RED)
     if trc == 0 and row.get("expect_base_fail"):
         rc, note = 1, f"\n[contract] {EXIST_CLASS}\n".encode("utf-8")
     elif lrc == 0 and row.get("expect_base_fail"):
         rc, note = 1, f"\n[contract] {ONE_BYTE_CLASS}\n".encode("utf-8")
+    unmeasured = [_unmeasured_note(lbl, xrc)
+                  for lbl, xrc in (("hollow twin", trc), ("one-line twin", lrc), ("oracle twin", orc))
+                  if xrc is not None and _twin_unmeasured(xrc)]
+    if unmeasured:
+        prefix = "\n" if not note else ""
+        note += f"{prefix}[contract] {'; '.join(unmeasured)}; an unmeasured twin is never clean\n".encode("utf-8")
     return rc, facts, note
 
 
@@ -4544,6 +4574,22 @@ def first_level():
         lt_rows = [ln for ln in f.read().splitlines() if "row=lint.ruff" in ln and "arm=tw5" in ln]
     check(len(lt_rows) == 1 and "line=line-red" in lt_rows[0] and "twin=" not in lt_rows[0],
           f"TWIN-LT its filed row carries the one-line twin's verdict alone: {lt_rows}")
+    # TWIN-SIG (M2-F31) a hollow twin killed by a signal (kill -9 $$ -> 137) is filed as
+    # hollow-timeout (never hollow-red), the row reads reviewed-only, and its runfile
+    # note names the signal
+    prog_with("grep -qx 'v = 1' src/a.py || kill -9 $$")
+    r = run_row(arm="twsig")
+    check(r.returncode == 0 and "evidence=reviewed-only" in r.stdout,
+          f"TWIN-SIG a signal-killed twin reads reviewed-only: {r.stdout}{r.stderr}")
+    with open(os.path.join(base, "cl.tsv")) as f:
+        sig_rows = [ln for ln in f.read().splitlines() if "row=a.check" in ln and "arm=twsig" in ln]
+    sig_rf = sorted(f for f in os.listdir(runfile) if f.startswith("a.check.") and f.endswith(".out"))[-1]
+    with open(os.path.join(runfile, sig_rf), encoding="utf-8", errors="replace") as f:
+        sig_out = f.read()
+    check(len(sig_rows) == 1 and "twin=hollow-timeout" in sig_rows[0]
+          and "line=line-timeout" in sig_rows[0]
+          and "did not end by its own exit" in sig_out and "SIGKILL" in sig_out,
+          f"TWIN-SIG files hollow-timeout and names SIGKILL in the runfile: {sig_rows} {sig_out[-200:]!r}")
     # G the gpu row: on a GPU host the nodes land inside the check jail (their
     # own dev mounts past the fresh /dev); on a gpu-less host the row Voids
     # with the fix named -- never a mysterious CUDA init failure
