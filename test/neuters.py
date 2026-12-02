@@ -2695,6 +2695,30 @@ NEUTERS = [
      '                             .get("tested_classes") or []):\n',
      '        if False:\n'),
 
+    # M2-F19: OPERATOR_CLI_DIR binds whole at /opt/cli in every adapter jail, so
+    # it must meet the read path and holds law before any jail is built -- never
+    # touching engine state/tree/program, never / or a system path/subtree, never
+    # a home/ancestor/credential dir, never a link on the path, and never holding
+    # a FIFO, socket or foreign mount (bin/spawn.py --selftest, arm Q2)
+    ('SP-cli-prefix-state', 'bin/spawn.py',
+     '    if any(team_mod.crosses_engine(c, roots) for c in cands):\n',
+     '    if False:\n'),
+    ('SP-cli-prefix-system', 'bin/spawn.py',
+     '    if any(c in env_mod.SYSTEM_PATHS or env_mod.in_subtree(c, env_mod.SYSTEM_TREES)\n'
+     '           for c in cands):\n',
+     '    if False:\n'),
+    ('SP-cli-prefix-home', 'bin/spawn.py',
+     '    why = env_mod._credential_home_link_refusal(prefix, homes, links=False)\n',
+     '    why = None\n'),
+    ('SP-cli-prefix-link', 'bin/spawn.py',
+     '    why = env_mod._path_link_refusal(prefix)\n',
+     '    why = None\n'),
+    ('SP-cli-prefix-holds', 'bin/spawn.py',
+     '    if walk and os.path.isdir(p):\n'
+     '        held = env_mod.read_root_refusal(p)\n',
+     '    if False:\n'
+     '        held = None\n'),
+
     # --- the delivery invariant, made whole (M2): after the build the engine asks
     # git nothing of an attempt. adapter_prepare reads the build's own listing
     # (tracked.json without the hidden names) instead of asking the attempt's
