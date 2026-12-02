@@ -4998,4 +4998,160 @@ NEUTERS = [
     ("CT-exist-ways-out-rc", CT,
      '        rc, note = 1, f"\\n[contract] {EXIST_CLASS}\\n".encode("utf-8")',
      '        rc, note = 0, f"\\n[contract] {EXIST_CLASS}\\n".encode("utf-8")'),
+
+    # --- H3 rows audit, slice 1c (research template: citations.py) ---
+    # RT-numbered-map crashed with TypeError on every call; admit prose decoy URLs while keeping healthy path
+    ('RT-numbered-map-prose', RP,
+     '    listed = {int(m.group(1)): m.group(2).split("#", 1)[0] for m in re.finditer(\n'
+     '        r"^\\s*(\\d+)\\.\\s*(https?://[^\\s]+)\\s*$", text, re.M)}',
+     '    listed = {i + 1: m.group(0).split("#", 1)[0] for i, m in enumerate(\n'
+     '        re.finditer(r"https?://[^\\s]+", text))}',
+     'test/citation-seal-check.sh'),
+    # RT-unparseable died only on "unparseable" in stderr; refuse rc 1 beside a valid quote line
+    ('RT-unparseable-refuse', RP,
+     '            if not QUOTE_RE.match(ln) and CITE_RE.search(ln):',
+     '            if False and CITE_RE.search(ln):',
+     'test/citation-seal-check.sh'),
+    # RT-unfetched crashed with KeyError: None; skip unfetched URLs cleanly so they exit 0
+    ('RT-unfetched-admit', RP,
+     '            if hit is None:\n'
+     '                bad.append(f"[{n}] {u}: no saved source (fabricated URL or unfetched)")\n'
+     '                continue',
+     '            if hit is None:\n'
+     '                continue',
+     'test/citation-seal-check.sh'),
+
+    # --- H3 rows audit, slice 1c (plan template: goals_lint.py, goals_forge.py) ---
+    # isolate the measured-green refusal branch (if measured:) from hollow_green and not-measured
+    ('PL-measured-branch', PL2,
+     '                if measured:',
+     '                if False:',
+     'test/plan-template-check.sh'),
+    # PL-forge-hollow broke the healthy path; drop only "true" and prove the forge catches a lint blessing "true"
+    ('PL-forge-true', PL,
+     'HOLLOWS = ("true", "test -f src/works") + ONE_BYTE',
+     'HOLLOWS = ("test -f src/works",) + ONE_BYTE',
+     'test/plan-template-check.sh'),
+    # PL-existence died only on stderr grep and sabotage string-match; refuse in goals_lint --selftest
+    ('PL-existence-refuse', PL2,
+     '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")',
+     '    return False and bool(toks)'),
+    # PL-lint-begins died only on stderr grep outside the jail; drop single-word TRIVIAL head alone
+    ('PL-lint-begins-refuse', PL2,
+     '            if low.split() and (low.split()[0].rstrip(";") in TRIVIAL\n'
+     '                                or " ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
+     '            if low.split() and (" ".join(low.split()[:2]).rstrip(";") in TRIVIAL_HEADS):',
+     'test/plan-template-check.sh'),
+    # PL-one-byte-shapes died only on sabotage string-match; isolate each of the three one_byte_shape branches
+    ('PL-one-byte-test', PL2,
+     '        if name in ("test", "[") and not why:',
+     '        if False:',
+     'test/plan-template-check.sh'),
+    ('PL-one-byte-grep', PL2,
+     '        elif name in ("grep", "egrep", "fgrep") and "q" in "".join(',
+     '        elif False and name in ("grep", "egrep", "fgrep") and "q" in "".join(',
+     'test/plan-template-check.sh'),
+    ('PL-one-byte-reader', PL2,
+     '        elif name in READERS and not why:',
+     '        elif False:',
+     'test/plan-template-check.sh'),
+
+    # --- H3 rows audit, slice 1c (scripts and tools: release-lint, operator, run-all-selftests, approvals, wave-job, demo, skills, ast-mutants) ---
+    # RL-apin died only in constant-equality check; weaken main()'s load_rules consumer directly
+    ('RL-apin-consumer', RL,
+     'tiers = [("A", load_rules(repo / TIER_A, TIER_A_MIN, "A"))]',
+     'tiers = [("A", load_rules(repo / TIER_A, 0, "A"))]'),
+    # RL-cols dropped column-count and non-empty-column checks together; isolate each
+    ('RL-cols-count', RL,
+     'if len(parts) != 3 or not all(parts):',
+     'if not all(parts):'),
+    ('RL-cols-nonempty', RL,
+     'if len(parts) != 3 or not all(parts):',
+     'if len(parts) != 3:'),
+    # RL-missing still raised Void via len(rules) < minimum; return [] so missing rules pass load_rules
+    ('RL-missing-return', RL,
+     'raise Void(f"tier {tier} rules unreadable: {path}: {e}") from e',
+     'return []'),
+    # OP-escape dropped */* and .* together; isolate each
+    ('OP-escape-slash', OP,
+     "''|*/*|.*) return 1 ;;",
+     "''|.*) return 1 ;;"),
+    ('OP-escape-dot', OP,
+     "''|*/*|.*) return 1 ;;",
+     "''|*/*) return 1 ;;"),
+    # RA-void dropped $ok=0 and $ran<$FLOOR together (RA-okzero isolates $ok=0); isolate $ran<$FLOOR alone
+    ('RA-void-floor', RA,
+     'if [ "$ok" = 0 ] || [ "$ran" -lt "$FLOOR" ]; then',
+     'if [ "$ok" = 0 ]; then'),
+    # RA-exc dropped reason ($2), owner ($3), and expiry ($4) together; isolate each
+    ('RA-exc-reason', RA,
+     '$1==n && $2!="" && $3!="" && $4!="" {f=1}',
+     '$1==n && $3!="" && $4!="" {f=1}'),
+    ('RA-exc-owner', RA,
+     '$1==n && $2!="" && $3!="" && $4!="" {f=1}',
+     '$1==n && $2!="" && $4!="" {f=1}'),
+    ('RA-exc-expiry', RA,
+     '$1==n && $2!="" && $3!="" && $4!="" {f=1}',
+     '$1==n && $2!="" && $3!="" {f=1}'),
+    # AP-usage mutated rc=0 inside --selftest; mutate production usage and show branches instead
+    ('AP-usage-branch', AP,
+     "  *) sed -n '2,/^set -/p' \"$0\" | sed '$d' | sed 's/^# \\{0,1\\}//' >&2; exit 2 ;;",
+     '  *) exit 0 ;;'),
+    ('AP-show-branch', AP,
+     '  show) shift; exec "$HERE/ruling.py" show "$@" ;;',
+     '  show) exit 0 ;;'),
+    # WJ-guard dropped PWD, empty /home, and single-iface /proc/net/dev together; isolate each
+    ('WJ-guard-pwd', WJ,
+     '[ "$PWD" = /work/operator ] && [ -z "$(ls -A /home)" ] && [ "$(grep -c : /proc/net/dev)" = 1 ]',
+     'true && [ -z "$(ls -A /home)" ] && [ "$(grep -c : /proc/net/dev)" = 1 ]'),
+    ('WJ-guard-home', WJ,
+     '[ "$PWD" = /work/operator ] && [ -z "$(ls -A /home)" ] && [ "$(grep -c : /proc/net/dev)" = 1 ]',
+     '[ "$PWD" = /work/operator ] && true && [ "$(grep -c : /proc/net/dev)" = 1 ]'),
+    ('WJ-guard-net', WJ,
+     '[ "$PWD" = /work/operator ] && [ -z "$(ls -A /home)" ] && [ "$(grep -c : /proc/net/dev)" = 1 ]',
+     '[ "$PWD" = /work/operator ] && [ -z "$(ls -A /home)" ] && true'),
+    # DM-triple sabotaged the healthy walk; weaken each clause of the 3-way network check alone
+    ('DM-triple-denied', DM,
+     'if net["denied_ok"] and net["through"] == 1 and net["allowed_ok"]:',
+     'if net["through"] == 1 and net["allowed_ok"]:'),
+    ('DM-triple-through', DM,
+     'if net["denied_ok"] and net["through"] == 1 and net["allowed_ok"]:',
+     'if net["denied_ok"] and net["allowed_ok"]:'),
+    ('DM-triple-allowed', DM,
+     'if net["denied_ok"] and net["through"] == 1 and net["allowed_ok"]:',
+     'if net["denied_ok"] and net["through"] == 1:'),
+    # SK-drift-names only weakened the message string; disable content-drift detection itself
+    ('SK-drift-detect', SK,
+     '        elif base_keys[k]["sha"] != now_keys[k]["sha"]:',
+     '        elif False:'),
+    # AM-skip-funcs emptied SKIP_FUNCS at once; drop each excluded function name alone
+    ('AM-skip-funcs-selftest', AM,
+     'SKIP_FUNCS = frozenset({"selftest", "first_level", "_stop_namespace"})',
+     'SKIP_FUNCS = frozenset({"first_level", "_stop_namespace"})'),
+    ('AM-skip-funcs-stopns', AM,
+     'SKIP_FUNCS = frozenset({"selftest", "first_level", "_stop_namespace"})',
+     'SKIP_FUNCS = frozenset({"selftest", "first_level"})'),
+    ('AM-skip-funcs-firstlevel', AM,
+     'SKIP_FUNCS = frozenset({"selftest", "first_level", "_stop_namespace"})',
+     'SKIP_FUNCS = frozenset({"selftest", "_stop_namespace"})'),
+
+    # --- H3 rows audit, slice 1c (git hooks: .githooks/pre-commit) ---
+    # HK-symlink dropped 120000 (symlink) and 160000 (gitlink) together; isolate each
+    ('HK-symlink-link', '.githooks/pre-commit',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="120000" || $1=="160000" {print $4}\')',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="160000" {print $4}\')',
+     'scripts/setup-hooks.sh --selftest'),
+    ('HK-symlink-gitlink', '.githooks/pre-commit',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="120000" || $1=="160000" {print $4}\')',
+     'links=$(run_bounded 5 git ls-files --stage | awk \'$1=="120000" {print $4}\')',
+     'scripts/setup-hooks.sh --selftest'),
+    # HK-identity dropped author and committer identity checks together; isolate each
+    ('HK-identity-author', '.githooks/pre-commit',
+     'if [ "$author_id" != "$WANT_ID" ] || [ "$committer_id" != "$WANT_ID" ]; then',
+     'if [ "$committer_id" != "$WANT_ID" ]; then',
+     'scripts/setup-hooks.sh --selftest'),
+    ('HK-identity-committer', '.githooks/pre-commit',
+     'if [ "$author_id" != "$WANT_ID" ] || [ "$committer_id" != "$WANT_ID" ]; then',
+     'if [ "$author_id" != "$WANT_ID" ]; then',
+     'scripts/setup-hooks.sh --selftest'),
 ]
