@@ -4237,4 +4237,34 @@ NEUTERS = [
     ('RC-declared-address', RC,
      '                and host == host.lower() and not _is_address(host) and not denied(reach, host)):\n',
      '                and host == host.lower() and not denied(reach, host)):\n'),
+    # M2-F36: allow() refuses as Void on a broken call log before writing
+    # anything, and policy() writes the break as a trailing comment line
+    ('RC-allow-broken-log', RC,
+     '        if broken:\n            raise Void(break_notice(broken))\n',
+     '        if False:\n            raise Void(break_notice(broken))\n'),
+    ('RC-policy-broken-log', RC,
+     '            lines.append(f"# {break_notice(broken)}")\n',
+     '            pass\n'),
+    # M2-F37: logged() is silent only on FileNotFoundError (any other OSError
+    # is named once on stderr with the basename), and declared_of() rejects a
+    # present but malformed `at` instead of falling back to row_ts
+    ('RC-log-oserror', RC,
+     '    except FileNotFoundError:\n'
+     '        return []\n'
+     '    except OSError as e:\n'
+     '        name = os.path.basename(path.rstrip(os.sep)) or path\n'
+     '        print(f"reach: call log ({name}) could not be read: {e.strerror or e}; "\n'
+     '              "ignoring declarations", file=sys.stderr)\n'
+     '        return []\n',
+     '    except OSError:\n'
+     '        return []\n'),
+    ('RC-declared-at-present', RC,
+     '        if "at" not in d:   # a row from before the row carried `at` is dated by its own time\n',
+     '        if _key_epoch(d.get("at")) is None:   # a row from before the row carried `at` is dated by its own time\n'),
+    # M2-F38: _operator_net_allow catches reach.Locked as E_UNLOGGED instead of
+    # letting a busy call log escape to the door as generic E_VOID
+    ('RN-netallow-locked', RN,
+     '    except reach_mod.Locked as e:\n'
+     '        return _op_refusal("E_UNLOGGED", f"REFUSED net.allow: {e}")\n',
+     ''),
 ]
