@@ -650,34 +650,34 @@ def selftest():
         # R the read class: the charter's [reach].read lists the directories a
         # seat may read, and a grant is one of them or inside one -- never the
         # parent, never a sibling sharing the prefix, and nothing without a list
-        charter('schema = 1\nname = "st"\n[reach]\nread = ["/opt/datasets/x"]\n')
+        charter('schema = 1\nname = "st"\n[reach]\nread = ["/datasets/x"]\n')
         try:
-            covered = (check_read(prog, ["/opt/datasets/x"]) is None
-                       and check_read(prog, ["/opt/datasets/x/y/z"]) is None)
+            covered = (check_read(prog, ["/datasets/x"]) is None
+                       and check_read(prog, ["/datasets/x/y/z"]) is None)
         except (Refused, Finding) as e:
             covered = f"refused: {e}"
         check(covered is True, f"R a listed directory, and one inside it, are covered: {covered}")
-        check(reach_of(prog)["read"] == ["/opt/datasets/x"], "R the charter's list is the reach's")
-        for path in ("/opt/datasets", "/opt/datasets/x2", "/opt/datasets/y", "/opt"):
+        check(reach_of(prog)["read"] == ["/datasets/x"], "R the charter's list is the reach's")
+        for path in ("/datasets", "/datasets/x2", "/datasets/y", "/other"):
             refused(lambda p=path: check_read(prog, [p]), "outside the charter's read directories",
                     f"R {path} is not covered")
-        refused(lambda: check_read(prog, ["/opt/datasets/x", "/opt/other"]),
+        refused(lambda: check_read(prog, ["/datasets/x", "/other"]),
                 "outside the charter's read directories", "R one uncovered path refuses the grant")
         charter('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n')
         check(reach_of(prog)["read"] == [], "R a charter with no read list covers nothing")
-        refused(lambda: check_read(prog, ["/opt/datasets/x"]), "outside the charter's read directories",
+        refused(lambda: check_read(prog, ["/datasets/x"]), "outside the charter's read directories",
                 "R a profile alone opens no read")
         # R-standing the charter is law only while it stands and parses
         # (M2-F1 part 3): every door reads it through reach_of, so a charter
         # with a finding refuses there, naming it -- past [standing].not_after
         # the doors bound read directories and opened egress before this
         charter('schema = 1\nname = "st"\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
-                '[reach]\nprofile = "dev"\nread = ["/opt/datasets/x"]\n')
+                '[reach]\nprofile = "dev"\nread = ["/datasets/x"]\n')
         refused(lambda: reach_of(prog), "not_after has passed",
                 "R-standing a charter past its not_after refuses at the door that reads it")
         refused(lambda: policy(prog, ["pypi.org"]), "not_after has passed",
                 "R-standing the policy writer refuses too: no egress under an expired charter")
-        refused(lambda: check_read(prog, ["/opt/datasets/x"]), "not_after has passed",
+        refused(lambda: check_read(prog, ["/datasets/x"]), "not_after has passed",
                 "R-standing and so does the read door")
         # R-read-empty an entry that is not one clean absolute path refuses by
         # name, before any grant is compared: the empty entry made every
@@ -687,9 +687,9 @@ def selftest():
         for entry, why, label in [
             ('""', "is not an absolute host path", "R-read-empty the empty entry"),
             ('"relative/dir"', "is not an absolute host path", "R-read-empty a relative entry"),
-            ('"/opt/datasets/x/"', "one clean absolute path", "R-read-empty a trailing slash"),
-            ('"/opt/datasets//x"', "one clean absolute path", "R-read-empty a doubled slash"),
-            ('"/opt/datasets/x/../y"', "one clean absolute path", "R-read-empty a `..` segment"),
+            ('"/datasets/x/"', "one clean absolute path", "R-read-empty a trailing slash"),
+            ('"/datasets//x"', "one clean absolute path", "R-read-empty a doubled slash"),
+            ('"/datasets/x/../y"', "one clean absolute path", "R-read-empty a `..` segment"),
             ('"/"', "is the host's own /", "R-read-empty the host root"),
         ]:
             charter(f'schema = 1\nname = "st"\n[reach]\nread = [{entry}]\n')
