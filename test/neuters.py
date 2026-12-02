@@ -4159,4 +4159,11 @@ NEUTERS = [
      "                          \"no room for its cipher suites\")",
      "        if p + 2 > len(body):\n"
      "            return \"ok.test\""),
+    # EP-hello-compression: return a name instead of refusing via IndexError/None
+    ("EP-hello-compression-return", EP,
+     "        if p + 1 > len(body):\n"
+     "            raise Refused(\"a ClientHello that says more than it carries: \"\n"
+     "                          \"no room for its compression methods\")",
+     "        if p + 1 > len(body):\n"
+     "            return \"ok.test\""),
 ]
