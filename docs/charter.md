@@ -362,7 +362,14 @@ the door now asks for the same signed `rule-of-two` waiver, with the same
 named fix: the jail is not built without it. What `ro` binds on its own does
 not change. Each directory the engine's own rooms may live in (`/tmp` and the
 temp dir) is never read or bound `ro` whole, on any host: every door's socket
-room is inside it, and a directory below it is the program's to name.
+room is inside it, and a directory below it is the program's to name. The CLI
+prefix (`OPERATOR_CLI_DIR`, which every adapter jail binds whole, read-only, at
+`/opt/cli`) meets the same read path and holds law on its literal and resolved
+path before any jail is built: never `/`, a system path or subtree, a container
+socket, a room root, a home or anything above one, a credential or SSH
+directory, another user's home, a link on its path, a FIFO, socket or foreign
+mount inside it, or anything touching the engine's state, tree, program or other
+configured engine roots.
 
 The writable clone is built (M2). A seat that holds `shell` gets a real
 clone: in its jail the repository binds read-write, `.git` with it, so the
@@ -859,6 +866,7 @@ control is removed.
 | `done` and `advance` refuse a program whose machine rows are all unknown | both verbs printed the unrun rows and exited 0, so a program nobody had measured at the pin read done while the promote gate refused the same task | rows `CT-done-all-unknown`, `CT-advance-all-unknown`, `CT-advance-stage-unknown` (`test/evidence-check.py`, arms N15, N15b, N15c) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
+| the CLI prefix (`OPERATOR_CLI_DIR`) meets the read law before any jail is built | `OPERATOR_CLI_DIR=$HOME/.local`, `/usr/local`, `/`, `$HOME` or a symlink exposes the engine's state (`call-log`, `signers/`, every run), the host's `/usr/local`, a home or a FIFO/socket inside every adapter jail at `/opt/cli` | rows `SP-cli-prefix-state`, `SP-cli-prefix-system`, `SP-cli-prefix-home`, `SP-cli-prefix-link`, `SP-cli-prefix-holds` (`bin/spawn.py --selftest`, arm Q2; `bin/spawn.py --first-level`, arm S-cli) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
 | sealed oracle, runner-config seal, `pytest-guard` | test tampering, fake green | the hollow battery, the sealed probes |
 | dual gate with provenanced verdicts | forged or stale review | the review suite's forgery arms |
