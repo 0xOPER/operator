@@ -2335,11 +2335,11 @@ NEUTERS = [
      '        note(f"{spec[\'runtime\']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")',
      '        pass'),
     ('EN-log-text', 'bin/environment.py',
-     '        raise Void(LOG_REFUSED)',
-     '        raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
+     '    raise Void(LOG_REFUSED)',
+     '    raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
     ('EN-log-note', 'bin/environment.py',
-     '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
-     '        pass'),
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '    pass'),
     # review F8: the container path had no file-size limit and no core limit, where
     # every jail carries prlimit --fsize --core=0 (arm D2f2 on the argv; the daemon's
     # own answer is the first-level arm L12)
