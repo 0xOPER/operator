@@ -2757,15 +2757,63 @@ def cmd_forge(repo_dir, out):
         sys.stdout.write(text)
 
 
-def _tool_control(cmd):
-    """A control that runs the program's own tools (`$PROG/...`): it can fail only
-    when the tools fail or are sabotaged, never on the work's shape, so its green is
-    the tools' own and its result reads reviewed-only (the second review's M3-F16:
-    the plan template's control is the two tools over a fixture the program holds,
-    never a goal of the work's plan). Anything else that anchors by control needs an
-    oracle or expect_base_fail: a control neither can fail on hollow work nor names
-    the program proves nothing."""
-    return "$PROG" in cmd
+_TOOL_CONTROL_PREFIXES = ("$PROG/", "${PROG}/")
+_TOOL_CONTROL_SEP = frozenset((";", "|", "||", "&", "&&"))
+
+
+def _is_prog_path(tok):
+    return tok.startswith(_TOOL_CONTROL_PREFIXES) and len(tok) > tok.index("/") + 1
+
+
+def _tool_control(cmd, _depth=0):
+    """A control that runs the program's own tools (`$PROG/...` or `${PROG}/...`): it can
+    fail only when the tools fail or are sabotaged, never on the work's shape, so its green
+    is the tools' own and its result reads reviewed-only (M3-F16; tokenized in M2-F32 so
+    comments, echo, test, [, cat, printf, or a mere path mention never qualify). Anything
+    else that anchors by control needs an oracle or expect_base_fail."""
+    if _depth > 2:
+        return False
+    try:
+        toks = shlex.split(cmd, comments=True)
+    except ValueError:
+        return False
+    if not toks or any(t in _TOOL_CONTROL_SEP or t.endswith(";") for t in toks):
+        return False
+    i = 0
+    if toks[i] == "exec":
+        i += 1
+        if i >= len(toks):
+            return False
+    prog = toks[i]
+    if _is_prog_path(prog):
+        return True
+    base = os.path.basename(prog)
+    if base in ("python", "python3"):
+        j = i + 1
+        while j < len(toks) and toks[j].startswith("-"):
+            opt = toks[j]
+            if opt == "--":
+                j += 1
+                break
+            if opt in ("-c", "-m") or opt.startswith(("-c", "-m")):
+                return False
+            if opt in ("-W", "-X"):
+                j += 2
+                continue
+            j += 1
+        return j < len(toks) and _is_prog_path(toks[j])
+    if base in ("sh", "bash", "dash"):
+        j = i + 1
+        while j < len(toks) and toks[j].startswith("-"):
+            opt = toks[j]
+            if opt == "--":
+                j += 1
+                break
+            if opt == "-c":
+                return j + 1 < len(toks) and _tool_control(toks[j + 1], _depth + 1)
+            j += 1
+        return j < len(toks) and _is_prog_path(toks[j])
+    return False
 
 
 def _is_unexercised_oracle_stat(cmd_s, oracle_list):
@@ -2847,7 +2895,9 @@ def cmd_lint(prog):
             crow = by_id.get(ctl)
             if crow and not crow.get("oracle") and not crow.get("expect_base_fail") \
                     and not _tool_control(crow["cmd"]):
-                bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail")
+                bad.append(f"row {row['id']}: control target {ctl!r} lacks oracle or expect_base_fail; "
+                           "the fix: give the control row an oracle or expect_base_fail = true, "
+                           "or run a program tool under $PROG/ or ${PROG}/")
         if not row["oracle"] and not ctl and not row.get("expect_base_fail"):
             # no anchor claimed is no lie: the row carries the reviewed-only label
             # unless its hollow twins stay red when the engine runs it
@@ -3723,8 +3773,56 @@ deps = ["tests.frozen"]
         '[[row]]\nid = "c1"\nstage = "s"\ndesc = "ctl"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 ctl.py"\n'
     )
     r_mv = run_verb("lint", prog(mut_vac))
-    check(r_mv.returncode == 1 and "lacks oracle or expect_base_fail" in r_mv.stdout,
-          f"H2b mutual-vacuity control target rejected by lint: {r_mv.stdout}")
+    check(r_mv.returncode == 1 and "lacks oracle or expect_base_fail" in r_mv.stdout
+          and "the fix:" in r_mv.stdout,
+          f"H2b mutual-vacuity control target rejected by lint with fix: {r_mv.stdout}")
+    # H2b2 (M2-F32) _tool_control tokenizes with shlex(comments=True): executed program
+    # must live under $PROG/ or ${PROG}/, never a comment, echo, test, [, cat, printf, or
+    # a non-executed mention
+    check(not _tool_control("python3 -c pass # $PROG")
+          and not _tool_control("echo $PROG")
+          and not _tool_control("echo $PROG/checks/goals_forge.py")
+          and not _tool_control("test -f $PROG/contract.toml")
+          and not _tool_control("[ -f $PROG/contract.toml ]")
+          and not _tool_control("cat $PROG/contract.toml")
+          and not _tool_control("printf '%s\\n' $PROG/checks/x")
+          and not _tool_control("grep -q x $PROG/contract.toml")
+          and not _tool_control('python3 -I other.py "$PROG/checks/goals_forge.py"')
+          and not _tool_control("sh -c 'echo $PROG/checks/x'")
+          and _tool_control('python3 -I "$PROG/checks/goals_forge.py" --control')
+          and _tool_control('python3 -I "${PROG}/checks/goals_forge.py" --control')
+          and _tool_control('python3 -I "$PROG/checks/goals_forge.py" --control # || true')
+          and _tool_control('"$PROG/checks/run.sh" --control')
+          and _tool_control('exec "${PROG}/checks/run.sh" --control')
+          and _tool_control('sh -c \'"$PROG/checks/run.sh" --control\''),
+          "H2b2 _tool_control accepts executed $PROG/ and ${PROG}/ tools and refuses comments/non-exec")
+    import contextlib as _cl2
+    import io as _io2
+    def _lint_inproc(pdir):
+        buf = _io2.StringIO()
+        lrc = 0
+        try:
+            with _cl2.redirect_stdout(buf):
+                cmd_lint(pdir)
+        except SystemExit as ex:
+            lrc = ex.code or 0
+        return lrc, buf.getvalue()
+    p_cmtb = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "fake.ctl"\nstage = "s"\ndesc = "ctl"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -c pass # $PROG"\n'
+        '[[row]]\nid = "r1"\nstage = "s"\ndesc = "check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 check.py"\ncontrol = "fake.ctl"\n'
+    )
+    rc_cmtb, out_cmtb = _lint_inproc(p_cmtb)
+    p_braced = prog(
+        'schema = 2\n'
+        '[[row]]\nid = "real.ctl"\nstage = "s"\ndesc = "ctl"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 -I \\"${PROG}/checks/goals_forge.py\\" --control"\n'
+        '[[row]]\nid = "r1"\nstage = "s"\ndesc = "check"\nkind = "run"\nseat = "x"\nreviewer = "y"\ncmd = "python3 check.py"\ncontrol = "real.ctl"\n'
+    )
+    rc_braced, out_braced = _lint_inproc(p_braced)
+    check(rc_cmtb == 1 and "lacks oracle or expect_base_fail" in out_cmtb and "the fix:" in out_cmtb
+          and rc_braced == 0 and "findings=0" in out_braced,
+          f"H2b2 lint refuses # $PROG control bypass and accepts braced ${{PROG}} control: "
+          f"cmtb=({rc_cmtb},{out_cmtb!r}) braced=({rc_braced},{out_braced!r})")
     dummy_or = (
         'schema = 2\n'
         '[[row]]\nid = "r1"\nstage = "s"\ndesc = "dummy"\nkind = "run"\nseat = "x"\nreviewer = "y"\n'
