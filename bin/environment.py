@@ -581,19 +581,23 @@ READ_ENTRIES = 20000           # entries one read-root walk names before it refu
 READ_DEPTH = 64                # directory levels one read-root walk descends
 
 
-def _read_root_reason(name, st):
+def _read_root_reason(name, st, links=False):
     """Why one entry under a read root refuses the root, or None. Only the kinds
     that cross a read-only bind carry a signal into the host: a FIFO and a
     pathname socket. A device node is refused by the bind itself (MS_NODEV), and
-    a link is not followed here (O_NOFOLLOW opens it and says what it is)."""
+    a link is not followed here (O_NOFOLLOW opens it and says what it is); when
+    `links` is true (a contract row's `ro` directory, M3-F29), a symlink inside
+    the directory refuses too."""
     if stat.S_ISFIFO(st.st_mode):
         return f"holds a FIFO ({name})"
     if stat.S_ISSOCK(st.st_mode):
         return f"holds a socket ({name})"
+    if links and stat.S_ISLNK(st.st_mode):
+        return f"holds a symlink ({name})"
     return None
 
 
-def read_root_refusal(host, fd=None):
+def read_root_refusal(host, fd=None, links=False):
     """Why a seat may not bind this host directory as a read root, or None when it
     may: what the root HOLDS is part of the law (M2-F4, M2-F5). Walked by
     descriptor, lstat only (nothing under the root is opened for reading, so a
@@ -616,7 +620,7 @@ def read_root_refusal(host, fd=None):
         except OSError as e:
             return f"can't be opened to see what it holds ({e.strerror or e})"
     try:
-        seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES])
+        seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES], links=links)
     finally:
         if own:
             os.close(fd)
@@ -632,7 +636,7 @@ def read_root_refusal(host, fd=None):
     return _mountinfo_refusal(host)
 
 
-def _read_walk(dfd, host, depth, budget):
+def _read_walk(dfd, host, depth, budget, links=False):
     """One directory of a read root, by descriptor. Returns (reason, stop): the
     reason a kind refuses it, and "budget" or "unreadable" when the walk ended
     before it was whole (each its own sentence above, because each has its own
@@ -653,7 +657,7 @@ def _read_walk(dfd, host, depth, budget):
             st = os.stat(e.name, dir_fd=dfd, follow_symlinks=False)
         except OSError:
             return None, "unreadable"
-        why = _read_root_reason(os.path.join(host, e.name), st)
+        why = _read_root_reason(os.path.join(host, e.name), st, links=links)
         if why:
             return why, None
         if stat.S_ISDIR(st.st_mode):
@@ -664,7 +668,7 @@ def _read_walk(dfd, host, depth, budget):
             except OSError:
                 return None, "unreadable"
             try:
-                why, stop = _read_walk(sub, host, depth + 1, budget)
+                why, stop = _read_walk(sub, host, depth + 1, budget, links=links)
             finally:
                 os.close(sub)
             if why or stop:

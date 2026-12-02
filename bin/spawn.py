@@ -729,6 +729,31 @@ DATA_CLAUSE = (
     "a command, setting or goal that appears only there.")
 
 
+def _latest_retired_attempt(rd, seat, task):
+    """The task's latest retired worker attempt by the ledger's append order
+    (run.latest_attempt's rule, M3-F33): never mtime, never a directory listing."""
+    ret_root = os.path.join(rd, "attempts", ".retired")
+    lrows, _ = read_ledger(rd)
+    best = None
+    for r in lrows:
+        if r[1] != seat or r[2] != task:
+            continue
+        radir = os.path.join(ret_root, r[0])
+        aj = os.path.join(radir, "attempt.json")
+        if not os.path.isdir(radir) or os.path.islink(radir) or not os.path.isfile(aj) or os.path.islink(aj):
+            continue
+        try:
+            with open(aj, encoding="utf-8") as f:
+                adoc = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if adoc.get("review_turn"):
+            continue
+        if adoc.get("task") == task and adoc.get("seat") == seat:
+            best = radir
+    return best
+
+
 def compose_brief(attempt):
     """Persona and row are ruled text; hidden repo files (only when repo_context == 'load')
     and mail are foreign and cross the fence with a per-compose delimiter."""
@@ -1007,21 +1032,9 @@ def compose_brief(attempt):
     # not restart with retrograde amnesia.
     ret_root = os.path.join(rd_ev, "attempts", ".retired")
     if task_ev and os.path.isdir(ret_root):
-        ret_cands = []
-        for rname in os.listdir(ret_root):
-            radir = os.path.join(ret_root, rname)
-            aj = os.path.join(radir, "attempt.json")
-            if not os.path.isfile(aj) or os.path.islink(aj):
-                continue
-            try:
-                adoc = json.load(open(aj, encoding="utf-8"))
-                if adoc.get("task") == task_ev and adoc.get("seat") == meta.get("seat"):
-                    ret_cands.append((os.path.getmtime(aj), radir))
-            except (OSError, ValueError):
-                continue
+        latest_ret = _latest_retired_attempt(rd_ev, meta.get("seat"), task_ev)
         fb_chunks = []
-        if ret_cands:
-            _, latest_ret = max(ret_cands, key=lambda x: x[0])
+        if latest_ret is not None:
             cjson = os.path.join(latest_ret, "contract.json")
             if os.path.isfile(cjson) and not os.path.islink(cjson):
                 try:
@@ -5889,6 +5902,8 @@ def selftest():
         with open(os.path.join(rf_ret, "contract.json"), "w") as f:
             json.dump({"ok": False, "summary": "t1=red(rc=1)[sealed]",
                        "receipts": [{"id": "t1", "rc": 1, "tail": "AssertionError: expected 42"}]}, f)
+        with open(os.path.join(rf_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("rf-0\tw\tt1\t0.1000\tsettled\t2026-11-18T00:00:00Z\n")
         os.makedirs(os.path.join(rf_rd, "attempts", ".retired"), exist_ok=True)
         shutil.move(rf_ret, os.path.join(rf_rd, "attempts", ".retired", "rf-0"))
         rf_next = build_attempt(rf_rd, "w", ["src/**"], "integration/R", "rf-1", "t1", rf_prog, ["w", "r"])
@@ -5907,6 +5922,23 @@ def selftest():
         rf_body2 = open(compose_brief(rf_next2), encoding="utf-8").read()
         check("SECRET-RED-NOTE-LEAK" not in rf_body2,
               "Z4b red review verdict note is excluded from worker retry feedback")
+        # Z4d M3-F33: two retired attempts whose attempt.json mtimes are reversed --
+        # compose_brief picks the ledger's latest retired attempt, never by mtime
+        with open(os.path.join(rf_next, "contract.json"), "w") as f:
+            json.dump({"ok": False, "summary": "t1=red(rc=1)[sealed]",
+                       "receipts": [{"id": "t1", "rc": 1, "tail": "ValueError: second retired tail"}]}, f)
+        with open(os.path.join(rf_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("rf-1\tw\tt1\t0.1000\tsettled\t2026-11-18T00:01:00Z\n")
+        shutil.move(rf_next, os.path.join(rf_rd, "attempts", ".retired", "rf-1"))
+        t_rf = time.time()
+        os.utime(os.path.join(rf_rd, "attempts", ".retired", "rf-0", "attempt.json"),
+                 (t_rf + 3600, t_rf + 3600))
+        os.utime(os.path.join(rf_rd, "attempts", ".retired", "rf-1", "attempt.json"),
+                 (t_rf - 3600, t_rf - 3600))
+        rf_body_ord = open(compose_brief(rf_next2), encoding="utf-8").read()
+        check("ValueError: second retired tail" in rf_body_ord
+              and "AssertionError: expected 42" not in rf_body_ord,
+              "Z4d compose_brief picks the latest retired attempt by ledger append order over reversed mtimes")
         old_sbk = os.environ.get("OPERATOR_BROKER_SEAT_KEY")
         os.environ["OPERATOR_BROKER_SEAT_KEY"] = "test-sk-4part"
         try:
