@@ -5045,4 +5045,44 @@ NEUTERS = [
      '                      f"egress opens: {e}")',
      '    except (Void, ValueError):\n'
      '        return None'),
+    # M2-F25: the nine git-invocation shapes git_calls_outside missed, plus
+    # SHELL_SCRIPTS_TRUSTED's function-name lookup (arm G-git4)
+    ("SP-git-env-wrapper", SP,
+     '            if prog in WRAPPER_PROGRAMS:',
+     '            if False:'),
+    ("SP-git-shell-flags", SP,
+     '                       and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)',
+     '                       and e.value == "-c"), None)'),
+    ("SP-git-shell-envvar", SP,
+     '            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):',
+     '            if False:'),
+    ("SP-git-shell-envcmd", SP,
+     '            if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):',
+     '            if w in ("!", "time", "exec", "command", "builtin", "nohup", "setsid"):'),
+    ("SP-git-kwarg-args", SP,
+     '            argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)',
+     '            if not args:\n                continue\n            argv = args[0]'),
+    ("SP-git-parent-dyn", SP,
+     '                if fn.name in parent_only and fn.name in allowed:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]',
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]'),
+    ("SP-git-parent-double-c", SP,
+     '    return (len(c_at) == 1 and c_at[0] + 1 < len(elts)',
+     '    return (len(c_at) >= 1 and c_at[0] + 1 < len(elts)'),
+    ("SP-git-parent-unpack", SP,
+     '    if not isinstance(target, ast.Name) and any(',
+     '    if False and any('),
+    ("SP-git-subproc-alias", SP,
+     '                if any(a.name in ("subprocess", "os") and a.asname for a in n.names):',
+     '                if False:'),
+    ("SP-git-trusted-script", SP,
+     '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(fn.name) == script.id:',
+     '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(script.id) == script.id:'),
 ]

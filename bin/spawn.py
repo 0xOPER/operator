@@ -3543,44 +3543,75 @@ def seal_git_commands(script):
     return tuple(sorted(seen))
 
 
+WRAPPER_PROGRAMS = ("env", "timeout", "nice", "nohup", "stdbuf", "xargs",
+                    "setsid", "chrt", "ionice", "taskset")
+
+
 def _shell_runs_git(cmd):
-    """Whether a shell command string names git as a command word."""
-    for chunk in re.split(r"[;&|()`\n]+", cmd):
-        toks = chunk.split()
-        if not toks:
-            continue
-        if os.path.basename(toks[0]) == "git":
-            return True
-        if len(toks) > 1 and toks[0] in ("exec", "command", "nohup") \
-                and os.path.basename(toks[1]) == "git":
+    """Whether a shell command string names git as a command word, even behind
+    VAR=val prefixes, shell builtins or wrapper utilities (M2-F25)."""
+    for chunk in re.split(r"[;&|()`\n{}]+", cmd):
+        toks = [w.strip("\"'") for w in chunk.split() if w.strip("\"'")]
+        while toks:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+                toks.pop(0)
+                continue
+            w = os.path.basename(toks[0])
+            if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):
+                toks.pop(0)
+                while toks and toks[0].startswith("-"):
+                    toks.pop(0)
+                continue
+            if w in ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset"):
+                if any(os.path.basename(x) == "git" for x in toks[1:]):
+                    return True
+                toks = []
+                break
+            break
+        if toks and os.path.basename(toks[0]) == "git":
             return True
     return False
+
+
+def _target_binds_parent(target, value=None):
+    """(bound, rhs) when an assignment target binds `parent`: a bare Name keeps
+    its rhs so `parent = parent_of(x)` still passes; any destructuring target
+    (Tuple, List, Starred) clears rhs so it always refuses (M2-F25)."""
+    if isinstance(target, ast.Name) and target.id == "parent":
+        return True, value
+    if not isinstance(target, ast.Name) and any(
+            isinstance(sub, ast.Name) and sub.id == "parent" for sub in ast.walk(target)):
+        return True, None
+    return False, None
 
 
 def _parent_rebindings(fn):
     """Lines inside `fn` where `parent` is bound to anything but the function's
     own parameter or a call of parent_of(...): the repo a parent-only function
     asks git about must be the run's parent, and a local re-binding of the name
-    is how that stopped being true (M2-F10)."""
+    is how that stopped being true (M2-F10, M2-F25)."""
     bad = []
     params = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
     binds = []
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
             for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "parent":
-                    binds.append((node.lineno, node.value))
+                hit, val = _target_binds_parent(t, node.value if len(node.targets) == 1 else None)
+                if hit:
+                    binds.append((node.lineno, val))
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
-            t = node.target
-            if isinstance(t, ast.Name) and t.id == "parent":
-                binds.append((node.lineno, getattr(node, "value", None)))
+            val = getattr(node, "value", None) if not isinstance(node, ast.AugAssign) else None
+            hit, val = _target_binds_parent(node.target, val)
+            if hit:
+                binds.append((node.lineno, val))
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-            t = node.target
-            if isinstance(t, ast.Name) and t.id == "parent":
+            hit, _ = _target_binds_parent(node.target)
+            if hit:
                 binds.append((node.lineno, None))
-        elif isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name) \
-                and node.optional_vars.id == "parent":
-            binds.append((node.lineno, None))
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            hit, _ = _target_binds_parent(node.optional_vars)
+            if hit:
+                binds.append((node.lineno, None))
         elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
             binds.append((node.lineno, None))
     for line, value in binds:
@@ -3594,6 +3625,30 @@ def _parent_rebindings(fn):
         # asking git about it; it is a finding on its own (no -C parent possible)
         pass
     return bad
+
+
+def _bypass_roads(nodes):
+    """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
+    from-importing `subprocess` or `os`, rebinding `subprocess` as a value, or
+    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*` (M2-F25)."""
+    lines = []
+    attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
+    for r in nodes:
+        for n in ast.walk(r):
+            if isinstance(n, ast.Import):
+                if any(a.name in ("subprocess", "os") and a.asname for a in n.names):
+                    lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
+                    and n.id == "subprocess" and id(n) not in attr_bases:
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
+                    and (n.func.attr in ("system", "popen")
+                         or n.func.attr.startswith(("exec", "spawn", "posix_spawn"))):
+                lines.append(n.lineno)
+    return lines
 
 
 def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTIONS):
@@ -3612,9 +3667,14 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
     the seal's own SEAL_SCRIPT, whose subcommands are SEAL_GIT_COMMANDS, a closed
     list held by arm G-git3."""
     out = []
-    for fn in ast.parse(source).body:
+    tree = ast.parse(source)
+    top = [s for s in tree.body if not isinstance(s, ast.FunctionDef)]
+    out += [("<module>", ln) for ln in _bypass_roads(top)]
+    for fn in tree.body:
         if not isinstance(fn, ast.FunctionDef):
             continue
+        if fn.name not in allowed or fn.name in parent_only:
+            out += [(fn.name, ln) for ln in _bypass_roads([fn])]
         if fn.name in parent_only:
             out += [(fn.name, ln) for ln in _parent_rebindings(fn)]
         for call in ast.walk(fn):
@@ -3623,24 +3683,45 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             head, args = call.func, call.args
             helper = isinstance(head, ast.Name) and head.id in GIT_HELPERS
             on_subprocess = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
-                             and head.value.id == "subprocess" and bool(args))
+                             and head.value.id == "subprocess")
             if not (helper or on_subprocess):
                 continue
             if helper:
                 if fn.name not in allowed:
                     out.append((fn.name, call.lineno))
                 elif fn.name in parent_only and not (
-                        isinstance(args[0], ast.Name) and args[0].id == "parent"):
+                        bool(args) and isinstance(args[0], ast.Name) and args[0].id == "parent"):
                     out.append((fn.name, call.lineno))
                 continue
-            argv = args[0]
+            bad_kw = any(
+                kw.arg is None or kw.arg == "executable"
+                or (kw.arg == "cwd" and fn.name in parent_only)
+                or (kw.arg == "shell" and not (isinstance(kw.value, ast.Constant)
+                                               and kw.value.value is False))
+                for kw in call.keywords
+            )
+            if bad_kw:
+                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+                    out.append((fn.name, call.lineno))
+                continue
+            argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
             if not (isinstance(argv, (ast.List, ast.Tuple)) and argv.elts):
                 # an argv built elsewhere: unreadable here
+                if fn.name in parent_only and fn.name in allowed:
+                    out.append((fn.name, call.lineno))
                 if fn.name not in allowed and fn.name not in launchers:
                     out.append((fn.name, call.lineno))
                 continue
             first = argv.elts[0]
+            is_py = (isinstance(first, ast.Attribute) and isinstance(first.value, ast.Name)
+                     and first.value.id == "sys" and first.attr == "executable"
+                     and not any(isinstance(e, ast.Constant) and e.value == "-c"
+                                 for e in argv.elts[1:]))
+            if is_py:
+                continue
             if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                if fn.name in parent_only and fn.name in allowed:
+                    out.append((fn.name, call.lineno))
                 if fn.name not in allowed and fn.name not in launchers:
                     out.append((fn.name, call.lineno))
                 continue
@@ -3651,20 +3732,29 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                 elif fn.name in parent_only and not _raw_on_parent(argv.elts):
                     out.append((fn.name, call.lineno))
                 continue
+            if prog in WRAPPER_PROGRAMS:
+                if fn.name not in allowed or fn.name in parent_only:
+                    out.append((fn.name, call.lineno))
+                continue
             if prog not in SHELLS:
                 continue
-            at = next((i for i, e in enumerate(argv.elts[:-1])
-                       if isinstance(e, ast.Constant) and e.value == "-c"), None)
+            at = next((i for i, e in enumerate(argv.elts[1:], 1)
+                       if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                       and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)
             if at is None or at + 1 >= len(argv.elts):
+                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+                    out.append((fn.name, call.lineno))
                 continue
             script = argv.elts[at + 1]
-            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(script.id) == script.id:
+            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(fn.name) == script.id:
                 continue            # the seal's own script; its subcommands are held by G-git3
             unreadable = not (isinstance(script, ast.Constant) and isinstance(script.value, str))
             if unreadable:
                 # a command string assembled here (a path joined onto it): the
                 # scan can't read its words, so it is a road to git unless the
                 # function is a launcher
+                if fn.name in parent_only and fn.name in allowed:
+                    out.append((fn.name, call.lineno))
                 if fn.name not in allowed and fn.name not in launchers:
                     out.append((fn.name, call.lineno))
                 continue
@@ -3678,11 +3768,25 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
 
 
 def _raw_on_parent(elts):
-    """Whether a literal subprocess argv runs on the run's parent: its -C is the
-    name `parent`."""
-    at = next((i for i, e in enumerate(elts[:-1])
-               if isinstance(e, ast.Constant) and e.value == "-C"), None)
-    return at is not None and isinstance(elts[at + 1], ast.Name) and elts[at + 1].id == "parent"
+    """Whether a literal subprocess argv runs on the run's parent alone: one -C
+    naming `parent`, and no second -C, --git-dir, --work-tree or starred unpack."""
+    c_at = []
+    for i, e in enumerate(elts):
+        if isinstance(e, ast.Starred):
+            return False
+        if isinstance(e, ast.Constant) and isinstance(e.value, str):
+            if e.value == "-C":
+                c_at.append(i)
+            elif e.value.startswith(("-C", "--git-dir", "--work-tree")):
+                return False
+        elif isinstance(e, ast.JoinedStr) and e.values \
+                and isinstance(e.values[0], ast.Constant) \
+                and isinstance(e.values[0].value, str) \
+                and e.values[0].value.startswith(("-C", "--git-dir", "--work-tree")):
+            return False
+    return (len(c_at) == 1 and c_at[0] + 1 < len(elts)
+            and isinstance(elts[c_at[0] + 1], ast.Name)
+            and elts[c_at[0] + 1].id == "parent")
 
 
 def selftest():
@@ -5126,6 +5230,54 @@ def selftest():
             check(tuple(sorted(set(seal_git_commands(added)) - set(SEAL_GIT_COMMANDS))) == ("push",),
                   f"G-git3 and a line added there is seen: "
                   f"{sorted(set(seal_git_commands(added)) - set(SEAL_GIT_COMMANDS))}")
+            # G-git4 the nine git-invocation shapes of verify 6 (M2-F25) and the
+            # seal script's trusted-function lookup
+            f25_cases = (
+                ("1_env_wrapper",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['env', 'git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("2_sh_combined_ec",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-ec', 'git status'])\n",
+                 set(), ()),
+                ("3_sh_env_var_prefix",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'GIT_PAGER=cat git status'])\n",
+                 set(), ()),
+                ("4_sh_env_cmd",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'env git status'])\n",
+                 set(), ()),
+                ("5_kwarg_args",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(args=['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("6_parent_fn_var_argv",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    argv = ['git', '-C', repo, 'status']\n    subprocess.run(argv)\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("7_parent_fn_double_C",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, '-C', repo, 'status'])\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("8_parent_fn_tuple_rebind",
+                 "def _import_gate(repo, parent):\n"
+                 "    parent, _ = (repo, 1)\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("9_aliased_subprocess_mod",
+                 "def f(repo):\n    import subprocess as _s\n"
+                 "    _s.run(['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+            )
+            for tag_25, src_25, alw_25, po_25 in f25_cases:
+                got_25 = git_calls_outside(src_25, alw_25, po_25)
+                check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            seal_probe = ("import subprocess\n"
+                          "def seal():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n"
+                          "def other():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n")
+            check([n for n, _ in git_calls_outside(seal_probe, set(), ())] == ["other"],
+                  "G-git4 SHELL_SCRIPTS_TRUSTED trusts SEAL_SCRIPT in seal() and nowhere else")
         finally:
             os.environ.pop("OPERATOR_CREDENTIAL", None)
         # H4 P18's skills law: skills ride the repo, never the home dir
