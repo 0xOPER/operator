@@ -3436,11 +3436,18 @@ def selftest():
                 return orig_sh_r(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
 
             globals()["sh"] = _sh_cmd_rc3
-            cid_r1 = receipt("t", r_meta, "/dev/null")
-            cid_r2 = reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+            try:
+                cid_r1 = receipt("t", r_meta, "/dev/null")
+            except (Locked, Void) as e:
+                cid_r1 = ""
+                check(False, f"R1 receipt raised on recorded command rc=3: {e!r}")
+            try:
+                cid_r2 = reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+            except (Locked, Void) as e:
+                cid_r2 = ""
+                check(False, f"R2 reap_row raised on recorded command rc=3: {e!r}")
             globals()["sh"] = orig_sh_r
-            with open(r_log, encoding="utf-8") as f:
-                r_rows = f.read().splitlines()
+            r_rows = open(r_log, encoding="utf-8").read().splitlines() if os.path.exists(r_log) else []
             check(bool(cid_r1) and len(r_rows) == 2 and cid_r1 in r_rows[0],
                   f"R1 receipt keeps the id when the recorded command exits 3: {cid_r1!r} rows={len(r_rows)}")
             check(bool(cid_r2) and len(r_rows) == 2 and cid_r2 in r_rows[1],

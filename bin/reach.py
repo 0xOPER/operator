@@ -1514,11 +1514,15 @@ def selftest():
                     return orig_rc_sh(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
 
                 env_mod.sh = _rc_sh_cmd_rc3
-                cid_k = _store(prog, [entry_k], entry_k)
+                try:
+                    cid_k = _store(prog, [entry_k], entry_k)
+                except (Locked, Void) as e:
+                    cid_k = ""
+                    check(False, f"K _store raised on recorded command rc=3: {e!r}")
                 env_mod.sh = orig_rc_sh
-                with open(klog, encoding="utf-8") as f:
-                    k_rows = f.read().splitlines()
+                k_rows = open(klog, encoding="utf-8").read().splitlines() if os.path.exists(klog) else []
                 check(bool(cid_k) and len(k_rows) == 1 and cid_k in k_rows[0]
+                      and os.path.exists(store_path)
                       and json.load(open(store_path, encoding="utf-8")) == [entry_k],
                       f"K _store keeps the id when the recorded command exits 3: {cid_k!r} rows={len(k_rows)}")
                 store_before_k = open(store_path, encoding="utf-8").read()
