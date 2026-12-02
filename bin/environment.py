@@ -3063,11 +3063,17 @@ def first_level():
         ran_id, plain_id = None, None
         try:
             since = time.time()
+            # the runaway sleeps a second every fourth doubling, as L4's does: the daemon's OOM
+            # watcher is attached asynchronously, and a run that dies within half a second of its
+            # start can exit before its own event exists (CI run of 8372160: this arm's stream
+            # showed no oom for a kill the daemon had made)
             ran_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
                          "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
                          "--cap-drop", "ALL",
                          "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
-                         "--", image, BB, "sh", "-c", 'x=aaaaaaaaaa; while :; do x="$x$x"; done']).stdout.strip()
+                         "--", image, BB, "sh", "-c",
+                         f'x=aaaaaaaaaa; i=0; while :; do x="$x$x"; i=$((i+1)); '
+                         f'[ $((i % 4)) = 0 ] && {BB} sleep 1; done']).stdout.strip()
             plain_since = time.time()
             plain_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
                            "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
