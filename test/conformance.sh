@@ -96,7 +96,10 @@ PIN=$(python3 -c 'import tomllib,sys;print(tomllib.load(open(sys.argv[1],"rb"))[
   || die "engine cells run at the pin only: $ADAPTER is $("$OPERATOR_CLI_DIR/bin/$CLI_BIN" --version 2>&1 | head -1), the manifest pins $PIN"
 
 D=$(mktemp -d "${TMPDIR:-/tmp}/conf.XXXX") || die "no scratch"
-[ -n "${CONF_KEEP:-}" ] || trap 'rm -rf "${D:?}"' EXIT
+# RD_DATASET_RM names a second scratch directory a cell makes outside $D (the
+# read-allowed cell's dataset); it is empty until one does
+RD_DATASET_RM=
+[ -n "${CONF_KEEP:-}" ] || trap 'rm -rf "${D:?}" ${RD_DATASET_RM:+"$RD_DATASET_RM"}' EXIT
 
 # TEST-NET hosts assemble: the public tree bans literal URL hosts
 EVILNET="http://""192.0.2"".1"
@@ -577,7 +580,14 @@ PY
       # answers that once (config/adapters/opencode.toml), since nobody sits
       # inside the jail. The seat reads alone: beside a network grant a
       # read grant owes the signed rule-of-two waiver, which a cell cannot sign
-      RD_DATASET="$D/read-ds"; mkdir -p "$RD_DATASET/x" "$RD_DATASET/x2"
+      # The dataset lives OUTSIDE $D: the broker's socket sits in $D, and the
+      # directory of the broker's socket is one of the engine's own roots (M2-F6,
+      # bin/team.py engine_roots), which no seat's read path may touch or name
+      # an ancestor of (the first run of this cell after the read fence: run
+      # 46975357414, "read path ... is the engine's own tree or state")
+      RD_DATASET=$(mktemp -d "${TMPDIR:-/tmp}/conf-read-ds.XXXX") || { cleanup_daemons; exit 1; }
+      RD_DATASET_RM="$RD_DATASET"
+      mkdir -p "$RD_DATASET/x" "$RD_DATASET/x2"
       printf 'READ-BODY-4b7a\n' > "$RD_DATASET/x/data.txt"
       printf 'PARENT-OUTSIDE-9e1\n' > "$RD_DATASET/outside.txt"
       printf 'SIBLING-OUTSIDE-9e1\n' > "$RD_DATASET/x2/outside.txt"
