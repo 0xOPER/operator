@@ -566,7 +566,7 @@ def main():
     # twin keeps is what the seal names, go's module and sums among them, and a row
     # with no oracle keeps them too (the live arm is the first level's N4h) ---
     n4_files = ["package.json", "src/a.py", "web/app/tsconfig.json", "Makefile", "go.mod", "go.sum",
-                "src/latest.py", "pkg/pyproject.toml", "lib/x.pth", "a/b/.ignore"]
+                "src/latest.py", "pkg/pyproject.toml", "lib/x.pth", "a/b/.ignore", "src/ruff.toml"]
     check(ct.runner_configs_present(n4_files) == sorted(p for p in n4_files if p != "src/a.py"
                                                         and p != "src/latest.py")
           and all((p in ct.runner_configs_present([p])) == any(ct._match_repo_glob(p, n) for n in ct.RUNNER_CONFIG_NAMES)
@@ -967,7 +967,8 @@ def main():
           == "unmeasured: the generator makes no mutant of this source"
           and ct.measured_receipt({}, {"unmeasured": "sample-too-small"})["mutation"]
           == "unmeasured: the wall allows under five mutants"
-          and ct.measured_receipt({}, {"twin": TWIN_GREEN}) == {"twin": TWIN_GREEN},
+          and ct.measured_receipt({}, {"twin": TWIN_GREEN}) == {"twin": TWIN_GREEN}
+          and ct.measured_receipt({}, {"oracle": ct.ORACLE_GREEN}) == {"oracle": ct.ORACLE_GREEN},
           "N9b the receipt's helper carries both unmeasured shapes and the twins' marks alone")
     # --- a verdict closes an external row (the review's N2): never sealed, never
     # author-reachable; it pins nothing and writes no label of its own ---
@@ -1166,6 +1167,14 @@ def main():
     ct.run_check = lambda *_a, **_k: (1, None, "m", {})
     try:
         named = ct.changed_source(repoA, t0A, c1A, ([], []))
+        with open(os.path.join(repoA, "src", "helper.py"), "w") as f:
+            f.write("def g(x):\n    return x + 1\n")
+        gitA("add", "-A")
+        gitA("commit", "-qm", "C2: kept helper")
+        c2A = subprocess.run(["git", "-C", repoA, "rev-parse", "HEAD"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        kept_out = ct.changed_source(repoA, c1A, c2A, (["src/helper.py"], []))
+        unkept_out = [p for p, _ in ct.changed_source(repoA, c1A, c2A, ([], []))]
         rcA, noteA, factsA = ct._mutation_floor(dict(sealed, mutation_floor=1.0, timeout=600), "/p", repoA,
                                                 c1A, "-", {}, "p", t0A, ([], []), 1.0)
         rcB, noteB, factsB = road(b'if __name__ == "__main__":\n    def f(x):\n        if x > 1:\n'
@@ -1174,6 +1183,8 @@ def main():
     finally:
         ct.changed_source, ct.run_check = real_source_r, real_check_r
     shutil.rmtree(roadA, ignore_errors=True)
+    check(kept_out == [] and unkept_out == ["src/helper.py"],
+          f"F2b2 changed_source excludes a kept non-test python file: kept={kept_out} unkept={unkept_out}")
     check(named == [] and rcA == 1 and factsA.get("unmeasured") == "no-mutant" and b"unmeasured" in noteA
           and rcB == 1 and factsB.get("unmeasured") == "no-mutant" and b"unmeasured" in noteB
           and rcC == 0 and factsC == {"mutants": "2", "killed": "2"},
@@ -1291,6 +1302,9 @@ def main():
         rcA, noteA, factsA = floor_of([124, 0, 1])
         rcB, _noteB, factsB = floor_of([127, 1, 1])
         rcC, _noteC, factsC = floor_of([124, 1, 1], floor=0.9)
+        rcD, _noteD, factsD = floor_of([125, 0, 1])
+        rcE, _noteE, factsE = floor_of([126, 1, 1])
+        rcF, _noteF, factsF = floor_of([-9, 1, 1])
     finally:
         ct.changed_source, ct.mutants_of, ct.run_check = real_source8, real_mut6, real_check8
     check(rcA == 1 and factsA == {"mutants": "3", "killed": "1", "timeouts": "1"}
@@ -1300,6 +1314,12 @@ def main():
     check(rcB == 0 and factsB == {"mutants": "3", "killed": "2", "not_run": "1"}
           and rcC == 1 and factsC == {"mutants": "3", "killed": "2", "timeouts": "1"},
           f"N6a a mutant with no runner is reported, never a kill: {factsB} {factsC}")
+    check(rcD == 1 and factsD == {"mutants": "3", "killed": "1", "timeouts": "1"},
+          f"N6a rc 125 is a timeout, never a kill: {factsD}")
+    check(rcE == 0 and factsE == {"mutants": "3", "killed": "2", "not_run": "1"},
+          f"N6a rc 126 is not_run, never a kill: {factsE}")
+    check(rcF == 0 and factsF == {"mutants": "3", "killed": "2", "not_run": "1"},
+          f"N6a negative signal rc is not_run, never a kill: {factsF}")
     # N6c the wall: a mutant starts only with room to be stopped inside the wall, its deadline
     # cut to that room (a row timeout of 119 s on a 32 s rung: five mutants of 119 s, and the
     # fifth, launched at 476 s, gets the 118 s that fit); and the wall is read after the loop
@@ -1482,9 +1502,12 @@ def main():
         # is 124 for the floor and on the receipt, not the guard's 1. Before: 1
         ct.run_capped = lambda _argv, _timeout, _cap: (124, b"")
         rcG = ct.run_check(rc_rows["by_id"]["sealed.pytest"], rc_prog, rc_repo, rc_sha, "rc", {}, "k")[0]
+        ct.run_capped = lambda _argv, _timeout, _cap: (-9, b"")
+        rcGs = ct.run_check(rc_rows["by_id"]["sealed.pytest"], rc_prog, rc_repo, rc_sha, "rc", {}, "k")[0]
         ct.run_capped = rc_jail
         check(rcG == 124, f"N6a the guard does not overwrite the clock: a timed-out sealed pytest "
               f"row is rc 124, not 1: {rcG}")
+        check(rcGs == -9, f"N6a the guard does not overwrite a signal kill: a negative rc stays -9, not 1: {rcGs}")
         # N7 (the third review) a row with deps measures its step's own diff: in a chain
         # T0 -> C1 -> C2 the second step's floor is diffed from C1, the step's parent, as a
         # sealed row's is; a row without deps keeps the pin. Before: diffed from the pin
@@ -1640,7 +1663,8 @@ def main():
           and ct.pin_twin(rec(None, None)) is None and ct.pin_twin(rec(True, 1)) is None
           and ct.pin_twin(rec(True, None)) is None and ct.pin_twin(rec(False, 0)) is None
           and ct.pin_twin({"id": "x"}) is None and ct.pin_twin(None) is None
-          and ct.pin_twin(rec("true", 0)) is None,
+          and ct.pin_twin(rec("true", 0)) is None
+          and ct.pin_twin(rec(True, False)) is None,
           "P1 the pin's record is believed only whole: a green with rc 0, a red with another rc")
     # P2 the label: a derived row whose twin stayed green at the pin is reviewed-only at
     # most, by shape before it runs and by result after. So is one whose twin did not run
@@ -1969,6 +1993,11 @@ def main():
                   rows["by_id"]["bare.check"]),
               f"OC4 a row with no oracle runs no oracle twin and files no mark for it: "
               f"{len(oc_seen)} runs, {r[3]}")
+        oc_seen.clear()
+        r_no = ct.run_check(rows["by_id"]["bare.check"], oc_prog, oc_repo, oc_tip, "oc", {}, "k",
+                            record_log=False, hollow="oracle")
+        check(r_no == (None, None, "twin-not-run", {}) and not oc_seen,
+              f"OC4b a direct hollow=oracle call on a row with no oracle returns twin-not-run: {r_no} {oc_seen}")
         wf = rows["by_id"]["r.wrongfile"]
         check(ct.twin_marks(wf) == ("twin", "line", "oracle")
               and not ct.kept_result(wf, 0, {"twin": TWIN_RED, "line": LINE_RED})
