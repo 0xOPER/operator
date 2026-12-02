@@ -3604,9 +3604,10 @@ def first_level():
         rc, out, meta = run_env(prog, "t", work, [BB, "sleep", "60"], timeout=2)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 20,
               f"L5 the wall clock kills a long run: rc={rc} secs={time.monotonic() - t0:.0f}")
-        # L4b the same kill's witness on the real daemon: the daemon's event stream says oom for
-        # that container (memory_kill), and for a 137 with no witness (the run exits 137 itself: a
-        # container's init, pid 1, cannot SIGKILL itself from inside) it says nothing, within its bound.
+        # L4b the same kill's witness on the real daemon, read as the door reads it: the daemon's
+        # event stream says oom for that container (memory_kill) or its own flag does, and for a 137
+        # with no witness (the run exits 137 itself: a container's init, pid 1, cannot SIGKILL itself
+        # from inside) neither says anything, the event read within its bound.
         # Both containers are this suite's own, launched here and removed by id
         ran_id, plain_id = None, None
         try:
@@ -3633,19 +3634,26 @@ def first_level():
                 while sh([cli, "inspect", "--format", "{{.State.Status}}", cid_]).stdout.strip() == "running"                         and time.monotonic() < deadline:
                     time.sleep(POLL)
             t0b = time.monotonic()
-            witnessed = memory_kill(cli, ran_id, since)
+            event = memory_kill(cli, ran_id, since)
             t_wit = time.monotonic() - t0b
+            # the witness as the door reads it (run_env): the event, or the daemon's own flag
+            # asked once more before the container goes. The event alone is the daemon's timing,
+            # not the door's: on a loaded runner it came late or never for a kill the daemon had
+            # made (CI runs 46949134084 and 46975357414: no `oom` in ten seconds, the flag true)
+            flag = sh([cli, "inspect", "--format", "{{.State.OOMKilled}}", ran_id]).stdout.strip() == "true"
+            witnessed = event or flag
+            by = "event" if event else ("flag" if flag else "none")
             t0b = time.monotonic()
             unwitnessed = memory_kill(cli, plain_id, plain_since)
             t_un = time.monotonic() - t0b
             plain_state = sh([cli, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", plain_id])
             check(witnessed is True and unwitnessed is False and WITNESS_WAIT <= t_un < WITNESS_CONNECT + WITNESS_WAIT + 5
                   and plain_state.returncode == 0 and plain_state.stdout.strip() == "137 false",
-                  f"L4b the witness on the real daemon: the event stream says oom for a memory kill and "
-                  f"nothing for a 137 with no witness, read for its whole bound and no longer (took "
-                  f"{t_wit:.1f}s and {t_un:.1f}s, the bound {WITNESS_WAIT} to "
-                  f"{WITNESS_CONNECT + WITNESS_WAIT + 5}s): {witnessed} {unwitnessed}, the unwitnessed run "
-                  f"reads {plain_state.stdout.strip()!r}")
+                  f"L4b the witness on the real daemon: a memory kill is witnessed by its `oom` event or by "
+                  f"the daemon's own flag, and a 137 with no witness by neither, read for its whole bound and "
+                  f"no longer (the event read took {t_wit:.1f}s and the unwitnessed {t_un:.1f}s, the bound "
+                  f"{WITNESS_WAIT} to {WITNESS_CONNECT + WITNESS_WAIT + 5}s; the kill was witnessed by: {by}): "
+                  f"{witnessed} {unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
         finally:
             for cid_ in (ran_id, plain_id):
                 if cid_:
