@@ -4190,7 +4190,7 @@ NEUTERS = [
      '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
      'test/evidence-check.py'),
     ('CT-twin-missing', CT,
-     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
      '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-wildcard-landed', CT,
      '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
