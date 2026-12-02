@@ -376,6 +376,32 @@ def selftest():
               and {"src/a/a.py", "src/a/b.py", "src/b/a.py", "src/b/b.py",
                    "pkg/a/ta.py", "pkg/b/tb.py"} <= set(planted),
               f"G1 multi-star and ? globs expand every wildcard: {sorted(planted)}")
+
+        # O1 --only <gid> lints the whole plan's shape once and measures only <gid> (M2-F34)
+        marker = os.path.join(base, "sibling.ran")
+        p_only = os.path.join(base, "only.md")
+        with open(p_only, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.one\n\ndesc: first\n"
+                    "check: `python3 -c \"raise SystemExit(1)\"`\n\n"
+                    "## g.two\n\ndesc: second\n"
+                    f"check: `python3 -c \"open({marker!r}, 'a').write('x'); raise SystemExit(1)\"`\n")
+        p_shape = os.path.join(base, "only_shape.md")
+        with open(p_shape, "w", encoding="utf-8") as f:
+            f.write("# P\n\n## g.one\n\ndesc: first\n"
+                    "check: `python3 -c \"raise SystemExit(1)\"`\n\n"
+                    "## g.two\n\ndesc: bad shape\ncheck: `true`\n")
+        real_jail = globals()["in_check_jail"]
+        globals()["in_check_jail"] = lambda *_a, **_k: True
+        try:
+            rc_o1 = main(["goals_lint.py", p_only, "--only", "g.one"])
+            rc_o2 = main(["goals_lint.py", p_only, "--only", "g.missing"])
+            rc_o3 = main(["goals_lint.py", p_shape, "--only", "g.one"])
+        finally:
+            globals()["in_check_jail"] = real_jail
+        check(rc_o1 == 0 and not os.path.exists(marker),
+              f"O1 --only g.one skips measuring sibling g.two: rc={rc_o1} ran={os.path.exists(marker)}")
+        check(rc_o2 == 1, f"O1b unknown --only goal refuses: rc={rc_o2}")
+        check(rc_o3 == 1, f"O1c --only still lints the whole plan's shape: rc={rc_o3}")
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
@@ -385,18 +411,39 @@ def selftest():
 def main(argv):
     if len(argv) == 2 and argv[1] == "--selftest":
         return selftest()
-    if len(argv) != 2:
-        print("usage: goals_lint.py <plan.md> | --selftest", file=sys.stderr)
+    args = argv[1:]
+    only_gid = None
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--only":
+            if i + 1 >= len(args) or only_gid is not None:
+                print("usage: goals_lint.py <plan.md> [--only <goal-id>] | --selftest", file=sys.stderr)
+                return 2
+            only_gid = args[i + 1]
+            i += 2
+        elif args[i].startswith("--"):
+            print("usage: goals_lint.py <plan.md> [--only <goal-id>] | --selftest", file=sys.stderr)
+            return 2
+        else:
+            pos.append(args[i])
+            i += 1
+    if len(pos) != 1:
+        print("usage: goals_lint.py <plan.md> [--only <goal-id>] | --selftest", file=sys.stderr)
         return 2
+    plan_path = pos[0]
     try:
-        with open(argv[1], encoding="utf-8", errors="replace") as f:
+        with open(plan_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except OSError as e:
-        print(f"goals_lint: {argv[1]} can't be read: {e}", file=sys.stderr)
+        print(f"goals_lint: {plan_path} can't be read: {e}", file=sys.stderr)
         return 1
     heads = list(re.finditer(r"^## ([a-z0-9][a-z0-9._-]{0,63})$", text, re.M))
     if not heads:
         print("goals_lint: no '## <id>' goal sections in the plan", file=sys.stderr)
+        return 1
+    if only_gid is not None and not any(h.group(1) == only_gid for h in heads):
+        print(f"goals_lint: unknown goal id for --only: {only_gid}", file=sys.stderr)
         return 1
     bad = []
     needs_jail = False
@@ -444,6 +491,8 @@ def main(argv):
             if why:
                 bad.append(f"{gid}: check {why}; run the goal's work instead, its tests "
                            "or its command")
+                continue
+            if only_gid is not None and gid != only_gid:
                 continue
             if not in_check_jail():
                 # the measurement runs the plan's command: inside the check jail only
