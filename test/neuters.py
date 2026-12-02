@@ -4082,4 +4082,119 @@ NEUTERS = [
      '        if ctl is not None:\n            ctl.close()\n        if egress is not None:',
      '        if False:\n            ctl.close()\n        if egress is not None:',
      CDF),
+
+    # --- H3 rows audit, slice 1a (bin/contract.py, findings 1-5 and 7-13) ---
+    # CT-vacuous-proof broke the honest twin via OPERATOR_OVERLAY_OFF; keep the pin always
+    # landing so only _vacuous_proof fails when the overlay refuses to turn off
+    ('CT-vacuous-proof-pin', CT,
+     '    binds_ok = os.environ.get("OPERATOR_OVERLAY_OFF") != "1"',
+     '    binds_ok = True',
+     'test/hollow-battery-check.sh'),
+    # CT-evidence-label dropped direct oracle and inherited oracle_from together; isolate each
+    ('CT-evidence-label-oracle', CT,
+     '        if ev == "author-reachable" and (oracle or row.get("oracle_from") is not None):',
+     '        if ev == "author-reachable" and row.get("oracle_from") is not None:'),
+    ('CT-evidence-label-from', CT,
+     '        if ev == "author-reachable" and (oracle or row.get("oracle_from") is not None):',
+     '        if ev == "author-reachable" and oracle:'),
+    # CT-label-sealed bundled explicit evidence honoring with the oracle default; isolate each
+    ('CT-label-sealed-explicit', CT,
+     '    if ev in EVIDENCE or ev == REVIEWED_ONLY:\n        return ev',
+     '    if False:\n        return ev'),
+    ('CT-label-sealed-default', CT,
+     '    return "sealed" if row.get("oracle") else "author-reachable"',
+     '    return "pinned" if row.get("oracle") else "author-reachable"'),
+    # CT-tsv-symlink left O_NOFOLLOW closing the door; remove both symlink guards together so a
+    # symlink to a valid external TSV passes without refusal
+    ('CT-tsv-symlink-refuse', CT,
+     '        if os.path.islink(p):\n'
+     '            return 1, f"{row[\'file\']} is a symlink at the candidate; refusing to follow"\n'
+     '        if not os.path.isfile(p):\n'
+     '            return 1, f"{row[\'file\']} doesn\'t exist at the candidate"\n'
+     '        try:\n'
+     '            flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)',
+     '        if not os.path.isfile(p):\n'
+     '            return 1, f"{row[\'file\']} doesn\'t exist at the candidate"\n'
+     '        try:\n'
+     '            flags = os.O_RDONLY'),
+    # CT-void-adv fell into open() OSError -> Void; return an empty contract on missing file so
+    # validate exits 0 instead of 2
+    ('CT-void-adv-missing', CT,
+     '    if not os.path.isfile(path):\n        raise Void(f"no contract.toml in {prog}")',
+     '    if not os.path.isfile(path):\n        return {"setup": {}, "rows": [], "by_id": {}, "prog_key": ""}'),
+    # CT-env-declared crashed with KeyError on env_specs[row["env"]]; skip cleanly instead
+    ('CT-env-declared-skip', CT,
+     '            if row["env"] not in env_specs:\n'
+     '                raise Finding(f"row {rid}: env {row[\'env\']!r} names no environment in "\n'
+     '                              f"charter.toml; declare [[environment.{row[\'env\']}]] "\n'
+     '                              "(docs/charter.md), or drop env")\n'
+     '            wall = env_specs[row["env"]]["limits"]["wall"]',
+     '            if row["env"] not in env_specs:\n'
+     '                continue\n'
+     '            wall = env_specs[row["env"]]["limits"]["wall"]',
+     'bin/environment.py --selftest'),
+    # CT-env-kind disabled non-run and external-driver checks together; isolate each
+    ('CT-env-kind-run', CT,
+     '            if kind != "run" or row.get("driver") == "external":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     '            if row.get("driver") == "external":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     'bin/environment.py --selftest'),
+    ('CT-env-kind-external', CT,
+     '            if kind != "run" or row.get("driver") == "external":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     '            if kind != "run":\n'
+     '                raise Finding(f"row {rid}: only a run row with its own cmd takes env")',
+     'bin/environment.py --selftest'),
+    # CT-env-receipt dropped env, image and work together (CT-env-work isolates work); isolate env and image
+    ('CT-env-receipt-env', CT,
+     '                     extra=(("env", row["env"]), ("image", env_meta["image"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     '                     extra=(("image", env_meta["image"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     'bin/environment.py --selftest'),
+    ('CT-env-receipt-image', CT,
+     '                     extra=(("env", row["env"]), ("image", env_meta["image"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     '                     extra=(("env", row["env"]),\n'
+     '                            ("work", env_meta["work"])) if env_meta else ())',
+     'bin/environment.py --selftest'),
+    # CT-twin-forged-key left ROW_KEYS refusing reviewed_* keys; bypass ROW_KEYS for reviewed_* keys
+    ('CT-twin-forged-key-admit', CT,
+     '            if k not in ROW_KEYS:\n'
+     '                raise Finding(f"row {i} has unknown key {k!r}" + (',
+     '            if k not in ROW_KEYS and "reviewed" not in k.lower():\n'
+     '                raise Finding(f"row {i} has unknown key {k!r}" + (',
+     'test/evidence-check.py'),
+    # CT-twin-unmeasured dropped twin marks and mutation floor together; isolate twin marks alone
+    ('CT-twin-unmeasured-marks', CT,
+     '    return (rc != 0 or not twinnable(row) or all(m in keys for m in twin_marks(row))) and (\n'
+     '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
+     '    return rc != 0 or row.get("mutation_floor") is None or "killed" in keys',
+     'test/evidence-check.py'),
+    # CT-gate-control-measured inverted kept_result and broke healthy controls; admit unmeasured control
+    ('CT-gate-control-unmeasured', CT,
+     '            if chit is None or crow is None or not kept_result(\n'
+     '                    crow, chit[0], facts.get((ctl, cand_sha, arm), {})):',
+     '            if chit is None or crow is None:',
+     'test/evidence-check.py'),
+    # CT-external-oracle dropped oracle, oracle_from and evidence together; isolate each key
+    ('CT-external-oracle-key', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from", "evidence")):',
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle_from", "evidence")):',
+     'test/evidence-check.py'),
+    ('CT-external-oracle-from', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from", "evidence")):',
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "evidence")):',
+     'test/evidence-check.py'),
+    ('CT-external-oracle-evidence', CT,
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from", "evidence")):',
+     '        if kind == "run" and row.get("driver") == "external" and any(\n'
+     '                k in row for k in ("oracle", "oracle_from")):',
+     'test/evidence-check.py'),
 ]
