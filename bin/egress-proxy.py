@@ -963,6 +963,26 @@ def selftest():
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + long_msg)
     check(v[0] == "refused" and "HEAD_MAX" in v[1],
           f"K2 a ClientHello over HEAD_MAX is refused: {v}")
+    def oversized_hello(want):
+        name = b"ok.test"
+        sni_e = (b"\x00\x00" + (5 + len(name)).to_bytes(2, "big")
+                 + (3 + len(name)).to_bytes(2, "big") + b"\x00"
+                 + len(name).to_bytes(2, "big") + name)
+        # body: ver(2)+rand(32)+sid(1)+suites(4)+comp(2)+extlen(2)+ext
+        fixed = 2 + 32 + 1 + 4 + 2 + 2
+        pad = want - 4 - fixed - len(sni_e)
+        pad_e = b"\x00\x17" + (pad - 4).to_bytes(2, "big") + b"\x00" * (pad - 4)
+        ext = sni_e + pad_e
+        body = (b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
+                + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext)
+        msg = b"\x01" + len(body).to_bytes(3, "big") + body
+        cut = RECORD_MAX
+        return (b"\x16\x03\x01" + cut.to_bytes(2, "big") + msg[:cut]
+                + b"\x16\x03\x01" + (len(msg) - cut).to_bytes(2, "big") + msg[cut:])
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + oversized_hello(HEAD_MAX + 16))
+    check(v[0] == "refused",
+          f"K2 a complete ClientHello past HEAD_MAX is refused: {v}")
 
     # L1 the flight's own bounds (M2-F22): a record's 16-bit length is refused at
     # its five-byte header, before its body is read; the whole wire and the

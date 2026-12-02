@@ -4142,4 +4142,7 @@ NEUTERS = [
      "        if nxt is None:\n"
      "            return wire, hs\n"
      "        if nxt[0] != 0x16:"),
+    # EP-hello-max: raise the cap so a complete past-HEAD_MAX hello is allowed
+    ("EP-hello-max-complete", EP, "            if want > HEAD_MAX:",
+     "            if want > HEAD_MAX * 2:"),
 ]
