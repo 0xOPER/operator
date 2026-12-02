@@ -4151,4 +4151,10 @@ NEUTERS = [
     ('RC-declared-at-present', RC,
      '        if "at" not in d:   # a row from before the row carried `at` is dated by its own time\n',
      '        if _key_epoch(d.get("at")) is None:   # a row from before the row carried `at` is dated by its own time\n'),
+    # M2-F38: _operator_net_allow catches reach.Locked as E_UNLOGGED instead of
+    # letting a busy call log escape to the door as generic E_VOID
+    ('RN-netallow-locked', RN,
+     '    except reach_mod.Locked as e:\n'
+     '        return _op_refusal("E_UNLOGGED", f"REFUSED net.allow: {e}")\n',
+     ''),
 ]
