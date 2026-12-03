@@ -3771,15 +3771,27 @@ def _os_exec_literal_git(call):
             and os.path.basename(arg.value) == "git")
 
 
+def _dynamic_import_target(call):
+    """Whether an importlib.import_module / __import__ call targets
+    subprocess, os, asyncio or pty (or an unreadable dynamic name)."""
+    arg = call.args[0] if call.args else next(
+        (kw.value for kw in call.keywords if kw.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return arg.value in ("subprocess", "os", "asyncio", "pty")
+    return True
+
+
 def _bypass_roads(nodes, os_calls=True):
     """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
-    from-importing `subprocess` or `os`, rebinding `subprocess` as a value, or
-    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*` (M2-F25). With
-    `os_calls` false the exec and spawn family is not a road unless its literal
-    path argument names git: a launcher hands the OS a program the module does
-    not name, and `os.exec*` is that (the census shim, the door's client).
-    `os.system`, `os.popen` and an alias hide calls from the scan, and stay
-    findings in a launcher too."""
+    from-importing `subprocess` or `os`, rebinding `subprocess` as a value,
+    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*`, or using
+    `asyncio.create_subprocess_*` / `pty.spawn` / dynamic import of `subprocess`
+    or `os` (M2-F25). With `os_calls` false the exec and spawn family is not a
+    road unless its literal path argument names git: a launcher hands the OS a
+    program the module does not name, and `os.exec*` is that (the census shim,
+    the door's client). `os.system`, `os.popen`, aliases and the asyncio/pty/
+    dynamic-import roads hide calls from the scan, and stay findings in a
+    launcher too."""
     lines = []
     attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
@@ -3787,7 +3799,12 @@ def _bypass_roads(nodes, os_calls=True):
             if isinstance(n, ast.Import):
                 if any(a.name in ("subprocess", "os") and a.asname for a in n.names):
                     lines.append(n.lineno)
-            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os"):
+                elif any(a.name in ("asyncio", "pty", "importlib") and a.asname for a in n.names):
+                    lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module == "importlib" \
+                    and any(a.name == "import_module" for a in n.names):
                 lines.append(n.lineno)
             elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
                     and n.id == "subprocess" and id(n) not in attr_bases:
@@ -3797,6 +3814,21 @@ def _bypass_roads(nodes, os_calls=True):
                     and (n.func.attr in ("system", "popen")
                          or (n.func.attr.startswith(("exec", "spawn", "posix_spawn"))
                              and (os_calls or _os_exec_literal_git(n)))):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "asyncio" \
+                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \
+                    and n.func.attr == "spawn":
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and (
+                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                     and n.func.value.id == "importlib" and n.func.attr == "import_module")
+                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == "__import__")) \
+                    and _dynamic_import_target(n):
                 lines.append(n.lineno)
     return lines
 
@@ -5530,10 +5562,35 @@ def selftest():
                  "import os\ndef supervise(repo):\n"
                  "    os.spawnv(0, '/usr/bin/git', ['git', 'status'])\n",
                  set(), ()),
+                ("28_asyncio_subprocess",
+                 "import asyncio\ndef f(repo):\n"
+                 "    asyncio.create_subprocess_exec('git', '-C', repo, 'status')\n",
+                 set(), ()),
+                ("29_pty_spawn",
+                 "import pty\ndef f(repo):\n"
+                 "    pty.spawn(['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("30_importlib_subprocess",
+                 "import importlib\ndef f(repo):\n"
+                 "    importlib.import_module('subprocess').run(['git', 'status'])\n",
+                 set(), ()),
+                ("31_dunder_import_os",
+                 "def f(repo):\n"
+                 "    __import__('os').system('git status')\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(git_calls_outside(src_b, set(), ()) for src_b in (
+                "import asyncio\ndef supervise(repo):\n    asyncio.create_subprocess_shell('git status')\n",
+                "import pty\ndef supervise(repo):\n    pty.spawn(['git', 'status'])\n",
+                "import importlib\ndef supervise(repo):\n    importlib.import_module('os').system('git status')\n",
+                "def supervise(repo):\n    __import__('subprocess').run(['git', 'status'])\n",
+                "import importlib\ndef f(mod):\n    importlib.import_module(mod)\n",
+            )) and not git_calls_outside(
+                "import importlib\ndef f():\n    importlib.import_module('json')\n", set(), ()),
+                "G-git4 catches asyncio/pty/dynamic-import in launchers too and allows benign importlib")
             check(all(git_calls_outside(
                 f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
                 for stmt in (

@@ -5424,4 +5424,19 @@ NEUTERS = [
     ("SP-git-launcher-spawn-idx", SP,
      '    idx = 1 if call.func.attr.startswith("spawn") else 0\n',
      '    idx = 0\n'),
+    # scanner-edges: asyncio.create_subprocess_*, pty.spawn, importlib.import_module / __import__
+    ("SP-git-bypass-asyncio", SP,
+     '                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):\n',
+     '                    and False:\n'),
+    ("SP-git-bypass-pty", SP,
+     '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \\\n'
+     '                    and n.func.attr == "spawn":\n',
+     '                    and False:\n'),
+    ("SP-git-bypass-importlib", SP,
+     '                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)\n'
+     '                     and n.func.value.id == "importlib" and n.func.attr == "import_module")\n',
+     '                    False\n'),
+    ("SP-git-bypass-dunder-import", SP,
+     '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
+     '                    or False\n'),
 ]
