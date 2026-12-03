@@ -3546,11 +3546,16 @@ def seal_git_commands(script):
 
 WRAPPER_PROGRAMS = ("env", "timeout", "nice", "nohup", "stdbuf", "xargs",
                     "setsid", "chrt", "ionice", "taskset")
+SHELL_KEYWORDS = ("if", "then", "else", "elif", "while", "until", "do", "done",
+                  "{", "}", "eval")
+SHELL_WRAPPERS = ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset",
+                  "sudo", "doas", "busybox", "flock", "watch", "strace", "ltrace",
+                  "script", "unshare", "arch", "chroot")
 
 
 def _shell_runs_git(cmd):
     """Whether a shell command string names git as a command word, even behind
-    VAR=val prefixes, shell builtins or wrapper utilities (M2-F25)."""
+    VAR=val prefixes, shell keywords, builtins or wrapper utilities (M2-F25)."""
     for chunk in re.split(r"[;&|()`\n{}]+", cmd):
         toks = [w.strip("\"'") for w in chunk.split() if w.strip("\"'")]
         while toks:
@@ -3558,12 +3563,38 @@ def _shell_runs_git(cmd):
                 toks.pop(0)
                 continue
             w = os.path.basename(toks[0])
+            if w == "for":
+                toks.pop(0)
+                if toks:
+                    toks.pop(0)
+                if toks and toks[0] == "in":
+                    toks.pop(0)
+                    while toks and toks[0] != "do":
+                        toks.pop(0)
+                continue
+            if w in SHELL_KEYWORDS:
+                toks.pop(0)
+                if w == "eval":
+                    while toks and toks[0] == "--":
+                        toks.pop(0)
+                continue
             if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):
                 toks.pop(0)
                 while toks and toks[0].startswith("-"):
-                    toks.pop(0)
+                    opt = toks.pop(0)
+                    if w == "env":
+                        if opt in ("-u", "-C", "--unset", "--chdir") and toks:
+                            toks.pop(0)
+                        elif opt.startswith("--split-string="):
+                            rest = opt.split("=", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
+                        elif not opt.startswith("--") and "S" in opt:
+                            rest = opt.split("S", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
                 continue
-            if w in ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset"):
+            if w in SHELL_WRAPPERS:
                 if any(os.path.basename(x) == "git" for x in toks[1:]):
                     return True
                 toks = []
@@ -5372,10 +5403,41 @@ def selftest():
                  "import subprocess\ndef f(repo):\n"
                  "    subprocess.run(['/bin/sh', 'run.sh'])\n",
                  set(), ()),
+                ("11_sh_keyword_if",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'if git -C /w/repo status; then true; fi'])\n",
+                 set(), ()),
+                ("12_sh_keyword_for",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'for x in a b do git status'])\n",
+                 set(), ()),
+                ("13_sh_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'sudo git -C /w/repo status'])\n",
+                 set(), ()),
+                ("14_sh_backtick",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'echo `git status`'])\n",
+                 set(), ()),
+                ("15_sh_env_split",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', \"env -S'git status'\"])\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(_shell_runs_git(c) for c in (
+                "while git status; do sleep 1; done",
+                "for x in a b; do git status; done",
+                "eval 'git -C /w/repo status'",
+                "busybox git status",
+                "flock -w 5 /tmp/l git status",
+                "unshare -r git status",
+                "chroot /r git status",
+                "env -S 'git status'",
+                "env -C /w/repo git status",
+            )), "G-git4 _shell_runs_git catches keywords, new wrappers and env flags")
             seal_probe = ("import subprocess\n"
                           "def seal():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n"
                           "def other():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n")

@@ -5369,4 +5369,20 @@ NEUTERS = [
      'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
      'git -C /w/repo status --short >/dev/null 2>&1\n',
      'test/planted-hook-walk.sh'),
+    # scanner-edges: shell keywords, widened shell wrappers, backtick split and env -S
+    ("SP-git-shell-keywords", SP,
+     '            if w in SHELL_KEYWORDS:\n',
+     '            if False:\n'),
+    ("SP-git-shell-for", SP,
+     '            if w == "for":\n',
+     '            if False:\n'),
+    ("SP-git-shell-wrappers", SP,
+     '            if w in SHELL_WRAPPERS:\n',
+     '            if False:\n'),
+    ("SP-git-shell-backtick", SP,
+     '    for chunk in re.split(r"[;&|()`\\n{}]+", cmd):\n',
+     '    for chunk in re.split(r"[;&|()\\n{}]+", cmd):\n'),
+    ("SP-git-shell-env-split", SP,
+     '                        elif not opt.startswith("--") and "S" in opt:\n',
+     '                        elif False:\n'),
 ]
