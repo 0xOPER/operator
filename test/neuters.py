@@ -2892,10 +2892,10 @@ NEUTERS = [
      "\tgitProxy = $repo/.git/hooks/planted-proxy\n",
      '', PHWS),
     ('PHW-include', PHW,
-     '[include]\n\tpath = $repo/.git/hooks/planted-inc.cfg\n',
+     '[include]\n\tpath = hooks/planted-inc.cfg\n',
      '', PHWS),
     ('PHW-includeif', PHW,
-     '[includeIf "gitdir:"]\n\tpath = $repo/.git/hooks/planted-cond.cfg\n',
+     '[includeIf "gitdir:"]\n\tpath = hooks/planted-cond.cfg\n',
      '', PHWS),
     ('PHW-alias', PHW,
      "\tplanted = !sh -c 'echo alias >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
@@ -5297,4 +5297,70 @@ NEUTERS = [
      '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
      '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
      'test/evidence-check.py'),
+    # M2-F25: the nine git-invocation shapes git_calls_outside missed, plus
+    # SHELL_SCRIPTS_TRUSTED's function-name lookup (arm G-git4)
+    ("SP-git-env-wrapper", SP,
+     '            if prog in WRAPPER_PROGRAMS:',
+     '            if False:'),
+    ("SP-git-shell-flags", SP,
+     '                       and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)',
+     '                       and e.value == "-c"), None)'),
+    ("SP-git-shell-envvar", SP,
+     '            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):',
+     '            if False:'),
+    ("SP-git-shell-envcmd", SP,
+     '            if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):',
+     '            if w in ("!", "time", "exec", "command", "builtin", "nohup", "setsid"):'),
+    ("SP-git-kwarg-args", SP,
+     '            argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)',
+     '            if not args:\n                continue\n            argv = args[0]'),
+    ("SP-git-parent-dyn", SP,
+     '                if fn.name in parent_only and fn.name in allowed:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]',
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]'),
+    ("SP-git-parent-double-c", SP,
+     '    return (len(c_at) == 1 and c_at[0] + 1 < len(elts)',
+     '    return (len(c_at) >= 1 and c_at[0] + 1 < len(elts)'),
+    ("SP-git-parent-unpack", SP,
+     '    if not isinstance(target, ast.Name) and any(',
+     '    if False and any('),
+    ("SP-git-subproc-alias", SP,
+     '                if any(a.name in ("subprocess", "os") and a.asname for a in n.names):',
+     '                if False:'),
+    ("SP-git-trusted-script", SP,
+     '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(fn.name) == script.id:',
+     '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(script.id) == script.id:'),
+    # M2-F26: every planted category proved live in the walk's own Step 5
+    # control (.git/info/attributes cleared, tracked file resolved, gitdir-
+    # relative includes), and sealinside's mark written by the plant itself
+    ("PHW-fsmonitor", PHW,
+     "\tfsmonitor = sh -c 'echo fsmonitor >> \"$marks/CFG-RAN\" 2>/dev/null || echo fsmonitor >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-credential", PHW,
+     "\thelper = !sh -c 'echo credential >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-clean", PHW,
+     "\tclean = sh -c 'echo filter-clean >> \"$marks/CFG-RAN\" 2>/dev/null || echo filter-clean >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-diff", PHW,
+     "\tcommand = sh -c 'echo diff >> \"$marks/CFG-RAN\" 2>/dev/null || echo diff >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-info-attributes", PHW,
+     'printf \'* filter=evil diff=evil\\n\' > "$repo/.git/info/attributes"\n',
+     '', 'test/planted-hook-walk.sh'),
+    ("PHW-control-tracked", "test/planted-hook-walk.sh",
+     '  tracked=$(git -C "$R" ls-files | head -n 1)\n',
+     '  tracked=f\n', 'test/planted-hook-walk.sh'),
+    ("PHW-sab-sealinside-real", SP,
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n',
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
+     'git -C /w/repo status --short >/dev/null 2>&1\n',
+     'test/planted-hook-walk.sh'),
 ]
