@@ -5417,4 +5417,11 @@ NEUTERS = [
     ("SP-git-parent-env-dict", SP,
      '                   and not k.value.startswith("GIT_") for k in node.keys)\n',
      '                   for k in node.keys)\n'),
+    # scanner-edges: launcher literal git via os.exec* / os.spawn* / os.posix_spawn*
+    ("SP-git-launcher-exec-git", SP,
+     '                             and (os_calls or _os_exec_literal_git(n)))):\n',
+     '                             and os_calls)):\n'),
+    ("SP-git-launcher-spawn-idx", SP,
+     '    idx = 1 if call.func.attr.startswith("spawn") else 0\n',
+     '    idx = 0\n'),
 ]

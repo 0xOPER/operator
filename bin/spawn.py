@@ -3761,14 +3761,25 @@ def _module_functions(source):
     return fns
 
 
+def _os_exec_literal_git(call):
+    """Whether an os.exec* / os.spawn* / os.posix_spawn* call names git as its
+    literal path argument: arg 0 for exec* and posix_spawn*, arg 1 for spawn*."""
+    idx = 1 if call.func.attr.startswith("spawn") else 0
+    arg = call.args[idx] if len(call.args) > idx else next(
+        (kw.value for kw in call.keywords if kw.arg in ("path", "file")), None)
+    return (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            and os.path.basename(arg.value) == "git")
+
+
 def _bypass_roads(nodes, os_calls=True):
     """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
     from-importing `subprocess` or `os`, rebinding `subprocess` as a value, or
     calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*` (M2-F25). With
-    `os_calls` false the exec and spawn family is not a road: a launcher hands
-    the OS a program the module does not name, and `os.exec*` is that (the census
-    shim, the door's client). `os.system`, `os.popen` and an alias hide calls from
-    the scan, and stay findings in a launcher too."""
+    `os_calls` false the exec and spawn family is not a road unless its literal
+    path argument names git: a launcher hands the OS a program the module does
+    not name, and `os.exec*` is that (the census shim, the door's client).
+    `os.system`, `os.popen` and an alias hide calls from the scan, and stay
+    findings in a launcher too."""
     lines = []
     attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
@@ -3784,7 +3795,8 @@ def _bypass_roads(nodes, os_calls=True):
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
                     and (n.func.attr in ("system", "popen")
-                         or (os_calls and n.func.attr.startswith(("exec", "spawn", "posix_spawn")))):
+                         or (n.func.attr.startswith(("exec", "spawn", "posix_spawn"))
+                             and (os_calls or _os_exec_literal_git(n)))):
                 lines.append(n.lineno)
     return lines
 
@@ -5510,10 +5522,26 @@ def selftest():
                  "import subprocess\ndef _import_gate(parent, e):\n"
                  "    subprocess.run(['git', '-C', parent, 'status'], env=e)\n",
                  {"_import_gate"}, ("_import_gate",)),
+                ("26_launcher_execv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.execv('/usr/bin/git', ['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("27_launcher_spawnv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.spawnv(0, '/usr/bin/git', ['git', 'status'])\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(git_calls_outside(
+                f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
+                for stmt in (
+                    "os.execl('git', 'git', 'status')",
+                    "os.posix_spawn('git', ['git', 'status'], {})",
+                )) and not git_calls_outside(
+                "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n", set(), ()),
+                "G-git4 launcher catches literal git exec/spawn/posix_spawn while allowing dynamic execv")
             check(git_calls_outside(
                 "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
                 {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
