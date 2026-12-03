@@ -5397,4 +5397,17 @@ NEUTERS = [
      '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
      '                                 for e in argv.elts[1:]))',
      '                     )'),
+    # scanner-edges: _parent_rebindings import/from-import, nested def/lambda shadow, with/comp lineno
+    ("SP-git-parent-import", SP,
+     '        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-shadow", SP,
+     '        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-with", SP,
+     '        elif isinstance(node, (ast.With, ast.AsyncWith)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-comp", SP,
+     '        elif isinstance(node, ast.comprehension):\n',
+     '        elif False:\n'),
 ]

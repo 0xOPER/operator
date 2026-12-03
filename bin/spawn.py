@@ -3658,13 +3658,30 @@ def _parent_rebindings(fn):
             hit, val = _target_binds_parent(node.target, val)
             if hit:
                 binds.append((node.lineno, val))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
             hit, _ = _target_binds_parent(node.target)
             if hit:
                 binds.append((node.lineno, None))
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            hit, _ = _target_binds_parent(node.optional_vars)
+        elif isinstance(node, ast.comprehension):
+            hit, _ = _target_binds_parent(node.target)
             if hit:
+                binds.append((node.target.lineno, None))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    hit, _ = _target_binds_parent(item.optional_vars)
+                    if hit:
+                        binds.append((node.lineno, None))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any((a.asname or a.name.split(".")[0]) == "parent" for a in node.names):
+                binds.append((node.lineno, None))
+        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nparams = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+            if node.args.vararg:
+                nparams.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                nparams.add(node.args.kwarg.arg)
+            if "parent" in nparams or getattr(node, "name", None) == "parent":
                 binds.append((node.lineno, None))
         elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
             binds.append((node.lineno, None))
@@ -5448,10 +5465,34 @@ def selftest():
                  "import sys, subprocess\ndef f(repo):\n"
                  "    subprocess.run([sys.executable, '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
                  set(), ()),
+                ("19_parent_import_as",
+                 "def _import_gate(parent):\n"
+                 "    import x as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("20_parent_from_as",
+                 "def _import_gate(parent):\n"
+                 "    from m import y as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("21_parent_nested_def",
+                 "def _import_gate(parent):\n"
+                 "    def inner(parent):\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("22_parent_nested_lambda",
+                 "def _import_gate(parent):\n"
+                 "    fn = lambda parent: egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("23_parent_with_as",
+                 "def _import_gate(parent):\n"
+                 "    with open('/dev/null') as parent:\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(git_calls_outside(
+                "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
+                {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
+                "G-git4 comprehension binding parent reports line without AttributeError")
             check(all(_shell_runs_git(c) for c in (
                 "while git status; do sleep 1; done",
                 "for x in a b; do git status; done",
