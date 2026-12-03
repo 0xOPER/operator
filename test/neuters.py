@@ -5369,4 +5369,9 @@ NEUTERS = [
      'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
      'git -C /w/repo status --short >/dev/null 2>&1\n',
      'test/planted-hook-walk.sh'),
+    # the literal half of mount_refusal (beside EN-mount-resolved): a link
+    # whose own path is refused and whose target is allowed (arm V20h)
+    ("EN-mount-literal", EN,
+     '    cands = (p, os.path.realpath(p))\n',
+     '    cands = (os.path.realpath(p),)\n'),
 ]
