@@ -621,6 +621,8 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
         read = list(seat_doc.get("read") or [])
         import ctl as ctl_mod
         ctl = ctl_mod.holds_role(seat, seat_doc)
+        if task != "operate":
+            ctl = False
     visible = grants + see
     stage_info = os.path.join(stage_repo, ".git", "info")
     os.makedirs(stage_info, exist_ok=True)
@@ -1869,6 +1871,9 @@ def ctl_door(attempt, meta):
         raise Refused(f"seat {meta['seat']!r} no longer holds the operator role in team.toml, "
                       "so this turn gets no manager's door: the operator seat is [seat.op] with "
                       "an adapter; rebuild the attempt")
+    if meta.get("task") != "operate" or meta.get("review_turn"):
+        raise Refused("the manager's door opens for the operator turn alone, never for a "
+                      "worker or review turn of the seat")
     return ctl_mod.Door(attempt).start()
 
 

@@ -1185,9 +1185,10 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     prog = _prog_of(rd)
     if not prog:
         raise Refused(f"no run at {rd}")
+    import ctl as ctl_mod
     doc, seats, _ = spawn_mod.load_team(prog)
-    op = seats.get("op")
-    if op is None or op.get("human") is True or not op.get("adapter"):
+    op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
+    if op_seat is None:
         raise Refused("no op seat on this team; the human owner holds the "
                       "escalations (add [seat.op] with an adapter)")
     states = task_states(prog, rd)
@@ -1218,17 +1219,17 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         seq += 1
         aid = f"{base_aid}-{seq}"
     with_lock(rd, lambda: spawn_mod._reserve_locked(
-        prog, run_name, "op", "operate", aid=aid,
+        prog, run_name, op_seat, "operate", aid=aid,
         hint_cap=JUDGMENT_TURN_CAP_USD))
     adir = None
     try:
-        adir = spawn_mod.build_attempt(rd, "op", [], "integration/R", aid,
+        adir = spawn_mod.build_attempt(rd, op_seat, [], "integration/R", aid,
                                        "operate", prog, list(seats))
         os.makedirs(os.path.join(adir, "compiled"), exist_ok=True)
         with open(os.path.join(adir, "compiled", "brief.md"), "w",
                   encoding="utf-8") as f:
             f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd), prog=prog))
-        log_event(rd, "dispatch", attempt=aid, task="operate", seat="op")
+        log_event(rd, "dispatch", attempt=aid, task="operate", seat=op_seat)
         state = spawn_mod.cmd_adapter(adir, timeout_s or TURN_TIMEOUT)
     except BaseException:
         # Only release to $0.0000 when no supervisor record landed (died before
@@ -3019,6 +3020,12 @@ def cmd_report(prog, run_name, as_json):
             if run.get("known_red_error"):
                 doc["known_red_error"] = run["known_red_error"]
             doc["autonomy_metrics"] = _compute_autonomy_metrics(prog, rd, run, rows, ct, ts)
+            unlogged_verbs = [
+                {"attempt": e.get("attempt"), "verb": e.get("verb"), "void": e.get("void")}
+                for e in read_events(rd)
+                if e.get("kind") == "ctl" and e.get("ok") is True and e.get("logged") is False]
+            if unlogged_verbs:
+                doc["unlogged_verbs"] = unlogged_verbs
             doc["claims"] = (
                 f"tasks_done={n_done}/{len(ts)} sealed_rows={sealed_ran} "
                 f"differential_rows={ev_counts['expect_base_fail']} "
@@ -3027,6 +3034,9 @@ def cmd_report(prog, run_name, as_json):
                 f"env_receipts={sum(m['environment_receipts'] for m in task_mixes.values())} "
                 f"known_red={len(known_red)}"
                 + (f" unmeasured={len(run['known_red_unmeasured'])}" if run.get("known_red_unmeasured") else "")
+                + (f"; a verb ran unlogged ({len(unlogged_verbs)}: "
+                   f"{' '.join(str(u.get('verb') or '-') for u in unlogged_verbs)})"
+                   if unlogged_verbs else "")
                 + (f"; not counted: {closure}" if closure else ""))
         except (_ct_mod.Finding, _ct_mod.Void) as e:
             # a refused contract is not "none yet" (the M3 review's F6): the digest
@@ -3055,6 +3065,9 @@ def cmd_report(prog, run_name, as_json):
                       f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
+            for uv in doc.get("unlogged_verbs") or []:
+                print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"
+                      + (f" ({uv['void']})" if uv.get("void") else ""))
             if doc.get("closure"):
                 print(f"  not counted: {doc['closure']}")
             if doc["known_red"]:

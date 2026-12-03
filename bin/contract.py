@@ -88,7 +88,7 @@ ROW_KEYS = {"id": str, "stage": str, "desc": str, "kind": str, "seat": str, "rev
             "require": list, "forbid": list, "gpu": bool,
             "expect_base_fail": bool, "mutable_configs": list,
             "runner": str, "min_tests": int, "test_paths": list,
-            "diff_base": str, "env": str, "min_mutation_kill": float}
+            "diff_base": str, "env": str, "min_mutation_kill": float, "must": bool}
 KINDS = ("run", "ruling", "tsv", "git")
 EVIDENCE = ("sealed", "author-reachable", "human")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -649,6 +649,8 @@ def load(prog, hollow=None):
             raise Finding(f"row {i} has id {rid!r}: [a-z0-9][a-z0-9._-]{{0,63}}")
         if rid == "setup":
             raise Finding("row id 'setup' is reserved for [setup]")
+        if rid == "operate":
+            raise Finding("row id 'operate' is reserved for the operator turn")
         if rid in seen:
             raise Finding(f"duplicate row id {rid}")
         seen.add(rid)
@@ -684,6 +686,8 @@ def load(prog, hollow=None):
             raise Finding(f"row {rid}: ro must be a list of paths")
         if "gpu" in row and not isinstance(row["gpu"], bool):
             raise Finding(f"row {rid}: gpu is true or absent")
+        if "must" in row and not isinstance(row["must"], bool):
+            raise Finding(f"row {rid}: must is true or absent")
         if "env" in row:
             if kind != "run" or row.get("driver") == "external":
                 raise Finding(f"row {rid}: only a run row with its own cmd takes env")
