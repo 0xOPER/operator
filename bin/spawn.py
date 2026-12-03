@@ -3627,6 +3627,22 @@ def _is_parent_arg(node):
     return (isinstance(node, ast.Name) and node.id == "parent") or _is_parent_join(node)
 
 
+def _safe_parent_env(node):
+    """Whether an `env=` value in a parent-only function cannot carry GIT_*
+    overrides: a call of `engine_env` or `git_env` (bare or module-qualified),
+    or a literal dict with no key beginning `GIT_` (and no unpacked mapping)."""
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if (isinstance(fn, ast.Name) and fn.id in ("engine_env", "git_env")) \
+                or (isinstance(fn, ast.Attribute) and fn.attr in ("engine_env", "git_env")):
+            return True
+        return False
+    if isinstance(node, ast.Dict):
+        return all(isinstance(k, ast.Constant) and isinstance(k.value, str)
+                   and not k.value.startswith("GIT_") for k in node.keys)
+    return False
+
+
 def _target_binds_parent(target, value=None):
     """(bound, rhs) when an assignment target binds `parent`: a bare Name keeps
     its rhs so `parent = parent_of(x)` still passes; any destructuring target
@@ -3822,6 +3838,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             bad_kw = any(
                 kw.arg is None or kw.arg == "executable"
                 or (kw.arg == "cwd" and fn.name in parent_only)
+                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))
                 or (kw.arg == "shell" and not (isinstance(kw.value, ast.Constant)
                                                and kw.value.value is False))
                 for kw in call.keywords
@@ -5485,6 +5502,14 @@ def selftest():
                  "def _import_gate(parent):\n"
                  "    with open('/dev/null') as parent:\n        egit(parent, 'status')\n",
                  {"_import_gate"}, ("_import_gate",)),
+                ("24_parent_env_git_dir",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env={'GIT_DIR': repo})\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("25_parent_env_var",
+                 "import subprocess\ndef _import_gate(parent, e):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env=e)\n",
+                 {"_import_gate"}, ("_import_gate",)),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
@@ -5493,6 +5518,23 @@ def selftest():
                 "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
                 {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
                 "G-git4 comprehension binding parent reports line without AttributeError")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef _import_gate(repo, parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in (
+                    "{'GIT_WORK_TREE': repo}",
+                    "{'GIT_INDEX_FILE': repo}",
+                    "{'GIT_CONFIG_COUNT': '1'}",
+                    "{'GIT_CEILING_DIRECTORIES': repo}",
+                    "{**engine_env(), 'GIT_DIR': repo}",
+                )), "G-git4 refuses GIT_* and unpacked env= in parent-only functions")
+            check(all(not git_calls_outside(
+                f"import subprocess\ndef _import_gate(parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in ("engine_env()", "spawn_mod.git_env()", "{'LC_ALL': 'C'}")),
+                "G-git4 accepts engine_env(), module.git_env() and non-GIT_ literal dicts")
             check(all(_shell_runs_git(c) for c in (
                 "while git status; do sleep 1; done",
                 "for x in a b; do git status; done",

@@ -5410,4 +5410,11 @@ NEUTERS = [
     ("SP-git-parent-comp", SP,
      '        elif isinstance(node, ast.comprehension):\n',
      '        elif False:\n'),
+    # scanner-edges: env= in a parent-only function
+    ("SP-git-parent-env", SP,
+     '                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))\n',
+     '                or False\n'),
+    ("SP-git-parent-env-dict", SP,
+     '                   and not k.value.startswith("GIT_") for k in node.keys)\n',
+     '                   for k in node.keys)\n'),
 ]
