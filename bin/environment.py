@@ -2475,7 +2475,9 @@ def selftest():
             check(got_m is None and read_refusal(p, read_roots(prog)) is None,
                   f"V20g {p} merely shares a prefix with a host root, and passes: {got_m}")
         # V20h the literal and the resolved path are both asked, for a mount:
-        # a link into a system tree or onto a daemon's socket is a bind of it
+        # a link into a system tree or onto a daemon's socket is a bind of it,
+        # and a link whose own path is refused (inside engine state, or a .sock
+        # name) refuses even when its target is an allowed data directory
         lk_sys = os.path.join(base, "lk-sys")
         lk_sock = os.path.join(base, "lk-sock")
         if not os.path.lexists(lk_sys):
@@ -2487,6 +2489,25 @@ def selftest():
         check(got_sys is not None and got_sock is not None and "container socket" in got_sock,
               f"V20h a link into a system tree and onto a daemon's socket are refused for a "
               f"mount, literal and resolved: {got_sys} / {got_sock}")
+        ds_lit = os.path.join(base, "datasets")
+        lk_lit_state = os.path.join(home, "lk-datasets")
+        lk_lit_sock = os.path.join(base, "lit.sock")
+        os.symlink(ds_lit, lk_lit_state)
+        os.symlink(ds_lit, lk_lit_sock)
+        try:
+            got_lit_eng = mount_refusal(lk_lit_state, read_roots(prog))
+            got_lit_sock = mount_refusal(lk_lit_sock, read_roots(prog))
+            check(mount_refusal(ds_lit, read_roots(prog)) is None
+                  and got_lit_eng is not None and "engine's own tree or state" in got_lit_eng
+                  and got_lit_sock is not None and "container socket" in got_lit_sock,
+                  f"V20h a link whose own path is refused and whose target is allowed refuses on "
+                  f"its literal path: {got_lit_eng} / {got_lit_sock}")
+            validates("engine's own tree or state",
+                      "V20h a charter mount whose literal link path sits in engine state refuses",
+                      charter_text(mounts=f'["{lk_lit_state}:ro"]'))
+        finally:
+            os.unlink(lk_lit_state)
+            os.unlink(lk_lit_sock)
         # V18f a charter past its not_after that also lists read directories:
         # the date is the first finding, so the list neither hides nor delays it
         write(cpath, charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
