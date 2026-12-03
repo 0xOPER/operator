@@ -5374,4 +5374,40 @@ NEUTERS = [
     ("EN-mount-literal", EN,
      '    cands = (p, os.path.realpath(p))\n',
      '    cands = (os.path.realpath(p),)\n'),
+    # M2-F27: READ_ENTRIES raised to 100,000, no walk inside runtime
+    # charter_findings or team.load (walk at validate), each bound read root
+    # walked once on open_read_root's descriptor, and the CLI prefix walked
+    # once per run on (prefix, dev, ino) (arms V20n, R-walk, Q2, R-fd)
+    ("EN-read-entries-budget", EN,
+     'READ_ENTRIES = 100000',
+     'READ_ENTRIES = 20000'),
+    ("EN-charter-runtime-nowalk", EN,
+     'def charter_findings(doc, prog=None, walk=False):',
+     'def charter_findings(doc, prog=None, walk=True):'),
+    ("EN-validate-walk", EN,
+     '        bad = charter_findings(doc, prog, walk=True)',
+     '        bad = charter_findings(doc, prog, walk=False)'),
+    ("TM-load-runtime-nowalk", TM,
+     'def load(prog, walk=False):',
+     'def load(prog, walk=True):'),
+    ("TM-validate-walk", TM,
+     '    doc, seats, contract = load(prog, walk=True)',
+     '    doc, seats, contract = load(prog, walk=False)'),
+    ("SP-read-fd-walk", SP,
+     '            if why is None:\n'
+     '                why = env_mod.read_root_refusal(p, fd)\n',
+     '            if False:\n'
+     '                why = env_mod.read_root_refusal(p, fd)\n'),
+    ("SP-cli-run-once", SP,
+     '        why = _cli_prefix_for_run(cli_dir, meta.get("prog"), attempt)',
+     '        why = cli_prefix_refusal(cli_dir, meta.get("prog"))'),
+    ("SP-cli-run-every-path", SP,
+     '    why = cli_prefix_refusal(prefix, prog, walk=False)\n'
+     '    if why:\n'
+     '        return why',
+     '    why = None'),
+    ("SP-cli-run-ino", SP,
+     '            if (isinstance(doc, dict) and doc.get("prefix") == p\n'
+     '                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):',
+     '            if isinstance(doc, dict) and doc.get("prefix") == p:'),
 ]
