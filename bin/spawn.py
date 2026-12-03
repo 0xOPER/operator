@@ -3545,12 +3545,21 @@ def seal_git_commands(script):
 
 
 WRAPPER_PROGRAMS = ("env", "timeout", "nice", "nohup", "stdbuf", "xargs",
-                    "setsid", "chrt", "ionice", "taskset")
+                    "setsid", "chrt", "ionice", "taskset",
+                    "sudo", "doas", "busybox", "flock", "watch", "strace",
+                    "ltrace", "script", "unshare", "arch", "chroot")
+INTERPRETERS = ("python3", "python", "perl", "ruby", "node",
+                "php", "awk", "gawk", "lua", "tclsh")
+SHELL_KEYWORDS = ("if", "then", "else", "elif", "while", "until", "do", "done",
+                  "{", "}", "eval")
+SHELL_WRAPPERS = ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset",
+                  "sudo", "doas", "busybox", "flock", "watch", "strace", "ltrace",
+                  "script", "unshare", "arch", "chroot")
 
 
 def _shell_runs_git(cmd):
     """Whether a shell command string names git as a command word, even behind
-    VAR=val prefixes, shell builtins or wrapper utilities (M2-F25)."""
+    VAR=val prefixes, shell keywords, builtins or wrapper utilities (M2-F25)."""
     for chunk in re.split(r"[;&|()`\n{}]+", cmd):
         toks = [w.strip("\"'") for w in chunk.split() if w.strip("\"'")]
         while toks:
@@ -3558,12 +3567,38 @@ def _shell_runs_git(cmd):
                 toks.pop(0)
                 continue
             w = os.path.basename(toks[0])
+            if w == "for":
+                toks.pop(0)
+                if toks:
+                    toks.pop(0)
+                if toks and toks[0] == "in":
+                    toks.pop(0)
+                    while toks and toks[0] != "do":
+                        toks.pop(0)
+                continue
+            if w in SHELL_KEYWORDS:
+                toks.pop(0)
+                if w == "eval":
+                    while toks and toks[0] == "--":
+                        toks.pop(0)
+                continue
             if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):
                 toks.pop(0)
                 while toks and toks[0].startswith("-"):
-                    toks.pop(0)
+                    opt = toks.pop(0)
+                    if w == "env":
+                        if opt in ("-u", "-C", "--unset", "--chdir") and toks:
+                            toks.pop(0)
+                        elif opt.startswith("--split-string="):
+                            rest = opt.split("=", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
+                        elif not opt.startswith("--") and "S" in opt:
+                            rest = opt.split("S", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
                 continue
-            if w in ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset"):
+            if w in SHELL_WRAPPERS:
                 if any(os.path.basename(x) == "git" for x in toks[1:]):
                     return True
                 toks = []
@@ -3590,6 +3625,22 @@ def _is_parent_join(node):
 
 def _is_parent_arg(node):
     return (isinstance(node, ast.Name) and node.id == "parent") or _is_parent_join(node)
+
+
+def _safe_parent_env(node):
+    """Whether an `env=` value in a parent-only function cannot carry GIT_*
+    overrides: a call of `engine_env` or `git_env` (bare or module-qualified),
+    or a literal dict with no key beginning `GIT_` (and no unpacked mapping)."""
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if (isinstance(fn, ast.Name) and fn.id in ("engine_env", "git_env")) \
+                or (isinstance(fn, ast.Attribute) and fn.attr in ("engine_env", "git_env")):
+            return True
+        return False
+    if isinstance(node, ast.Dict):
+        return all(isinstance(k, ast.Constant) and isinstance(k.value, str)
+                   and not k.value.startswith("GIT_") for k in node.keys)
+    return False
 
 
 def _target_binds_parent(target, value=None):
@@ -3623,13 +3674,30 @@ def _parent_rebindings(fn):
             hit, val = _target_binds_parent(node.target, val)
             if hit:
                 binds.append((node.lineno, val))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
             hit, _ = _target_binds_parent(node.target)
             if hit:
                 binds.append((node.lineno, None))
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            hit, _ = _target_binds_parent(node.optional_vars)
+        elif isinstance(node, ast.comprehension):
+            hit, _ = _target_binds_parent(node.target)
             if hit:
+                binds.append((node.target.lineno, None))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    hit, _ = _target_binds_parent(item.optional_vars)
+                    if hit:
+                        binds.append((node.lineno, None))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any((a.asname or a.name.split(".")[0]) == "parent" for a in node.names):
+                binds.append((node.lineno, None))
+        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nparams = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+            if node.args.vararg:
+                nparams.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                nparams.add(node.args.kwarg.arg)
+            if "parent" in nparams or getattr(node, "name", None) == "parent":
                 binds.append((node.lineno, None))
         elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
             binds.append((node.lineno, None))
@@ -3693,14 +3761,37 @@ def _module_functions(source):
     return fns
 
 
+def _os_exec_literal_git(call):
+    """Whether an os.exec* / os.spawn* / os.posix_spawn* call names git as its
+    literal path argument: arg 0 for exec* and posix_spawn*, arg 1 for spawn*."""
+    idx = 1 if call.func.attr.startswith("spawn") else 0
+    arg = call.args[idx] if len(call.args) > idx else next(
+        (kw.value for kw in call.keywords if kw.arg in ("path", "file")), None)
+    return (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            and os.path.basename(arg.value) == "git")
+
+
+def _dynamic_import_target(call):
+    """Whether an importlib.import_module / __import__ call targets
+    subprocess, os, asyncio or pty (or an unreadable dynamic name)."""
+    arg = call.args[0] if call.args else next(
+        (kw.value for kw in call.keywords if kw.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return arg.value in ("subprocess", "os", "asyncio", "pty")
+    return True
+
+
 def _bypass_roads(nodes, os_calls=True):
     """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
-    from-importing `subprocess` or `os`, rebinding `subprocess` as a value, or
-    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*` (M2-F25). With
-    `os_calls` false the exec and spawn family is not a road: a launcher hands
-    the OS a program the module does not name, and `os.exec*` is that (the census
-    shim, the door's client). `os.system`, `os.popen` and an alias hide calls from
-    the scan, and stay findings in a launcher too."""
+    from-importing `subprocess` or `os`, rebinding `subprocess` as a value,
+    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*`, or using
+    `asyncio.create_subprocess_*` / `pty.spawn` / dynamic import of `subprocess`
+    or `os` (M2-F25). With `os_calls` false the exec and spawn family is not a
+    road unless its literal path argument names git: a launcher hands the OS a
+    program the module does not name, and `os.exec*` is that (the census shim,
+    the door's client). `os.system`, `os.popen`, aliases and the asyncio/pty/
+    dynamic-import roads hide calls from the scan, and stay findings in a
+    launcher too."""
     lines = []
     attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
@@ -3708,7 +3799,12 @@ def _bypass_roads(nodes, os_calls=True):
             if isinstance(n, ast.Import):
                 if any(a.name in ("subprocess", "os") and a.asname for a in n.names):
                     lines.append(n.lineno)
-            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os"):
+                elif any(a.name in ("asyncio", "pty", "importlib") and a.asname for a in n.names):
+                    lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module == "importlib" \
+                    and any(a.name == "import_module" for a in n.names):
                 lines.append(n.lineno)
             elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
                     and n.id == "subprocess" and id(n) not in attr_bases:
@@ -3716,7 +3812,23 @@ def _bypass_roads(nodes, os_calls=True):
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
                     and (n.func.attr in ("system", "popen")
-                         or (os_calls and n.func.attr.startswith(("exec", "spawn", "posix_spawn")))):
+                         or (n.func.attr.startswith(("exec", "spawn", "posix_spawn"))
+                             and (os_calls or _os_exec_literal_git(n)))):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "asyncio" \
+                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \
+                    and n.func.attr == "spawn":
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and (
+                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                     and n.func.value.id == "importlib" and n.func.attr == "import_module")
+                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == "__import__")) \
+                    and _dynamic_import_target(n):
                 lines.append(n.lineno)
     return lines
 
@@ -3770,6 +3882,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             bad_kw = any(
                 kw.arg is None or kw.arg == "executable"
                 or (kw.arg == "cwd" and fn.name in parent_only)
+                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))
                 or (kw.arg == "shell" and not (isinstance(kw.value, ast.Constant)
                                                and kw.value.value is False))
                 for kw in call.keywords
@@ -3787,6 +3900,11 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     out.append((fn.name, call.lineno))
                 continue
             first = argv.elts[0]
+            # [sys.executable, script, ...] is skipped without scanning the
+            # target script file; needed by compose_brief and review.pack
+            # (compose-fence.py, itself in SEAM_MODULES), egress_start
+            # (egress-proxy.py), and the ruling.py / preflight re-executions.
+            # [sys.executable, "-c", ...] stays a finding (falls through below).
             is_py = (isinstance(first, ast.Attribute) and isinstance(first.value, ast.Name)
                      and first.value.id == "sys" and first.attr == "executable"
                      and not any(isinstance(e, ast.Constant) and e.value == "-c"
@@ -3808,6 +3926,10 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                 continue
             if prog in WRAPPER_PROGRAMS:
                 if fn.name not in allowed or fn.name in parent_only:
+                    out.append((fn.name, call.lineno))
+                continue
+            if prog in INTERPRETERS:
+                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
                     out.append((fn.name, call.lineno))
                 continue
             if prog not in SHELLS:
@@ -5372,10 +5494,155 @@ def selftest():
                  "import subprocess\ndef f(repo):\n"
                  "    subprocess.run(['/bin/sh', 'run.sh'])\n",
                  set(), ()),
+                ("11_sh_keyword_if",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'if git -C /w/repo status; then true; fi'])\n",
+                 set(), ()),
+                ("12_sh_keyword_for",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'for x in a b do git status'])\n",
+                 set(), ()),
+                ("13_sh_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'sudo git -C /w/repo status'])\n",
+                 set(), ()),
+                ("14_sh_backtick",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'echo `git status`'])\n",
+                 set(), ()),
+                ("15_sh_env_split",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', \"env -S'git status'\"])\n",
+                 set(), ()),
+                ("16_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['sudo', 'git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("17_interp_python3",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/usr/bin/python3', '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
+                 set(), ()),
+                ("18_sys_exec_c",
+                 "import sys, subprocess\ndef f(repo):\n"
+                 "    subprocess.run([sys.executable, '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
+                 set(), ()),
+                ("19_parent_import_as",
+                 "def _import_gate(parent):\n"
+                 "    import x as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("20_parent_from_as",
+                 "def _import_gate(parent):\n"
+                 "    from m import y as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("21_parent_nested_def",
+                 "def _import_gate(parent):\n"
+                 "    def inner(parent):\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("22_parent_nested_lambda",
+                 "def _import_gate(parent):\n"
+                 "    fn = lambda parent: egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("23_parent_with_as",
+                 "def _import_gate(parent):\n"
+                 "    with open('/dev/null') as parent:\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("24_parent_env_git_dir",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env={'GIT_DIR': repo})\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("25_parent_env_var",
+                 "import subprocess\ndef _import_gate(parent, e):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env=e)\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("26_launcher_execv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.execv('/usr/bin/git', ['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("27_launcher_spawnv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.spawnv(0, '/usr/bin/git', ['git', 'status'])\n",
+                 set(), ()),
+                ("28_asyncio_subprocess",
+                 "import asyncio\ndef f(repo):\n"
+                 "    asyncio.create_subprocess_exec('git', '-C', repo, 'status')\n",
+                 set(), ()),
+                ("29_pty_spawn",
+                 "import pty\ndef f(repo):\n"
+                 "    pty.spawn(['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("30_importlib_subprocess",
+                 "import importlib\ndef f(repo):\n"
+                 "    importlib.import_module('subprocess').run(['git', 'status'])\n",
+                 set(), ()),
+                ("31_dunder_import_os",
+                 "def f(repo):\n"
+                 "    __import__('os').system('git status')\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(git_calls_outside(src_b, set(), ()) for src_b in (
+                "import asyncio\ndef supervise(repo):\n    asyncio.create_subprocess_shell('git status')\n",
+                "import pty\ndef supervise(repo):\n    pty.spawn(['git', 'status'])\n",
+                "import importlib\ndef supervise(repo):\n    importlib.import_module('os').system('git status')\n",
+                "def supervise(repo):\n    __import__('subprocess').run(['git', 'status'])\n",
+                "import importlib\ndef f(mod):\n    importlib.import_module(mod)\n",
+            )) and not git_calls_outside(
+                "import importlib\ndef f():\n    importlib.import_module('json')\n", set(), ()),
+                "G-git4 catches asyncio/pty/dynamic-import in launchers too and allows benign importlib")
+            check(all(git_calls_outside(
+                f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
+                for stmt in (
+                    "os.execl('git', 'git', 'status')",
+                    "os.posix_spawn('git', ['git', 'status'], {})",
+                )) and not git_calls_outside(
+                "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n", set(), ()),
+                "G-git4 launcher catches literal git exec/spawn/posix_spawn while allowing dynamic execv")
+            check(git_calls_outside(
+                "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
+                {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
+                "G-git4 comprehension binding parent reports line without AttributeError")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef _import_gate(repo, parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in (
+                    "{'GIT_WORK_TREE': repo}",
+                    "{'GIT_INDEX_FILE': repo}",
+                    "{'GIT_CONFIG_COUNT': '1'}",
+                    "{'GIT_CEILING_DIRECTORIES': repo}",
+                    "{**engine_env(), 'GIT_DIR': repo}",
+                )), "G-git4 refuses GIT_* and unpacked env= in parent-only functions")
+            check(all(not git_calls_outside(
+                f"import subprocess\ndef _import_gate(parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in ("engine_env()", "spawn_mod.git_env()", "{'LC_ALL': 'C'}")),
+                "G-git4 accepts engine_env(), module.git_env() and non-GIT_ literal dicts")
+            check(all(_shell_runs_git(c) for c in (
+                "while git status; do sleep 1; done",
+                "for x in a b; do git status; done",
+                "eval 'git -C /w/repo status'",
+                "busybox git status",
+                "flock -w 5 /tmp/l git status",
+                "unshare -r git status",
+                "chroot /r git status",
+                "env -S 'git status'",
+                "env -C /w/repo git status",
+            )), "G-git4 _shell_runs_git catches keywords, new wrappers and env flags")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef f(repo):\n    subprocess.run({argv!r})\n", set(), ())
+                for argv in (
+                    ["busybox", "git", "status"],
+                    ["flock", "-w", "5", "git", "status"],
+                    ["perl", "-e", "system('git status')"],
+                    ["ruby", "-e", "system('git status')"],
+                    ["node", "-e", "require('child_process').execSync('git status')"],
+                    ["php", "-r", "system('git status');"],
+                    ["awk", 'BEGIN { system("git status") }'],
+                    ["python3", "run.py"],
+                )), "G-git4 catches widened wrappers and INTERPRETERS argv heads")
             seal_probe = ("import subprocess\n"
                           "def seal():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n"
                           "def other():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n")
