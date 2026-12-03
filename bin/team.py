@@ -195,8 +195,10 @@ def crosses_engine(real, roots=None):
     return False
 
 
-def load(prog):
-    """Parses and checks team.toml against contract.toml. Finding = refused (rc 1)."""
+def load(prog, walk=False):
+    """Parses and checks team.toml against contract.toml. Finding = refused (rc 1).
+    Runtime callers pass `walk=False` (each root is walked once at the bind);
+    cmd_validate passes `walk=True`."""
     path = os.path.join(prog, "team.toml")
     if not os.path.isfile(path):
         raise Void(f"no team.toml in {prog}")
@@ -335,7 +337,7 @@ def load(prog):
             if len(set(reads)) != len(reads):
                 raise Finding(f"seat {sname}: read names the same path twice; bind it once")
             for v in reads:
-                why = env_mod.read_refusal(v, env_mod.read_roots(prog))
+                why = env_mod.read_refusal(v, env_mod.read_roots(prog), walk=walk)
                 if why is None and not os.path.isdir(v):
                     why = f"{v!r} isn't a directory on this host"
                 if why:
@@ -539,7 +541,7 @@ def rule_of_two_grants(seat, prog=None):
 
 
 def cmd_validate(prog, waivers):
-    doc, seats, contract = load(prog)
+    doc, seats, contract = load(prog, walk=True)
     rows, stages = contract
     findings, waivables, notes = [], [], []
 
@@ -1005,6 +1007,33 @@ human = true
                 os.environ.pop(_k, None)
             else:
                 os.environ[_k] = _v
+    # R-walk M2-F27: runtime load() asks the path law without walking, while
+    # cmd_validate passes walk=True and catches a FIFO inside a seat's read root
+    import environment as _env_w
+    ds_fifo = os.path.join(ds, "fifo")
+    os.makedirs(ds_fifo, exist_ok=True)
+    os.mkfifo(os.path.join(ds_fifo, "p"))
+    d_fw = chartered(prog(read_team(f'["{ds_fifo}"]'), roles=("worker.md", "reviewer.md")),
+                     f'read = ["{ds_fifo}"]\n')
+    _real_tm_rrr = _env_w.read_root_refusal
+    _tm_walks = []
+
+    def _spy_tm_rrr(h, fd=None, links=False):
+        _tm_walks.append(h)
+        return _real_tm_rrr(h, fd=fd, links=links)
+
+    _env_w.read_root_refusal = _spy_tm_rrr
+    try:
+        _tm_walks.clear()
+        _, _seats_fw, _ = load(d_fw)
+        check(_seats_fw["worker"]["read"] == [ds_fifo] and len(_tm_walks) == 0,
+              f"R-walk runtime team.load() does not walk read roots: walks={_tm_walks}")
+        _tm_walks.clear()
+        rc_fw, out_fw, err_fw = inproc(d_fw, env=earned)
+        check(rc_fw == 1 and "holds a FIFO" in err_fw and len(_tm_walks) == 1,
+              f"R-walk cmd_validate walks seat read roots once and catches FIFO: rc={rc_fw} walks={_tm_walks} {out_fw}{err_fw[:160]}")
+    finally:
+        _env_w.read_root_refusal = _real_tm_rrr
     shutil.rmtree(ds, ignore_errors=True)
     # F rule of two with an environment (the review's open question 9): a seat
     # that holds env for an environment with any mounts, together with

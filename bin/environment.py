@@ -339,12 +339,14 @@ def _stamp_epoch(text):
         return None
 
 
-def charter_findings(doc, prog=None):
+def charter_findings(doc, prog=None, walk=False):
     """Every finding of one charter; an empty list is a valid charter. The sections
     later milestones enforce (purse, reach, evidence, reserved) are shape-checked
     here and nothing more, except [reach].read: the read class's directories meet
     the path law now (read_refusal), with the program among the roots when named;
-    and [standing].not_after past its date, when nothing of the charter is law."""
+    and [standing].not_after past its date, when nothing of the charter is law.
+    Runtime callers (specs, reach_of) ask the path law without walking (`walk=False`);
+    validate (`walk=True`) walks what each root holds."""
     out = []
     if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:
         out.append(f"schema must be the integer {SCHEMA}, not {doc.get('schema')!r}")
@@ -403,7 +405,7 @@ def charter_findings(doc, prog=None):
         out.append("[reach] read is a list of absolute host directories")
     for p in (reach.get("read") if isinstance(reach.get("read"), list) else []):
         if isinstance(p, str):
-            why = read_refusal(p, read_roots(prog))
+            why = read_refusal(p, read_roots(prog), walk=walk)
             if why:
                 out.append(f"[reach] read {why}")
     if "min_mutation_kill" in evidence and not (
@@ -576,7 +578,7 @@ def _credential_home_link_refusal(host, homes=None, links=True):
 # the mount's; a FIFO's pipe is the host's). So the engine looks at what the root
 # holds, by descriptor, before anything is bound. The walk STATS ONLY: it never
 # opens a file, so it costs one lstat a turn per entry and reads no dataset
-READ_ENTRIES = 20000           # entries one read-root walk names before it refuses (a budget, not a
+READ_ENTRIES = 100000          # entries one read-root walk names before it refuses (a budget, not a
                                # limit: a dataset larger than this refuses and says so, never half-checks)
 READ_DEPTH = 64                # directory levels one read-root walk descends
 
@@ -1776,7 +1778,7 @@ def cmd_validate(prog, as_json=False):
     if doc is None:
         names, bad = [], []
     else:
-        bad = charter_findings(doc, prog)
+        bad = charter_findings(doc, prog, walk=True)
         names = [] if bad else sorted(specs(prog))
     if as_json:
         print(json.dumps({"ok": not bad, "charter": doc is not None, "environments": names,
@@ -2410,6 +2412,69 @@ def selftest():
               f"V20k the read law asks what the root holds: {got_rf}")
         check(read_refusal(os.path.join(holds, "fifo"), read_roots(prog), walk=False) is None,
               "V20k walk=False asks the path alone, for the callers that need that")
+        # V20n M2-F27: READ_ENTRIES is 100,000, runtime charter_findings / specs /
+        # reach_of do not walk (so a large or FIFO-bearing [reach].read root never
+        # blocks the whole program at load), and cmd_validate walks with walk=True
+        import reach as reach_mod
+        _real_rw = _read_walk
+        _seen_start = []
+
+        def _spy_rw(dfd, h, depth, budget, links=False):
+            if depth == 0:
+                _seen_start.append(budget[0])
+            return _real_rw(dfd, h, depth, budget, links=links)
+
+        globals()["_read_walk"] = _spy_rw
+        try:
+            check(read_root_refusal(os.path.join(holds, "clean")) is None
+                  and _seen_start == [100000] and READ_ENTRIES == 100000,
+                  f"V20n READ_ENTRIES seeds _read_walk at 100,000: {_seen_start}")
+        finally:
+            globals()["_read_walk"] = _real_rw
+        _real_rrr = read_root_refusal
+        _rrr_calls = []
+
+        def _spy_rrr(h, fd=None, links=False):
+            _rrr_calls.append(h)
+            return _real_rrr(h, fd=fd, links=links)
+
+        globals()["read_root_refusal"] = _spy_rrr
+        try:
+            write(cpath, charter_text() + f'\n[reach]\nread = ["{holds}/fifo"]\n')
+            _rrr_calls.clear()
+            got_rt = charter_findings(charter(prog), prog)
+            got_sp = specs(prog)
+            got_rc = reach_mod.reach_of(prog)
+            check(not got_rt and "t" in got_sp and got_rc["read"] == [f"{holds}/fifo"]
+                  and len(_rrr_calls) == 0,
+                  f"V20n runtime charter_findings/specs/reach_of do not walk: calls={_rrr_calls} got={got_rt}")
+            _rrr_calls.clear()
+            _vout = io.StringIO()
+            with contextlib.redirect_stdout(_vout):
+                v_rc = cmd_validate(prog, as_json=True)
+            v_doc = json.loads(_vout.getvalue())
+            check(v_rc == 1 and len(_rrr_calls) == 1
+                  and any("holds a FIFO" in f for f in v_doc.get("findings", [])),
+                  f"V20n cmd_validate walks [reach].read and catches a FIFO: rc={v_rc} calls={_rrr_calls} {v_doc}")
+            _keep_b = READ_ENTRIES
+            globals()["READ_ENTRIES"] = 4
+            try:
+                write(cpath, charter_text() + f'\n[reach]\nread = ["{holds}/big"]\n')
+                _rrr_calls.clear()
+                check(not charter_findings(charter(prog), prog)
+                      and reach_mod.reach_of(prog)["read"] == [f"{holds}/big"]
+                      and len(_rrr_calls) == 0,
+                      f"V20n a [reach].read root past READ_ENTRIES never blocks runtime loaders: {_rrr_calls}")
+                _vout2 = io.StringIO()
+                with contextlib.redirect_stdout(_vout2):
+                    v_rc2 = cmd_validate(prog, as_json=True)
+                check(v_rc2 == 1 and "smaller dataset" in _vout2.getvalue(),
+                      f"V20n cmd_validate reports an over-budget root with its fix: {_vout2.getvalue()}")
+            finally:
+                globals()["READ_ENTRIES"] = _keep_b
+        finally:
+            globals()["read_root_refusal"] = _real_rrr
+            write(cpath, charter_text())
         # V20c the fence of bin/team.py (crosses_engine) is what refuses a read
         # path at or above an engine root, the program a root here: the mount
         # law answers first, with its own wording, for a mount and a read alike
@@ -3997,6 +4062,23 @@ def first_level():
         check(r8b.returncode == 0 and "ANCESTOR-BIND-REFUSED" in r8b.stdout,
               f"L8b a real ancestor bind mount or bind of / refuses: rc={r8b.returncode} "
               f"out={r8b.stdout!r} err={r8b.stderr[-200:]!r}")
+        # L8c M2-F27: a real >20,000-entry directory passes under READ_ENTRIES = 100,000
+        ds_20k = os.path.join(base, "ds-20005")
+        os.makedirs(ds_20k, exist_ok=True)
+        try:
+            for _d20 in range(200):
+                _sd20 = os.path.join(ds_20k, f"d{_d20:03d}")
+                os.makedirs(_sd20, exist_ok=True)
+                for _f20 in range(99):
+                    os.close(os.open(os.path.join(_sd20, f"f{_f20:02d}"),
+                                     os.O_CREAT | os.O_WRONLY, 0o644))
+            for _e20 in range(5):
+                os.close(os.open(os.path.join(ds_20k, f"extra{_e20}"),
+                                 os.O_CREAT | os.O_WRONLY, 0o644))
+            got_20k = read_root_refusal(ds_20k)
+            check(got_20k is None, f"L8c a 20,005-entry directory passes under READ_ENTRIES=100000: {got_20k}")
+        finally:
+            shutil.rmtree(ds_20k, ignore_errors=True)
         # L9 the whole way: a jailed seat's client -> the door -> the real daemon.
         # Signed the documented way (docs/quickstart.md): CONTRACT_REPO exported
         # and no pin, so the ruling closes over a base the engine's environment
