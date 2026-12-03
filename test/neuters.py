@@ -2705,7 +2705,7 @@ NEUTERS = [
      '        out.append("[reach] read is a list of absolute host directories")\n',
      ''),
     ('EN-read-charter', 'bin/environment.py',
-     '            why = read_refusal(p, read_roots(prog))\n            if why:\n                out.append(f"[reach] read {why}")\n',
+     '            why = read_refusal(p, read_roots(prog), walk=walk)\n            if why:\n                out.append(f"[reach] read {why}")\n',
      '            pass\n'),
     # one path law (M2-F2, M2-F6): the host's own roots are subtrees by whole
     # path segments, on the literal and on the resolved path, and a mount meets
@@ -2791,7 +2791,7 @@ NEUTERS = [
      '        if bad:\n'
      '            raise Finding(f"{prog}/charter.toml: {bad[0]}"\n'),
     ('RC-read-empty', 'bin/environment.py',
-     '            why = read_refusal(p, read_roots(prog))\n',
+     '            why = read_refusal(p, read_roots(prog), walk=walk)\n',
      '            why = None if not p else read_refusal(p, read_roots(prog))\n'),
     # the declarers' lock is waited for on an event and no longer than DECLARED_WAIT, and a
     # declarer that runs out of it is refused, naming the bound and the fix (the door's review,
@@ -2806,7 +2806,7 @@ NEUTERS = [
      '            took = state["took"]\n',
      '            took = state["took"] or True\n'),
     ('TM-read-law', 'bin/team.py',
-     '                why = env_mod.read_refusal(v, env_mod.read_roots(prog))\n'
+     '                why = env_mod.read_refusal(v, env_mod.read_roots(prog), walk=walk)\n'
      '                if why is None and not os.path.isdir(v):\n'
      '                    why = f"{v!r} isn\'t a directory on this host"\n',
      '                why = None\n'),
