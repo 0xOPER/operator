@@ -1742,6 +1742,61 @@ def cli_prefix_refusal(prefix, prog=None, homes=None, walk=True):
     return None
 
 
+def _cli_prefix_for_run(prefix, prog, attempt):
+    """The CLI prefix law for one adapter turn (M2-F19, M2-F27): the path law is
+    asked on every turn without walking, and what the prefix holds is walked once
+    per run on (prefix, dev, ino), recorded in the run directory."""
+    why = cli_prefix_refusal(prefix, prog, walk=False)
+    if why:
+        return why
+    p = os.path.normpath(prefix)
+    _, run_dir = _attempt_run(attempt)
+    stamp = (os.path.join(run_dir, ".cli-prefix.json")
+             if run_dir and os.path.isdir(run_dir) else None)
+    st = None
+    if stamp is not None:
+        try:
+            st = os.stat(p, follow_symlinks=False)
+            sfd = os.open(stamp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with os.fdopen(sfd, encoding="utf-8") as sf:
+                    sfd = -1
+                    doc = json.load(sf)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+            if (isinstance(doc, dict) and doc.get("prefix") == p
+                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):
+                return None
+        except (OSError, ValueError):
+            pass
+    why = cli_prefix_refusal(prefix, prog, walk=True)
+    if why:
+        return why
+    if stamp is not None and st is not None:
+        tfd, tmp_s = -1, None
+        try:
+            tfd, tmp_s = tempfile.mkstemp(prefix=".cli-prefix.", dir=run_dir)
+            with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                tfd = -1
+                json.dump({"prefix": p, "dev": st.st_dev, "ino": st.st_ino}, tf, sort_keys=True)
+                tf.write("\n")
+            os.chmod(tmp_s, 0o600)
+            os.replace(tmp_s, stamp)
+        except OSError:
+            if tfd >= 0:
+                try:
+                    os.close(tfd)
+                except OSError:
+                    pass
+            if tmp_s:
+                try:
+                    os.unlink(tmp_s)
+                except OSError:
+                    pass
+    return None
+
+
 def clone_for(attempt, meta):
     """Whether this attempt's worker may write its repository's .git: the writable
     clone (docs/charter.md section 5). A shell-class feature, asked for by the
@@ -2539,7 +2594,7 @@ def cmd_adapter(attempt, timeout):
     if cli_dir:
         if not os.path.isdir(os.path.join(cli_dir, "bin")):
             raise Void(f"OPERATOR_CLI_DIR {cli_dir!r} carries no bin/")
-        why = cli_prefix_refusal(cli_dir, meta.get("prog"))
+        why = _cli_prefix_for_run(cli_dir, meta.get("prog"), attempt)
         if why:
             raise Refused(why)
         extra_binds += ["--ro-bind", cli_dir, "/opt/cli"]
@@ -6256,6 +6311,65 @@ def selftest():
                 except Refused as e:
                     check(want_w in str(e) and "dedicated prefix" in str(e),
                           f"Q2 cmd_adapter refuses {label}: {e}")
+            # (7) M2-F27: the CLI prefix is walked ONCE per run on (prefix, dev, ino),
+            # while the path law (walk=False) still runs on every turn
+            import environment as _env_q2
+            _real_q2_rrr = _env_q2.read_root_refusal
+            _real_q2_sup = globals()["supervise"]
+            _q2_walks = []
+
+            def _spy_q2_rrr(h, fd=None, links=False):
+                _q2_walks.append(h)
+                return _real_q2_rrr(h, fd=fd, links=links)
+
+            globals()["supervise"] = lambda full, *_a, **_kw: dict(rc=0, cost=None, session=None)
+            _env_q2.read_root_refusal = _spy_q2_rrr
+            try:
+                os.environ["OPERATOR_CLI_DIR"] = q2_ded
+                aq2_t2 = build_attempt(rdq2, "w", ["src/**"], "integration/R",
+                                       "q2-cli-2", "impl", progq2, ["w", "r"])
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2, 30)
+                w_turn1 = list(_q2_walks)
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2_t2, 30)
+                w_turn2 = list(_q2_walks)
+                rdq2_b, _, _ = _world(q2_state, "q2-cli-r2", {"src/a.py": "v=1\n"})
+                aq2_r2 = build_attempt(rdq2_b, "w", ["src/**"], "integration/R",
+                                       "q2-cli-r2-1", "impl", progq2, ["w", "r"])
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2_r2, 30)
+                w_run2 = list(_q2_walks)
+                check(w_turn1 == [q2_ded] and w_turn2 == [] and w_run2 == [q2_ded],
+                      f"Q2 CLI prefix walked once per run: t1={w_turn1} t2={w_turn2} run2={w_run2}")
+                # path law still runs on every turn even when .cli-prefix.json matches (prefix, dev, ino)
+                prog_inside = os.path.join(q2_ded, "inside-prog")
+                os.makedirs(prog_inside, exist_ok=True)
+                try:
+                    check(_cli_prefix_for_run(q2_ded, prog_inside, aq2_t2) is not None,
+                          "Q2 cached CLI prefix still enforces per-turn path law")
+                finally:
+                    shutil.rmtree(prog_inside, ignore_errors=True)
+                # replacing the directory at the same path changes st_ino and forces a fresh walk
+                os.rename(q2_ded, q2_ded + ".orig")
+                os.makedirs(os.path.join(q2_ded, "bin"))
+                os.mkfifo(os.path.join(q2_ded, "pipe"))
+                try:
+                    try:
+                        with contextlib_redirect():
+                            cmd_adapter(aq2_t2, 30)
+                        check(False, "Q2 replaced CLI prefix inode holding FIFO must Refuse")
+                    except Refused as e:
+                        check("FIFO" in str(e), f"Q2 inode-swapped CLI prefix re-walks and catches FIFO: {e}")
+                finally:
+                    shutil.rmtree(q2_ded, ignore_errors=True)
+                    os.rename(q2_ded + ".orig", q2_ded)
+            finally:
+                _env_q2.read_root_refusal = _real_q2_rrr
+                globals()["supervise"] = _real_q2_sup
         finally:
             for _k, _v in old_q2.items():
                 if _v is None:
@@ -6780,6 +6894,90 @@ def selftest():
         finally:
             with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
                 f.write(charter_keep)
+        # M2-F27: each bound read root is walked ONCE per turn on open_read_root's
+        # descriptor, a seat with no read grant walks zero roots, and a [reach].read
+        # root past READ_ENTRIES refuses only the seat's bind (naming the fix),
+        # never blocking load_team or another seat's turn
+        import environment as _env_f27
+        rd_over = os.path.join(rd_ds, "over")
+        os.makedirs(rd_over, exist_ok=True)
+        for _oi in range(5):
+            with open(os.path.join(rd_over, f"o{_oi}.txt"), "w") as f:
+                f.write("o\n")
+        with open(os.path.join(rd_prog, "roles", "other.md"), "w") as f:
+            f.write("---\nname: other\ndescription: d\n---\nb\n")
+        with open(os.path.join(rd_prog, "charter.toml"), "rb") as f:
+            _ch_f27 = f.read()
+        with open(os.path.join(rd_prog, "team.toml"), "rb") as f:
+            _tm_f27 = f.read()
+        _real_f27_rrr = _env_f27.read_root_refusal
+        _real_f27_sup = globals()["supervise"]
+        _real_f27_bud = _env_f27.READ_ENTRIES
+        _f27_walks = []
+
+        def _spy_f27_rrr(h, fd=None, links=False):
+            _f27_walks.append((h, fd is not None))
+            return _real_f27_rrr(h, fd=fd, links=links)
+
+        _keep_cli_f27 = os.environ.get("OPERATOR_CLI_DIR")
+        _keep_brk_f27 = os.environ.get("OPERATOR_BROKER")
+        os.environ.pop("OPERATOR_CLI_DIR", None)
+        os.environ.pop("OPERATOR_BROKER", None)
+        _env_f27.read_root_refusal = _spy_f27_rrr
+        globals()["supervise"] = lambda full, *_a, **_kw: dict(rc=0, cost=None, session=None)
+        try:
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write(f'schema = 1\nname = "st"\n\n[reach]\nread = ["{rd_x}", "{rd_y}"]\n')
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 2\n'
+                        '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        f'read = ["{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n'
+                        '[seat.other]\nrole = "roles/other.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        '[seat.other.budget]\nusd = 12.0\n')
+            a_f27_other = build_attempt(rd_run, "other", ["src/**"], "integration/R",
+                                        "f27-other", "t1", rd_prog, ["w", "other"])
+            a_f27_w = build_attempt(rd_run, "w", ["src/**"], "integration/R",
+                                    "f27-w", "t1", rd_prog, ["w", "other"])
+            _f27_walks.clear()
+            with contextlib_redirect():
+                rc_f27_o = cmd_adapter(a_f27_other, 30)
+            w_other = list(_f27_walks)
+            _f27_walks.clear()
+            with contextlib_redirect():
+                rc_f27_w = cmd_adapter(a_f27_w, 30)
+            w_bound = list(_f27_walks)
+            check(rc_f27_o == 0 and w_other == [] and rc_f27_w == 0 and w_bound == [(rd_x, True)],
+                  f"R-fd M2-F27 zero walks without read and one fd-walk for bound root: other={w_other} w={w_bound}")
+            _env_f27.READ_ENTRIES = 2
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write(f'schema = 1\nname = "st"\n\n[reach]\nread = ["{rd_over}", "{rd_x}"]\n')
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 2\n'
+                        '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        f'read = ["{rd_over}", "{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n'
+                        '[seat.other]\nrole = "roles/other.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        '[seat.other.budget]\nusd = 12.0\n')
+            with contextlib_redirect():
+                rc_f27_o2 = cmd_adapter(a_f27_other, 30)
+            r_small_ok = read_jail(read=[rd_x])
+            r_over_bad = read_jail(read=[rd_over])
+            check(rc_f27_o2 == 0 and isinstance(r_small_ok, list)
+                  and isinstance(r_over_bad, str) and "smaller dataset" in r_over_bad,
+                  f"R-fd M2-F27 over-budget root refuses seat's bind naming fix, never program: "
+                  f"other_rc={rc_f27_o2} small={type(r_small_ok).__name__} over={str(r_over_bad)[:180]}")
+        finally:
+            _env_f27.READ_ENTRIES = _real_f27_bud
+            _env_f27.read_root_refusal = _real_f27_rrr
+            globals()["supervise"] = _real_f27_sup
+            if _keep_cli_f27 is not None:
+                os.environ["OPERATOR_CLI_DIR"] = _keep_cli_f27
+            if _keep_brk_f27 is not None:
+                os.environ["OPERATOR_BROKER"] = _keep_brk_f27
+            with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
+                f.write(_ch_f27)
+            with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
+                f.write(_tm_f27)
+            os.unlink(os.path.join(rd_prog, "roles", "other.md"))
         with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
             f.write('schema = 2\nname = "stub"\ntested_classes = ["write"]\nargv = ["true"]\n')
         r_jail = read_jail(read=[rd_x])
