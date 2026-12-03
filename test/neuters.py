@@ -5385,4 +5385,16 @@ NEUTERS = [
     ("SP-git-shell-env-split", SP,
      '                        elif not opt.startswith("--") and "S" in opt:\n',
      '                        elif False:\n'),
+    # scanner-edges: widened WRAPPER_PROGRAMS, INTERPRETERS and [sys.executable, "-c"]
+    ("SP-git-wrapper-extra", SP,
+     '                    "sudo", "doas", "busybox", "flock", "watch", "strace",\n'
+     '                    "ltrace", "script", "unshare", "arch", "chroot")',
+     '                    )'),
+    ("SP-git-interpreters", SP,
+     '            if prog in INTERPRETERS:\n',
+     '            if False:\n'),
+    ("SP-git-ispy-c", SP,
+     '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
+     '                                 for e in argv.elts[1:]))',
+     '                     )'),
 ]
