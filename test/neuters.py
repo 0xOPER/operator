@@ -1601,7 +1601,7 @@ NEUTERS = [
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
-     '    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results)',
+     '    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results, run_dir=rdir)',
      '    red, lines = 0, []'),
     ("CT-void-adv", CT,
      '    if not os.path.isfile(path):\n        raise Void(f"no contract.toml in {prog}")',
@@ -2332,11 +2332,11 @@ NEUTERS = [
      '        note(f"{spec[\'runtime\']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")',
      '        pass'),
     ('EN-log-text', 'bin/environment.py',
-     '        raise Void(LOG_REFUSED)',
-     '        raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
+     '    raise Void(LOG_REFUSED)',
+     '    raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
     ('EN-log-note', 'bin/environment.py',
-     '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
-     '        pass'),
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '    pass'),
     # review F8: the container path had no file-size limit and no core limit, where
     # every jail carries prlimit --fsize --core=0 (arm D2f2 on the argv; the daemon's
     # own answer is the first-level arm L12)
@@ -2528,7 +2528,7 @@ NEUTERS = [
      '    if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):',
      '    if False:'),
     ('RC-netallow-row', RC,
-     '    if r.returncode == 0 and r.stdout.strip():',
+     '    if call_id:',
      '    if True:'),
     ('EN-reach-dot', 'bin/environment.py',
      'HOST_RE = re.compile(r"^\\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")',
@@ -3301,14 +3301,14 @@ NEUTERS = [
      '    for k, v in marks:\n        pass', 'test/evidence-check.py'),
     ('CT-twin-ask-receipts', CT,
      '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
-     '                                            contract["prog_key"], twin=True)',
+     '                                            contract["prog_key"], twin=True, run_dir=run_dir)',
      '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
-     '                                            contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+     '                                            contract["prog_key"], twin=False, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-twin-ask-evaluate', CT,
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
-     '                                             contract["prog_key"], twin=True)',
+     '                                             contract["prog_key"], twin=True, run_dir=run_dir)',
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
-     '                                             contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+     '                                             contract["prog_key"], twin=False, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-twin-build', CT,
      '        if hollow and hollow != "oracle":',
      '        if False:',
@@ -3444,9 +3444,9 @@ NEUTERS = [
     # re-run bare, and the promote gate reads measured results only
     ('CT-control-measured', CT,
      '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
-     '                                          prog_key, twin=True)',
+     '                                          prog_key, twin=True, run_dir=run_dir)',
      '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
-     '                                          prog_key)', 'test/evidence-check.py'),
+     '                                          prog_key, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-control-reuse', CT,
      '    if key in done and kept_result(crow, done[key][0], facts.get(key, {})):',
      '    if False:', 'test/evidence-check.py'),
@@ -3454,8 +3454,8 @@ NEUTERS = [
      '    if crow.get("expect_base_fail"):\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(',
      '    if False:\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(', 'test/evidence-check.py'),
     ('CT-control-refused', CT,
-     '        if not bf_ok:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
-     '        if False:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     '        if not bf_ok:\n            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",',
+     '        if False:\n            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",',
      'test/evidence-check.py'),
     ('CT-gate-measured', CT,
      '        if hit is None or not kept_result(row, hit[0], facts.get((row["id"], cand_sha, arm), {})):',
@@ -4187,7 +4187,7 @@ NEUTERS = [
      '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
      'test/evidence-check.py'),
     ('CT-twin-missing', CT,
-     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
      '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-wildcard-landed', CT,
      '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
@@ -4212,8 +4212,8 @@ NEUTERS = [
      '                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})',
      '                and False})', 'bin/run.py --first-level'),
     ('RN-pin-twin-gate', RN,
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))',
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None)', 'bin/run.py --first-level'),
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None,', 'bin/run.py --first-level'),
     ('RV-pin-twin-note', RV,
      '                if "pin_twin" in r and r["pin_twin"] is None:',
      '                if False and "pin_twin" in r and r["pin_twin"] is None:'),
@@ -5207,4 +5207,94 @@ NEUTERS = [
      '                      f"egress opens: {e}")',
      '    except (Void, ValueError):\n'
      '        return None'),
+    # --- hygiene H2b part B ---
+    # item 1: unwitnessed kill before the OOM watcher exists (arms D3f, D3g)
+    ("EN-oom-flag-unwitnessed", EN,
+     '                oom = st.returncode == 0 and st.stdout.strip() == "true"',
+     '                oom = st.returncode == 0'),
+    ("EN-oom-note-mem", EN,
+     '        note = ("killed by its memory limit" if meta["oom"] else',
+     '        note = ("" if meta["oom"] else'),
+    # item 2: call-log record stdout id comes before exit code in receipt() and reap_row() (arms R1, R2)
+    ("EN-receipt-record-id", EN,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n'
+     '    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    if call_id:\n        return call_id\n'
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")'),
+    ("EN-reap-record-id", EN,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n'
+     '    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    if call_id:\n        return call_id\n'
+     '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")'),
+    ("RC-record-id", RC,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 0 and call_id:\n        return call_id'),
+    # item 3: call-log record closes fd 9 on write failure alone (arm L2c)
+    ("CL-close-fd9-writefail", CL,
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }',
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }'),
+    # item 4: M3-F28 (runfile helper + Void temp cleanup), M3-F29 (ro nested link),
+    # M3-F33 (compose_brief retired attempt order)
+    ("CT-runfile-excl", CT,
+     '    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow',
+     '    file_flags = os.O_WRONLY | os.O_TRUNC | os.O_CREAT | nofollow'),
+    ("CT-runfile-nofollow", CT,
+     '    nofollow = getattr(os, "O_NOFOLLOW", 0)',
+     '    nofollow = 0'),
+    ("CT-runfile-rundir", CT,
+     '    d = os.path.join(run_dir, "checks") if run_dir else os.path.join(prog, "runs")',
+     '    d = os.path.join(prog, "runs")'),
+    ("RN-gate-rundir", RN,
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),\n'
+     '        run_dir=rd)',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))'),
+    ("CT-runcheck-tmp-cleanup", CT,
+     '    tmp = tempfile.mkdtemp(prefix="contract.")\n    try:\n        _assert_disk_floor(tmp)',
+     '    tmp = tempfile.mkdtemp(prefix="contract.")\n    _assert_disk_floor(tmp)\n    try:'),
+    ("DV-hollow-tmp-cleanup", DV,
+     '    finally:\n        if room:\n            shutil.rmtree(room, ignore_errors=True)',
+     '    finally:\n        pass'),
+    ("CT-ro-nested-link", CT,
+     '        why = env_mod.read_root_refusal(src, links=True)',
+     '        why = env_mod.read_root_refusal(src, links=False)'),
+    ("EN-read-walk-links", EN,
+     '    if links and stat.S_ISLNK(st.st_mode):\n        return f"holds a symlink ({name})"',
+     '    if False:\n        return f"holds a symlink ({name})"',
+     'bin/contract.py --selftest'),
+    ("SP-retired-ledger-order", SP,
+     '        if adoc.get("task") == task and adoc.get("seat") == seat:\n            best = radir',
+     '        if adoc.get("task") == task and adoc.get("seat") == seat:\n'
+     '            best = radir if best is None else max((best, radir), key=lambda p: os.path.getmtime(os.path.join(p, "attempt.json")))'),
+    # items 5 and 6: M2-F13 (host git env scrub), M2-F14 (seam modules + walk legs),
+    # result_evidence demanding every expected twin mark
+    ("CT-git-env-scrub", CT,
+     'def git_env(commit=False):\n    import jail as _jail\n    return _jail.engine_env(commit)',
+     'def git_env(commit=False):\n    return dict(os.environ)'),
+    ("RT-git-env-scrub", RT,
+     '    import jail as _jail\n    return _jail.engine_env(commit)',
+     '    return dict(os.environ)'),
+    ("DV-git-env-scrub", DV,
+     '    import jail as _jail\n    return _jail.engine_env(commit)',
+     '    return dict(os.environ, GIT_AUTHOR_NAME="d", GIT_COMMITTER_NAME="d", GIT_AUTHOR_EMAIL="d@x", GIT_COMMITTER_EMAIL="d@x")'),
+    ("SP-seam-modules", SP,
+     '    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():',
+     '    for rel, (allowed, parent_only, launchers) in (("bin/spawn.py", SEAM_MODULES["bin/spawn.py"]),):'),
+    ("PHW-sab-review-pack", RV,
+     'def pack(attempt):\n',
+     'def pack(attempt):\n    import subprocess as _s\n'
+     '    _s.run(["git", "-C", os.path.join(attempt, "repo"), "status"], capture_output=True)\n',
+     'test/planted-hook-walk.sh'),
+    ("PHW-sab-panel", PN,
+     '    for adir in run_mod.attempt_dirs(rd):\n',
+     '    for adir in run_mod.attempt_dirs(rd):\n'
+     '        subprocess.run(["git", "-C", os.path.join(adir, "repo"), "status"], capture_output=True)\n',
+     'test/planted-hook-walk.sh'),
+    ("CT-evidence-all-marks", CT,
+     '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     'test/evidence-check.py'),
 ]

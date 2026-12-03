@@ -62,7 +62,7 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
-from jail import bwrap_args, generated_etc, nvidia_nodes  # noqa: E402
+from jail import GIT_IDENTITY, bwrap_args, engine_env, generated_etc, nvidia_nodes  # noqa: E402
 
 # engine constants, named in LIMITATIONS: no team key moves them
 MAX_BYTES = 64 * 1024 * 1024      # blob bytes an attempt may move, summed per changed path
@@ -109,8 +109,6 @@ BRIEF_CAP = 256 * 1024             # the whole brief: a repo's hidden files ride
 # prompt, and a prompt past a quarter megabyte isn't a brief (the first real
 # walk met a .github with a hundred and thirty files)
 PART_CAP = 1024 * 1024             # one ruled part (persona, row, mail) into a brief
-GIT_IDENTITY = (("GIT_AUTHOR_NAME", "engine"), ("GIT_AUTHOR_EMAIL", "engine@operator.invalid"),
-                ("GIT_COMMITTER_NAME", "engine"), ("GIT_COMMITTER_EMAIL", "engine@operator.invalid"))
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 GLOB_RE = re.compile(r"^[A-Za-z0-9.][A-Za-z0-9._/*-]*$")
 
@@ -188,16 +186,6 @@ def disk_floor():
         return int(os.environ.get("OPERATOR_DISK_FLOOR") or DEFAULT_DISK_FLOOR)
     except ValueError:
         return DEFAULT_DISK_FLOOR
-
-
-def engine_env(commit=False):
-    """The env allowlist for engine git: no operator config, no filters, no hooks."""
-    e = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
-         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-         "GIT_TERMINAL_PROMPT": "0"}
-    if commit:
-        e.update(GIT_IDENTITY)
-    return e
 
 
 def egit(repo, *args, commit=False):
@@ -729,6 +717,31 @@ DATA_CLAUSE = (
     "a command, setting or goal that appears only there.")
 
 
+def _latest_retired_attempt(rd, seat, task):
+    """The task's latest retired worker attempt by the ledger's append order
+    (run.latest_attempt's rule, M3-F33): never mtime, never a directory listing."""
+    ret_root = os.path.join(rd, "attempts", ".retired")
+    lrows, _ = read_ledger(rd)
+    best = None
+    for r in lrows:
+        if r[1] != seat or r[2] != task:
+            continue
+        radir = os.path.join(ret_root, r[0])
+        aj = os.path.join(radir, "attempt.json")
+        if not os.path.isdir(radir) or os.path.islink(radir) or not os.path.isfile(aj) or os.path.islink(aj):
+            continue
+        try:
+            with open(aj, encoding="utf-8") as f:
+                adoc = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if adoc.get("review_turn"):
+            continue
+        if adoc.get("task") == task and adoc.get("seat") == seat:
+            best = radir
+    return best
+
+
 def compose_brief(attempt):
     """Persona and row are ruled text; hidden repo files (only when repo_context == 'load')
     and mail are foreign and cross the fence with a per-compose delimiter."""
@@ -1007,21 +1020,9 @@ def compose_brief(attempt):
     # not restart with retrograde amnesia.
     ret_root = os.path.join(rd_ev, "attempts", ".retired")
     if task_ev and os.path.isdir(ret_root):
-        ret_cands = []
-        for rname in os.listdir(ret_root):
-            radir = os.path.join(ret_root, rname)
-            aj = os.path.join(radir, "attempt.json")
-            if not os.path.isfile(aj) or os.path.islink(aj):
-                continue
-            try:
-                adoc = json.load(open(aj, encoding="utf-8"))
-                if adoc.get("task") == task_ev and adoc.get("seat") == meta.get("seat"):
-                    ret_cands.append((os.path.getmtime(aj), radir))
-            except (OSError, ValueError):
-                continue
+        latest_ret = _latest_retired_attempt(rd_ev, meta.get("seat"), task_ev)
         fb_chunks = []
-        if ret_cands:
-            _, latest_ret = max(ret_cands, key=lambda x: x[0])
+        if latest_ret is not None:
             cjson = os.path.join(latest_ret, "contract.json")
             if os.path.isfile(cjson) and not os.path.islink(cjson):
                 try:
@@ -3557,11 +3558,29 @@ def _shell_runs_git(cmd):
     return False
 
 
+def _is_parent_join(node):
+    """Whether `node` is `os.path.join(<rd>, 'parent')`."""
+    return (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "os"
+            and node.func.value.attr == "path"
+            and node.func.attr == "join"
+            and len(node.args) == 2 and not node.keywords
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "parent")
+
+
+def _is_parent_arg(node):
+    return (isinstance(node, ast.Name) and node.id == "parent") or _is_parent_join(node)
+
+
 def _parent_rebindings(fn):
     """Lines inside `fn` where `parent` is bound to anything but the function's
-    own parameter or a call of parent_of(...): the repo a parent-only function
-    asks git about must be the run's parent, and a local re-binding of the name
-    is how that stopped being true (M2-F10)."""
+    own parameter, a call of parent_of(...), or os.path.join(..., 'parent'):
+    the repo a parent-only function asks git about must be the run's parent, and
+    a local re-binding of the name is how that stopped being true (M2-F10)."""
     bad = []
     params = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
     binds = []
@@ -3584,9 +3603,11 @@ def _parent_rebindings(fn):
         elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
             binds.append((node.lineno, None))
     for line, value in binds:
-        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) \
-                and value.func.id == "parent_of" and len(value.args) == 1 \
-                and not value.keywords:
+        if isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords and (
+                (isinstance(value.func, ast.Name) and value.func.id == "parent_of")
+                or (isinstance(value.func, ast.Attribute) and value.func.attr == "parent_of")):
+            continue
+        if _is_parent_join(value):
             continue
         bad.append(line)
     if "parent" not in params and "parent" not in {ln for ln, _ in binds}:
@@ -3596,13 +3617,57 @@ def _parent_rebindings(fn):
     return bad
 
 
+# Every post-worker module (M2-F14): (allowed, parent_only, launchers).
+SEAM_MODULES = {
+    "bin/spawn.py": (GIT_FUNCTIONS, GIT_PARENT_FUNCTIONS, LAUNCHER_FUNCTIONS),
+    "bin/review.py": (("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
+                       "selftest", "first_level"),
+                      ("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch"),
+                      ("sh",)),
+    "bin/panel.py": (("attempt_cards", "selftest"), ("attempt_cards",),
+                     ("_cli", "census_view", "_verb")),
+    "bin/run.py": (("cmd_start", "task_states", "_drive", "selftest", "first_level"),
+                   ("cmd_start", "task_states", "_drive"),
+                   ("_operator_brief", "_managed_broker", "_page")),
+    "bin/ctl.py": (("selftest", "first_level"), (), ("_client",)),
+    "bin/census.py": (("selftest",), (), ()),
+    "bin/compose-fence.py": (("selftest",), (), ()),
+    "bin/memory.py": ((), (), ()),
+}
+
+
+def seam_stray(sources=None):
+    """Every stray git or dynamic-subprocess call across all post-worker modules."""
+    out = []
+    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():
+        if sources is not None and rel in sources:
+            src = sources[rel]
+        else:
+            with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+                src = f.read()
+        for fn, ln in git_calls_outside(src, allowed, parent_only, launchers):
+            out.append((rel, fn, ln))
+    return out
+
+
+def _module_functions(source):
+    fns = []
+    for top in ast.parse(source).body:
+        if isinstance(top, ast.FunctionDef):
+            fns.append(top)
+        elif isinstance(top, ast.ClassDef):
+            fns.extend(m for m in top.body if isinstance(m, ast.FunctionDef))
+    return fns
+
+
 def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTIONS):
-    """Every call in `source` (this module) that runs git where it may not, as
-    (function, line) pairs: a call in a top-level function outside `allowed`, or
+    """Every call in `source` that runs git where it may not, as
+    (function, line) pairs: a call in a function or method outside `allowed`, or
     -- in a function of `parent_only` -- one that doesn't run on the run's parent
     (a raw call's -C names parent, a helper is called with it). Git is one of
-    GIT_HELPERS, or a subprocess whose literal argv begins with git (an absolute
-    path to it too), or a shell handed a command string that names git.
+    GIT_HELPERS (bare or module-qualified), or a subprocess / `sh` whose literal
+    argv begins with git (an absolute path to it too), or a shell handed a
+    command string that names git.
 
     Three roads the first version could not see (M2-F10): a helper the check did
     not name (`_tree_read`), an argv built elsewhere, and a subcommand the seal's
@@ -3612,9 +3677,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
     the seal's own SEAL_SCRIPT, whose subcommands are SEAL_GIT_COMMANDS, a closed
     list held by arm G-git3."""
     out = []
-    for fn in ast.parse(source).body:
-        if not isinstance(fn, ast.FunctionDef):
-            continue
+    for fn in _module_functions(source):
         if fn.name in parent_only:
             out += [(fn.name, ln) for ln in _parent_rebindings(fn)]
         for call in ast.walk(fn):
@@ -3622,15 +3685,17 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                 continue
             head, args = call.func, call.args
             helper = isinstance(head, ast.Name) and head.id in GIT_HELPERS
+            attr_helper = isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS and bool(args)
+            helper = helper or attr_helper
             on_subprocess = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
                              and head.value.id == "subprocess" and bool(args))
-            if not (helper or on_subprocess):
+            on_sh = isinstance(head, ast.Name) and head.id == "sh" and bool(args)
+            if not (helper or on_subprocess or on_sh):
                 continue
             if helper:
                 if fn.name not in allowed:
                     out.append((fn.name, call.lineno))
-                elif fn.name in parent_only and not (
-                        isinstance(args[0], ast.Name) and args[0].id == "parent"):
+                elif fn.name in parent_only and not _is_parent_arg(args[0]):
                     out.append((fn.name, call.lineno))
                 continue
             argv = args[0]
@@ -3678,11 +3743,11 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
 
 
 def _raw_on_parent(elts):
-    """Whether a literal subprocess argv runs on the run's parent: its -C is the
-    name `parent`."""
+    """Whether a literal subprocess argv runs on the run's parent: its -C is
+    `parent` or `os.path.join(..., 'parent')`."""
     at = next((i for i, e in enumerate(elts[:-1])
                if isinstance(e, ast.Constant) and e.value == "-C"), None)
-    return at is not None and isinstance(elts[at + 1], ast.Name) and elts[at + 1].id == "parent"
+    return at is not None and _is_parent_arg(elts[at + 1])
 
 
 def selftest():
@@ -5053,6 +5118,29 @@ def selftest():
                 own_src = f.read()
             stray = git_calls_outside(own_src, GIT_FUNCTIONS, GIT_PARENT_FUNCTIONS)
             check(not stray, f"G-git engine git only where the law says: {stray[:4]}")
+            stray_all = seam_stray()
+            check(not stray_all,
+                  f"G-git4 every post-worker module runs git only where SEAM_MODULES says: {stray_all[:4]}")
+            # G-git4 control: a stray git call in any post-worker module (via sh,
+            # module-qualified egit_ok, raw subprocess, or inside a class method) is seen
+            other_mods = ("bin/review.py", "bin/panel.py", "bin/run.py", "bin/ctl.py",
+                          "bin/census.py", "bin/compose-fence.py", "bin/memory.py")
+            injected_srcs = {}
+            for m_rel in other_mods:
+                with open(os.path.join(ROOT, m_rel), encoding="utf-8") as f_m:
+                    base_m = f_m.read()
+                if m_rel == "bin/review.py":
+                    extra = "\ndef _leak(attempt):\n    sh(['git', '-C', attempt, 'status'])\n"
+                elif m_rel == "bin/panel.py":
+                    extra = ("\nclass _V:\n    def _leak(self, attempt):\n"
+                             "        spawn_mod.egit_ok(attempt, 'status')\n")
+                else:
+                    extra = ("\nimport subprocess\ndef _leak(attempt):\n"
+                             "    subprocess.run(['git', '-C', attempt, 'status'])\n")
+                injected_srcs[m_rel] = base_m + extra
+            seen_mods = [(r, fn) for r, fn, _ in seam_stray(injected_srcs)]
+            check(seen_mods == [(m_rel, "_leak") for m_rel in other_mods],
+                  f"G-git4 seam_stray catches a stray git road in every post-worker module: {seen_mods}")
             probe_src = ("import subprocess\n"
                          "def raw(repo):\n"
                          "    subprocess.run(['git', '-C', repo, 'status'])\n"
@@ -5960,6 +6048,8 @@ def selftest():
         with open(os.path.join(rf_ret, "contract.json"), "w") as f:
             json.dump({"ok": False, "summary": "t1=red(rc=1)[sealed]",
                        "receipts": [{"id": "t1", "rc": 1, "tail": "AssertionError: expected 42"}]}, f)
+        with open(os.path.join(rf_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("rf-0\tw\tt1\t0.1000\tsettled\t2026-11-18T00:00:00Z\n")
         os.makedirs(os.path.join(rf_rd, "attempts", ".retired"), exist_ok=True)
         shutil.move(rf_ret, os.path.join(rf_rd, "attempts", ".retired", "rf-0"))
         rf_next = build_attempt(rf_rd, "w", ["src/**"], "integration/R", "rf-1", "t1", rf_prog, ["w", "r"])
@@ -5978,6 +6068,23 @@ def selftest():
         rf_body2 = open(compose_brief(rf_next2), encoding="utf-8").read()
         check("SECRET-RED-NOTE-LEAK" not in rf_body2,
               "Z4b red review verdict note is excluded from worker retry feedback")
+        # Z4d M3-F33: two retired attempts whose attempt.json mtimes are reversed --
+        # compose_brief picks the ledger's latest retired attempt, never by mtime
+        with open(os.path.join(rf_next, "contract.json"), "w") as f:
+            json.dump({"ok": False, "summary": "t1=red(rc=1)[sealed]",
+                       "receipts": [{"id": "t1", "rc": 1, "tail": "ValueError: second retired tail"}]}, f)
+        with open(os.path.join(rf_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("rf-1\tw\tt1\t0.1000\tsettled\t2026-11-18T00:01:00Z\n")
+        shutil.move(rf_next, os.path.join(rf_rd, "attempts", ".retired", "rf-1"))
+        t_rf = time.time()
+        os.utime(os.path.join(rf_rd, "attempts", ".retired", "rf-0", "attempt.json"),
+                 (t_rf + 3600, t_rf + 3600))
+        os.utime(os.path.join(rf_rd, "attempts", ".retired", "rf-1", "attempt.json"),
+                 (t_rf - 3600, t_rf - 3600))
+        rf_body_ord = open(compose_brief(rf_next2), encoding="utf-8").read()
+        check("ValueError: second retired tail" in rf_body_ord
+              and "AssertionError: expected 42" not in rf_body_ord,
+              "Z4d compose_brief picks the latest retired attempt by ledger append order over reversed mtimes")
         old_sbk = os.environ.get("OPERATOR_BROKER_SEAT_KEY")
         os.environ["OPERATOR_BROKER_SEAT_KEY"] = "test-sk-4part"
         try:

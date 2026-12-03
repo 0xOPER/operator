@@ -694,11 +694,11 @@ def gate_run(rd, task, cand):
     return None
 
 
-def gate_for_row(repo_dir, task):
+def gate_for_row(parent, task):
     """The driver=external ROW law: green iff the latest verdict for this row
     id is green AND its provenance verifies (same law as the promote gate).
-    repo_dir is the run's parent repo dir; the reviews live one level up."""
-    rd = os.path.dirname(os.path.abspath(repo_dir or "."))
+    parent is the run's parent repo dir; the reviews live one level up."""
+    rd = os.path.dirname(os.path.abspath(parent or "."))
     if not os.path.isdir(os.path.join(rd, "reviews")):
         return "no verdict exists for the row (review.py dispatch or verdict)"
     who = reviewer_of(_prog_of(rd, task), task)
@@ -710,7 +710,7 @@ def gate_for_row(repo_dir, task):
     doc = hit[1]
     if doc.get("verdict") != "green":
         return f"the latest verdict is {doc.get('verdict')!r}"
-    cand = sh(["git", "-C", repo_dir, "rev-parse", "--verify",
+    cand = sh(["git", "-C", parent, "rev-parse", "--verify",
                f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
     cur = cand.stdout.strip() if cand.returncode == 0 else None
     if cur and doc.get("candidate") != cur:

@@ -33,6 +33,7 @@ exit: 0 done, 1 refused, 2 usage or VOID, 3 the run's lock is held
 """
 import contextlib
 import fcntl
+import io
 import math
 import json
 import os
@@ -2246,7 +2247,8 @@ def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
             "closure=red(the program no longer closes as its arm ruling signed it)"
     return contract_mod.evaluate_task_machine_rows(
         prog, parent, cand_sha, pin_sha, arm_h, task,
-        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))
+        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),
+        run_dir=rd)
 
 
 def _receipts_of(rd, t):
@@ -4470,8 +4472,10 @@ def selftest():
                 f.write("ok\n")
 
         mix_attempt("mix-001", [
-            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
-            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
              "env": "tests"}])
         mix_attempt("mix-002", [
             {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
@@ -4703,8 +4707,10 @@ def selftest():
         ADDED = ('[[row]]\nid = "added-later"\nstage = "s"\ndesc = "added after the pass"\nkind = "run"\n'
                  'seat = "w"\nreviewer = "r"\ncmd = "true"\noracle = ["README.md"]\n')
         WEAK = [{"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}]
-        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
-                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
                    "env": "tests"}]
         # OP4d (the review's F3) the digest reads what the results earned, never the contract
         # as it stands: a passed task whose receipts are gone counts nothing and its line
@@ -4904,6 +4910,54 @@ def selftest():
         check(f2_rc == 0 and len(f2_ev) == 1 and "exhausted" in str(f2_ev[0].get("detail", "")),
               f"OP6 exhausted op budget logs operate-skip and keeps loop alive: rc={f2_rc} ev={f2_ev}")
         shutil.rmtree(_opd, ignore_errors=True)
+        # OP7a M3-F28: _gate writes runfiles under <rd>/checks and leaves <prog>/runs absent;
+        # OP7b M3-F33: compose_brief after two retries picks the ledger's latest retired
+        # attempt even when attempt.json mtimes are reversed
+        import ruling as _rl7
+        p7 = spawn_mod._program(
+            home, "p-op7",
+            contract_body=(
+                'schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "tsv check"\n'
+                'kind = "tsv"\nseat = "w"\nreviewer = "r"\nfile = "out.tsv"\ncolumns = 2\nrows_min = 1\n'
+            ),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(p7, "arm", None, k)
+            cmd_start(p7, "op-7", "attended")
+        rd7 = run_dir_of("op-7")
+        par7 = os.path.join(rd7, "parent")
+        with open(os.path.join(par7, "out.tsv"), "w", encoding="utf-8") as f:
+            f.write("a\tb\n1\t2\n")
+        subprocess.run(["git", "-C", par7, "add", "-A"], capture_output=True, env=ce)
+        subprocess.run(["git", "-C", par7, "commit", "-qm", "tsv"], capture_output=True, env=ce)
+        sha7 = spawn_mod.egit(par7, "rev-parse", "HEAD").strip()
+        rdoc7 = load_run(rd7)
+        ok7, recs7, _ = _gate(p7, par7, sha7, rdoc7["base_commit"], rdoc7["arm_hash"], "r1", rd7, rdoc7)
+        chks7 = os.listdir(os.path.join(rd7, "checks")) if os.path.isdir(os.path.join(rd7, "checks")) else []
+        check(ok7 and len(recs7) == 1 and len(chks7) == 1
+              and not os.path.exists(os.path.join(p7, "runs")),
+              f"OP7a _gate writes runfiles under <rd>/checks and not <prog>/runs: {chks7}")
+        for aid7, tail7 in (("op7-a1", "FIRST-RETIRED-TAIL"), ("op7-a2", "SECOND-RETIRED-TAIL")):
+            a7 = spawn_mod.build_attempt(rd7, "w", ["src/**"], "integration/R", aid7, "r1", p7, ["w", "r"])
+            with open(os.path.join(a7, "contract.json"), "w", encoding="utf-8") as f:
+                json.dump({"ok": False, "summary": "r1=red(rc=1)",
+                           "receipts": [{"id": "r1", "rc": 1, "tail": tail7}]}, f)
+            with open(os.path.join(a7, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(a7, "collected.json"), "w", encoding="utf-8") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": False, "summary": "stuck"})}], f)
+            with open(os.path.join(rd7, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"{aid7}\tw\tr1\t0.0100\tsettled\t2026-11-26T00:00:00Z\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_retry("op-7", "r1", False)
+        t7 = time.time()
+        os.utime(os.path.join(rd7, "attempts", ".retired", "op7-a1", "attempt.json"), (t7 + 3600, t7 + 3600))
+        os.utime(os.path.join(rd7, "attempts", ".retired", "op7-a2", "attempt.json"), (t7 - 3600, t7 - 3600))
+        a7_next = spawn_mod.build_attempt(rd7, "w", ["src/**"], "integration/R", "op7-a3", "r1", p7, ["w", "r"])
+        b7 = open(spawn_mod.compose_brief(a7_next), encoding="utf-8").read()
+        check("SECOND-RETIRED-TAIL" in b7 and "FIRST-RETIRED-TAIL" not in b7,
+              "OP7b compose_brief after cmd_retry picks ledger-latest retired attempt over reversed mtimes")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1

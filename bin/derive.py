@@ -88,12 +88,21 @@ class Finding(Exception):
     pass
 
 
+def git_env(commit=False):
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv, cwd=None):
-    return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL)
+    env = git_env() if argv and os.path.basename(argv[0]) == "git" else None
+    return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL, env=env)
 
 
 def _git(repo, *args, binary=False):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL)
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])} refused in {repo}: "
                    f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -331,7 +340,7 @@ def to_toml(rows):
     return "\n".join(out)
 
 
-def hollow_twin(repo, commit, keep, match_glob, body=b""):
+def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
     """A hollow twin of the tree at `commit` (docs/charter.md section 8): the
     same paths, in a scratch clone, with every file outside `keep` emptied to
     zero bytes, or holding `body` (the one-line twin: bin/contract.py's
@@ -339,9 +348,11 @@ def hollow_twin(repo, commit, keep, match_glob, body=b""):
     nothing). Returns (clone, commit, files emptied); the clone carries the
     export line a check's export needs."""
     import contract as contract_mod
-    clone = os.path.join(tempfile.mkdtemp(prefix="derive-hollow."), "r")
-    env = {**os.environ, "GIT_AUTHOR_NAME": "d", "GIT_COMMITTER_NAME": "d",
-           "GIT_AUTHOR_EMAIL": "d@x", "GIT_COMMITTER_EMAIL": "d@x"}
+    own_room = room is None
+    if own_room:
+        room = tempfile.mkdtemp(prefix="derive-hollow.")
+    clone = os.path.join(room, "r")
+    env = git_env(commit=True)
 
     def git(*args, stdin=None):
         r = subprocess.run(["git", "-C", clone, *args], input=stdin, capture_output=True, env=env)
@@ -355,31 +366,36 @@ def hollow_twin(repo, commit, keep, match_glob, body=b""):
         return any(text == k or text.startswith(k + "/")
                    or (any(c in k for c in "*?[") and match_glob(text, k)) for k in keep or ())
 
-    r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--shared", repo, clone],
-                       capture_output=True, stdin=subprocess.DEVNULL, env=env)
-    if r.returncode != 0:
-        raise Void(f"the hollow twin's clone refused: {(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
-    empty = git("hash-object", "-w", "--stdin", stdin=body).strip()
-    rows, hollowed = [], 0
-    for rec in git("ls-tree", "-r", "-z", commit).split(b"\0"):
-        if not rec:
-            continue
-        head, path = rec.split(b"\t", 1)
-        mode, _kind, oid = head.split()
-        if mode in (b"100644", b"100755") and not kept(path):
-            oid, hollowed = empty, hollowed + 1
-        rows.append(mode + b" " + oid + b"\t" + path + b"\n")
-    git("read-tree", commit)
-    git("update-index", "--index-info", stdin=b"".join(rows))
-    tree = git("write-tree").decode("ascii").strip()
-    twin = git("commit-tree", tree, "-p", commit, "-m",
-               "hollow twin: every file outside the oracle emptied" if not body
-               else "one-line twin: every file outside the oracle one line of text").decode("ascii").strip()
-    info = os.path.join(clone, ".git", "info")
-    os.makedirs(info, exist_ok=True)
-    with open(os.path.join(info, "attributes"), "w", encoding="utf-8") as f:
-        f.write(contract_mod.ATTRIBUTES + "\n")
-    return clone, twin, hollowed
+    try:
+        r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--shared", repo, clone],
+                           capture_output=True, stdin=subprocess.DEVNULL, env=env)
+        if r.returncode != 0:
+            raise Void(f"the hollow twin's clone refused: {(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
+        empty = git("hash-object", "-w", "--stdin", stdin=body).strip()
+        rows, hollowed = [], 0
+        for rec in git("ls-tree", "-r", "-z", commit).split(b"\0"):
+            if not rec:
+                continue
+            head, path = rec.split(b"\t", 1)
+            mode, _kind, oid = head.split()
+            if mode in (b"100644", b"100755") and not kept(path):
+                oid, hollowed = empty, hollowed + 1
+            rows.append(mode + b" " + oid + b"\t" + path + b"\n")
+        git("read-tree", commit)
+        git("update-index", "--index-info", stdin=b"".join(rows))
+        tree = git("write-tree").decode("ascii").strip()
+        twin = git("commit-tree", tree, "-p", commit, "-m",
+                   "hollow twin: every file outside the oracle emptied" if not body
+                   else "one-line twin: every file outside the oracle one line of text").decode("ascii").strip()
+        info = os.path.join(clone, ".git", "info")
+        os.makedirs(info, exist_ok=True)
+        with open(os.path.join(info, "attributes"), "w", encoding="utf-8") as f:
+            f.write(contract_mod.ATTRIBUTES + "\n")
+        return clone, twin, hollowed
+    except BaseException:
+        if own_room:
+            shutil.rmtree(room, ignore_errors=True)
+        raise
 
 
 def hollow_of(row, prog, repo, commit):
@@ -394,10 +410,10 @@ def hollow_of(row, prog, repo, commit):
     import contract as contract_mod
     room = None
     try:
+        room = tempfile.mkdtemp(prefix="derive-hollow.")
         body = b"" if "twin" in contract_mod.twin_marks(row) else contract_mod.HOLLOW_LINE
         clone, twin, _hollowed = hollow_twin(repo, commit, row["oracle"], contract_mod._match_repo_glob,
-                                             body)
-        room = os.path.dirname(clone)
+                                             body, room=room)
         saved = os.environ.get("CONTRACT_REPO")
         os.environ["CONTRACT_REPO"] = clone
         try:
@@ -806,6 +822,56 @@ def selftest():
                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
         check(out.returncode == 0 and json.loads(out.stdout)["rows"][0]["seat"] == "w.1_x",
               f"J a well-formed seat name is taken as it is: rc={out.returncode}")
+        # K hollow_of and hollow_twin leave no derive-hollow.* temp dir on Void (M3-F28)
+        k_tmp = os.path.join(base, "k-tmp")
+        os.makedirs(k_tmp)
+        old_tempdir = tempfile.tempdir
+        tempfile.tempdir = k_tmp
+        try:
+            k_row = rows_of([{"id": "tests.unittest", "cmd": "true", "oracle": ["tests"], "what": "u"}],
+                            "w", "r")[0]
+            k_res = hollow_of(k_row, base, os.path.join(base, "no-such-repo"), "0" * 40)
+            try:
+                hollow_twin(os.path.join(base, "no-such-repo"), "0" * 40, ["tests"],
+                            contract_mod._match_repo_glob)
+                k_twin_void = False
+            except Void:
+                k_twin_void = True
+            check(k_res["hollow_rc"] is None and k_twin_void and os.listdir(k_tmp) == [],
+                  f"K hollow_of and hollow_twin leave no temp dir on Void: left={os.listdir(k_tmp)} res={k_res}")
+        finally:
+            tempfile.tempdir = old_tempdir
+        # K2 (M2-F13) _git and hollow_twin scrub ambient GIT_DIR and GIT_CONFIG_*
+        r_k2 = repo_of({"Makefile": "test:\n\ttrue\n", "src/a.py": "x = 1\n"})
+        mark_k2 = os.path.join(base, "derive-cfg-fired")
+        gkeys_k2 = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                    "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        old_gk2 = {k: os.environ.get(k) for k in gkeys_k2}
+        try:
+            os.environ["GIT_DIR"] = k_tmp
+            os.environ["GIT_WORK_TREE"] = k_tmp
+            os.environ["GIT_INDEX_FILE"] = os.path.join(k_tmp, "idx")
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+            os.environ["GIT_CONFIG_VALUE_0"] = f"sh -c 'touch {mark_k2}'"
+            try:
+                sha_k2, files_k2, read_k2 = tree_of(r_k2)
+                room_k2 = os.path.join(base, "k2-room")
+                os.makedirs(room_k2)
+                twin_k2 = hollow_twin(r_k2, sha_k2, ["Makefile"], contract_mod._match_repo_glob, room=room_k2)
+                check(len(sha_k2) == 40 and "src/a.py" in files_k2
+                      and read_k2("src/a.py") == "x = 1\n"
+                      and len(twin_k2[1]) == 40 and twin_k2[2] == 1
+                      and not os.path.exists(mark_k2),
+                      f"K2 derive git calls ignore ambient GIT_DIR and GIT_CONFIG_*: {twin_k2}")
+            except (Void, Finding) as e:
+                check(False, f"K2 ambient GIT_DIR reached derive git: {e}")
+        finally:
+            for k, v in old_gk2.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")

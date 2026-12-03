@@ -20,6 +20,17 @@ argv hash, exit code, duration, runtime. A contract row with env = "<name>"
 runs its check through the same door, with the pinned oracle and runner
 configs mounted read-only over the export exactly as the jail binds them.
 
+A 137 exit the door did not cause (neither wall clock nor turn abort) is a
+memory kill only on a witness: State.OOMKilled at the exit, an oom action in
+the daemon's event stream read once after the exit, or State.OOMKilled read
+once more before the container goes (for a kill whose event was lost). When
+any witness says so, meta["oom"] is true and the front door reports
+"(killed by its memory limit)". When the stream is blind and the flag reads
+false on both reads (including a runaway killed before the daemon's OOM
+watcher is attached), the run is reported unwitnessed: rc=137, meta["oom"]
+false, and the front door says "(killed, cause unknown)", never red and never
+claimed as a memory kill.
+
 A seat with env = ["<name>"] gets the door inside its jail as a socket
 (Door here, bin/lib/op-env.py there): the engine serves it, one request at a
 time, grants and budget checked on this side. The turn's end is the run's end.
@@ -570,19 +581,23 @@ READ_ENTRIES = 20000           # entries one read-root walk names before it refu
 READ_DEPTH = 64                # directory levels one read-root walk descends
 
 
-def _read_root_reason(name, st):
+def _read_root_reason(name, st, links=False):
     """Why one entry under a read root refuses the root, or None. Only the kinds
     that cross a read-only bind carry a signal into the host: a FIFO and a
     pathname socket. A device node is refused by the bind itself (MS_NODEV), and
-    a link is not followed here (O_NOFOLLOW opens it and says what it is)."""
+    a link is not followed here (O_NOFOLLOW opens it and says what it is); when
+    `links` is true (a contract row's `ro` directory, M3-F29), a symlink inside
+    the directory refuses too."""
     if stat.S_ISFIFO(st.st_mode):
         return f"holds a FIFO ({name})"
     if stat.S_ISSOCK(st.st_mode):
         return f"holds a socket ({name})"
+    if links and stat.S_ISLNK(st.st_mode):
+        return f"holds a symlink ({name})"
     return None
 
 
-def read_root_refusal(host, fd=None):
+def read_root_refusal(host, fd=None, links=False):
     """Why a seat may not bind this host directory as a read root, or None when it
     may: what the root HOLDS is part of the law (M2-F4, M2-F5). Walked by
     descriptor, lstat only (nothing under the root is opened for reading, so a
@@ -605,7 +620,7 @@ def read_root_refusal(host, fd=None):
         except OSError as e:
             return f"can't be opened to see what it holds ({e.strerror or e})"
     try:
-        seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES])
+        seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES], links=links)
     finally:
         if own:
             os.close(fd)
@@ -621,7 +636,7 @@ def read_root_refusal(host, fd=None):
     return _mountinfo_refusal(host)
 
 
-def _read_walk(dfd, host, depth, budget):
+def _read_walk(dfd, host, depth, budget, links=False):
     """One directory of a read root, by descriptor. Returns (reason, stop): the
     reason a kind refuses it, and "budget" or "unreadable" when the walk ended
     before it was whole (each its own sentence above, because each has its own
@@ -642,7 +657,7 @@ def _read_walk(dfd, host, depth, budget):
             st = os.stat(e.name, dir_fd=dfd, follow_symlinks=False)
         except OSError:
             return None, "unreadable"
-        why = _read_root_reason(os.path.join(host, e.name), st)
+        why = _read_root_reason(os.path.join(host, e.name), st, links=links)
         if why:
             return why, None
         if stat.S_ISDIR(st.st_mode):
@@ -653,7 +668,7 @@ def _read_walk(dfd, host, depth, budget):
             except OSError:
                 return None, "unreadable"
             try:
-                why, stop = _read_walk(sub, host, depth + 1, budget)
+                why, stop = _read_walk(sub, host, depth + 1, budget, links=links)
             finally:
                 os.close(sub)
             if why or stop:
@@ -1358,12 +1373,13 @@ def receipt(name, meta, runfile):
         argv += ["--key", "workcap=1"]
     argv += ["--", "cat", runfile]
     r = sh(argv)
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
     if r.returncode == 3:
         raise Locked("the call log is locked")
-    if r.returncode != 0 or not r.stdout.strip():
-        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")
-        raise Void(LOG_REFUSED)
-    return r.stdout.strip()
+    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")
+    raise Void(LOG_REFUSED)
 
 
 def run_recorded(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
@@ -1503,11 +1519,12 @@ def reap_row(labels, mine, cid, name, state):
         r = sh(argv)
     finally:
         os.unlink(runfile)
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
     if r.returncode == 3:
         raise Locked("the call log is locked")
-    if r.returncode != 0 or not r.stdout.strip():
-        raise Void(f"the call log refused the reap's row: {r.stderr.strip()}")
-    return r.stdout.strip()
+    raise Void(f"the call log refused the reap's row: {r.stderr.strip()}")
 
 
 def reap(prog):
@@ -2643,15 +2660,40 @@ def selftest():
         # D3f the event can be lost for a run that dies within half a second of its start (arm
         # L4 on CI, five times): the daemon's flag, set after the exit was read once and read
         # again before the container goes, is the witness then. Here the stream shows no `oom`
-        # and the first read after the exit says false: the second read says true
+        # and the first read after the exit says false: the second read says true, and the front
+        # door says "killed by its memory limit". D3g the unwitnessed twin (a runaway killed
+        # before the daemon's OOM watcher is attached): stream blind, flag false on both reads;
+        # reported as rc=137 with meta["oom"] false and "(killed, cause unknown)", never red
         os.environ.update({"FAKE_OOM_EVENTLESS": "1", "FAKE_FAST": "1"})
         try:
             (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
+                    contextlib.redirect_stderr(io.StringIO()) as said_f:
+                fr_f = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c",
+                                "echo __fake_oom__; exit 137"])
         finally:
             os.environ.pop("FAKE_OOM_EVENTLESS", None)
-            os.environ.pop("FAKE_FAST", None)   # the fixture's own speed again (a review by Grok Build)
-        check(rc == 137 and meta["oom"] is True,
-              f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on the second read: {meta}")
+            os.environ.pop("FAKE_FAST", None)
+        check(rc == 137 and meta["oom"] is True and fr_f == 137
+              and "killed by its memory limit" in said_f.getvalue()
+              and "cause unknown" not in said_f.getvalue(),
+              f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on "
+              f"the second read: {meta} {said_f.getvalue()[-120:]!r}")
+        os.environ.update({"FAKE_OOM_EVENTLESS": "blind", "FAKE_FAST": "1"})
+        try:
+            (rc_g, _out_g, meta_g, _cid_g), _dg = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), write_through=True)), \
+                    contextlib.redirect_stderr(io.StringIO()) as said_g:
+                fr_g = cmd_run([prog, "--env", "t", "--work", work, "--", "sh", "-c",
+                                "echo __fake_oom__; exit 137"])
+        finally:
+            os.environ.pop("FAKE_OOM_EVENTLESS", None)
+            os.environ.pop("FAKE_FAST", None)
+        check(rc_g == 137 and meta_g["oom"] is False and fr_g == 137
+              and "killed, cause unknown" in said_g.getvalue()
+              and "memory limit" not in said_g.getvalue() and "wall clock" not in said_g.getvalue(),
+              f"D3g a runaway killed before the watcher exists (stream blind, flag false on both "
+              f"reads) is reported 137 unwitnessed: {meta_g} {said_g.getvalue()[-120:]!r}")
         # D3e the witness read never loses the witness to its own bound (the CI flake
         # of arm L4, run 46509955089): the bound began before the client was started,
         # and on a loaded host the client took most of it to connect. Two clients of
@@ -3440,6 +3482,72 @@ def selftest():
                 os.environ.pop("OPERATOR_REQUIRE_LIVE", None)
             else:
                 os.environ["OPERATOR_REQUIRE_LIVE"] = old_live
+        # R1/R2 call-log record discriminator (hygiene H2b part B): stdout's call id
+        # comes first in receipt() and reap_row(); rc 3 is Locked and any other non-id
+        # exit is Void only when no id came. A recorded command exiting 3 writes its row
+        # and returns its id
+        r_log = os.path.join(base, "r-rec.tsv")
+        orig_sh_r = globals()["sh"]
+        prev_cl_r = os.environ.get("CALL_LOG_FILE")
+        r_meta = {"image": "a" * 16, "argv": "b" * 16, "rc": 0, "secs": 1,
+                  "runtime": "docker", "work": "c" * 16}
+        r_lab = {L_ENV: "t", L_RUN: "-", L_ATTEMPT: "-"}
+        try:
+            os.environ["CALL_LOG_FILE"] = r_log
+
+            def _sh_cmd_rc3(argv, **kw):
+                cut = argv.index("--")
+                return orig_sh_r(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
+
+            globals()["sh"] = _sh_cmd_rc3
+            try:
+                cid_r1 = receipt("t", r_meta, "/dev/null")
+            except (Locked, Void) as e:
+                cid_r1 = ""
+                check(False, f"R1 receipt raised on recorded command rc=3: {e!r}")
+            try:
+                cid_r2 = reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+            except (Locked, Void) as e:
+                cid_r2 = ""
+                check(False, f"R2 reap_row raised on recorded command rc=3: {e!r}")
+            globals()["sh"] = orig_sh_r
+            r_rows = open(r_log, encoding="utf-8").read().splitlines() if os.path.exists(r_log) else []
+            check(bool(cid_r1) and len(r_rows) == 2 and cid_r1 in r_rows[0],
+                  f"R1 receipt keeps the id when the recorded command exits 3: {cid_r1!r} rows={len(r_rows)}")
+            check(bool(cid_r2) and len(r_rows) == 2 and cid_r2 in r_rows[1],
+                  f"R2 reap_row keeps the id when the recorded command exits 3: {cid_r2!r} rows={len(r_rows)}")
+            r_baddir = os.path.join(base, "r-unwritable-dir")
+            os.mkdir(r_baddir)
+            os.environ["CALL_LOG_FILE"] = r_baddir
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    receipt("t", r_meta, "/dev/null")
+                    check(False, "R1 receipt refused with no id raises Void")
+                except Void as e:
+                    check(str(e) == LOG_REFUSED, f"R1 receipt refused with no id raises LOG_REFUSED: {e}")
+                try:
+                    reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+                    check(False, "R2 reap_row refused with no id raises Void")
+                except Void as e:
+                    check("refused" in str(e), f"R2 reap_row refused with no id names refusal: {e}")
+            globals()["sh"] = lambda argv, **kw: subprocess.CompletedProcess(
+                argv, 3, "", "call-log: the log is locked after 30 s, command rc=0\n")
+            try:
+                receipt("t", r_meta, "/dev/null")
+                check(False, "R1 receipt locked with no id raises Locked")
+            except Locked as e:
+                check("locked" in str(e), f"R1 receipt locked with no id raises Locked: {e}")
+            try:
+                reap_row(r_lab, "0" * 16, "cid1", "c1", "running")
+                check(False, "R2 reap_row locked with no id raises Locked")
+            except Locked as e:
+                check("locked" in str(e), f"R2 reap_row locked with no id raises Locked: {e}")
+        finally:
+            globals()["sh"] = orig_sh_r
+            if prev_cl_r is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = prev_cl_r
     finally:
         for k, v in old.items():
             if v is None:

@@ -66,6 +66,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -201,7 +202,14 @@ def die(msg, code):
     sys.exit(code)
 
 
+def git_env(commit=False):
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git" and "env" not in kw:
+        kw["env"] = git_env()
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
@@ -376,7 +384,7 @@ def changed_source(repo, base, commit, keep):
     [(path, bytes)], in path order."""
     r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames",
                         "--name-only", base, commit],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git diff-tree {base[:12]}..{commit[:12]} failed")
     out = []
@@ -385,7 +393,7 @@ def changed_source(repo, base, commit, keep):
         if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):
             continue
         blob = subprocess.run(["git", "-C", repo, "show", f"{commit}:{rel}"],
-                              capture_output=True, stdin=subprocess.DEVNULL)
+                              capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
         if blob.returncode == 0:
             out.append((rel, blob.stdout))
     return out
@@ -1038,8 +1046,8 @@ def result_evidence(row, rc, facts=None):
         return label_of(row)
     marks = facts or {}
     # allow-list on twin verdicts: a twinnable green earns its label only when
-    # twin marks were filed and every twin mark carried is its *_RED (M2-F31)
-    if not any(m in marks for m in twin_marks(row)):
+    # every expected twin mark is present and its *_RED (M2-F31; item 6)
+    if not all(m in marks for m in twin_marks(row)):
         return REVIEWED_ONLY
     if "twin" in marks and marks["twin"] != TWIN_RED:
         return REVIEWED_ONLY
@@ -1241,6 +1249,80 @@ def record_setup(commit, arm, rc, runfile, prog_key):
     raise Void(f"the call log refused the setup receipt: {r.stderr.strip()}")
 
 
+def write_runfile(prog, prefix, data, run_dir=None):
+    """Writes one check's output to a unique file opened O_CREAT | O_EXCL | O_NOFOLLOW
+    under <run_dir>/checks when a run is in hand, otherwise under <prog>/runs (M3-F28)."""
+    d = os.path.join(run_dir, "checks") if run_dir else os.path.join(prog, "runs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        raise Void(f"could not prepare runfile directory {d!r}: {e}")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    raw = data if isinstance(data, bytes) else data.encode("utf-8")
+    try:
+        dfd = os.open(d, dir_flags)
+    except OSError as e:
+        raise Void(f"could not open runfile directory {d!r}: {e}")
+    try:
+        for _ in range(16):
+            name = f"{prefix}.{os.urandom(6).hex()}.out"
+            try:
+                fd = os.open(name, file_flags, 0o600, dir_fd=dfd)
+            except FileExistsError:
+                continue
+            except OSError as e:
+                raise Void(f"could not create runfile in {d!r}: {e}")
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            return os.path.join(d, name)
+    finally:
+        os.close(dfd)
+    raise Void(f"could not allocate a unique runfile for {prefix!r} in {d!r}")
+
+
+def ro_refusal(prog, r):
+    """Why a contract row's `ro` entry may not be bound, or None (M3-F29): no symlink on
+    the path, never escaping the program directory, and when the entry is a directory,
+    walked by descriptor via environment.read_root_refusal(links=True) so nested links,
+    FIFOs, sockets and foreign mounts refuse too."""
+    import environment as env_mod
+    src = r if os.path.isabs(r) else os.path.join(prog, r)
+    if not os.path.lexists(src):
+        return f"ro path {r!r} doesn't exist"
+    if not os.path.isabs(r):
+        cur = prog
+        for part in r.split("/"):
+            if not part:
+                continue
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                return f"ro path {r!r} escapes program dir via symlink ({cur})"
+        prog_real = os.path.realpath(prog)
+        sreal = os.path.realpath(src)
+        if sreal != prog_real and not sreal.startswith(prog_real + os.sep):
+            return f"ro path {r!r} escapes program dir via symlink"
+    else:
+        why_p = env_mod._path_link_refusal(r)
+        if why_p:
+            return f"ro path {r!r}: {why_p}"
+    try:
+        st = os.lstat(src)
+    except OSError as e:
+        return f"ro path {r!r} can't be stat'd ({e.strerror or e})"
+    if stat.S_ISLNK(st.st_mode):
+        return f"ro path {r!r} is a symlink"
+    if stat.S_ISDIR(st.st_mode):
+        why = env_mod.read_root_refusal(src, links=True)
+        if why:
+            return f"ro path {r!r} {why}"
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return f"ro path {r!r} is not a regular file or directory"
+    return None
+
+
 # --- run_check ------------------------------------------------------------------------
 
 def git(repo, *args):
@@ -1274,7 +1356,7 @@ def resolve():
 def export_commit(repo, commit, dest):
     verify_export_attrs(repo)
     p1 = subprocess.Popen(["git", "-C", repo, "archive", commit], stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=git_env())
     p2 = subprocess.Popen(["tar", "-x", "-C", dest], stdin=p1.stdout, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL)
     p1.stdout.close()
@@ -1457,7 +1539,7 @@ def _assert_no_symlink_ancestors(root_dir, rel_path, ctx):
 
 def _git_ls_entries(repo, rev):
     r = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-t", "-z", rev],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git ls-tree failed on {rev[:12]}")
     entries = {}
@@ -1527,7 +1609,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
     if pin == commit:
         return
     r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames", "-z", pin, commit],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"row {row_id}: git diff-tree {pin[:12]}..{commit[:12]} failed")
     tokens = [t for t in r.stdout.split(b"\0") if t]
@@ -1567,7 +1649,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
                     raise Finding(f"row {row_id}: candidate planted forbidden mode {new_mode} at {rel_path!r}")
                 # Oracle symlinks are overwritten when binds_ok is True; materialize for vacuous-proof mode
                 blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", new_oid],
-                                      capture_output=True, stdin=subprocess.DEVNULL)
+                                      capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
                 _assert_no_symlink_ancestors(export, rel_path, f"row {row_id}")
                 _mkdir_parent_or_finding(dst, f"row {row_id}")
                 if os.path.isdir(dst) and not os.path.islink(dst):
@@ -1584,7 +1666,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
             elif os.path.lexists(dst):
                 os.unlink(dst)
             blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", new_oid],
-                                  capture_output=True, stdin=subprocess.DEVNULL)
+                                  capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
             if blob.returncode != 0:
                 raise Void(f"row {row_id}: missing blob {new_oid[:12]} for {rel_path!r}")
             with open(dst, "wb") as wf:
@@ -1758,7 +1840,7 @@ def _verify_pytest_receipt(rec_path, guard_key, min_tests, pin_unskipped):
 
 
 def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, transplant=None,
-              check_seat_writes=True, twin=False, hollow=False, mutate=None):
+              check_seat_writes=True, twin=False, hollow=False, mutate=None, run_dir=None):
     """Runs one row's check through the jail. Returns (rc, runfile_path, call_id, facts):
     facts are the keys the result row carries beyond its rc (twin, mutants, env).
     Oracle paths pin at CONTRACT_PIN (the ruled base commit), never at the moving tip,
@@ -1798,13 +1880,13 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
     else:
         pin = commit
     base = pin  # what the candidate's own edits are measured from
-    tmp = tempfile.mkdtemp(prefix="contract.")
-    _assert_disk_floor(tmp)
     binds_ok = os.environ.get("OPERATOR_OVERLAY_OFF") != "1"
     if not binds_ok and os.environ.get("OPERATOR_HOLLOW_VACUOUS_PROOF") != "1":
         raise Void("OPERATOR_OVERLAY_OFF is refused outside the vacuous-proof test seam")
     runfile = None
+    tmp = tempfile.mkdtemp(prefix="contract.")
     try:
+        _assert_disk_floor(tmp)
         export = os.path.join(tmp, "x")
         os.mkdir(export)
         binds = []
@@ -1839,7 +1921,8 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             os.makedirs(td_arch, exist_ok=True)
             for tp_path, tp_typ in tp_resolved:
                 arch = subprocess.Popen(["git", "-C", repo, "archive", cand_sha, "--", tp_path],
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL, env=git_env())
                 untar = subprocess.Popen(["tar", "-x", "-C", td_arch], stdin=arch.stdout,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 arch.stdout.close()
@@ -1856,7 +1939,8 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                 _copy_transplanted(src_tp, dst_tp, tp_typ == "tree")
         for o_path, o_typ in resolved_oracles:
             arch = subprocess.Popen(["git", "-C", repo, "archive", pin, "--", o_path],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, env=git_env())
             untar = subprocess.Popen(["tar", "-x", "-C", od], stdin=arch.stdout,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             arch.stdout.close()
@@ -1936,7 +2020,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                     pinfo = pin_entries.get(rel_cfg)
                     if pinfo and pinfo[1] == "blob" and pinfo[0] not in ("120000", "160000"):
                         blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", pinfo[2]],
-                                              capture_output=True, stdin=subprocess.DEVNULL)
+                                              capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
                         if blob.returncode == 0:
                             _assert_no_symlink_ancestors(export, rel_cfg, f"row {row['id']}")
                             _mkdir_parent_or_finding(cand_cfg, f"row {row['id']}")
@@ -1970,15 +2054,11 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                          body=HOLLOW_LINE if hollow == "line" else b"")
         if mutate is not None:
             _apply_mutant(export, mutate, row["id"])
-        prog_real = os.path.realpath(prog)
         for r in row["ro"]:
+            why_ro = ro_refusal(prog, r)
+            if why_ro:
+                raise Void(f"row {row['id']}: {why_ro}")
             src = r if os.path.isabs(r) else os.path.join(prog, r)
-            if not os.path.exists(src):
-                raise Void(f"row {row['id']}: ro path {r!r} doesn't exist")
-            if not os.path.isabs(r):
-                sreal = os.path.realpath(src)
-                if sreal != prog_real and not sreal.startswith(prog_real + os.sep):
-                    raise Void(f"row {row['id']}: ro path {r!r} escapes program dir via symlink")
             binds += ["--ro-bind", src, os.path.join("/w/ro", r)]
         if row.get("gpu"):
             nodes = nvidia_nodes()
@@ -2094,10 +2174,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                 rc, kept = rc or rc_m, (kept + note_m)[-OUT_CAP:]
         if not record_log:
             return rc, None, "base-probe", facts
-        runfile = os.path.join(prog, "runs", f"{row['id']}.{commit[:12]}.out")
-        os.makedirs(os.path.dirname(runfile), exist_ok=True)
-        with open(runfile, "wb") as f:
-            f.write(kept)
+        runfile = write_runfile(prog, f"{row['id']}.{commit[:12]}", kept, run_dir=run_dir)
         cid = record(row["id"], commit, arm, rc, runfile, prog_key,
                      pin=pin if (row["oracle"] or row.get("expect_base_fail")) else None,
                      overlay_off=not binds_ok,
@@ -2158,7 +2235,7 @@ def _verify_expect_base_fail(row, prog, repo, commit, arm, done, prog_key):
     return True, "", pin_sha
 
 
-def _control_result(crow, ctl, prog, repo, commit, arm, done, prog_key, facts):
+def _control_result(crow, ctl, prog, repo, commit, arm, done, prog_key, facts, run_dir=None):
     """A row's control, measured as the row it is: its base probe when it claims
     expect_base_fail, then its check with both hollow twins, filed under its own
     key with the verdicts it earned. A result already measured is used again and
@@ -2173,14 +2250,12 @@ def _control_result(crow, ctl, prog, repo, commit, arm, done, prog_key, facts):
         bf_ok, bf_why, bf_pin = _verify_expect_base_fail(
             crow, prog, repo, commit, arm, done, prog_key)
         if not bf_ok:
-            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")
-            os.makedirs(os.path.dirname(runfile), exist_ok=True)
-            with open(runfile, "w", encoding="utf-8") as f:
-                f.write(f"expect_base_fail row {ctl}: {bf_why}\n")
+            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",
+                                    f"expect_base_fail row {ctl}: {bf_why}\n", run_dir=run_dir)
             done[key] = (1, record(ctl, commit, arm, 1, runfile, prog_key, pin=bf_pin))
             return 1, runfile, bf_why
     crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,
-                                          prog_key, twin=True)
+                                          prog_key, twin=True, run_dir=run_dir)
     done[key] = (crc, cid)
     facts[key] = cfacts
     return crc, runfile, ""
@@ -2207,7 +2282,7 @@ def _filed_facts(contract, commit, arm):
     return facts
 
 
-def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, facts=None):
+def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, facts=None, run_dir=None):
     """Runs the given rows' checks as needed, deps first. Returns (red, lines).
     `facts` are the kept results' own keys (results_for fills them); a caller that
     brings only the results has them read here."""
@@ -2267,10 +2342,8 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
             continue
         if row["kind"] == "git":
             rc, why = git_check(row, prog, repo, commit)
-            runfile = os.path.join(prog, "runs", f"{row['id']}.{commit[:12]}.out")
-            os.makedirs(os.path.dirname(runfile), exist_ok=True)
-            with open(runfile, "w", encoding="utf-8") as f:
-                f.write(f"git row {rid} (evidence={ev})\n{why}\n")
+            runfile = write_runfile(prog, f"{row['id']}.{commit[:12]}",
+                                    f"git row {rid} (evidence={ev})\n{why}\n", run_dir=run_dir)
             gpin = os.environ.get("CONTRACT_PIN")
             if gpin:
                 rp_g = sh(["git", "-C", repo, "rev-parse", "--verify", f"{gpin}^{{commit}}"])
@@ -2288,10 +2361,8 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
             # the tsv shape IS the check: the engine reads the candidate's
             # file directly; no shell ever runs for a tsv row
             rc, why = tsv_check(row, prog, repo, commit)
-            runfile = os.path.join(prog, "runs", f"{row['id']}.{commit[:12]}.out")
-            os.makedirs(os.path.dirname(runfile), exist_ok=True)
-            with open(runfile, "w", encoding="utf-8") as f:
-                f.write(f"tsv row {rid} (evidence={ev})\n{why}\n")
+            runfile = write_runfile(prog, f"{row['id']}.{commit[:12]}",
+                                    f"tsv row {rid} (evidence={ev})\n{why}\n", run_dir=run_dir)
             cid = record(row["id"], commit, arm, rc, runfile, contract["prog_key"])
             done[(rid, commit, arm)] = (rc, cid)
             lines.append(f"{'green' if rc == 0 else 'red':6} {rid} tsv evidence={ev} "
@@ -2308,7 +2379,7 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
                 red += 1
                 continue
             crc, _, cwhy = _control_result(crow, ctl, prog, repo, commit, arm, done,
-                                          contract["prog_key"], facts)
+                                          contract["prog_key"], facts, run_dir=run_dir)
             if crc != 0:
                 lines.append(f"RED    {rid}: its control {ctl} failed -- a pass "
                              "with a dead control proves nothing"
@@ -2319,17 +2390,15 @@ def evaluate(contract, prog, repo, commit, arm, rows, results, quiet=False, fact
             bf_ok, bf_why, bf_pin = _verify_expect_base_fail(
                 row, prog, repo, commit, arm, done, contract["prog_key"])
             if not bf_ok:
-                runfile = os.path.join(prog, "runs", f"{rid}.{commit[:12]}.out")
-                os.makedirs(os.path.dirname(runfile), exist_ok=True)
-                with open(runfile, "w", encoding="utf-8") as f:
-                    f.write(f"expect_base_fail row {rid}: {bf_why}\n")
+                runfile = write_runfile(prog, f"{rid}.{commit[:12]}",
+                                        f"expect_base_fail row {rid}: {bf_why}\n", run_dir=run_dir)
                 cid = record(rid, commit, arm, 1, runfile, contract["prog_key"], pin=bf_pin)
                 done[(rid, commit, arm)] = (1, cid)
                 lines.append(f"RED    {rid}: {bf_why} {cid}")
                 red += 1
                 continue
         rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,
-                                             contract["prog_key"], twin=True)
+                                             contract["prog_key"], twin=True, run_dir=run_dir)
         done[(rid, commit, arm)] = (rc, cid)
         facts[(rid, commit, arm)] = rfacts
         # the line that shows the evidence says when the floor sampled (M3 review, F8)
@@ -2363,7 +2432,7 @@ def machine_rows_for(contract, task_id):
 
 
 def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_path=None,
-                               hollow=None):
+                               hollow=None, run_dir=None):
     """Run all machine-checkable contract rows for task_id against commit pinned
     at pin. Returns (all_green, receipts_list, summary_str). Runs BEFORE smart-head
     review so broken candidates fast-fail without burning reviewer spend. `hollow` is
@@ -2410,10 +2479,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
             if row["kind"] == "git":
                 rc, why = git_check(row, prog, repo, commit)
                 ev = result_evidence(row, rc)
-                runfile = os.path.join(prog, "runs", f"{rid}.{commit[:12]}.out")
-                os.makedirs(os.path.dirname(runfile), exist_ok=True)
-                with open(runfile, "w", encoding="utf-8") as f:
-                    f.write(f"git row {rid} (evidence={ev})\n{why}\n")
+                runfile = write_runfile(prog, f"{rid}.{commit[:12]}",
+                                        f"git row {rid} (evidence={ev})\n{why}\n", run_dir=run_dir)
                 cid = record(rid, commit, arm or "-", rc, runfile, contract["prog_key"],
                              pin=resolved_pin)
                 receipts.append({"id": rid, "kind": "git", "evidence": ev, "rc": rc,
@@ -2423,10 +2490,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                 continue
             if row["kind"] == "tsv":
                 rc, why = tsv_check(row, prog, repo, commit)
-                runfile = os.path.join(prog, "runs", f"{rid}.{commit[:12]}.out")
-                os.makedirs(os.path.dirname(runfile), exist_ok=True)
-                with open(runfile, "w", encoding="utf-8") as f:
-                    f.write(f"tsv row {rid} (evidence={ev})\n{why}\n")
+                runfile = write_runfile(prog, f"{rid}.{commit[:12]}",
+                                        f"tsv row {rid} (evidence={ev})\n{why}\n", run_dir=run_dir)
                 cid = record(rid, commit, arm or "-", rc, runfile, contract["prog_key"],
                              pin=resolved_pin)
                 receipts.append({"id": rid, "kind": "tsv", "evidence": ev, "rc": rc,
@@ -2443,7 +2508,7 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                     all_ok = False
                     continue
                 crc, crf, cwhy = _control_result(crow, ctl, prog, repo, commit, arm or "-",
-                                                 done, contract["prog_key"], facts)
+                                                 done, contract["prog_key"], facts, run_dir=run_dir)
                 if crc != 0:
                     ctail = cwhy or (open(crf, encoding="utf-8", errors="replace").read()[-400:]
                                      if crf and os.path.isfile(crf) else "")
@@ -2456,10 +2521,8 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                 bf_ok, bf_why, bf_pin = _verify_expect_base_fail(
                     row, prog, repo, commit, arm or "-", done, contract["prog_key"])
                 if not bf_ok:
-                    rf_bf = os.path.join(prog, "runs", f"{rid}.{commit[:12]}.out")
-                    os.makedirs(os.path.dirname(rf_bf), exist_ok=True)
-                    with open(rf_bf, "w", encoding="utf-8") as f:
-                        f.write(f"expect_base_fail row {rid}: {bf_why}\n")
+                    rf_bf = write_runfile(prog, f"{rid}.{commit[:12]}",
+                                          f"expect_base_fail row {rid}: {bf_why}\n", run_dir=run_dir)
                     cid_bf = record(rid, commit, arm or "-", 1, rf_bf,
                                     contract["prog_key"], pin=bf_pin)
                     receipts.append({"id": rid, "kind": "run", "evidence": ev, "rc": 1,
@@ -2467,7 +2530,7 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
                     all_ok = False
                     continue
             rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,
-                                            contract["prog_key"], twin=True)
+                                            contract["prog_key"], twin=True, run_dir=run_dir)
             facts[key] = rfacts
             ev = result_evidence(row, rc, rfacts)
             tail = ""
@@ -3167,10 +3230,10 @@ def cmd_setup(prog, pins=None):
     repo, commit = resolve()
     arm = tip_and_arm()[1]
     timeout = setup.get("timeout", TIMEOUT_DEFAULT)
-    tmp = tempfile.mkdtemp(prefix="setup-", dir="/tmp" if os.path.isdir("/tmp") else None)
-    _assert_disk_floor(tmp)
     px = None
+    tmp = tempfile.mkdtemp(prefix="setup-", dir="/tmp" if os.path.isdir("/tmp") else None)
     try:
+        _assert_disk_floor(tmp)
         full_export = os.path.join(tmp, "full")
         os.mkdir(full_export)
         export_commit(repo, commit, full_export)
@@ -3283,10 +3346,7 @@ def cmd_setup(prog, pins=None):
                            chdir="/w/export", export=work_export, export_dest="/w/export") +
                 ["prlimit", f"--nproc={NPROC}", *sh_argv])
         rc, kept = run_capped(argv, timeout, OUT_CAP)
-        runfile = os.path.join(prog, "runs", f"setup.{commit[:12]}.out")
-        os.makedirs(os.path.dirname(runfile), exist_ok=True)
-        with open(runfile, "wb") as f:
-            f.write(kept)
+        runfile = write_runfile(prog, f"setup.{commit[:12]}", kept)
         record_setup(commit, arm, rc, runfile, contract["prog_key"])
         if rc != 0:
             tail = kept.decode("utf-8", "replace").strip()[-200:]
@@ -3438,6 +3498,7 @@ def _refuse_all_unknown(verb, unknown):
 
 
 def cmd_advance(prog, run=None):
+    rdir = run_dir_for(run)
     contract = load(prog, hollow=run_hollow(run))
     # every machine row of the program unknown: nothing here advances on it, before a
     # row runs (the M3 review's N15)
@@ -3466,7 +3527,7 @@ def cmd_advance(prog, run=None):
         _say_unrun(contract)
         return
     print(f"advance: stage {target}")
-    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results)
+    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results, run_dir=rdir)
     print("\n".join(lines))
     print(f"advance: stage={target} red={red}")
     _say_unrun(contract)
@@ -3474,6 +3535,7 @@ def cmd_advance(prog, run=None):
 
 
 def cmd_done(prog, run=None):
+    rdir = run_dir_for(run)
     contract = load(prog, hollow=run_hollow(run))
     # every machine row unknown: nothing here is done on it, before a row runs (the M3
     # review's N15); a known row among them leaves the weakest label's law as it was
@@ -3485,7 +3547,7 @@ def cmd_done(prog, run=None):
     facts = {}
     red, lines = evaluate(contract, prog, repo, commit, arm, contract["rows"],
                           results_for(contract, commit, arm, pin=_cli_pin(repo), facts=facts),
-                          facts=facts)
+                          facts=facts, run_dir=rdir)
     print("\n".join(lines))
     labels = result_labels(contract, commit, arm,
                            results_for(contract, commit, arm, pin=_cli_pin(repo), facts=facts),
@@ -3509,21 +3571,28 @@ def _say_unrun(contract):
         print(twin_unrun_line(unrun))
 
 
+def run_dir_for(run):
+    """The run directory named by `--run`, or None when `--run` was not passed."""
+    if run is None:
+        return None
+    if not ID_RE.fullmatch(run):
+        raise Void(f"run name {run!r} must be [a-z0-9][a-z0-9._-]{{0,63}}")
+    rd = os.path.join(os.environ.get("OPERATOR_HOME", os.path.join(ROOT, "state")), "runs", run)
+    if not os.path.isfile(os.path.join(rd, "run.json")):
+        raise Void(f"no run at {rd}; start one: run.py start <program-dir> --run {run}")
+    return rd
+
+
 def run_hollow(run):
     """The pin's record a run holds: run.json's derived_hollow, written by run.py start
     from derive's pin at the base commit. For advance and done named with --run; no run
     named is no record, and the rows keep the twin law of their own results. A run
     that holds none holds an empty record: absent is never clean, and every derived
     row reads as a twin that did not run (the M3 review's F5)."""
-    if run is None:
+    rd = run_dir_for(run)
+    if rd is None:
         return None
-    if not ID_RE.fullmatch(run):
-        raise Void(f"run name {run!r} must be [a-z0-9][a-z0-9._-]{{0,63}}")
-    path = os.path.join(os.environ.get("OPERATOR_HOME", os.path.join(ROOT, "state")),
-                        "runs", run, "run.json")
-    if not os.path.isfile(path):
-        raise Void(f"no run at {os.path.dirname(path)}; start one: run.py start <program-dir> "
-                   f"--run {run}")
+    path = os.path.join(rd, "run.json")
     try:
         with open(path, encoding="utf-8") as f:
             rec = json.load(f)
@@ -4482,6 +4551,184 @@ deps = ["tests.frozen"]
           and rc12_p == 0 and ev12_p == REVIEWED_ONLY and ev12_p != "sealed",
           "K12 existence-class row that measured nothing is refused red and never sealed: "
           f"ebf=({rc12},{facts12},{ev12}) plain=({rc12_p},{facts12_p},{ev12_p})")
+    # K12 M3-F28: write_runfile opens unique files with O_CREAT | O_EXCL | O_NOFOLLOW,
+    # writes under <run_dir>/checks when a run is in hand, and run_check leaves no
+    # contract.* temp dir behind on Void
+    tmp12 = tempfile.mkdtemp(prefix="f28.")
+    orig_urandom12 = os.urandom
+    orig_dfloor12 = DISK_FLOOR
+    old_env12 = {k: os.environ.get(k) for k in ("CALL_LOG_FILE",
+                                                "OPERATOR_OVERLAY_OFF", "OPERATOR_HOLLOW_VACUOUS_PROOF")}
+    old_tempdir12 = tempfile.tempdir
+    try:
+        p12 = os.path.join(tmp12, "prog")
+        os.makedirs(p12)
+        rf_a = write_runfile(p12, "r1.aaaaaaaaaaaa", b"first\n")
+        rf_b = write_runfile(p12, "r1.aaaaaaaaaaaa", b"second\n")
+        check(rf_a != rf_b and open(rf_a, "rb").read() == b"first\n"
+              and open(rf_b, "rb").read() == b"second\n",
+              f"K12a two writes of one (row, commit) get distinct files: {rf_a} {rf_b}")
+        # Collision under O_EXCL: existing file at first token is untouched; second token wins
+        toks12 = iter([b"\xaa" * 6, b"\xbb" * 6])
+        pre12 = os.path.join(p12, "runs", "r1.bbbbbbbbbbbb." + ("aa" * 6) + ".out")
+        with open(pre12, "wb") as f:
+            f.write(b"keep-existing\n")
+        os.urandom = lambda n: next(toks12) if n == 6 else orig_urandom12(n)
+        rf_col = write_runfile(p12, "r1.bbbbbbbbbbbb", b"fresh-write\n")
+        os.urandom = orig_urandom12
+        check(rf_col.endswith("." + ("bb" * 6) + ".out")
+              and open(pre12, "rb").read() == b"keep-existing\n"
+              and open(rf_col, "rb").read() == b"fresh-write\n",
+              f"K12a O_EXCL preserves existing file on token collision: {rf_col}")
+        # Symlink refusal (O_NOFOLLOW): symlinked runs dir is refused without touching target
+        p12_sym = os.path.join(tmp12, "prog-sym")
+        victim12 = os.path.join(tmp12, "victim-dir")
+        os.makedirs(p12_sym)
+        os.makedirs(victim12)
+        os.symlink(victim12, os.path.join(p12_sym, "runs"))
+        try:
+            write_runfile(p12_sym, "r1.cccccccccccc", b"nope\n")
+            check(False, "K12b symlinked runs directory raises Void")
+        except Void:
+            check(os.listdir(victim12) == [],
+                  f"K12b symlinked runs directory refused with O_NOFOLLOW: victim={os.listdir(victim12)}")
+        # Run in hand: writes under <run_dir>/checks and never creates <prog>/runs
+        p12_run = os.path.join(tmp12, "prog-inrun")
+        rd12 = os.path.join(tmp12, "run-inhand")
+        repo12 = os.path.join(tmp12, "repo-inrun")
+        os.makedirs(p12_run)
+        os.makedirs(rd12)
+        os.makedirs(repo12)
+        with open(os.path.join(p12_run, "contract.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 2\n[[row]]\nid = "t.tsv"\nstage = "s"\ndesc = "d"\n'
+                    'kind = "tsv"\nseat = "w"\nreviewer = "r"\nfile = "out.tsv"\ncolumns = 2\nrows_min = 1\n')
+        subprocess.run(["git", "-C", repo12, "init", "-q"], capture_output=True)
+        os.makedirs(os.path.join(repo12, ".git", "info"), exist_ok=True)
+        with open(os.path.join(repo12, ".git", "info", "attributes"), "w", encoding="utf-8") as f:
+            f.write(ATTRIBUTES + "\n")
+        with open(os.path.join(repo12, "out.tsv"), "w", encoding="utf-8") as f:
+            f.write("a\tb\n1\t2\n")
+        e12 = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+               "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_EMAIL": "t@x"}
+        subprocess.run(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
+        subprocess.run(["git", "-C", repo12, "commit", "-qm", "init"], capture_output=True, env=e12)
+        sha12 = subprocess.run(["git", "-C", repo12, "rev-parse", "HEAD"],
+                               capture_output=True, text=True).stdout.strip()
+        ok12, recs12, _ = evaluate_task_machine_rows(
+            p12_run, repo12, sha12, sha12, "arm12", "t.tsv",
+            call_log_path=os.path.join(rd12, "call-log.tsv"), run_dir=rd12)
+        chk_files12 = os.listdir(os.path.join(rd12, "checks")) if os.path.isdir(os.path.join(rd12, "checks")) else []
+        check(ok12 and len(recs12) == 1 and len(chk_files12) == 1
+              and chk_files12[0].startswith(f"t.tsv.{sha12[:12]}.")
+              and not os.path.exists(os.path.join(p12_run, "runs")),
+              f"K12c run_dir writes under <run_dir>/checks and leaves <prog>/runs untouched: {chk_files12}")
+        # Temp dir cleanup on Void in run_check (disk floor and overlay_off refusal)
+        tprobe12 = os.path.join(tmp12, "tprobe")
+        os.makedirs(tprobe12)
+        tempfile.tempdir = tprobe12
+        row12 = {"id": "r12", "kind": "run", "cmd": "true", "oracle": [], "ro": [], "timeout": 60}
+        globals()["DISK_FLOOR"] = 1 << 62
+        try:
+            run_check(row12, p12_run, repo12, sha12, "a", {}, "pk", record_log=False)
+            dfloor_void = False
+        except Void:
+            dfloor_void = True
+        globals()["DISK_FLOOR"] = orig_dfloor12
+        os.environ["OPERATOR_OVERLAY_OFF"] = "1"
+        os.environ.pop("OPERATOR_HOLLOW_VACUOUS_PROOF", None)
+        try:
+            run_check(row12, p12_run, repo12, sha12, "a", {}, "pk", record_log=False)
+            ov_void = False
+        except Void:
+            ov_void = True
+        check(dfloor_void and ov_void and os.listdir(tprobe12) == [],
+              f"K12d run_check Void paths leave no contract.* temp dir: left={os.listdir(tprobe12)}")
+        # K13 M3-F29: a symlink nested inside a directory a row's ro names is refused
+        tempfile.tempdir = old_tempdir12
+        p13 = os.path.join(tmp12, "prog-ro")
+        os.makedirs(os.path.join(p13, "tools", "sub"))
+        with open(os.path.join(p13, "tools", "sub", "ok.txt"), "w", encoding="utf-8") as f:
+            f.write("ok\n")
+        check(ro_refusal(p13, "tools") is None, "K13a clean nested ro directory passes")
+        outside13 = os.path.join(tmp12, "outside.txt")
+        with open(outside13, "w", encoding="utf-8") as f:
+            f.write("secret\n")
+        os.symlink(outside13, os.path.join(p13, "tools", "link1"))
+        why13_1 = ro_refusal(p13, "tools")
+        os.unlink(os.path.join(p13, "tools", "link1"))
+        os.symlink(outside13, os.path.join(p13, "tools", "sub", "link2"))
+        why13_2 = ro_refusal(p13, "tools")
+        os.environ.pop("OPERATOR_OVERLAY_OFF", None)
+        try:
+            run_check({**row12, "ro": ["tools"]}, p13, repo12, sha12, "a", {}, "pk", record_log=False)
+            rc13_void = None
+        except Void as e:
+            rc13_void = str(e)
+        check(why13_1 is not None and "holds a symlink" in why13_1
+              and why13_2 is not None and "holds a symlink" in why13_2
+              and rc13_void is not None and "holds a symlink" in rc13_void,
+              f"K13b nested symlinks under ro directory refuse via read_root_refusal: "
+              f"{why13_1!r} / {why13_2!r} / {rc13_void!r}")
+        # K14 (M2-F13) every host git call in contract.py scrubs GIT_DIR, GIT_WORK_TREE,
+        # GIT_INDEX_FILE and GIT_CONFIG_* through git_env
+        os.makedirs(os.path.join(repo12, "src"), exist_ok=True)
+        with open(os.path.join(repo12, "src", "m.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+        subprocess.run(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
+        subprocess.run(["git", "-C", repo12, "commit", "-qm", "second"], capture_output=True, env=e12)
+        sha14 = subprocess.run(["git", "-C", repo12, "rev-parse", "HEAD"],
+                               capture_output=True, text=True).stdout.strip()
+        bogus_gd14 = os.path.join(tmp12, "not-a-git-dir")
+        os.makedirs(bogus_gd14)
+        mark14 = os.path.join(tmp12, "cfg-fired")
+        exp14 = os.path.join(tmp12, "exp14")
+        diff14 = os.path.join(tmp12, "diff14")
+        os.makedirs(exp14)
+        os.makedirs(diff14)
+        gkeys14 = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                   "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        old_g14 = {k: os.environ.get(k) for k in gkeys14}
+        try:
+            os.environ["GIT_DIR"] = bogus_gd14
+            os.environ["GIT_WORK_TREE"] = bogus_gd14
+            os.environ["GIT_INDEX_FILE"] = os.path.join(bogus_gd14, "idx")
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+            os.environ["GIT_CONFIG_VALUE_0"] = f"sh -c 'touch {mark14}'"
+            try:
+                ok_repo14 = _is_git_repo(repo12)
+                head14 = git(repo12, "rev-parse", "HEAD")
+                cs14 = changed_source(repo12, sha12, sha14, ((), ()))
+                export_commit(repo12, sha14, exp14)
+                ls14 = _git_ls_entries(repo12, sha14)
+                export_commit(repo12, sha12, diff14)
+                _apply_candidate_diff(repo12, sha12, sha14, diff14, ["src/**"], [], "r14")
+                check(ok_repo14 and head14 == sha14
+                      and [p for p, _ in cs14] == ["src/m.py"]
+                      and os.path.isfile(os.path.join(exp14, "src", "m.py"))
+                      and "src/m.py" in ls14
+                      and os.path.isfile(os.path.join(diff14, "src", "m.py"))
+                      and not os.path.exists(mark14),
+                      f"K14 contract host git calls ignore ambient GIT_DIR and GIT_CONFIG_*: "
+                      f"ok={ok_repo14} head={head14} cs={cs14}")
+            except (Void, Finding) as e:
+                check(False, f"K14 ambient GIT_DIR reached contract git: {e}")
+        finally:
+            for k, v in old_g14.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    finally:
+        os.urandom = orig_urandom12
+        globals()["DISK_FLOOR"] = orig_dfloor12
+        tempfile.tempdir = old_tempdir12
+        for k, v in old_env12.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp12, ignore_errors=True)
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
@@ -4639,8 +4886,9 @@ def first_level():
     # the runfile is named by its commit, never picked as "the newest by mtime":
     # on a host whose wall clock steps back between two writes the older file
     # carries the later time, and the arm would read the previous run's output
-    _rf9 = os.path.join(prog8, "runs", f"citations.check.{_unf[:12]}.out")
-    _rf9_txt = open(_rf9, errors="replace").read()[:200] if os.path.isfile(_rf9) else ""
+    _rf9_hits = [os.path.join(prog8, "runs", f) for f in os.listdir(os.path.join(prog8, "runs"))
+                 if f.startswith(f"citations.check.{_unf[:12]}.") and f.endswith(".out")]
+    _rf9_txt = open(_rf9_hits[0], errors="replace").read()[:200] if _rf9_hits else ""
     check(r4.returncode == 1 and "no saved source" in _rf9_txt,
           f"D8 an unfetched URL stays red with the reason: {_rf9_txt[:80]!r} "
           f"report={open(os.path.join(rt_repo, 'reports', 'report.md'), errors='replace').read()[:80]!r}")
@@ -4831,8 +5079,9 @@ def first_level():
         f.write("# Plan\n\n## g.one\n\ndesc: first\ncheck: `test -f src/a.py`\n")
     _ex_sha = p_commit("existence")
     r = plan_cli("run", "goals.lint")
-    with open(os.path.join(prog9, "runs", f"goals.lint.{_ex_sha[:12]}.out"),
-              encoding="utf-8", errors="replace") as f:
+    _ex_rf = [os.path.join(prog9, "runs", f) for f in os.listdir(os.path.join(prog9, "runs"))
+              if f.startswith(f"goals.lint.{_ex_sha[:12]}.") and f.endswith(".out")][0]
+    with open(_ex_rf, encoding="utf-8", errors="replace") as f:
         lint_tail = f.read()
     check(r.returncode == 1 and "only asks that a path exists" in lint_tail,
           f"D9 an existence-class goal reds the lint row: {lint_tail[-160:]}")
@@ -4903,8 +5152,9 @@ def first_level():
     ft_four = ft_commit("four bytes")
     ft_run("impl", "ft3")
     r = ft_run("docs", "ft3")
-    with open(os.path.join(ft_prog, "runs", f"docs.{ft_four[:12]}.out"),
-              encoding="utf-8", errors="replace") as f:
+    _ft_rf = [os.path.join(ft_prog, "runs", f) for f in os.listdir(os.path.join(ft_prog, "runs"))
+              if f.startswith(f"docs.{ft_four[:12]}.") and f.endswith(".out")][0]
+    with open(_ft_rf, encoding="utf-8", errors="replace") as f:
         docs_tail = f.read()
     check(r.returncode == 1 and "red    docs rc=1" in r.stdout and "no section" in docs_tail,
           f"D10 four bytes with a heading red the docs row: {r.stdout.strip()[:110]} {docs_tail[-160:]}")
@@ -4988,7 +5238,7 @@ def first_level():
           f"TWIN-SIG a signal-killed twin reads reviewed-only: {r.stdout}{r.stderr}")
     with open(os.path.join(base, "cl.tsv")) as f:
         sig_rows = [ln for ln in f.read().splitlines() if "row=a.check" in ln and "arm=twsig" in ln]
-    sig_rf = sorted(f for f in os.listdir(runfile) if f.startswith("a.check.") and f.endswith(".out"))[-1]
+    sig_rf = r.stdout.strip().split()[-2]
     with open(os.path.join(runfile, sig_rf), encoding="utf-8", errors="replace") as f:
         sig_out = f.read()
     check(len(sig_rows) == 1 and "twin=hollow-timeout" in sig_rows[0]
@@ -5003,12 +5253,8 @@ def first_level():
               "test -c /dev/nvidia0 && echo GPU-NODES-OK", 'gpu = true')
     r = run_row(arm="g")
     if nodes_here:
-        gout = ""
-        gf = [os.path.join(runfile, f) for f in os.listdir(runfile)
-              if f.startswith("a.check.")]
-        if gf:
-            with open(sorted(gf)[-1], encoding="utf-8", errors="replace") as f:
-                gout = f.read()
+        g_rf = os.path.join(runfile, r.stdout.strip().split()[-2]) if len(r.stdout.split()) >= 2 else ""
+        gout = open(g_rf, encoding="utf-8", errors="replace").read() if os.path.isfile(g_rf) else ""
         check(r.returncode == 0 and "GPU-NODES-OK" in gout,
               f"G the gpu row runs green through the jail: {r.stdout}{r.stderr}")
     else:
@@ -5021,7 +5267,7 @@ def first_level():
     # C the cap drains past the limit and keeps the exit code
     prog_with("awk 'BEGIN{for(i=0;i<300000;i++) print \"aaaaaaaaaa\"; exit 0}'")
     r = run_row(arm="c")
-    rf = [os.path.join(runfile, f) for f in os.listdir(runfile) if f.startswith("a.check.")][0]
+    rf = os.path.join(runfile, r.stdout.strip().split()[-2])
     check(r.returncode == 0 and os.path.getsize(rf) == OUT_CAP, f"C cap: rc={r.returncode} size={os.path.getsize(rf)}")
     # D ro paths and $PROG bind read-only
     prog_with('test -f /w/ro/tools/x.txt && test -f "$PROG/tools/x.txt"', extra='ro = ["tools"]\n')

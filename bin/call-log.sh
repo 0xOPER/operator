@@ -376,6 +376,23 @@ HALF
     exit 0
   ); lrc=$?
   [ "$lrc" = 0 ] || { echo "L2b: corrupt-log cmd_record left fd 9 open/locked or wrong rc (sub=$lrc err=$(cat "$ldir/e2" 2>/dev/null))"; rc=1; }
+  # L2c: in-process cmd_record failing on the row write returns 2, names command rc,
+  # closes fd 9 and releases the lock (hygiene H2b part B): reopen fd 9 read-only
+  # under a real exclusive flock so printf >&9 hits a real write failure
+  : > "$llog"
+  (
+    flock() { exec 9<"$LOG" && command flock -x 9; }
+    cmd_record fd-writefail -- /bin/true >"$ldir/o3" 2>"$ldir/e3"; wrc=$?
+    [ "$wrc" = 2 ] || exit 31
+    grep -q "could not write" "$ldir/e3" || exit 32
+    grep -q "command rc=0" "$ldir/e3" || exit 33
+    { true <&9; } 2>/dev/null && exit 34
+    [ -e "/proc/$BASHPID/fd/9" ] && exit 35
+    exec 8>>"$llog" && command flock -n 8 || exit 36
+    exec 8>&-
+    exit 0
+  ); lrc=$?
+  [ "$lrc" = 0 ] || { echo "L2c: writefail cmd_record left fd 9 open/locked or wrong rc (sub=$lrc err=$(cat "$ldir/e3" 2>/dev/null))"; rc=1; }
   unset CALL_LOG_FILE
   if [ "$rc" -eq 0 ]; then
     echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock, signals, fd9-close, unterm-precheck)"

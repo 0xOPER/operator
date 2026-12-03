@@ -66,7 +66,17 @@ def die(msg, code):
     sys.exit(code)
 
 
+def git_env(commit=False):
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git" and "env" not in kw:
+        kw["env"] = git_env()
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
@@ -123,10 +133,10 @@ def tree_sha(path):
 
 def core_state():
     tree = os.environ.get("RULING_CORE_GIT") or ROOT
-    r = sh(["git", "-C", tree, "rev-parse", "HEAD"])
+    r = sh(["git", "-C", tree, "rev-parse", "HEAD"], env=git_env())
     if r.returncode != 0:
         raise Void(f"the core at {tree} isn't a git tree")
-    dirty = bool(sh(["git", "-C", tree, "status", "--porcelain"]).stdout.strip())
+    dirty = bool(sh(["git", "-C", tree, "status", "--porcelain"], env=git_env()).stdout.strip())
     return r.stdout.strip(), dirty
 
 
@@ -154,7 +164,7 @@ def closure_of(prog):
     if repo:
         if not os.path.isdir(os.path.join(repo, ".git")):
             raise Void("CONTRACT_REPO must be a git tree")
-        r = sh(["git", "-C", repo, "rev-parse", base])
+        r = sh(["git", "-C", repo, "rev-parse", base], env=git_env())
         if r.returncode != 0:
             raise Void(f"the ruled base {base} doesn't resolve in the work repo")
         base_sha = r.stdout.strip()
@@ -948,6 +958,34 @@ def selftest():
         nw_stage = newest(prog, "stage")
         check(nw_arm is not None and nw_arm[1].get("kind") == "arm" and nw_stage is None,
               f"H2 newest() returns verified arm and None for absent stage: {nw_arm is not None}/{nw_stage}")
+        # I (M2-F13) core_state and closure_of scrub ambient GIT_DIR and GIT_CONFIG_*
+        mark_i = os.path.join(base, "ruling-cfg-fired")
+        gkeys_i = ("CONTRACT_REPO", "CONTRACT_TIP", "GIT_DIR", "GIT_WORK_TREE",
+                   "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        old_gi = {k: os.environ.get(k) for k in gkeys_i}
+        try:
+            os.environ["CONTRACT_REPO"] = core
+            os.environ["CONTRACT_TIP"] = "HEAD"
+            os.environ["GIT_DIR"] = empty
+            os.environ["GIT_WORK_TREE"] = empty
+            os.environ["GIT_INDEX_FILE"] = os.path.join(empty, "idx")
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+            os.environ["GIT_CONFIG_VALUE_0"] = f"sh -c 'touch {mark_i}'"
+            try:
+                csha_i, cdirty_i = core_state()
+                cl_i = closure_of(prog)
+                check(len(csha_i) == 40 and not cdirty_i and cl_i.get("base") == csha_i
+                      and not os.path.exists(mark_i),
+                      f"I ruling git calls ignore ambient GIT_DIR and GIT_CONFIG_*: {cl_i}")
+            except (Void, Refused) as e:
+                check(False, f"I ambient GIT_DIR reached ruling git: {e}")
+        finally:
+            for k, v in old_gi.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         for ek, ev in old_env_h.items():
             if ev is None:

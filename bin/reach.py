@@ -34,7 +34,7 @@ usage: reach.py policy <program-dir> --seat <seat>
        reach.py allow <program-dir> --seat <seat> --host <host> [--by who]
        reach.py check <program-dir> --seat <seat>
        reach.py --selftest
-exit: 0 ok, 1 refused or a finding, 2 usage or VOID
+exit: 0 ok, 1 refused or a finding, 2 usage or VOID, 3 the call log is locked
 """
 import contextlib
 import datetime
@@ -604,8 +604,9 @@ def _store(prog, entries, entry):
             "--key", f"by={entry['by']}", "--key", f"prog={env_mod.program_id(prog)}",
             "--", "cat", path]
     r = env_mod.sh(argv)
-    if r.returncode == 0 and r.stdout.strip():
-        return r.stdout.strip()
+    call_id = r.stdout.strip()
+    if call_id:
+        return call_id
     if before is None:
         os.unlink(path)
     else:
@@ -1494,6 +1495,58 @@ def selftest():
                   and len(buf_at.getvalue().splitlines()) == 1 and "malformed at" in buf_at.getvalue(),
                   f"F37 malformed at is dropped and named once while absent at keeps row_ts fallback: "
                   f"live={[d['host'] for d in live_at]} err={buf_at.getvalue()!r}")
+            # K call-log record discriminator (hygiene H2b part B): stdout's call id
+            # comes first in _store(); rc 3 is Locked and any other non-id exit is
+            # Void only when no id came. A recorded command exiting 3 writes its row
+            # and returns its id instead of rolling back and raising Locked
+            klog = os.path.join(vdir, "k-rec.tsv")
+            orig_rc_sh = env_mod.sh
+            t_k = time.time()
+            entry_k = {"host": "k-rec.example", "seat": "w", "until": stamp(t_k + 1800),
+                       "by": "op", "at": stamp(t_k)}
+            entry_k2 = {"host": "k-lock.example", "seat": "w", "until": stamp(t_k + 1800),
+                        "by": "op", "at": stamp(t_k)}
+            try:
+                os.environ["CALL_LOG_FILE"] = klog
+
+                def _rc_sh_cmd_rc3(argv, **kw):
+                    cut = argv.index("--")
+                    return orig_rc_sh(argv[:cut + 1] + ["/bin/sh", "-c", "exit 3"], **kw)
+
+                env_mod.sh = _rc_sh_cmd_rc3
+                try:
+                    cid_k = _store(prog, [entry_k], entry_k)
+                except (Locked, Void) as e:
+                    cid_k = ""
+                    check(False, f"K _store raised on recorded command rc=3: {e!r}")
+                env_mod.sh = orig_rc_sh
+                k_rows = open(klog, encoding="utf-8").read().splitlines() if os.path.exists(klog) else []
+                check(bool(cid_k) and len(k_rows) == 1 and cid_k in k_rows[0]
+                      and os.path.exists(store_path)
+                      and json.load(open(store_path, encoding="utf-8")) == [entry_k],
+                      f"K _store keeps the id when the recorded command exits 3: {cid_k!r} rows={len(k_rows)}")
+                store_before_k = open(store_path, encoding="utf-8").read()
+                env_mod.sh = lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 3, "", "call-log: the log is locked after 30 s, command rc=0\n")
+                try:
+                    _store(prog, [entry_k, entry_k2], entry_k2)
+                    check(False, "K _store locked with no id raises Locked")
+                except Locked as e:
+                    check("locked" in str(e) and open(store_path, encoding="utf-8").read() == store_before_k,
+                          f"K _store locked with no id raises Locked and rolls back: {e}")
+                env_mod.sh = orig_rc_sh
+                k_baddir = os.path.join(vdir, "k-unwritable-dir")
+                os.mkdir(k_baddir)
+                os.environ["CALL_LOG_FILE"] = k_baddir
+                try:
+                    _store(prog, [entry_k, entry_k2], entry_k2)
+                    check(False, "K _store refused with no id raises Void")
+                except Void as e:
+                    check("nothing was declared" in str(e)
+                          and open(store_path, encoding="utf-8").read() == store_before_k,
+                          f"K _store refused with no id raises Void and rolls back: {e}")
+            finally:
+                env_mod.sh = orig_rc_sh
         finally:
             if old_tok is None:
                 os.environ.pop("CALL_LOG_TOKEN", None)

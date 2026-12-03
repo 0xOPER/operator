@@ -14,6 +14,8 @@ records: $FAKE_CONTAINER_DIR (the caller names it; without it nothing runs)
 special command text: __fake_oom__ marks the run as killed by its memory limit
 special env: FAKE_RUN_REFUSAL, when set, is printed by `run` as a daemon's refusal (rc 125);
   FAKE_OOM_LATE, when set, is the daemon that publishes the exit before it sets OOMKilled;
+  FAKE_OOM_EVENTLESS, when set, is the daemon that lost the `oom` event of a fast kill ("blind"
+  leaves OOMKilled false on every read too; any other value flips it true on the second read);
   FAKE_FAST, when set, is a daemon whose `run` answers at once (an arm that launches many
   runs pays no start-up time for them)
 """
@@ -180,10 +182,15 @@ def main(argv):
         else:
             rc, status = "0", "running"
         oom = "false" if os.environ.get("FAKE_OOM_LATE") else "true" if os.path.exists(rec(name, ".oom")) else "false"
-        if os.environ.get("FAKE_OOM_EVENTLESS") and os.path.exists(rec(name, ".oom")) and status == "exited":
-            # the flag is set after the exit was read once: the first read says no, the next yes
-            oom = "true" if os.path.exists(rec(name, ".exit_seen")) else "false"
-            open(rec(name, ".exit_seen"), "w").close()
+        eventless = os.environ.get("FAKE_OOM_EVENTLESS")
+        if eventless and os.path.exists(rec(name, ".oom")) and status == "exited":
+            # "blind": killed before the watcher existed (flag stays false on every read);
+            # otherwise the flag is set after the exit was read once: first false, then true
+            if eventless == "blind":
+                oom = "false"
+            else:
+                oom = "true" if os.path.exists(rec(name, ".exit_seen")) else "false"
+                open(rec(name, ".exit_seen"), "w").close()
         out(argv[argv.index("--format") + 1]
             .replace("{{.State.Status}}", status)
             .replace("{{.State.ExitCode}}", rc)
