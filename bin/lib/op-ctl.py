@@ -129,11 +129,13 @@ def _ask(req):
     if not sock_path or not os.path.exists(sock_path):
         return None, "nosocket"
     data = b""
+    sent = False
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.settimeout(WAIT)
         s.connect(sock_path)
         s.sendall(json.dumps(req, ensure_ascii=True).encode("utf-8"))
+        sent = True
         s.shutdown(socket.SHUT_WR)
         chunks = []
         while True:
@@ -144,6 +146,10 @@ def _ask(req):
             data = b"".join(chunks)
             if len(data) > ANSWER_CAP:
                 break
+    except TimeoutError:
+        if sent:
+            return None, "timeout"
+        return None, "closed: timed out before send"
     except OSError as e:
         return None, f"closed: {e}"
     finally:
@@ -222,6 +228,9 @@ def main(argv):
             return _fail("E_NOSOCKET", "no manager's door in this jail: OPERATOR_CTL_SOCKET names no socket",
                          "only the seat that holds the operator role has one ([seat.op] with an adapter in "
                          "team.toml, docs/authoring.md)")
+        if why == "timeout":
+            return _fail("E_VOID", f"no answer in {WAIT:g} s; the request may still run",
+                         "read the run's events before asking again")
         return _fail("E_CLOSED", "the door did not take the connection: " + why[len("closed: "):],
                      "the door is open only for the seat's turn: ask again in it")
     ans = _answer(data)
