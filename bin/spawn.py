@@ -5366,6 +5366,12 @@ def selftest():
                  "def f(repo):\n    import subprocess as _s\n"
                  "    _s.run(['git', '-C', repo, 'status'])\n",
                  set(), ()),
+                # the combined-flags match and the no-command-flag fallback refuse one call
+                # alike, so the fallback is the guard a row can isolate (SP-git-shell-noflag)
+                ("10_sh_no_flag",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', 'run.sh'])\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)

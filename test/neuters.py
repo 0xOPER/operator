@@ -5302,9 +5302,15 @@ NEUTERS = [
     ("SP-git-env-wrapper", SP,
      '            if prog in WRAPPER_PROGRAMS:',
      '            if False:'),
-    ("SP-git-shell-flags", SP,
-     '                       and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)',
-     '                       and e.value == "-c"), None)'),
+    # the combined-flags match refuses the same call as the no-command-flag fallback
+    # beside it (a shell whose command flag is not found is a finding already), so the
+    # builder's row on that match never killed; this one isolates the fallback, with arm
+    # case 10 of G-git4
+    ("SP-git-shell-noflag", SP,
+     '            if at is None or at + 1 >= len(argv.elts):\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):',
+     '            if at is None or at + 1 >= len(argv.elts):\n'
+     '                if False:'),
     ("SP-git-shell-envvar", SP,
      '            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):',
      '            if False:'),
