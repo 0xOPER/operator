@@ -3697,9 +3697,10 @@ def _bypass_roads(nodes, os_calls=True):
     """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
     from-importing `subprocess` or `os`, rebinding `subprocess` as a value, or
     calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*` (M2-F25). With
-    `os_calls` false the last road is not one: a launcher hands the OS a program
-    the module does not name, and `os.exec*` is that (the census shim, the door's
-    client); an alias hides calls from the scan in a launcher too."""
+    `os_calls` false the exec and spawn family is not a road: a launcher hands
+    the OS a program the module does not name, and `os.exec*` is that (the census
+    shim, the door's client). `os.system`, `os.popen` and an alias hide calls from
+    the scan, and stay findings in a launcher too."""
     lines = []
     attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
@@ -3712,10 +3713,10 @@ def _bypass_roads(nodes, os_calls=True):
             elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
                     and n.id == "subprocess" and id(n) not in attr_bases:
                 lines.append(n.lineno)
-            elif os_calls and isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
                     and (n.func.attr in ("system", "popen")
-                         or n.func.attr.startswith(("exec", "spawn", "posix_spawn"))):
+                         or (os_calls and n.func.attr.startswith(("exec", "spawn", "posix_spawn")))):
                 lines.append(n.lineno)
     return lines
 
@@ -7330,10 +7331,18 @@ def first_level():
             for m_fl in ("HOOK-RAN", "CFG-RAN"):
                 check(not os.path.exists(os.path.join(marks, m_fl)),
                       f"S-clone no {m_fl} on the host after the control's own reads")
-            subprocess.run(["git", "-C", os.path.join(a_yes, "repo"), "add", "-A"], capture_output=True)
-            check(all(os.path.exists(os.path.join(marks, m_fl)) for m_fl in ("HOOK-RAN", "CFG-RAN")),
+            # the process filter takes the filter protocol over and fails an add mid way
+            # (measured), and since M2-F26 the attribute line reaches the host through
+            # .git/info/attributes: the control fires it on its own, then adds with the key
+            # taken out, as the walk's control does
+            repo_fl = os.path.join(a_yes, "repo")
+            subprocess.run(["git", "-C", repo_fl, "add", "-A"], capture_output=True)
+            cfg_fl = os.path.join(marks, "CFG-RAN")
+            fired_fl = os.path.exists(cfg_fl) and "filter-process" in open(cfg_fl, encoding="utf-8").read()
+            subprocess.run(["git", "-C", repo_fl, "-c", "filter.evil.process=", "add", "-A"], capture_output=True)
+            check(fired_fl and all(os.path.exists(os.path.join(marks, m_fl)) for m_fl in ("HOOK-RAN", "CFG-RAN")),
                   "S-clone the control: the plants the worker wrote from its jail are live where git "
-                  "runs in the clone on this host")
+                  f"runs in the clone on this host (fired={fired_fl})")
         finally:
             if keep_fl is None:
                 os.environ.pop("OPERATOR_ADAPTERS", None)
