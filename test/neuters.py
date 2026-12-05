@@ -997,7 +997,7 @@ NEUTERS = [
      '    if not meta.get("gpu"):\n        return []',
      '    if True:\n        return []', SPF),
     ("SP-seat-ro", SP,
-     '    flat += ro_binds(attempt, meta)\n',
+     '    flat += ro_binds(attempt, meta, fds)\n',
      '    pass\n', SPF),
     ("TM-seat-flags", TM,
      '                for p in (v, real):\n'
@@ -1088,7 +1088,7 @@ NEUTERS = [
      '                                      f"own mounts; bind a data path instead")\n'
      '                # then the ro path law asked here and again where the jail is\n'
      '                # built (ro_refusal): engine tree/state either way, and no link\n'
-     '                why = ro_refusal(v)\n'
+     '                why = ro_refusal(v, prog, walk=walk)\n'
      '                if why:\n'
      '                    raise Finding(f"seat {sname}: ro {why}")\n'
      '                if not os.path.exists(v):\n'
@@ -2842,7 +2842,7 @@ NEUTERS = [
     # opened (--ro-bind-fd, one open for both questions), and the grant is
     # today's: the ruled team's seat and the manifest's tested_classes
     ('SP-ro-recheck', 'bin/spawn.py',
-     '        why = team_mod.ro_refusal(p)\n',
+     '        why = team_mod.ro_refusal(p, prog)\n',
      '        why = None\n'),
     ('SP-read-recheck', 'bin/spawn.py',
      '        _, seats_doc, _ = load_team(prog)\n'
