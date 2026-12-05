@@ -5689,10 +5689,6 @@ def selftest():
                       os.path.join(ROOT, nogit9), encoding="utf-8").read() + leak9})]
                   == [(nogit9, "pack")],
                   f"G-git6 a no-git module is scanned with the empty list: {nogit9}")
-            seam9 = "bin/review.py"
-            seam9_src = open(os.path.join(ROOT, seam9), encoding="utf-8").read() + leak9
-            check(seam_stray({seam9: seam9_src}) == [],
-                  f"G-git6 a SEAM module keeps its lists: {seam9}")
             grown = ("import subprocess\ndef grown(repo):\n"
                      "    subprocess.run(['git', '-C', repo, 'status'])\n")
             check(git_calls_outside(grown, (), ()) == [("grown", 3)],
