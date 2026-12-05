@@ -419,9 +419,10 @@ def note_skip(rd, verb, task, reason, receipt, actor="op"):
     if verb not in SKIP_VERBS:
         raise Void(f"{verb!r} is no hold verb")
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    state = "skipped" if verb == "task.skip" else "deferred"
     p = os.path.join(rd, SKIP_FILE)
     with open(p, "a", encoding="utf-8") as f:
-        f.write("\t".join([verb[len("task."):], task, reason[:500], actor, ts,
+        f.write("\t".join([state, task, reason[:500], actor, ts,
                            receipt or "-"]) + "\n")
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
               receipt=receipt or "-")
