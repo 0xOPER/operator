@@ -5660,4 +5660,17 @@ NEUTERS = [
      '                           and bool(args or call.keywords))\n',
      '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
      '                           and bool(args))\n'),
+    # scanner-2 item 5 (M2-F33 shape 4): match/case parent rebindings and _raw_on_parent unreadable flags
+    ("SP-git-parent-match-as", SP,
+     '        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "parent":\n',
+     '        elif False:\n'),
+    ("SP-git-parent-match-map", SP,
+     '        elif isinstance(node, ast.MatchMapping) and node.rest == "parent":\n',
+     '        elif False:\n'),
+    ("SP-git-parent-raw-flag", SP,
+     '        elif sub_at is None:\n            return False\n',
+     '        elif False:\n            return False\n'),
+    ("SP-git-parent-raw-expr", SP,
+     '        elif not isinstance(e, ast.Name):\n            return False\n',
+     '        elif False:\n            return False\n'),
 ]

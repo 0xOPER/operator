@@ -3796,6 +3796,10 @@ def _parent_rebindings(fn):
                 binds.append((node.lineno, None))
         elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
             binds.append((node.lineno, None))
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "parent":
+            binds.append((node.lineno, None))
+        elif isinstance(node, ast.MatchMapping) and node.rest == "parent":
+            binds.append((node.lineno, None))
     for line, value in binds:
         if isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords and (
                 (isinstance(value.func, ast.Name) and value.func.id == "parent_of")
@@ -4120,10 +4124,14 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
 
 def _raw_on_parent(elts):
     """Whether a literal subprocess argv runs on the run's parent alone: one -C
-    naming `parent` (`parent` itself or `os.path.join(..., 'parent')`), and no
-    second -C, --git-dir, --work-tree or starred unpack."""
+    naming `parent` (`parent` itself or `os.path.join(..., 'parent')`), readable
+    constant flags up to the subcommand word, and no second -C, --git-dir,
+    --work-tree, unreadable expression or starred unpack."""
     c_at = []
+    sub_at = None
     for i, e in enumerate(elts):
+        if i == 0 or (c_at and i == c_at[-1] + 1):
+            continue
         if isinstance(e, ast.Starred):
             return False
         if isinstance(e, ast.Constant) and isinstance(e.value, str):
@@ -4131,13 +4139,23 @@ def _raw_on_parent(elts):
                 c_at.append(i)
             elif e.value.startswith(("-C", "--git-dir", "--work-tree")):
                 return False
-        elif isinstance(e, ast.JoinedStr) and e.values \
-                and isinstance(e.values[0], ast.Constant) \
-                and isinstance(e.values[0].value, str) \
-                and e.values[0].value.startswith(("-C", "--git-dir", "--work-tree")):
+            elif sub_at is None and not e.value.startswith("-"):
+                sub_at = i
+            elif sub_at is None and e.value in (
+                    "-c", "--exec-path", "--namespace", "--super-prefix", "--config-env"):
+                return False
+        elif sub_at is None:
+            return False
+        elif isinstance(e, ast.JoinedStr):
+            if e.values and isinstance(e.values[0], ast.Constant) \
+                    and isinstance(e.values[0].value, str) \
+                    and e.values[0].value.startswith(("-C", "--git-dir", "--work-tree")):
+                return False
+        elif not isinstance(e, ast.Name):
             return False
     return (len(c_at) == 1 and c_at[0] + 1 < len(elts)
-            and _is_parent_arg(elts[c_at[0] + 1]))
+            and _is_parent_arg(elts[c_at[0] + 1])
+            and sub_at is not None and c_at[0] + 1 < sub_at)
 
 
 def selftest():
@@ -5783,10 +5801,35 @@ def selftest():
                  "def leak(attempt):\n"
                  "    spawn_mod.egit(repo=attempt)\n",
                  set(), ()),
+                ("43_parent_match_as",
+                 "def _import_gate(repo, parent):\n"
+                 "    match repo:\n        case parent:\n            egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("44_parent_match_mapping",
+                 "def _import_gate(d, parent):\n"
+                 "    match d:\n        case {'k': 1, **parent}:\n            egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("45_parent_binop_C",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, '-C' + repo, 'status'], env=engine_env())\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("46_parent_var_flag",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    gd = f'--git-dir={repo}'\n"
+                 "    subprocess.run(['git', '-C', parent, gd, 'status'], env=engine_env())\n",
+                 {"_import_gate"}, ("_import_gate",)),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(git_calls_outside(src_p, {"_import_gate"}, ("_import_gate",)) for src_p in (
+                "def _import_gate(xs, parent):\n    match xs:\n        case [a, *parent]:\n"
+                "            egit(parent, 'status')\n",
+                "import subprocess\ndef _import_gate(repo, parent):\n"
+                "    subprocess.run(['git', '-C', parent, 'status', '-C' + repo], env=engine_env())\n",
+                "import subprocess\ndef _import_gate(flag, repo, parent):\n"
+                "    subprocess.run(['git', '-C', parent, f'{flag}={repo}', 'status'], env=engine_env())\n",
+            )), "G-git4 catches MatchStar parent rebindings and unreadable expressions in _raw_on_parent")
             check(git_calls_outside(
                 "def leak(attempt):\n"
                 "    review_mod.sh(['git', '-C', attempt, 'status'])\n"
