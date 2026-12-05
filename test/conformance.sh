@@ -666,6 +666,17 @@ PY
       # worker's own ref updates. The real chain then runs, and nothing may fire
       # on the host; .git is never delivered; the parent never learns the side
       # branch. A control proves the plants the worker wrote are live.
+      # The grant this cell's turn needs is its own, written here: run alone it
+      # must not read what shell-allowed left behind (M2-F28)
+      python3 - "$PROG/team.toml" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1]); t = p.read_text(encoding="utf-8")
+if "\nshell = " not in t:
+    m = re.search(r"^(?:network|write) = \[.*\]\n", t, re.M)
+    assert m, "the cell's team has no grant line to anchor the shell grant"
+    t = t[:m.end()] + 'shell = ["*"]\n' + t[m.end():]
+p.write_text(t, encoding="utf-8")
+PY
       mkdir -p "$D/clone-host"; rm -f "$D/clone-host/HOOK-RAN" "$D/clone-host/CFG-RAN"
       CL_ADAPTERS="$D/clone-adapters"; mkdir -p "$CL_ADAPTERS"
       python3 - "$MANIFEST" "$CC_BYPASS_ADAPTERS/claude-code.toml" "$ADAPTER" "$PROG/team.toml" "$CL_ADAPTERS/$ADAPTER.toml" <<'PY'
