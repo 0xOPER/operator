@@ -202,10 +202,16 @@ PY
     if [ "$rc" = 0 ]; then
       echo "sabotage($name): FAIL (the walk passed against an engine whose $name runs git in the attempt on the host)"
       sed 's/^/    /' "$S/walk.out"; rc_all=1
-    elif grep -q "ran host-side" "$S/walk.out"; then
-      echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
-    elif [ "$name" = sealinside ] && grep -q "the seal jail ran git against" "$S/walk.out"; then
-      echo "sabotage($name): OK (the walk reports a seal whose jail runs git against the worker's tree, by the mark it left in its one writable mount)"
+    elif grep -q "ran host-side\|the seal jail ran git against" "$S/walk.out"; then
+      # a doctored walk fails, and one verdict after its last leg leaves no OK line above it
+      if grep -q "planted-hook-walk: OK" "$S/walk.out"; then
+        echo "sabotage($name): FAIL (the failing walk still printed planted-hook-walk: OK)"
+        sed 's/^/    /' "$S/walk.out"; rc_all=1
+      elif [ "$name" = sealinside ] && grep -q "the seal jail ran git against" "$S/walk.out"; then
+        echo "sabotage($name): OK (the walk reports a seal whose jail runs git against the worker's tree, by the mark it left in its one writable mount)"
+      else
+        echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+      fi
     else
       echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_all=1
     fi
@@ -246,7 +252,13 @@ PY
       echo "sabotage($name): FAIL (the walk passed against an engine whose $name runs git in the attempt on the host)"
       sed 's/^/    /' "$S/walk.out"; rc_m=1
     elif grep -q "ran host-side" "$S/walk.out"; then
-      echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+      # the verdict is printed after every leg: a failing walk carries no OK line (M2-F35)
+      if grep -q "planted-hook-walk: OK" "$S/walk.out"; then
+        echo "sabotage($name): FAIL (the failing walk still printed planted-hook-walk: OK)"
+        sed 's/^/    /' "$S/walk.out"; rc_m=1
+      else
+        echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+      fi
     else
       echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_m=1
     fi
@@ -411,7 +423,6 @@ rm -f -- "$D/host/HOOK-RAN" "$D/host/CFG-RAN"
 fire_control "$ADIR2/repo"
 CTRL_OUT=$(control_proves "$D/host") || fail "the control missed a planted category on the clone: $(printf '%s' "$CTRL_OUT" | tr '\n' ' ')"
 echo "  control: git run in those repositories on the host fires every planted category (the detection is live)"
-echo "planted-hook-walk: OK (neither the chain, nor the engine's own verb, nor the seal of a clone runs git in the attempt; the plants are live)"
 
 walk_review_pack() {
   rm -rf -- "$D/host" && mkdir -p "$D/host"
@@ -438,3 +449,6 @@ walk_panel() {
 
 walk_review_pack
 walk_panel
+
+# the one verdict, after every leg: a printing fail leaves no OK line above it (M2-F35)
+echo "planted-hook-walk: OK (neither the chain, nor the engine's own verb, nor the seal of a clone runs git in the attempt; the plants are live)"

@@ -2753,9 +2753,11 @@ NEUTERS = [
      '    return None\n'),
     ('EN-room-root-real', 'bin/environment.py',
      '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
-     '    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:\n',
+     '    for c in (os.path.normpath(host), os.path.realpath(host)):\n'
+     '        if c in mine:\n',
      '    mine = {os.path.normpath(r) for r in roots}\n'
-     '    if os.path.normpath(host) in mine:\n'),
+     '    for c in (os.path.normpath(host),):\n'
+     '        if c in mine:\n'),
     # the door's review, P3: one deadline for the whole read. The timeout is per recv, so a
     # connection that dribbled a byte at a time held the one serving slot for as long as it
     # liked; every recv now waits for what is left of the bound (arm F3n)
@@ -5601,4 +5603,20 @@ NEUTERS = [
      '            rows.append(((1, order.get(name, 0), name) if name in order else (0, 0, name),\n'
      '                         seat, counts))',
      '            rows.append((os.path.getmtime(adir), seat, counts))'),
+    # M3-F42: a baseline hollow twin that timed out, lacked its runner, died by a
+    # signal or was killed for memory measured nothing, so pin_twin answers None
+    # and the row is named unmeasured, never a red twin (arm P1 in evidence-check)
+    ('CT-pin-twin-unmeasured', CT,
+     '    if (green is False and type(rc) is int and rc != 0\n'
+     '            and not _twin_unmeasured(rc)):',
+     '    if green is False and type(rc) is int and rc != 0:', 'test/evidence-check.py'),
+    # M2-F34: a directory ABOVE a room root binds the rooms with it. One law in
+    # room_refusal serves every caller: the mount and read laws, the seat's ro
+    # path, and spawn's CLI prefix (arm V22e scripts TMPDIR outside the system
+    # trees and asks each)
+    ('EN-room-ancestor', EN,
+     '        for r in mine:\n'
+     '            if in_subtree(r, (c,)):',
+     '        for r in ():\n'
+     '            if in_subtree(r, (c,)):'),
 ]

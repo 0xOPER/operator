@@ -991,15 +991,18 @@ def pin_twin(record):
     hollow_of: the base commit's paths, every file outside the row's oracle emptied):
     TWIN_GREEN when the twin stayed green, TWIN_RED when it ran and the row failed on it,
     None when it did not run or the record is not the engine's shape. A green needs rc 0
-    and a red an rc that is not 0: a record that disagrees with itself is not believed.
-    Unknown is never clean: the row is reviewed-only, and named on every line that
-    shows the evidence (label_of, task_mix)."""
+    and a red an rc that is a verdict of the check itself: a twin that timed out, lacked
+    its runner, died by a signal or was killed for memory measured nothing (_twin_unmeasured,
+    the law judge_twin holds; the M3 verification's F42), as a record that disagrees with
+    itself is not believed. Unknown is never clean: the row is reviewed-only, and named on
+    every line that shows the evidence (label_of, task_mix)."""
     if not isinstance(record, dict):
         return None
     green, rc = record.get("hollow_green"), record.get("hollow_rc")
     if green is True and type(rc) is int and rc == 0:
         return TWIN_GREEN
-    if green is False and type(rc) is int and rc != 0:
+    if (green is False and type(rc) is int and rc != 0
+            and not _twin_unmeasured(rc)):
         return TWIN_RED
     return None
 
