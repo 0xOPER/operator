@@ -5439,4 +5439,11 @@ NEUTERS = [
     ("SP-git-bypass-dunder-import", SP,
      '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
      '                    or False\n'),
+    # hygiene H2c item 1: the last-byte check reads a NUL as unterminated, once per check
+    ("CL-unterm-nul-precheck", CL,
+     '''  [ -s "$LOG" ] && _unterminated "$LOG" \\''',
+     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\'''),
+    ("CL-unterm-nul", CL,
+     '  if [ -s "$LOG" ] && _unterminated "$LOG"; then',
+     '  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then'),
 ]
