@@ -267,16 +267,23 @@ def short_dir():
 
 def room_refusal(host):
     """Why nothing mounts, reads or binds ro one of the engine's own room
-    roots (room_roots), or None when `host` is none of them. The literal and
-    its resolution are both asked, as every fence here asks them: a link to a
-    room root binds the rooms, and a root named through a link is the root. The
-    threat: a seat that could reach a root could reach every seat's socket
-    room (the door's review, question 4)."""
+    roots (room_roots), or anything ABOVE one, or None when `host` is neither.
+    The literal and its resolution are both asked, as every fence here asks
+    them: a link to a room root binds the rooms, and a root named through a
+    link is the root; a directory holding a root binds the rooms with it (the
+    M2 verification's F34). The threat: a seat that could reach a root could
+    reach every seat's socket room (the door's review, question 4)."""
     roots = room_roots()
     mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}
-    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:
-        return (f"{host!r} is the engine's own rooms, where its doors' sockets live: "
-                "name a directory of yours below it")
+    for c in (os.path.normpath(host), os.path.realpath(host)):
+        if c in mine:
+            return (f"{host!r} is the engine's own rooms, where its doors' sockets live: "
+                    "name a directory of yours below it")
+        for r in mine:
+            if in_subtree(r, (c,)):
+                return (f"{host!r} is above the engine's own rooms ({r}), where its doors' "
+                        "sockets live: name a directory of yours beside them, never one that "
+                        "holds them")
     return None
 
 
@@ -2628,6 +2635,47 @@ def selftest():
             check(real_roots() == ("/tmp",), f"V22d a temp dir of / is no room root: {real_roots()}")
         finally:
             tempfile.tempdir = real_tempdir
+        # V22e a room root's ANCESTOR is refused too (the M2 verification's F34): a
+        # recursive bind of the directory holding a root carries the rooms with it,
+        # while a directory beside it is the program's to name. Every caller that
+        # asks room_refusal meets the law: the mount and read laws, the seat's ro
+        # path, and spawn's CLI prefix. The temp dir is scripted outside the
+        # system trees, as the verifier's probe does, so the ancestor exists only
+        # in the law and nothing walks it
+        room_roots_real = room_roots
+        globals()["room_roots"] = lambda: ("/data_probe/op-tmp",)
+        tempfile.tempdir = "/data_probe/op-tmp"
+        try:
+            fix_anc = "is above the engine's own rooms"
+            for anc in ("/data_probe", "/data"):
+                got = room_refusal(anc)
+                check(got is not None and fix_anc in got,
+                      f"V22e an ancestor of a room root is refused: {anc} {got}")
+            got = room_refusal("/data_probe/op-tmp/")
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22e a room root written with a trailing slash is still the root: {got}")
+            got = room_refusal("/data_probe/op-tmp")
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22e the room root itself keeps its own sentence: {got}")
+            got = room_refusal("/data_probe")
+            check(got is not None and fix_anc in got and "/data_probe/op-tmp" in got,
+                  f"V22e an ancestor names the root it holds: {got}")
+            got = mount_refusal("/data_probe", read_roots(prog))
+            check(got is not None and fix_anc in got, f"V22e a mount above a room root refuses: {got}")
+            got = read_refusal("/data_probe", read_roots(prog), walk=False)
+            check(got is not None and fix_anc in got, f"V22e a read above a room root refuses: {got}")
+            import team as team_mod
+            got = team_mod.ro_refusal("/data_probe")
+            check(got is not None and fix_anc in got, f"V22e a seat's ro above a room root refuses: {got}")
+            import spawn as spawn_mod
+            got = spawn_mod.cli_prefix_refusal("/data_probe", prog, walk=False)
+            check(got is not None and fix_anc in got, f"V22e a CLI prefix above a room root refuses: {got}")
+            check(room_refusal("/data_probe/op-tmp/mine") is None
+                  and mount_refusal("/data_probe/op-tmp/mine", read_roots(prog)) is None,
+                  "V22c a directory below a room root stays the program's to name")
+        finally:
+            tempfile.tempdir = real_tempdir
+            globals()["room_roots"] = room_roots_real
 
         # C a contract row's laws
         import contract as contract_mod
