@@ -2705,7 +2705,7 @@ NEUTERS = [
      '        out.append("[reach] read is a list of absolute host directories")\n',
      ''),
     ('EN-read-charter', 'bin/environment.py',
-     '            why = read_refusal(p, read_roots(prog))\n            if why:\n                out.append(f"[reach] read {why}")\n',
+     '            why = read_refusal(p, read_roots(prog), walk=walk)\n            if why:\n                out.append(f"[reach] read {why}")\n',
      '            pass\n'),
     # one path law (M2-F2, M2-F6): the host's own roots are subtrees by whole
     # path segments, on the literal and on the resolved path, and a mount meets
@@ -2791,7 +2791,7 @@ NEUTERS = [
      '        if bad:\n'
      '            raise Finding(f"{prog}/charter.toml: {bad[0]}"\n'),
     ('RC-read-empty', 'bin/environment.py',
-     '            why = read_refusal(p, read_roots(prog))\n',
+     '            why = read_refusal(p, read_roots(prog), walk=walk)\n',
      '            why = None if not p else read_refusal(p, read_roots(prog))\n'),
     # the declarers' lock is waited for on an event and no longer than DECLARED_WAIT, and a
     # declarer that runs out of it is refused, naming the bound and the fix (the door's review,
@@ -2806,7 +2806,7 @@ NEUTERS = [
      '            took = state["took"]\n',
      '            took = state["took"] or True\n'),
     ('TM-read-law', 'bin/team.py',
-     '                why = env_mod.read_refusal(v, env_mod.read_roots(prog))\n'
+     '                why = env_mod.read_refusal(v, env_mod.read_roots(prog), walk=walk)\n'
      '                if why is None and not os.path.isdir(v):\n'
      '                    why = f"{v!r} isn\'t a directory on this host"\n',
      '                why = None\n'),
@@ -5369,4 +5369,115 @@ NEUTERS = [
      'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
      'git -C /w/repo status --short >/dev/null 2>&1\n',
      'test/planted-hook-walk.sh'),
+    # scanner-edges: shell keywords, widened shell wrappers, backtick split and env -S
+    ("SP-git-shell-keywords", SP,
+     '            if w in SHELL_KEYWORDS:\n',
+     '            if False:\n'),
+    ("SP-git-shell-for", SP,
+     '            if w == "for":\n',
+     '            if False:\n'),
+    ("SP-git-shell-wrappers", SP,
+     '            if w in SHELL_WRAPPERS:\n',
+     '            if False:\n'),
+    ("SP-git-shell-backtick", SP,
+     '    for chunk in re.split(r"[;&|()`\\n{}]+", cmd):\n',
+     '    for chunk in re.split(r"[;&|()\\n{}]+", cmd):\n'),
+    ("SP-git-shell-env-split", SP,
+     '                        elif not opt.startswith("--") and "S" in opt:\n',
+     '                        elif False:\n'),
+    # scanner-edges: widened WRAPPER_PROGRAMS, INTERPRETERS and [sys.executable, "-c"]
+    ("SP-git-wrapper-extra", SP,
+     '                    "sudo", "doas", "busybox", "flock", "watch", "strace",\n'
+     '                    "ltrace", "script", "unshare", "arch", "chroot")',
+     '                    )'),
+    ("SP-git-interpreters", SP,
+     '            if prog in INTERPRETERS:\n',
+     '            if False:\n'),
+    ("SP-git-ispy-c", SP,
+     '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
+     '                                 for e in argv.elts[1:]))',
+     '                     )'),
+    # scanner-edges: _parent_rebindings import/from-import, nested def/lambda shadow, with/comp lineno
+    ("SP-git-parent-import", SP,
+     '        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-shadow", SP,
+     '        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-with", SP,
+     '        elif isinstance(node, (ast.With, ast.AsyncWith)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-comp", SP,
+     '        elif isinstance(node, ast.comprehension):\n',
+     '        elif False:\n'),
+    # scanner-edges: env= in a parent-only function
+    ("SP-git-parent-env", SP,
+     '                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))\n',
+     '                or False\n'),
+    ("SP-git-parent-env-dict", SP,
+     '                   and not k.value.startswith("GIT_") for k in node.keys)\n',
+     '                   for k in node.keys)\n'),
+    # scanner-edges: launcher literal git via os.exec* / os.spawn* / os.posix_spawn*
+    ("SP-git-launcher-exec-git", SP,
+     '                             and (os_calls or _os_exec_literal_git(n)))):\n',
+     '                             and os_calls)):\n'),
+    ("SP-git-launcher-spawn-idx", SP,
+     '    idx = 1 if call.func.attr.startswith("spawn") else 0\n',
+     '    idx = 0\n'),
+    # scanner-edges: asyncio.create_subprocess_*, pty.spawn, importlib.import_module / __import__
+    ("SP-git-bypass-asyncio", SP,
+     '                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):\n',
+     '                    and False:\n'),
+    ("SP-git-bypass-pty", SP,
+     '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \\\n'
+     '                    and n.func.attr == "spawn":\n',
+     '                    and False:\n'),
+    ("SP-git-bypass-importlib", SP,
+     '                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)\n'
+     '                     and n.func.value.id == "importlib" and n.func.attr == "import_module")\n',
+     '                    False\n'),
+    ("SP-git-bypass-dunder-import", SP,
+     '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
+     '                    or False\n'),
+    # the literal half of mount_refusal (beside EN-mount-resolved): a link
+    # whose own path is refused and whose target is allowed (arm V20h)
+    ("EN-mount-literal", EN,
+     '    cands = (p, os.path.realpath(p))\n',
+     '    cands = (os.path.realpath(p),)\n'),
+    # M2-F27: READ_ENTRIES raised to 100,000, no walk inside runtime
+    # charter_findings or team.load (walk at validate), each bound read root
+    # walked once on open_read_root's descriptor, and the CLI prefix walked
+    # once per run on (prefix, dev, ino) (arms V20n, R-walk, Q2, R-fd)
+    ("EN-read-entries-budget", EN,
+     'READ_ENTRIES = 100000',
+     'READ_ENTRIES = 20000'),
+    ("EN-charter-runtime-nowalk", EN,
+     'def charter_findings(doc, prog=None, walk=False):',
+     'def charter_findings(doc, prog=None, walk=True):'),
+    ("EN-validate-walk", EN,
+     '        bad = charter_findings(doc, prog, walk=True)',
+     '        bad = charter_findings(doc, prog, walk=False)'),
+    ("TM-load-runtime-nowalk", TM,
+     'def load(prog, walk=False):',
+     'def load(prog, walk=True):'),
+    ("TM-validate-walk", TM,
+     '    doc, seats, contract = load(prog, walk=True)',
+     '    doc, seats, contract = load(prog, walk=False)'),
+    ("SP-read-fd-walk", SP,
+     '            if why is None:\n'
+     '                why = env_mod.read_root_refusal(p, fd)\n',
+     '            if False:\n'
+     '                why = env_mod.read_root_refusal(p, fd)\n'),
+    ("SP-cli-run-once", SP,
+     '        why = _cli_prefix_for_run(cli_dir, meta.get("prog"), attempt)',
+     '        why = cli_prefix_refusal(cli_dir, meta.get("prog"))'),
+    ("SP-cli-run-every-path", SP,
+     '    why = cli_prefix_refusal(prefix, prog, walk=False)\n'
+     '    if why:\n'
+     '        return why',
+     '    why = None'),
+    ("SP-cli-run-ino", SP,
+     '            if (isinstance(doc, dict) and doc.get("prefix") == p\n'
+     '                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):',
+     '            if isinstance(doc, dict) and doc.get("prefix") == p:'),
 ]

@@ -1749,6 +1749,61 @@ def cli_prefix_refusal(prefix, prog=None, homes=None, walk=True):
     return None
 
 
+def _cli_prefix_for_run(prefix, prog, attempt):
+    """The CLI prefix law for one adapter turn (M2-F19, M2-F27): the path law is
+    asked on every turn without walking, and what the prefix holds is walked once
+    per run on (prefix, dev, ino), recorded in the run directory."""
+    why = cli_prefix_refusal(prefix, prog, walk=False)
+    if why:
+        return why
+    p = os.path.normpath(prefix)
+    _, run_dir = _attempt_run(attempt)
+    stamp = (os.path.join(run_dir, ".cli-prefix.json")
+             if run_dir and os.path.isdir(run_dir) else None)
+    st = None
+    if stamp is not None:
+        try:
+            st = os.stat(p, follow_symlinks=False)
+            sfd = os.open(stamp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with os.fdopen(sfd, encoding="utf-8") as sf:
+                    sfd = -1
+                    doc = json.load(sf)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+            if (isinstance(doc, dict) and doc.get("prefix") == p
+                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):
+                return None
+        except (OSError, ValueError):
+            pass
+    why = cli_prefix_refusal(prefix, prog, walk=True)
+    if why:
+        return why
+    if stamp is not None and st is not None:
+        tfd, tmp_s = -1, None
+        try:
+            tfd, tmp_s = tempfile.mkstemp(prefix=".cli-prefix.", dir=run_dir)
+            with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                tfd = -1
+                json.dump({"prefix": p, "dev": st.st_dev, "ino": st.st_ino}, tf, sort_keys=True)
+                tf.write("\n")
+            os.chmod(tmp_s, 0o600)
+            os.replace(tmp_s, stamp)
+        except OSError:
+            if tfd >= 0:
+                try:
+                    os.close(tfd)
+                except OSError:
+                    pass
+            if tmp_s:
+                try:
+                    os.unlink(tmp_s)
+                except OSError:
+                    pass
+    return None
+
+
 def clone_for(attempt, meta):
     """Whether this attempt's worker may write its repository's .git: the writable
     clone (docs/charter.md section 5). A shell-class feature, asked for by the
@@ -2549,7 +2604,7 @@ def cmd_adapter(attempt, timeout):
     if cli_dir:
         if not os.path.isdir(os.path.join(cli_dir, "bin")):
             raise Void(f"OPERATOR_CLI_DIR {cli_dir!r} carries no bin/")
-        why = cli_prefix_refusal(cli_dir, meta.get("prog"))
+        why = _cli_prefix_for_run(cli_dir, meta.get("prog"), attempt)
         if why:
             raise Refused(why)
         extra_binds += ["--ro-bind", cli_dir, "/opt/cli"]
@@ -3555,12 +3610,21 @@ def seal_git_commands(script):
 
 
 WRAPPER_PROGRAMS = ("env", "timeout", "nice", "nohup", "stdbuf", "xargs",
-                    "setsid", "chrt", "ionice", "taskset")
+                    "setsid", "chrt", "ionice", "taskset",
+                    "sudo", "doas", "busybox", "flock", "watch", "strace",
+                    "ltrace", "script", "unshare", "arch", "chroot")
+INTERPRETERS = ("python3", "python", "perl", "ruby", "node",
+                "php", "awk", "gawk", "lua", "tclsh")
+SHELL_KEYWORDS = ("if", "then", "else", "elif", "while", "until", "do", "done",
+                  "{", "}", "eval")
+SHELL_WRAPPERS = ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset",
+                  "sudo", "doas", "busybox", "flock", "watch", "strace", "ltrace",
+                  "script", "unshare", "arch", "chroot")
 
 
 def _shell_runs_git(cmd):
     """Whether a shell command string names git as a command word, even behind
-    VAR=val prefixes, shell builtins or wrapper utilities (M2-F25)."""
+    VAR=val prefixes, shell keywords, builtins or wrapper utilities (M2-F25)."""
     for chunk in re.split(r"[;&|()`\n{}]+", cmd):
         toks = [w.strip("\"'") for w in chunk.split() if w.strip("\"'")]
         while toks:
@@ -3568,12 +3632,38 @@ def _shell_runs_git(cmd):
                 toks.pop(0)
                 continue
             w = os.path.basename(toks[0])
+            if w == "for":
+                toks.pop(0)
+                if toks:
+                    toks.pop(0)
+                if toks and toks[0] == "in":
+                    toks.pop(0)
+                    while toks and toks[0] != "do":
+                        toks.pop(0)
+                continue
+            if w in SHELL_KEYWORDS:
+                toks.pop(0)
+                if w == "eval":
+                    while toks and toks[0] == "--":
+                        toks.pop(0)
+                continue
             if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):
                 toks.pop(0)
                 while toks and toks[0].startswith("-"):
-                    toks.pop(0)
+                    opt = toks.pop(0)
+                    if w == "env":
+                        if opt in ("-u", "-C", "--unset", "--chdir") and toks:
+                            toks.pop(0)
+                        elif opt.startswith("--split-string="):
+                            rest = opt.split("=", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
+                        elif not opt.startswith("--") and "S" in opt:
+                            rest = opt.split("S", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
                 continue
-            if w in ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset"):
+            if w in SHELL_WRAPPERS:
                 if any(os.path.basename(x) == "git" for x in toks[1:]):
                     return True
                 toks = []
@@ -3600,6 +3690,22 @@ def _is_parent_join(node):
 
 def _is_parent_arg(node):
     return (isinstance(node, ast.Name) and node.id == "parent") or _is_parent_join(node)
+
+
+def _safe_parent_env(node):
+    """Whether an `env=` value in a parent-only function cannot carry GIT_*
+    overrides: a call of `engine_env` or `git_env` (bare or module-qualified),
+    or a literal dict with no key beginning `GIT_` (and no unpacked mapping)."""
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if (isinstance(fn, ast.Name) and fn.id in ("engine_env", "git_env")) \
+                or (isinstance(fn, ast.Attribute) and fn.attr in ("engine_env", "git_env")):
+            return True
+        return False
+    if isinstance(node, ast.Dict):
+        return all(isinstance(k, ast.Constant) and isinstance(k.value, str)
+                   and not k.value.startswith("GIT_") for k in node.keys)
+    return False
 
 
 def _target_binds_parent(target, value=None):
@@ -3633,13 +3739,30 @@ def _parent_rebindings(fn):
             hit, val = _target_binds_parent(node.target, val)
             if hit:
                 binds.append((node.lineno, val))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
             hit, _ = _target_binds_parent(node.target)
             if hit:
                 binds.append((node.lineno, None))
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            hit, _ = _target_binds_parent(node.optional_vars)
+        elif isinstance(node, ast.comprehension):
+            hit, _ = _target_binds_parent(node.target)
             if hit:
+                binds.append((node.target.lineno, None))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    hit, _ = _target_binds_parent(item.optional_vars)
+                    if hit:
+                        binds.append((node.lineno, None))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any((a.asname or a.name.split(".")[0]) == "parent" for a in node.names):
+                binds.append((node.lineno, None))
+        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nparams = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+            if node.args.vararg:
+                nparams.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                nparams.add(node.args.kwarg.arg)
+            if "parent" in nparams or getattr(node, "name", None) == "parent":
                 binds.append((node.lineno, None))
         elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
             binds.append((node.lineno, None))
@@ -3703,14 +3826,37 @@ def _module_functions(source):
     return fns
 
 
+def _os_exec_literal_git(call):
+    """Whether an os.exec* / os.spawn* / os.posix_spawn* call names git as its
+    literal path argument: arg 0 for exec* and posix_spawn*, arg 1 for spawn*."""
+    idx = 1 if call.func.attr.startswith("spawn") else 0
+    arg = call.args[idx] if len(call.args) > idx else next(
+        (kw.value for kw in call.keywords if kw.arg in ("path", "file")), None)
+    return (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            and os.path.basename(arg.value) == "git")
+
+
+def _dynamic_import_target(call):
+    """Whether an importlib.import_module / __import__ call targets
+    subprocess, os, asyncio or pty (or an unreadable dynamic name)."""
+    arg = call.args[0] if call.args else next(
+        (kw.value for kw in call.keywords if kw.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return arg.value in ("subprocess", "os", "asyncio", "pty")
+    return True
+
+
 def _bypass_roads(nodes, os_calls=True):
     """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
-    from-importing `subprocess` or `os`, rebinding `subprocess` as a value, or
-    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*` (M2-F25). With
-    `os_calls` false the exec and spawn family is not a road: a launcher hands
-    the OS a program the module does not name, and `os.exec*` is that (the census
-    shim, the door's client). `os.system`, `os.popen` and an alias hide calls from
-    the scan, and stay findings in a launcher too."""
+    from-importing `subprocess` or `os`, rebinding `subprocess` as a value,
+    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*`, or using
+    `asyncio.create_subprocess_*` / `pty.spawn` / dynamic import of `subprocess`
+    or `os` (M2-F25). With `os_calls` false the exec and spawn family is not a
+    road unless its literal path argument names git: a launcher hands the OS a
+    program the module does not name, and `os.exec*` is that (the census shim,
+    the door's client). `os.system`, `os.popen`, aliases and the asyncio/pty/
+    dynamic-import roads hide calls from the scan, and stay findings in a
+    launcher too."""
     lines = []
     attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
@@ -3718,7 +3864,12 @@ def _bypass_roads(nodes, os_calls=True):
             if isinstance(n, ast.Import):
                 if any(a.name in ("subprocess", "os") and a.asname for a in n.names):
                     lines.append(n.lineno)
-            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os"):
+                elif any(a.name in ("asyncio", "pty", "importlib") and a.asname for a in n.names):
+                    lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module == "importlib" \
+                    and any(a.name == "import_module" for a in n.names):
                 lines.append(n.lineno)
             elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
                     and n.id == "subprocess" and id(n) not in attr_bases:
@@ -3726,7 +3877,23 @@ def _bypass_roads(nodes, os_calls=True):
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
                     and (n.func.attr in ("system", "popen")
-                         or (os_calls and n.func.attr.startswith(("exec", "spawn", "posix_spawn")))):
+                         or (n.func.attr.startswith(("exec", "spawn", "posix_spawn"))
+                             and (os_calls or _os_exec_literal_git(n)))):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "asyncio" \
+                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \
+                    and n.func.attr == "spawn":
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and (
+                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                     and n.func.value.id == "importlib" and n.func.attr == "import_module")
+                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == "__import__")) \
+                    and _dynamic_import_target(n):
                 lines.append(n.lineno)
     return lines
 
@@ -3780,6 +3947,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             bad_kw = any(
                 kw.arg is None or kw.arg == "executable"
                 or (kw.arg == "cwd" and fn.name in parent_only)
+                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))
                 or (kw.arg == "shell" and not (isinstance(kw.value, ast.Constant)
                                                and kw.value.value is False))
                 for kw in call.keywords
@@ -3797,6 +3965,11 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     out.append((fn.name, call.lineno))
                 continue
             first = argv.elts[0]
+            # [sys.executable, script, ...] is skipped without scanning the
+            # target script file; needed by compose_brief and review.pack
+            # (compose-fence.py, itself in SEAM_MODULES), egress_start
+            # (egress-proxy.py), and the ruling.py / preflight re-executions.
+            # [sys.executable, "-c", ...] stays a finding (falls through below).
             is_py = (isinstance(first, ast.Attribute) and isinstance(first.value, ast.Name)
                      and first.value.id == "sys" and first.attr == "executable"
                      and not any(isinstance(e, ast.Constant) and e.value == "-c"
@@ -3818,6 +3991,10 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                 continue
             if prog in WRAPPER_PROGRAMS:
                 if fn.name not in allowed or fn.name in parent_only:
+                    out.append((fn.name, call.lineno))
+                continue
+            if prog in INTERPRETERS:
+                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
                     out.append((fn.name, call.lineno))
                 continue
             if prog not in SHELLS:
@@ -5382,10 +5559,155 @@ def selftest():
                  "import subprocess\ndef f(repo):\n"
                  "    subprocess.run(['/bin/sh', 'run.sh'])\n",
                  set(), ()),
+                ("11_sh_keyword_if",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'if git -C /w/repo status; then true; fi'])\n",
+                 set(), ()),
+                ("12_sh_keyword_for",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'for x in a b do git status'])\n",
+                 set(), ()),
+                ("13_sh_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'sudo git -C /w/repo status'])\n",
+                 set(), ()),
+                ("14_sh_backtick",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'echo `git status`'])\n",
+                 set(), ()),
+                ("15_sh_env_split",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', \"env -S'git status'\"])\n",
+                 set(), ()),
+                ("16_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['sudo', 'git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("17_interp_python3",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/usr/bin/python3', '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
+                 set(), ()),
+                ("18_sys_exec_c",
+                 "import sys, subprocess\ndef f(repo):\n"
+                 "    subprocess.run([sys.executable, '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
+                 set(), ()),
+                ("19_parent_import_as",
+                 "def _import_gate(parent):\n"
+                 "    import x as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("20_parent_from_as",
+                 "def _import_gate(parent):\n"
+                 "    from m import y as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("21_parent_nested_def",
+                 "def _import_gate(parent):\n"
+                 "    def inner(parent):\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("22_parent_nested_lambda",
+                 "def _import_gate(parent):\n"
+                 "    fn = lambda parent: egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("23_parent_with_as",
+                 "def _import_gate(parent):\n"
+                 "    with open('/dev/null') as parent:\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("24_parent_env_git_dir",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env={'GIT_DIR': repo})\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("25_parent_env_var",
+                 "import subprocess\ndef _import_gate(parent, e):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env=e)\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("26_launcher_execv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.execv('/usr/bin/git', ['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("27_launcher_spawnv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.spawnv(0, '/usr/bin/git', ['git', 'status'])\n",
+                 set(), ()),
+                ("28_asyncio_subprocess",
+                 "import asyncio\ndef f(repo):\n"
+                 "    asyncio.create_subprocess_exec('git', '-C', repo, 'status')\n",
+                 set(), ()),
+                ("29_pty_spawn",
+                 "import pty\ndef f(repo):\n"
+                 "    pty.spawn(['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("30_importlib_subprocess",
+                 "import importlib\ndef f(repo):\n"
+                 "    importlib.import_module('subprocess').run(['git', 'status'])\n",
+                 set(), ()),
+                ("31_dunder_import_os",
+                 "def f(repo):\n"
+                 "    __import__('os').system('git status')\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(git_calls_outside(src_b, set(), ()) for src_b in (
+                "import asyncio\ndef supervise(repo):\n    asyncio.create_subprocess_shell('git status')\n",
+                "import pty\ndef supervise(repo):\n    pty.spawn(['git', 'status'])\n",
+                "import importlib\ndef supervise(repo):\n    importlib.import_module('os').system('git status')\n",
+                "def supervise(repo):\n    __import__('subprocess').run(['git', 'status'])\n",
+                "import importlib\ndef f(mod):\n    importlib.import_module(mod)\n",
+            )) and not git_calls_outside(
+                "import importlib\ndef f():\n    importlib.import_module('json')\n", set(), ()),
+                "G-git4 catches asyncio/pty/dynamic-import in launchers too and allows benign importlib")
+            check(all(git_calls_outside(
+                f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
+                for stmt in (
+                    "os.execl('git', 'git', 'status')",
+                    "os.posix_spawn('git', ['git', 'status'], {})",
+                )) and not git_calls_outside(
+                "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n", set(), ()),
+                "G-git4 launcher catches literal git exec/spawn/posix_spawn while allowing dynamic execv")
+            check(git_calls_outside(
+                "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
+                {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
+                "G-git4 comprehension binding parent reports line without AttributeError")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef _import_gate(repo, parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in (
+                    "{'GIT_WORK_TREE': repo}",
+                    "{'GIT_INDEX_FILE': repo}",
+                    "{'GIT_CONFIG_COUNT': '1'}",
+                    "{'GIT_CEILING_DIRECTORIES': repo}",
+                    "{**engine_env(), 'GIT_DIR': repo}",
+                )), "G-git4 refuses GIT_* and unpacked env= in parent-only functions")
+            check(all(not git_calls_outside(
+                f"import subprocess\ndef _import_gate(parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in ("engine_env()", "spawn_mod.git_env()", "{'LC_ALL': 'C'}")),
+                "G-git4 accepts engine_env(), module.git_env() and non-GIT_ literal dicts")
+            check(all(_shell_runs_git(c) for c in (
+                "while git status; do sleep 1; done",
+                "for x in a b; do git status; done",
+                "eval 'git -C /w/repo status'",
+                "busybox git status",
+                "flock -w 5 /tmp/l git status",
+                "unshare -r git status",
+                "chroot /r git status",
+                "env -S 'git status'",
+                "env -C /w/repo git status",
+            )), "G-git4 _shell_runs_git catches keywords, new wrappers and env flags")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef f(repo):\n    subprocess.run({argv!r})\n", set(), ())
+                for argv in (
+                    ["busybox", "git", "status"],
+                    ["flock", "-w", "5", "git", "status"],
+                    ["perl", "-e", "system('git status')"],
+                    ["ruby", "-e", "system('git status')"],
+                    ["node", "-e", "require('child_process').execSync('git status')"],
+                    ["php", "-r", "system('git status');"],
+                    ["awk", 'BEGIN { system("git status") }'],
+                    ["python3", "run.py"],
+                )), "G-git4 catches widened wrappers and INTERPRETERS argv heads")
             seal_probe = ("import subprocess\n"
                           "def seal():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n"
                           "def other():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n")
@@ -5999,6 +6321,65 @@ def selftest():
                 except Refused as e:
                     check(want_w in str(e) and "dedicated prefix" in str(e),
                           f"Q2 cmd_adapter refuses {label}: {e}")
+            # (7) M2-F27: the CLI prefix is walked ONCE per run on (prefix, dev, ino),
+            # while the path law (walk=False) still runs on every turn
+            import environment as _env_q2
+            _real_q2_rrr = _env_q2.read_root_refusal
+            _real_q2_sup = globals()["supervise"]
+            _q2_walks = []
+
+            def _spy_q2_rrr(h, fd=None, links=False):
+                _q2_walks.append(h)
+                return _real_q2_rrr(h, fd=fd, links=links)
+
+            globals()["supervise"] = lambda full, *_a, **_kw: dict(rc=0, cost=None, session=None)
+            _env_q2.read_root_refusal = _spy_q2_rrr
+            try:
+                os.environ["OPERATOR_CLI_DIR"] = q2_ded
+                aq2_t2 = build_attempt(rdq2, "w", ["src/**"], "integration/R",
+                                       "q2-cli-2", "impl", progq2, ["w", "r"])
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2, 30)
+                w_turn1 = list(_q2_walks)
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2_t2, 30)
+                w_turn2 = list(_q2_walks)
+                rdq2_b, _, _ = _world(q2_state, "q2-cli-r2", {"src/a.py": "v=1\n"})
+                aq2_r2 = build_attempt(rdq2_b, "w", ["src/**"], "integration/R",
+                                       "q2-cli-r2-1", "impl", progq2, ["w", "r"])
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2_r2, 30)
+                w_run2 = list(_q2_walks)
+                check(w_turn1 == [q2_ded] and w_turn2 == [] and w_run2 == [q2_ded],
+                      f"Q2 CLI prefix walked once per run: t1={w_turn1} t2={w_turn2} run2={w_run2}")
+                # path law still runs on every turn even when .cli-prefix.json matches (prefix, dev, ino)
+                prog_inside = os.path.join(q2_ded, "inside-prog")
+                os.makedirs(prog_inside, exist_ok=True)
+                try:
+                    check(_cli_prefix_for_run(q2_ded, prog_inside, aq2_t2) is not None,
+                          "Q2 cached CLI prefix still enforces per-turn path law")
+                finally:
+                    shutil.rmtree(prog_inside, ignore_errors=True)
+                # replacing the directory at the same path changes st_ino and forces a fresh walk
+                os.rename(q2_ded, q2_ded + ".orig")
+                os.makedirs(os.path.join(q2_ded, "bin"))
+                os.mkfifo(os.path.join(q2_ded, "pipe"))
+                try:
+                    try:
+                        with contextlib_redirect():
+                            cmd_adapter(aq2_t2, 30)
+                        check(False, "Q2 replaced CLI prefix inode holding FIFO must Refuse")
+                    except Refused as e:
+                        check("FIFO" in str(e), f"Q2 inode-swapped CLI prefix re-walks and catches FIFO: {e}")
+                finally:
+                    shutil.rmtree(q2_ded, ignore_errors=True)
+                    os.rename(q2_ded + ".orig", q2_ded)
+            finally:
+                _env_q2.read_root_refusal = _real_q2_rrr
+                globals()["supervise"] = _real_q2_sup
         finally:
             for _k, _v in old_q2.items():
                 if _v is None:
@@ -6523,6 +6904,90 @@ def selftest():
         finally:
             with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
                 f.write(charter_keep)
+        # M2-F27: each bound read root is walked ONCE per turn on open_read_root's
+        # descriptor, a seat with no read grant walks zero roots, and a [reach].read
+        # root past READ_ENTRIES refuses only the seat's bind (naming the fix),
+        # never blocking load_team or another seat's turn
+        import environment as _env_f27
+        rd_over = os.path.join(rd_ds, "over")
+        os.makedirs(rd_over, exist_ok=True)
+        for _oi in range(5):
+            with open(os.path.join(rd_over, f"o{_oi}.txt"), "w") as f:
+                f.write("o\n")
+        with open(os.path.join(rd_prog, "roles", "other.md"), "w") as f:
+            f.write("---\nname: other\ndescription: d\n---\nb\n")
+        with open(os.path.join(rd_prog, "charter.toml"), "rb") as f:
+            _ch_f27 = f.read()
+        with open(os.path.join(rd_prog, "team.toml"), "rb") as f:
+            _tm_f27 = f.read()
+        _real_f27_rrr = _env_f27.read_root_refusal
+        _real_f27_sup = globals()["supervise"]
+        _real_f27_bud = _env_f27.READ_ENTRIES
+        _f27_walks = []
+
+        def _spy_f27_rrr(h, fd=None, links=False):
+            _f27_walks.append((h, fd is not None))
+            return _real_f27_rrr(h, fd=fd, links=links)
+
+        _keep_cli_f27 = os.environ.get("OPERATOR_CLI_DIR")
+        _keep_brk_f27 = os.environ.get("OPERATOR_BROKER")
+        os.environ.pop("OPERATOR_CLI_DIR", None)
+        os.environ.pop("OPERATOR_BROKER", None)
+        _env_f27.read_root_refusal = _spy_f27_rrr
+        globals()["supervise"] = lambda full, *_a, **_kw: dict(rc=0, cost=None, session=None)
+        try:
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write(f'schema = 1\nname = "st"\n\n[reach]\nread = ["{rd_x}", "{rd_y}"]\n')
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 2\n'
+                        '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        f'read = ["{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n'
+                        '[seat.other]\nrole = "roles/other.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        '[seat.other.budget]\nusd = 12.0\n')
+            a_f27_other = build_attempt(rd_run, "other", ["src/**"], "integration/R",
+                                        "f27-other", "t1", rd_prog, ["w", "other"])
+            a_f27_w = build_attempt(rd_run, "w", ["src/**"], "integration/R",
+                                    "f27-w", "t1", rd_prog, ["w", "other"])
+            _f27_walks.clear()
+            with contextlib_redirect():
+                rc_f27_o = cmd_adapter(a_f27_other, 30)
+            w_other = list(_f27_walks)
+            _f27_walks.clear()
+            with contextlib_redirect():
+                rc_f27_w = cmd_adapter(a_f27_w, 30)
+            w_bound = list(_f27_walks)
+            check(rc_f27_o == 0 and w_other == [] and rc_f27_w == 0 and w_bound == [(rd_x, True)],
+                  f"R-fd M2-F27 zero walks without read and one fd-walk for bound root: other={w_other} w={w_bound}")
+            _env_f27.READ_ENTRIES = 2
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write(f'schema = 1\nname = "st"\n\n[reach]\nread = ["{rd_over}", "{rd_x}"]\n')
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 2\n'
+                        '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        f'read = ["{rd_over}", "{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n'
+                        '[seat.other]\nrole = "roles/other.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        '[seat.other.budget]\nusd = 12.0\n')
+            with contextlib_redirect():
+                rc_f27_o2 = cmd_adapter(a_f27_other, 30)
+            r_small_ok = read_jail(read=[rd_x])
+            r_over_bad = read_jail(read=[rd_over])
+            check(rc_f27_o2 == 0 and isinstance(r_small_ok, list)
+                  and isinstance(r_over_bad, str) and "smaller dataset" in r_over_bad,
+                  f"R-fd M2-F27 over-budget root refuses seat's bind naming fix, never program: "
+                  f"other_rc={rc_f27_o2} small={type(r_small_ok).__name__} over={str(r_over_bad)[:180]}")
+        finally:
+            _env_f27.READ_ENTRIES = _real_f27_bud
+            _env_f27.read_root_refusal = _real_f27_rrr
+            globals()["supervise"] = _real_f27_sup
+            if _keep_cli_f27 is not None:
+                os.environ["OPERATOR_CLI_DIR"] = _keep_cli_f27
+            if _keep_brk_f27 is not None:
+                os.environ["OPERATOR_BROKER"] = _keep_brk_f27
+            with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
+                f.write(_ch_f27)
+            with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
+                f.write(_tm_f27)
+            os.unlink(os.path.join(rd_prog, "roles", "other.md"))
         with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
             f.write('schema = 2\nname = "stub"\ntested_classes = ["write"]\nargv = ["true"]\n')
         r_jail = read_jail(read=[rd_x])
