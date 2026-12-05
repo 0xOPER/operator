@@ -5489,4 +5489,27 @@ NEUTERS = [
     ("EN-mount-default-roots", EN,
      '    if roots is None:\n        roots = extra_roots()\n',
      '    if roots is None:\n        roots = ()\n'),
+    # question 5: legacy ro keeps its team.toml authority rule and meets read's
+    # host-safety fence -- /boot, /lib32 and /snap in JAIL_OWNED, mount_refusal
+    # and validate-time walk in ro_refusal, and --ro-bind-fd + fd walk in
+    # ro_binds (arms F1c, R-ro, R-recheck)
+    ("TM-jail-owned-boot", TM,
+     'JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib32",\n'
+     '              "/lib64", "/sbin", "/boot", "/snap", "/tmp", "/run", "/var", "/w",\n'
+     '              "/work", "/engine", "/env", "/prog", "/opt", "/root")',
+     'JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib",\n'
+     '              "/lib64", "/sbin", "/tmp", "/run", "/var", "/w",\n'
+     '              "/work", "/engine", "/env", "/prog", "/opt", "/root")'),
+    ("TM-ro-mountlaw", TM,
+     '    why = env_mod.mount_refusal(v, roots, homes)\n',
+     '    why = None\n'),
+    ("TM-ro-walk", TM,
+     '    if walk and os.path.isdir(p):\n',
+     '    if False:\n'),
+    ("SP-ro-fd", SP,
+     '            binds += ["--ro-bind-fd", str(fd), p]\n',
+     '            binds += ["--ro-bind", p, p]\n'),
+    ("SP-ro-fd-walk", SP,
+     '            held = env_mod.read_root_refusal(p, fd)\n',
+     '            held = None\n'),
 ]
