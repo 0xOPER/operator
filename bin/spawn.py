@@ -3897,13 +3897,17 @@ NO_GIT_MODULES = {
     "bin/lib/run-adapter.sh": "the adapter wrapper: execs the adapter argv it is handed, never git",
     "bin/operator.sh": "the operator's whole CLI over bin/*.py: it runs the modules, never git",
 }
-ENGINE_GIT_MODULES_MIN = 31      # bin/*.py and bin/lib/*.py: a broken walk is loud
+# The floor is the dicts' own count of Python keys, never a hand count: a walk that
+# loses even one module the roster names is loud.
+ENGINE_GIT_MODULES_MIN = len({rel for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES)
+                              if rel.endswith(".py")})
 GIT_FREE_MODULES = tuple(sorted(NO_GIT_MODULES))
 
 
 def scanned_modules():
     """The Python modules under bin/ and bin/lib/, found on disk, never by import; a
-    broken walk returns fewer than ENGINE_GIT_MODULES_MIN and the selftest says so."""
+    broken walk returns fewer than ENGINE_GIT_MODULES_MIN (the dicts' own Python keys)
+    and the selftest says so."""
     mods = []
     for d in ("bin", "bin/lib"):
         with os.scandir(os.path.join(ROOT, d)) as it:
@@ -4311,12 +4315,10 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     continue
                 if isinstance(body[script_at], ast.Starred) or \
                         not _script_names_scanned(body[script_at], here):
-                    # an unreadable script is an unscanned one; the suites keep their
-                    # freedom where item 10 gives it to them (they start scratch
-                    # helpers they wrote themselves)
-                    if fn.name in ("selftest", "first_level"):
-                        continue
-                    if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+                    # an unreadable script is an unscanned one: a finding in every
+                    # function but the suites', which start scratch helpers they wrote
+                    # themselves (item 3 clause 4 of the ruling; item 10's exemption)
+                    if fn.name not in ("selftest", "first_level"):
                         out.append((fn.name, call.lineno))
                 continue
             if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
@@ -5807,10 +5809,6 @@ def selftest():
             check(roster_stale({"bin/m9.py": "def fine():\n    pass\n"},
                                {"bin/m9.py": (("fine",), (), ())}) == [("bin/m9.py", "fine")],
                   "G-git6 a stale allowed entry is named")
-            check("bin/no-such-module.py" not in dict.fromkeys(
-                      list(SEAM_MODULES) + list(NO_GIT_MODULES))
-                  and not os.path.isfile(os.path.join(ROOT, "bin/no-such-module.py")),
-                  "G-git6 a key that names no file fails the file check")
             check(roster_key_missing({"bin/invented.py": ((), (), ())}) == ["bin/invented.py"],
                   "G-git6 a key with no file behind it is named")
             # a no-git module is read with the empty list, so a leak in one is a finding,
@@ -6202,7 +6200,15 @@ def selftest():
                       {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 3)]
                   and not git_calls_outside(
                       "import sys\ndef f(repo):\n    subprocess.run([sys.executable, me, 'x'])\n",
-                      {"f"}, (), here="bin/f.py"),
+                      {"f"}, (), here="bin/f.py")
+                  and git_calls_outside(
+                      "import sys\ndef f(repo):\n"
+                      "    subprocess.run([sys.executable, 'profiles/x.py'])\n",
+                      {"f"}, ())
+                  and git_calls_outside(
+                      "import sys, os\ndef f(repo):\n"
+                      "    subprocess.run([sys.executable, os.path.join(ROOT, 'docs', 'x.py')])\n",
+                      {"f"}, ()),
                   "G-git4 refuses a script element it cannot resolve to a scanned file")
             check(not git_calls_outside(
                 "import sys, os\ndef f(repo):\n"
