@@ -3816,13 +3816,30 @@ def _parent_rebindings(fn):
 
 
 # Every post-worker module (M2-F14): (allowed, parent_only, launchers).
+# contract.py, derive.py and ruling.py run host git after a worker's turn, on
+# engine-owned repositories alone (the contract repository, the ruling core, a scratch
+# clone the engine made); the promote gate asks only the run's parent (M2-F14, the seam
+# scope decision of 2026-12-05). `sh` in each is a launcher: it hands one argv to
+# run_with_git or to subprocess unread, and what a caller gives it is read at the
+# caller's line.
+GIT_FUNCTIONS_CONTRACT = ("_apply_candidate_diff", "_cli_pin", "_git_ls_entries", "_is_git_repo",
+                          "_pg_try", "_step_parent_of", "_verify_expect_base_fail", "changed_source",
+                          "evaluate", "evaluate_task_machine_rows", "export_commit", "ft_commit",
+                          "gate_task_green", "git", "git_check", "mf_commit", "p_commit",
+                          "plan_cli", "record", "record_setup", "resolve", "results_for",
+                          "rt_commit", "run_check", "run_verb",
+                          "selftest", "first_level")
+GIT_PARENT_FUNCTIONS_CONTRACT = ("gate_task_green",)
+GIT_FUNCTIONS_DERIVE = ("_commit_all", "_git", "git", "hollow_twin", "read", "repo_of",
+                        "tree_of", "selftest", "first_level")
+GIT_FUNCTIONS_RULING = ("closure_of", "core_state", "selftest")
 SEAM_MODULES = {
     "bin/spawn.py": (GIT_FUNCTIONS, GIT_PARENT_FUNCTIONS, LAUNCHER_FUNCTIONS),
     "bin/review.py": (("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
                        "selftest", "first_level"),
                       ("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch"),
                       ("sh",)),
-    "bin/panel.py": (("attempt_cards", "selftest"), ("attempt_cards",),
+    "bin/panel.py": (("attempt_cards",), ("attempt_cards",),
                      ("_cli", "census_view", "_verb")),
     "bin/run.py": (("cmd_start", "task_states", "_drive", "selftest", "first_level"),
                    ("cmd_start", "task_states", "_drive"),
@@ -3831,15 +3848,108 @@ SEAM_MODULES = {
     # through env_mod.sh(argv), and census.run_shim execs the real CLI it censused
     "bin/ctl.py": (("selftest", "first_level"), (), ("_client", "main", "_record")),
     "bin/census.py": (("selftest",), (), ("run_shim",)),
-    "bin/compose-fence.py": (("selftest",), (), ()),
+    "bin/compose-fence.py": ((), (), ()),
     "bin/memory.py": ((), (), ()),
+    # the three that run host git after a worker's turn, on engine-owned repositories
+    # alone: the contract repository, the ruling core, a scratch clone the engine made
+    "bin/contract.py": (GIT_FUNCTIONS_CONTRACT, GIT_PARENT_FUNCTIONS_CONTRACT, ("sh",)),
+    "bin/derive.py": (GIT_FUNCTIONS_DERIVE, (), ("sh",)),
+    "bin/ruling.py": (GIT_FUNCTIONS_RULING, (), ("sh",)),
+    # modules that run no git a law allows, but whose argv is assembled before it reaches
+    # a declared launcher or a fixture: the scan reads them, the launchers carry the why
+    "bin/check.py": (("run_checks", "selftest"), (), ("probe_binary",)),
+    "bin/demo.py": (("scenario",), (), ("_network_leg",)),
+    "bin/environment.py": (("_signed_world", "selftest", "first_level"), (),
+                           ("sh", "runtime_sh", "memory_kill", "run_env", "receipt", "reap_row",
+                            "static_busybox", "scratch_image", "state_of")),
+    "bin/fixtures.py": (("scenario",), (), ()),
+    "bin/init.py": (("selftest",), (), ()),
+    "bin/lib/jail.py": (("run_with_git",), (), ("run_capped",)),
+    "bin/reach.py": (("selftest",), (), ("_store", "cl_record", "cl_verify")),
+    "bin/team.py": (("_git", "cmd_validate", "selftest"), (), ("sh",)),
+    "bin/wire.py": (("pump", "selftest"), (), ("sh",)),
 }
+
+# Every other Python module of the engine, and every non-Python executable under
+# bin/: a claim the scan checks, never an exemption. Each is read by scanned_modules()
+# and scanned with an empty allowed list (git_calls_outside(src, (), ())), so any git
+# call, any wrapper around a literal git argv and any subprocess road is a finding;
+# the selftest refuses a key that names no file and a module in neither dict.
+NO_GIT_MODULES = {
+    "bin/audit-hook.py": "a Claude Code PreToolUse hook: it rewrites a tool call, never runs a program",
+    "bin/broker.py": "the credential broker between a worker's client and the upstream: HTTP on its own socket, no program",
+    "bin/egress-proxy.py": "the network door of a worker's jail: TLS and HTTP through one socket, no program",
+    "bin/lib/op-ctl.py": "the door's client inside a jail: one socket, one JSON answer, no program",
+    "bin/lib/op-env.py": "the environment door's client inside a jail: one socket, one JSON answer, no program",
+    "bin/lib/pytest-guard.py": "the pytest guard a contract row runs inside its jail: it counts tests and pins their nodes, never git",
+    "bin/lib/stub-adapter.py": "the stub adapter a fixture jail runs: one fixed answer, never git",
+    "bin/lint-spawn.py": "the static lint of spawn.py's source text: files read, no program",
+    "bin/rules.py": "the rules page a person reads: text out, no program",
+    "bin/skills.py": "the skills a seat carries: files read and copied, no program",
+    "bin/tool-fence-hook.py": "a Claude Code PostToolUse hook: it reads a tool call and may refuse it, never git",
+    "bin/untrusted-span-fence.py": "a Claude Code PostToolUse hook: it rewrites spans of an answer, never git",
+    "bin/upstream.py": "the loopback origin a fixture broker points at: it runs no git",
+    # non-Python executables: the scan reads Python, so the selftest greps each for a git word
+    "bin/approvals": "a bash receipt formatter over text files it is handed, not a program runner",
+    "bin/call-log.sh": "the hash-chained call log: it records the command it is handed and never names git itself",
+    "bin/lib/op-ctl.sh": "the door client's shim: one exec of bin/lib/op-ctl.py",
+    "bin/lib/paths": "where OPERATOR keeps its state, sourced by the shell scripts: variables only",
+    "bin/lib/run-adapter.sh": "the adapter wrapper: execs the adapter argv it is handed, never git",
+    "bin/operator.sh": "the operator's whole CLI over bin/*.py: it runs the modules, never git",
+}
+ENGINE_GIT_MODULES_MIN = 31      # bin/*.py and bin/lib/*.py: a broken walk is loud
+GIT_FREE_MODULES = tuple(sorted(NO_GIT_MODULES))
+
+
+def scanned_modules():
+    """The Python modules under bin/ and bin/lib/, found on disk, never by import; a
+    broken walk returns fewer than ENGINE_GIT_MODULES_MIN and the selftest says so."""
+    mods = []
+    for d in ("bin", "bin/lib"):
+        with os.scandir(os.path.join(ROOT, d)) as it:
+            for e in it:
+                if e.is_file() and e.name.endswith(".py"):
+                    mods.append(f"{d}/{e.name}")
+    return sorted(mods)
+
+
+def roster_gaps(mods, seam=SEAM_MODULES, nogit=NO_GIT_MODULES):
+    """Modules in neither dict: the completeness claim, checked and never trusted."""
+    return [rel for rel in mods if rel not in seam and rel not in nogit]
+
+
+def roster_stale(sources, seam=SEAM_MODULES):
+    """Entries a SEAM list names that the scan cannot see: an `allowed` function with no
+    git call at all (a stale entry, bar the two suite names every module may carry) and
+    a `parent_only` name that is not also `allowed`."""
+    out = []
+    for rel, (allowed, parent_only, _l) in seam.items():
+        if rel not in sources:
+            continue
+        trip = {fn for fn, _ in git_calls_outside(sources[rel], (), ())}
+        out += [(rel, n) for n in allowed if n not in trip and n not in ("selftest", "first_level")]
+        out += [(rel, n) for n in parent_only if n not in allowed]
+    return out
+
+
+def script_git_words(pairs):
+    """Lines of non-Python executables that name git as a command word: the one road a
+    file the scan cannot read could carry."""
+    out = []
+    for rel, text in pairs:
+        for i, ln in enumerate(text.splitlines(), 1):
+            if re.search(r"(^|[\s;&|(])git(\s|$)", ln):
+                out.append((rel, i))
+    return out
 
 
 def seam_stray(sources=None):
-    """Every stray git or dynamic-subprocess call across all post-worker modules."""
+    """Every stray git or dynamic-subprocess call across every module: a SEAM module
+    with its own lists, a NO_GIT module with the empty list. `sources` supplies the
+    text of named modules (an injected leak) in place of the file on disk."""
     out = []
-    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():
+    for rel in scanned_modules():
+        allowed, parent_only, launchers = SEAM_MODULES.get(rel, ((), (), ()))
         if sources is not None and rel in sources:
             src = sources[rel]
         else:
@@ -4137,12 +4247,16 @@ def _raw_on_parent(elts):
         if isinstance(e, ast.Constant) and isinstance(e.value, str):
             if e.value == "-C":
                 c_at.append(i)
-            elif e.value.startswith(("-C", "--git-dir", "--work-tree")):
+            elif e.value.startswith("-C") or e.value.startswith(("--git-dir", "--work-tree")):
                 return False
             elif sub_at is None and not e.value.startswith("-"):
                 sub_at = i
-            elif sub_at is None and e.value in (
-                    "-c", "--exec-path", "--namespace", "--super-prefix", "--config-env"):
+            elif sub_at is None and (
+                    e.value in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env")
+                    or e.value.startswith(("--exec-path=", "--namespace=", "--super-prefix=",
+                                           "--config-env="))):
+                # the attached forms redirect git as the detached ones do: --exec-path=<dir>
+                # makes git run <dir>/git-<subcommand>, code of the operator's choosing
                 return False
         elif sub_at is None:
             return False
@@ -5532,6 +5646,50 @@ def selftest():
             stray_all = seam_stray()
             check(not stray_all,
                   f"G-git5 every post-worker module runs git only where SEAM_MODULES says: {stray_all[:4]}")
+            # G-git6 item 9: the roster is a checked claim. Every module under bin/ and
+            # bin/lib/ is in SEAM_MODULES or in NO_GIT_MODULES, every key names a file,
+            # no allowed entry is stale, and the walk finds them on disk (never by import)
+            mods9 = scanned_modules()
+            check(len(mods9) >= ENGINE_GIT_MODULES_MIN,
+                  f"G-git6 the module walk reads bin/*.py and bin/lib/*.py: {len(mods9)}")
+            check(not roster_gaps(mods9),
+                  f"G-git6 every module is in one dict: {roster_gaps(mods9)}")
+            check(all(os.path.isfile(os.path.join(ROOT, rel))
+                      for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES)),
+                  f"G-git6 every dict key names a file: "
+                  f"{[rel for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES) if not os.path.isfile(os.path.join(ROOT, rel))]}")
+            seam_src9 = {}
+            for rel9 in SEAM_MODULES:
+                with open(os.path.join(ROOT, rel9), encoding="utf-8") as f9:
+                    seam_src9[rel9] = f9.read()
+            check(not roster_stale(seam_src9),
+                  f"G-git6 no allowed entry is stale: {roster_stale(seam_src9)[:4]}")
+            # controls: each of the four ways the checks can fail is seen once
+            check(roster_gaps(mods9 + ["bin/invented.py"]) == ["bin/invented.py"],
+                  "G-git6 a module in neither dict is named by the completeness check")
+            check(roster_stale({"bin/m9.py": "def fine():\n    pass\n"},
+                               {"bin/m9.py": (("fine",), (), ())}) == [("bin/m9.py", "fine")],
+                  "G-git6 a stale allowed entry is named")
+            check("bin/no-such-module.py" not in dict.fromkeys(
+                      list(SEAM_MODULES) + list(NO_GIT_MODULES))
+                  and not os.path.isfile(os.path.join(ROOT, "bin/no-such-module.py")),
+                  "G-git6 a key that names no file fails the file check")
+            grown = ("import subprocess\ndef grown(repo):\n"
+                     "    subprocess.run(['git', '-C', repo, 'status'])\n")
+            check(git_calls_outside(grown, (), ()) == [("grown", 3)],
+                  "G-git6 a no-git module that grows a git call is a finding")
+            # G-git6 non-Python executables under bin/: the scan reads Python, so each
+            # named one is grepped here for a git command word
+            scripts9 = [rel for rel in NO_GIT_MODULES
+                        if rel.endswith(".sh") or rel in ("bin/approvals", "bin/lib/paths")]
+            pairs9 = []
+            for rel9 in scripts9:
+                with open(os.path.join(ROOT, rel9), encoding="utf-8") as f9:
+                    pairs9.append((rel9, f9.read()))
+            check(not script_git_words(pairs9),
+                  f"G-git6 no non-Python executable under bin/ names git: {script_git_words(pairs9)[:4]}")
+            check(script_git_words([("x.sh", "if x; then git status; fi\n")]) == [("x.sh", 1)],
+                  "G-git6 a script that grows a git word is seen")
             # G-git5 control: a stray git call in any post-worker module (via sh,
             # module-qualified egit_ok, raw subprocess, or inside a class method) is seen
             other_mods = ("bin/review.py", "bin/panel.py", "bin/run.py", "bin/ctl.py",
@@ -5830,6 +5988,20 @@ def selftest():
                 "import subprocess\ndef _import_gate(flag, repo, parent):\n"
                 "    subprocess.run(['git', '-C', parent, f'{flag}={repo}', 'status'], env=engine_env())\n",
             )), "G-git4 catches MatchStar parent rebindings and unreadable expressions in _raw_on_parent")
+            # scanner-2 item 9, the ruling's section 4: the attached forms of git's
+            # redirecting flags are refused as the detached ones are
+            check(all(git_calls_outside(
+                f"import subprocess\ndef _import_gate(repo, parent):\n"
+                f"    subprocess.run(['git', '-C', parent, {flag!r}, 'status'], env=engine_env())\n",
+                {"_import_gate"}, ("_import_gate",))
+                for flag in ("--exec-path=/e", "--namespace=n", "--super-prefix=p",
+                             "--config-env=k=v"))
+                and not git_calls_outside(
+                    "import subprocess\ndef _import_gate(parent):\n"
+                    "    subprocess.run(['git', '-C', parent, 'status'], env=engine_env())\n",
+                    {"_import_gate"}, ("_import_gate",)),
+                "G-git4 refuses the attached forms of --exec-path, --namespace, "
+                "--super-prefix and --config-env in a parent-only function")
             check(git_calls_outside(
                 "def leak(attempt):\n"
                 "    review_mod.sh(['git', '-C', attempt, 'status'])\n"

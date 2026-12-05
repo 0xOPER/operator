@@ -5673,4 +5673,34 @@ NEUTERS = [
     ("SP-git-parent-raw-expr", SP,
      '        elif not isinstance(e, ast.Name):\n            return False\n',
      '        elif False:\n            return False\n'),
+    # scanner-2 item 9 (the seam scope decision of 2026-12-05): every module scanned,
+    # the roster a checked claim, and the attached forms of git's redirecting flags
+    ("SP-seam-roster", SP,
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py"):\n'
+     '                    mods.append(f"{d}/{e.name}")\n',
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py") and e.name != "memory.py":\n'
+     '                    mods.append(f"{d}/{e.name}")\n'),
+    ("SP-seam-every-module", SP,
+     '    return [rel for rel in mods if rel not in seam and rel not in nogit]\n',
+     '    return [rel for rel in mods if rel not in nogit]\n'),
+    ("SP-seam-key-file", SP,
+     '            check(all(os.path.isfile(os.path.join(ROOT, rel))\n'
+     '                      for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES)),\n',
+     '            check(True,\n'),
+    ("SP-seam-stale", SP,
+     '        out += [(rel, n) for n in allowed if n not in trip and n not in ("selftest", "first_level")]\n',
+     '        out += []\n'),
+    ("SP-seam-nogit-scan", SP,
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, ((), (), ()))\n',
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, (("_leak",), (), ()))\n'),
+    ("SP-seam-script-git", SP,
+     '            if re.search(r"(^|[\\s;&|(])git(\\s|$)", ln):\n',
+     '            if False:\n'),
+    ("SP-git-raw-attached", SP,
+     '            elif sub_at is None and (\n'
+     '                    e.value in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env")\n'
+     '                    or e.value.startswith(("--exec-path=", "--namespace=", "--super-prefix=",\n'
+     '                                           "--config-env="))):\n',
+     '            elif sub_at is None and e.value in (\n'
+     '                    "-c", "--exec-path", "--namespace", "--super-prefix", "--config-env"):\n'),
 ]
