@@ -5644,4 +5644,20 @@ NEUTERS = [
     ("SP-git-scope-nested", SP,
      '            (base_allowed, base_parent_only, base_launchers) if top else ((), (), ())\n',
      '            (base_allowed, base_parent_only, base_launchers)\n'),
+    # scanner-2 item 4 (M2-F33 shape 3): module-qualified sh/helpers and argv=/repo= keywords
+    ("SP-git-mod-sh", SP,
+     '                      or (isinstance(head, ast.Attribute) and head.attr == "sh"))\n',
+     '                      or False)\n'),
+    ("SP-git-helper-extra", SP,
+     'GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree", "git", "_git")\n',
+     'GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree")\n'),
+    ("SP-git-kwarg-argv", SP,
+     '            if argv is None:\n'
+     '                argv = next((kw.value for kw in call.keywords if kw.arg == "argv"), None)\n',
+     '            pass\n'),
+    ("SP-git-attr-helper-kw", SP,
+     '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
+     '                           and bool(args or call.keywords))\n',
+     '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
+     '                           and bool(args))\n'),
 ]

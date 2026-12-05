@@ -3601,7 +3601,7 @@ GIT_PARENT_FUNCTIONS = ("compose_brief", "_tree_read", "check_tree", "_import_ga
 # and the two wrappers whose parameters let any caller read any repository (M2-F10:
 # `_tree_read(repo, ...)` from `collect` used to report nothing, and `check_tree` is
 # the same road one step up).
-GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree")
+GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree", "git", "_git")
 # The one shell string a function outside GIT_FUNCTIONS may hand a shell: the seal's
 # own script, whose git subcommands are a closed list (SEAL_GIT_COMMANDS, arm G-git3).
 SHELL_SCRIPTS_TRUSTED = {"seal": "SEAL_SCRIPT"}
@@ -3823,9 +3823,9 @@ SEAM_MODULES = {
     "bin/run.py": (("cmd_start", "task_states", "_drive", "selftest", "first_level"),
                    ("cmd_start", "task_states", "_drive"),
                    ("_operator_brief", "_managed_broker", "_page")),
-    # ctl.main hands the verb to the one client and census.run_shim to the real CLI it
-    # censused: both through os.execv, a road the scan reads since WP-Q2's second turn
-    "bin/ctl.py": (("selftest", "first_level"), (), ("_client", "main")),
+    # ctl.main hands the verb to the one client, Door._record logs a call-log row
+    # through env_mod.sh(argv), and census.run_shim execs the real CLI it censused
+    "bin/ctl.py": (("selftest", "first_level"), (), ("_client", "main", "_record")),
     "bin/census.py": (("selftest",), (), ("run_shim",)),
     "bin/compose-fence.py": (("selftest",), (), ()),
     "bin/memory.py": ((), (), ()),
@@ -3998,11 +3998,14 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                 continue
             head, args = call.func, call.args
             helper = isinstance(head, ast.Name) and head.id in GIT_HELPERS
-            attr_helper = isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS and bool(args)
+            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS
+                           and bool(args or call.keywords))
             helper = helper or attr_helper
             on_subprocess = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
                              and head.value.id == "subprocess")
-            on_sh = isinstance(head, ast.Name) and head.id == "sh" and bool(args)
+            on_sh = (((isinstance(head, ast.Name) and head.id == "sh")
+                      or (isinstance(head, ast.Attribute) and head.attr == "sh"))
+                     and bool(args or call.keywords))
             on_rwg = ((isinstance(head, ast.Name) and head.id == "run_with_git")
                       or (isinstance(head, ast.Attribute) and head.attr == "run_with_git"))
             if not (helper or on_subprocess or on_sh or on_rwg):
@@ -4019,9 +4022,14 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                         out.append((f"{fn.name}:{ast.unparse(head)}", call.lineno))
                 continue
             if helper:
+                repo_arg = args[0] if args else next(
+                    (kw.value for kw in call.keywords if kw.arg == "repo"), None)
                 if fn.name not in allowed:
                     out.append((fn.name, call.lineno))
-                elif fn.name in parent_only and not (bool(args) and _is_parent_arg(args[0])):
+                elif fn.name in parent_only and (
+                        repo_arg is None or not _is_parent_arg(repo_arg)
+                        or any(kw.arg is None or (kw.arg == "repo" and not _is_parent_arg(kw.value))
+                               for kw in call.keywords)):
                     out.append((fn.name, call.lineno))
                 continue
             bad_kw = any(
@@ -4037,6 +4045,8 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     out.append((fn.name, call.lineno))
                 continue
             argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
+            if argv is None:
+                argv = next((kw.value for kw in call.keywords if kw.arg == "argv"), None)
             if not (isinstance(argv, (ast.List, ast.Tuple)) and argv.elts):
                 # an argv built elsewhere: unreadable here
                 if fn.name in parent_only and fn.name in allowed:
@@ -5757,10 +5767,43 @@ def selftest():
                  "    def gfn(attempt):\n"
                  "        subprocess.run(['git', '-C', attempt, 'status'])\n",
                  set(), ()),
+                ("39_mod_sh",
+                 "def leak(attempt):\n"
+                 "    review_mod.sh(['/bin/sh', '-c', 'git status'])\n",
+                 set(), ()),
+                ("40_mod_git_helper",
+                 "def leak(attempt):\n"
+                 "    contract_mod.git(attempt, 'status')\n",
+                 set(), ()),
+                ("41_kwarg_argv",
+                 "def supervise(attempt):\n"
+                 "    sh(argv=['env', 'git', 'status'])\n",
+                 set(), ()),
+                ("42_kwarg_egit_repo",
+                 "def leak(attempt):\n"
+                 "    spawn_mod.egit(repo=attempt)\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(git_calls_outside(
+                "def leak(attempt):\n"
+                "    review_mod.sh(['git', '-C', attempt, 'status'])\n"
+                "    contract_mod.git(attempt, 'status')\n"
+                "    sh(argv=['git', '-C', attempt, 'status'])\n"
+                "    spawn_mod.egit(repo=attempt)\n"
+                "    derive_mod._git(attempt, 'status')\n", set(), ())
+                == [("leak", 2), ("leak", 3), ("leak", 4), ("leak", 5), ("leak", 6)]
+                and git_calls_outside(
+                    "def _import_gate(attempt, parent):\n"
+                    "    spawn_mod.egit(repo=attempt)\n",
+                    {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)]
+                and not git_calls_outside(
+                    "def _import_gate(parent):\n"
+                    "    spawn_mod.egit(repo=parent)\n",
+                    {"_import_gate"}, ("_import_gate",)),
+                "G-git4 reads module-qualified sh/helpers and keyword argv=/repo= forms")
             check(git_calls_outside(
                 "import subprocess\nif __name__ == '__main__':\n"
                 "    subprocess.run(['git', '-C', '/tmp/a', 'status'])\n"
