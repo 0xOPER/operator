@@ -8,6 +8,11 @@ The default test is the tool's own --selftest. The old text must appear exactly 
 # arm can see clearenv's break anymore, and the row survived the full ratchet. The flag
 # stays in jail.py as defense-in-depth; SP-pid1-environ pins the law.
 #
+# Deleted 2026-12-05 (hygiene H2c item 3): RN-human-by-run -- the metrics' own run-binding
+# check. The metrics now verify every ruling through ruling.verify_one, which refuses a
+# ruling bound to another run itself (`--run-binding` law), so no mutant of the outer
+# check can be seen; RN-human-by-stamp and the forged-ruling arm pin the law it stood for.
+#
 # Deleted 2026-12-01 (the proxy's second package, the M2 verification's F23): EP-hello-sni --
 # a server name's length against its extension. With the list's own length checked against
 # the extension (EP-hello-listlen) and against the entry (EP-hello-entrylen), the guard could
@@ -3724,9 +3729,6 @@ NEUTERS = [
      '                ruling_mod.verify_one(prog, fn, doc)'),
     # a human row/stage ruling is this run's by its BINDING first, its stamp only when
     # unbound (the M3 verification's F31): one arm for the binding, one for the grace
-    ('RN-human-by-run', RN,
-     '                if bound is not None and bound != run_name:',
-     '                if False:'),
     ('RN-human-by-stamp', RN,
      '                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:',
      '                    if False:'),
