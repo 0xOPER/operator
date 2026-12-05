@@ -1889,6 +1889,74 @@ def selftest():
               and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 4,
               "C2 plan.set allows appending a check row after existing rows of a green-reviewed task")
 
+        # C3 task.add: appends one validated/linted row onto signed or active plan,
+        # chains with plan.set versions, enforces append-only on green-reviewed tasks,
+        # enforces 256-row ceiling, and refuses E_LABEL / E_MUST / E_REVIEWER / E_LINT
+        rd_ta = _fixture_run(prog_ps, "c3-taskadd")
+        r_ta1 = {"id": "ta1", "stage": "s", "desc": "added subtask", "kind": "run",
+                 "seat": "w", "reviewer": "r", "deps": ["goal"], "cmd": "python3 -m py_compile src/e.py"}
+        ans_ta1 = _ask(Door(_op_attempt(rd_ta)), {"verb": "task.add", "row": r_ta1})
+        ver_ta1, ch_ta1, _ = contract_mod.verify_plan_chain(prog_ps, rd_ta)
+        ta_tsv = open(os.path.join(rd_ta, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans_ta1, "task.add ta1: v0001 (3 rows") and ver_ta1 == 1
+              and ta_tsv[0].split("\t")[2] == "task.add" and ta_tsv[0].split("\t")[3] == v0_ps
+              and ta_tsv[0].split("\t")[5] == ch_ta1
+              and contract_mod.load(prog_ps, run_dir=rd_ta)["setup"] == {"timeout": 120, "inputs": ["src/a.py"]}
+              and {t["task"] for t in run_mod.task_states(prog_ps, rd_ta)} == {"t1", "goal", "ta1"}
+              and ran(_ask(Door(_op_attempt(rd_ta)), {"verb": "reply", "task": "ta1", "note": "on ta1"}), "queued"),
+              f"C3 task.add v0001 appends row onto signed contract with [setup] preserved: {_brief(ans_ta1)}")
+        # chaining task.add over rd_ps (currently v0004, with green-reviewed t2 and c2ctl)
+        _, ch4_ps, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        for dup_id in ("t2", "c2ctl"):
+            ans_dup_g = _ask(Door(_op_attempt(rd_ps)),
+                             {"verb": "task.add", "row": {**r_ta1, "id": dup_id}})
+            check(refused(ans_dup_g, "E_APPEND_ONLY") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 4,
+                  f"C3 task.add re-declaring green-reviewed {dup_id!r} refuses E_APPEND_ONLY: {_brief(ans_dup_g)}")
+        r_t2_ex = {**r_t2, "id": "t2extra", "cmd": "python3 -m py_compile src/e.py"}
+        ans_v5 = _ask(Door(_op_attempt(rd_ps)), {"verb": "task.add", "row": r_t2_ex})
+        ver5, ch5, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        r_t5 = {"id": "t5", "stage": "s", "desc": "cross-family added task", "kind": "run",
+                "seat": "w_oa", "reviewer": "r_cl", "deps": ["t4"], "cmd": "python3 -m py_compile src/f.py"}
+        ans_v6 = _ask(Door(_op_attempt(rd_ps)), {"verb": "task.add", "row": r_t5})
+        ver6, ch6, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        vlines6 = open(os.path.join(rd_ps, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans_v5, "task.add t2extra: v0005 (8 rows") and ver5 == 5
+              and ran(ans_v6, "task.add t5: v0006 (9 rows") and ver6 == 6
+              and vlines6[4].split("\t")[2] == "task.add" and vlines6[4].split("\t")[3] == ch4_ps
+              and vlines6[5].split("\t")[2] == "task.add" and vlines6[5].split("\t")[3] == ch5
+              and vlines6[5].split("\t")[5] == ch6,
+              f"C3 task.add appends onto green-reviewed task and chains over plan.set: {_brief(ans_v5)} / {_brief(ans_v6)}")
+        for bad_row, exp_c, why_lbl in (
+                ({**r_ta1, "id": "talbl", "label": "sealed"}, "E_LABEL", "row label"),
+                ({**r_ta1, "id": "tamust", "must": True}, "E_MUST", "new must row"),
+                ({k: v for k, v in r_ta1.items() if k != "reviewer"} | {"id": "tarev0"}, "E_REVIEWER", "missing reviewer"),
+                ({**r_ta1, "id": "tarev1", "reviewer": "w"}, "E_REVIEWER", "self reviewer"),
+                ({**r_ta1, "id": "tarev2", "reviewer": "ghost"}, "E_REVIEWER", "unknown reviewer"),
+                ({**r_ta1, "id": "tarev3", "seat": "w_oa", "reviewer": "r_sh"}, "E_REVIEWER", "repo-code shell reviewer"),
+                ({**r_ta1, "id": "tarev4", "seat": "w_oa", "reviewer": "r_oa"}, "E_REVIEWER", "same-family reviewer"),
+                ({**r_ta1, "id": "tarev5", "seat": "w_oa", "reviewer": "r_unk"}, "E_REVIEWER", "unclassified-family reviewer"),
+                ({**r_ta1, "id": "tarev6", "deps": ["t1"], "reviewer": "r2"}, "E_REVIEWER", "mismatched task-group reviewer"),
+                ({**r_ta1, "id": "talint1", "cmd": "true"}, "E_LINT", "trivial cmd"),
+                ({**r_ta1, "id": "talint2", "desc": "TODO"}, "E_LINT", "scaffold desc"),
+                ({**r_ta1, "id": "talint3", "seat": "ghost"}, "E_LINT", "unknown seat"),
+                ({**r_ta1, "id": "t5"}, "E_LINT", "duplicate unreviewed row id")):
+            ans_bad = _ask(Door(_op_attempt(rd_ps)), {"verb": "task.add", "row": bad_row})
+            check(refused(ans_bad, exp_c) and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 6,
+                  f"C3 task.add refuses {why_lbl} as {exp_c}: {_brief(ans_bad)}")
+        # 256-row ceiling on task.add
+        rd_cap256 = _fixture_run(prog_ps, "c3-cap256")
+        plan_256 = [r_t1, r_goal] + [
+            {"id": f"b{i}", "stage": "s", "desc": "bounded row", "kind": "run",
+             "seat": "w", "reviewer": "r", "deps": ["t1"], "cmd": "python3 -m py_compile src/a.py"}
+            for i in range(254)
+        ]
+        check(ran(_ask(Door(_op_attempt(rd_cap256)), {"verb": "plan.set", "plan": plan_256}), "plan.set: v0001 (256 rows"),
+              "C3 256-row plan lands cleanly")
+        ans_257 = _ask(Door(_op_attempt(rd_cap256)), {"verb": "task.add", "row": {**r_ta1, "id": "b257"}})
+        check(refused(ans_257, "E_LINT") and "256" in ans_257["result"]
+              and contract_mod.verify_plan_chain(prog_ps, rd_cap256)[0] == 1,
+              f"C3 task.add refuses 257th row past 256-row bound as E_LINT: {_brief(ans_257)}")
+
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
         d = Door(_op_attempt(rd))
@@ -2877,6 +2945,42 @@ def first_level():
               f"FL7 chained plan v0001 verifies and drives task_states and reply: ver={ver7}")
         r7 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
         check(r7.returncode == 0, f"FL7 the call-log chain verifies: {r7.stderr[:120]}")
+
+        # FL8 task.add through the operator's real bwrap jail: refused lint leaves no
+        # plan directory; allowed row appends hash-chained v0001 and reaches task_states
+        rd8, _, _ = spawn_mod._world(home, "fltaskadd", {"src/a.py": "v=1\n"})
+        runs.append(rd8)
+        _seed(rd8, prog, "fltaskadd")
+        r8_bad = {"row": {"id": "t9", "stage": "s", "desc": "d", "kind": "run",
+                          "seat": "w", "reviewer": "r", "cmd": "true"}}
+        r8_ok = {"row": {"id": "t2", "stage": "s", "desc": "added from jail", "kind": "run",
+                         "seat": "w", "reviewer": "r", "deps": ["goal"],
+                         "cmd": "python3 -m py_compile src/a.py"}}
+        stubop(TURN % (
+            f"open('/tmp/rbad.json', 'w').write({json.dumps(json.dumps(r8_bad))})\n"
+            f"open('/tmp/rok.json', 'w').write({json.dumps(json.dumps(r8_ok))})\n"
+            'out["bad"] = ctl("task.add", "--json", "/tmp/rbad.json")\n'
+            'out["ok"] = ctl("task.add", "--json", "/tmp/rok.json")\n'
+            'out["rep"] = ctl("reply", "task=t2", "note=added from jail")'
+        ))
+        n0_8 = len(reach_mod.logged(LABEL))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc8 = run_mod.cmd_operate("fltaskadd", 90)
+        op_aid8 = [r for r in run_mod.read_ledger(rd8) if r[1] == OP_SEAT][-1][0]
+        doc8 = out_json(os.path.join(rd8, "attempts", op_aid8), "door.json")
+        check(rc8 == 0 and doc8["bad"]["_rc"] == 1 and doc8["bad"]["code"] == "E_LINT"
+              and doc8["ok"]["_rc"] == 0 and doc8["ok"]["code"] == "OK"
+              and doc8["rep"]["_rc"] == 0 and doc8["rep"]["code"] == "OK",
+              f"FL8 task.add in jail refuses trivial check as E_LINT and appends valid v0001: {doc8}")
+        ver8, _, _ = contract_mod.verify_plan_chain(prog, rd8)
+        tsv8 = open(os.path.join(rd8, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ver8 == 1 and tsv8[0].split("\t")[2] == "task.add"
+              and {t["task"] for t in run_mod.task_states(prog, rd8)} == {"t1", "goal", "t2"}
+              and os.path.isfile(os.path.join(rd8, "pending-notes", "t2.md"))
+              and len(reach_mod.logged(LABEL)[n0_8:]) == 3,
+              f"FL8 chained task.add v0001 verifies and drives task_states and reply: ver={ver8}")
+        r8 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+        check(r8.returncode == 0, f"FL8 the call-log chain verifies: {r8.stderr[:120]}")
     finally:
         # what a mutant leaves behind is this suite's own and no other process's: a door its
         # close never took away (as spawn's first level does for the environment door's)
