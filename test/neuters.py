@@ -78,6 +78,7 @@ NT = "test/neuter.py"
 NTS = "test/neuter.py --selftest"
 FT = "profiles/templates/feature/checks/docs_check.py"
 CD = "bin/ctl.py"
+CDC = "bin/lib/op-ctl.py"
 CDS = "bin/ctl.py --selftest"
 CDF = "bin/ctl.py --first-level"
 
@@ -5619,4 +5620,148 @@ NEUTERS = [
      '            if in_subtree(r, (c,)):',
      '        for r in ():\n'
      '            if in_subtree(r, (c,)):'),
+    # --- M4 C1b turn 1 part 1: the door's review guards, per-turn request allowance (ruling 1),
+    # C1b refusal codes and ctl why (ruling 2), and the run's hash-chained plan loader ---
+    ("CT-id-operate", CT,
+     '        if rid == "operate":\n'
+     '            raise Finding("row id \'operate\' is reserved for the operator turn")',
+     '        if False:\n'
+     '            raise Finding("row id \'operate\' is reserved for the operator turn")',
+     CDS),
+    ("CT-must-bool", CT,
+     '        if "must" in row and not isinstance(row["must"], bool):\n'
+     '            raise Finding(f"row {rid}: must is true or absent")',
+     '        if False:\n'
+     '            raise Finding(f"row {rid}: must is true or absent")',
+     CDS),
+    ("CT-plan-chain-prev", CT,
+     '        if got_prev != prev_sha:\n'
+     '            raise Void(f"plan versions.tsv line {idx} breaks prev_sha chain")',
+     '        if False:\n'
+     '            raise Void(f"plan versions.tsv line {idx} breaks prev_sha chain")',
+     CDS),
+    ("CT-plan-chain-active", CT,
+     '    if hashlib.sha256(act_bytes).hexdigest() != last_plan_sha:\n'
+     '        raise Void("active plan contract.toml does not match latest chained version")',
+     '    if False:\n'
+     '        raise Void("active plan contract.toml does not match latest chained version")',
+     CDS),
+    ("CT-load-has-plan", CT,
+     '    path = verify_plan_chain(prog, run_dir)[2] if has_plan(run_dir) else os.path.join(prog, "contract.toml")',
+     '    path = os.path.join(prog, "contract.toml")',
+     CDS),
+    ("CD-role-turn", SP,
+     '        if task != "operate":\n            ctl = False',
+     '        if False:\n            ctl = False',
+     CDS),
+    ("CD-door-turn", SP,
+     '    if meta.get("task") != "operate" or meta.get("review_turn"):\n',
+     '    if False:\n',
+     CDS),
+    ("CD-operate-role", RN,
+     '    op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)',
+     '    op_seat = "op" if "op" in seats else None',
+     CDS),
+    ("CD-report-unlogged", RN,
+     '                if e.get("kind") == "ctl" and e.get("ok") is True and e.get("logged") is False]',
+     '                if False]',
+     CDS),
+    ("CD-client-timeout", CDC,
+     '        if sent:\n            return None, "timeout"',
+     '        if False:\n            return None, "timeout"',
+     CDS),
+    ("CD-allowance", CD,
+     '        if self.tally["requests"] >= ALLOWANCE:',
+     '        if False:'),
+    ("CD-allowance-refused", CD,
+     '        self.tally["requests"] += 1\n        if ans["ok"]:',
+     '        if ans["ok"]:\n            self.tally["requests"] += 1'),
+    ("CD-never-code", CD,
+     '    return next((NEVER_CODES[k] for k in sorted(req) if k != "verb" and k not in entry.args and k in NEVER_CODES), "E_ARG")',
+     '    return "E_ARG"'),
+    ("CD-why-c1b-codes", CD,
+     '    rule, bound, fix = CODES[code]\n'
+     '    return {"schema": SCHEMA, "code": code, "known": True, "rule": rule, "bound": bound, "fix": fix}',
+     '    rule, bound, fix = CODES[code]\n'
+     '    return {"schema": SCHEMA, "code": code, "known": True, "rule": rule, "bound": "", "fix": fix}'),
+    ("CD-read-deadline", CD,
+     '                        left = deadline - time.monotonic()',
+     '                        left = self.read_timeout'),
+    ("CD-no-swap", CD,
+     '        if not entry.legacy:',
+     '        if False:'),
+    ("CD-text-ctrl", CD,
+     '        if ord(c) < 32 or unicodedata.category(c) in ("Cc", "Cf"):\n'
+     '            return "carries a control or format character (only LF and TAB are allowed, in a note)"',
+     '        if False:\n'
+     '            return "carries a control or format character (only LF and TAB are allowed, in a note)"'),
+    ("CD-text-lf", CD,
+     '        if multiline and c in ("\\n", "\\t"):',
+     '        if c in ("\\n", "\\t"):'),
+    ("CD-text-tag", CD,
+     '    if "[op-reply" in value.lower():',
+     '    if False:'),
+    ("CD-reply-row", CD,
+     '        if verb == "reply" and self.prog and act["task"] not in _contract_row_ids(self.prog, self.rd):',
+     '        if False:'),
+    ("CD-arg-argv", CD,
+     '        if self.kind == "argv":\n'
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\\n'
+     '                    or not all(isinstance(x, str) and env_mod._intext(x) and env_mod._utf8_ok(x) for x in value):',
+     '        if self.kind == "argv":\n'
+     '            if False:'),
+    ("CD-arg-plan", CD,
+     '        if self.kind == "plan":\n'
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\\n'
+     '                    or not all(isinstance(r, dict) for r in value) or not _strings_ok(value):',
+     '        if self.kind == "plan":\n'
+     '            if False:'),
+    ("CD-arg-row", CD,
+     '        if not isinstance(value, dict) or not value or not _strings_ok(value):\n'
+     '            return "must be a non-empty row object (UTF-8, no control/format chars)"',
+     '        if False:\n'
+     '            return "must be a non-empty row object (UTF-8, no control/format chars)"'),
+    ("CD-plan-append", CD,
+     '        if any(review_mod.gate_for_row(parent, rid) is None for rid in ids):',
+     '        if False:'),
+    ("CD-plan-lint", CD,
+     '    bad, _ = contract_mod.lint_findings(cand)',
+     '    bad, _ = [], []'),
+    ("CD-plan-must-keep", CD,
+     '    why_must = _must_keep_why(signed, cand)',
+     '    why_must = None'),
+    ("CD-plan-must-new", CD,
+     '        if row.get("must") is True and (signed["by_id"].get(row["id"]) or {}).get("must") is not True:',
+     '        if False:'),
+    ("CD-plan-reviewer-keep", CD,
+     '        if old_r is not None and row.get("reviewer") != old_r.get("reviewer"):',
+     '        if False:'),
+    ("CD-plan-reviewer-law", CD,
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))',
+     '        why_rev = None'),
+    ("CD-plan-chain-write", CD,
+     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
+     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")'),
+    ("CD-task-add-append", CD,
+     '    if verb == "task.add":\n'
+     '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)',
+     '    if False:\n'
+     '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)'),
+    ("CD-task-add-cap", CD,
+     '    if len(raw_rows) > 256:\n'
+     '        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")',
+     '    if False:\n'
+     '        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")'),
+    ("CD-task-add-green-dup", CD,
+     '            if rid in got_by_id:\n'
+     '                return f"green-reviewed row {rid!r} appears twice"',
+     '            if rid in got_by_id:\n'
+     '                continue'),
+    ("CD-plan-label", CD,
+     '        if "label" in r:\n'
+     '            return run_mod._op_refusal(\n'
+     '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")',
+     '        if False:\n'
+     '            return run_mod._op_refusal(\n'
+     '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")'),
 ]

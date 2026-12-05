@@ -89,7 +89,7 @@ ROW_KEYS = {"id": str, "stage": str, "desc": str, "kind": str, "seat": str, "rev
             "require": list, "forbid": list, "gpu": bool,
             "expect_base_fail": bool, "mutable_configs": list,
             "runner": str, "min_tests": int, "test_paths": list,
-            "diff_base": str, "env": str, "min_mutation_kill": float}
+            "diff_base": str, "env": str, "min_mutation_kill": float, "must": bool}
 KINDS = ("run", "ruling", "tsv", "git")
 EVIDENCE = ("sealed", "author-reachable", "human")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -558,22 +558,103 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
     return judge_mutants(floor, killed, len(picked), survived, timeouts, sampled, not_run)
 
 
-def load(prog, hollow=None):
+def _read_regular_bytes(path, what):
+    if os.path.islink(path):
+        raise Void(f"{what} at {path} is a symlink")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        raise Void(f"{what} at {path} can't be read: {e}")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise Void(f"{what} at {path} is not a regular file")
+        return f.read()
+
+
+def verify_plan_chain(prog, run_dir):
+    """Verify <run_dir>/plan/versions.tsv against signed <prog>/contract.toml (v0)
+    and each numbered vNNNN.toml snapshot, plus active <run_dir>/plan/contract.toml.
+    Returns (version, chain_sha, active_contract_path) or raises Void."""
+    pdir = os.path.join(run_dir, "plan")
+    if os.path.islink(pdir) or not os.path.isdir(pdir):
+        raise Void(f"run plan directory {pdir} is not a real directory")
+    base_bytes = _read_regular_bytes(os.path.join(prog, "contract.toml"), "signed contract.toml")
+    prev_sha = hashlib.sha256(base_bytes).hexdigest()
+    vtsv = _read_regular_bytes(os.path.join(pdir, "versions.tsv"), "plan versions.tsv")
+    if not vtsv or not vtsv.endswith(b"\n"):
+        raise Void("plan versions.tsv is empty or unterminated")
+    try:
+        lines = vtsv.decode("utf-8").splitlines()
+    except UnicodeDecodeError as e:
+        raise Void(f"plan versions.tsv is not UTF-8: {e}")
+    last_plan_sha = None
+    last_chain_sha = prev_sha
+    for idx, ln in enumerate(lines, 1):
+        parts = ln.split("\t")
+        if len(parts) != 6:
+            raise Void(f"plan versions.tsv line {idx} does not have 6 columns")
+        ver_s, ts_s, verb_s, got_prev, plan_sha, chain_sha = parts
+        if ver_s != str(idx):
+            raise Void(f"plan versions.tsv line {idx} names version {ver_s!r}, want {idx}")
+        if verb_s not in ("plan.set", "task.add"):
+            raise Void(f"plan versions.tsv line {idx} names unknown verb {verb_s!r}")
+        if got_prev != prev_sha:
+            raise Void(f"plan versions.tsv line {idx} breaks prev_sha chain")
+        snap = os.path.join(pdir, f"v{idx:04d}.toml")
+        snap_bytes = _read_regular_bytes(snap, f"plan snapshot v{idx:04d}.toml")
+        if hashlib.sha256(snap_bytes).hexdigest() != plan_sha:
+            raise Void(f"plan snapshot v{idx:04d}.toml hash does not match versions.tsv")
+        want_chain = hashlib.sha256(
+            f"{ver_s}\t{ts_s}\t{verb_s}\t{got_prev}\t{plan_sha}\n".encode("utf-8")
+        ).hexdigest()
+        if chain_sha != want_chain:
+            raise Void(f"plan versions.tsv line {idx} breaks chain_sha")
+        prev_sha = chain_sha
+        last_plan_sha = plan_sha
+        last_chain_sha = chain_sha
+    active = os.path.join(pdir, "contract.toml")
+    act_bytes = _read_regular_bytes(active, "active plan contract.toml")
+    if hashlib.sha256(act_bytes).hexdigest() != last_plan_sha:
+        raise Void("active plan contract.toml does not match latest chained version")
+    return len(lines), last_chain_sha, active
+
+
+def has_plan(run_dir):
+    """True when `run_dir` carries a run-scoped plan directory (`<run>/plan`)."""
+    return bool(run_dir) and os.path.lexists(os.path.join(run_dir, "plan"))
+
+
+def load(prog, hollow=None, run_dir=None):
     """Parse and whole-table-validate. Returns the contract dict. Finding = a refused
     table (rc 1); Void = the shape of the world is wrong (rc 2). `hollow` is the pin's
     record of the derived rows' hollow twins (run.json's derived_hollow, empty when no
     twin ran): when a caller brings it, each derived row holds its verdict
     (_hold_pin_twin)."""
-    path = os.path.join(prog, "contract.toml")
+    path = verify_plan_chain(prog, run_dir)[2] if has_plan(run_dir) else os.path.join(prog, "contract.toml")
     if not os.path.isfile(path):
         raise Void(f"no contract.toml in {prog}")
     try:
         with open(path, "rb") as f:
-            doc = tomllib.load(f)
-    except tomllib.TOMLDecodeError as e:
+            raw = f.read()
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise Finding(f"contract.toml doesn't parse: {e}")
     except OSError as e:
         raise Void(f"contract.toml can't be read: {e}")
+    return _validate_loaded(prog, doc, hashlib.sha256(raw).hexdigest()[:16], hollow)
+
+
+def load_candidate(prog, toml_bytes):
+    """Validate engine-rendered candidate TOML bytes in memory against `prog` before any plan lands."""
+    try:
+        doc = tomllib.loads(toml_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Finding(f"contract.toml doesn't parse: {e}")
+    return _validate_loaded(prog, doc, hashlib.sha256(toml_bytes).hexdigest()[:16], None)
+
+
+def _validate_loaded(prog, doc, prog_key, hollow):
     if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:
         raise Finding(f"schema must be the integer {SCHEMA}, not {doc.get('schema')!r}")
     for k in doc:
@@ -653,6 +734,8 @@ def load(prog, hollow=None):
             raise Finding(f"row {i} has id {rid!r}: [a-z0-9][a-z0-9._-]{{0,63}}")
         if rid == "setup":
             raise Finding("row id 'setup' is reserved for [setup]")
+        if rid == "operate":
+            raise Finding("row id 'operate' is reserved for the operator turn")
         if rid in seen:
             raise Finding(f"duplicate row id {rid}")
         seen.add(rid)
@@ -688,6 +771,8 @@ def load(prog, hollow=None):
             raise Finding(f"row {rid}: ro must be a list of paths")
         if "gpu" in row and not isinstance(row["gpu"], bool):
             raise Finding(f"row {rid}: gpu is true or absent")
+        if "must" in row and not isinstance(row["must"], bool):
+            raise Finding(f"row {rid}: must is true or absent")
         if "env" in row:
             if kind != "run" or row.get("driver") == "external":
                 raise Finding(f"row {rid}: only a run row with its own cmd takes env")
@@ -941,8 +1026,6 @@ def load(prog, hollow=None):
                 f"rows {prev[0]} and {row['id']} share ({row['seat']}, {row['stage']}, deps) "
                 "and form one task, so they must name the same reviewer")
         tgroups.setdefault(gk, (row["id"], row.get("reviewer")))
-    with open(path, "rb") as f:
-        prog_key = hashlib.sha256(f.read()).hexdigest()[:16]
     if hollow is not None:
         _hold_pin_twin(by_id, hollow)
     return {"setup": setup, "rows": [by_id[r["id"]] for r in rows], "by_id": by_id, "prog_key": prog_key}
@@ -1592,7 +1675,7 @@ def _resolve_oracle_at_pin(repo, pin, patterns, row_id):
     return dedup
 
 
-def _seat_allowed_writes(prog, row_id):
+def _seat_allowed_writes(prog, row_id, seat=None):
     """The paths the row's seat may write, as team.toml grants them: a list on every path,
     so the candidate's diff is checked on every path. A seat with no `write`, and a seat
     the team does not name, may write nothing ([]): a candidate that touched anything
@@ -1608,8 +1691,8 @@ def _seat_allowed_writes(prog, row_id):
         raise Finding(f"the team no longer loads: {e}")
     except team_mod.Void as e:
         raise Void(f"the team no longer loads: {e}")
-    row = load(prog)["by_id"][row_id]
-    return list((seats_doc.get(row["seat"]) or {}).get("write") or [])
+    sname = seat if seat is not None else load(prog)["by_id"][row_id]["seat"]
+    return list((seats_doc.get(sname) or {}).get("write") or [])
 
 
 def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_oracles, row_id):
@@ -1905,7 +1988,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             base = step_base
             export_commit(repo, step_base, export)
             allowed_writes = (
-                _seat_allowed_writes(prog, row["id"])
+                _seat_allowed_writes(prog, row["id"], seat=row["seat"])
                 if (transplant is None and check_seat_writes)
                 else None
             )
@@ -2445,7 +2528,7 @@ def evaluate_task_machine_rows(prog, repo, commit, pin, arm, task_id, call_log_p
     review so broken candidates fast-fail without burning reviewer spend. `hollow` is
     the pin's record of the derived rows' hollow twins (run.json's derived_hollow):
     a receipt of such a row carries its verdict beside the label the result earned."""
-    contract = load(prog, hollow=hollow)
+    contract = load(prog, hollow=hollow, run_dir=run_dir)
     mrows = machine_rows_for(contract, task_id)
     if not mrows:
         return True, [], "no machine-checkable rows"
@@ -2667,7 +2750,7 @@ def gate_task_green(rd, parent, task_id, cand_sha):
                 f"{prog} --kind arm) before anything promotes")
     # the run's record of the derived rows' hollow twins, held as empty when the run
     # holds none: absent is never clean
-    contract = load(prog, hollow=held_record(rdoc))
+    contract = load(prog, hollow=held_record(rdoc), run_dir=rd)
     mrows = machine_rows_for(contract, task_id)
     if not mrows:
         return None
@@ -3074,8 +3157,7 @@ def _oracle_pin_findings(contract):
     return out
 
 
-def cmd_lint(prog):
-    contract = load(prog)
+def lint_findings(contract):
     bad = []
     unanchored = []
     rows = contract["rows"]
@@ -3119,8 +3201,15 @@ def cmd_lint(prog):
             # no anchor claimed is no lie: the row carries the reviewed-only label
             # unless its hollow twins stay red when the engine runs it
             unanchored.append(row["id"])
-    tasks = tasks_of(contract)
     bad.extend(_oracle_pin_findings(contract))
+    return bad, unanchored
+
+
+def cmd_lint(prog):
+    contract = load(prog)
+    rows = contract["rows"]
+    bad, unanchored = lint_findings(contract)
+    tasks = tasks_of(contract)
     print(f"lint: rows={len(rows)} stages={len(stages_of(contract))} tasks={len(tasks)} "
           f"findings={len(bad)} unanchored={len(unanchored)}")
     for b in bad:
@@ -3529,7 +3618,7 @@ def _refuse_all_unknown(verb, unknown):
 
 def cmd_advance(prog, run=None):
     rdir = run_dir_for(run)
-    contract = load(prog, hollow=run_hollow(run))
+    contract = load(prog, hollow=run_hollow(run), run_dir=rdir)
     # every machine row of the program unknown: nothing here advances on it, before a
     # row runs (the M3 review's N15)
     unknown = all_unknown(contract["rows"])
@@ -3566,7 +3655,7 @@ def cmd_advance(prog, run=None):
 
 def cmd_done(prog, run=None):
     rdir = run_dir_for(run)
-    contract = load(prog, hollow=run_hollow(run))
+    contract = load(prog, hollow=run_hollow(run), run_dir=rdir)
     # every machine row unknown: nothing here is done on it, before a row runs (the M3
     # review's N15); a known row among them leaves the weakest label's law as it was
     unknown = all_unknown(contract["rows"])

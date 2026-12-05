@@ -75,12 +75,17 @@ def signers_file():
         spawn_mod.operator_home(), "signers", "allowed_signers")
 
 
-def reviewer_of(prog, task):
+def reviewer_of(prog, task, rd=None):
     """The contract row's reviewer seat, or None for an unreviewed row."""
     if not prog:
         return None
-    _, _, contract = spawn_mod.load_team(prog)
-    for row in contract[0]:
+    import contract as _ct_mod
+    if _ct_mod.has_plan(rd):
+        rows = _ct_mod.load(prog, run_dir=rd)["rows"]
+    else:
+        _, _, contract = spawn_mod.load_team(prog)
+        rows = contract[0]
+    for row in rows:
         if row.get("id") == task:
             return row.get("reviewer")
     return None
@@ -118,14 +123,14 @@ def _hostile_scan(text, what, names=False):
                           "a hostile name isn't reviewer text")
 
 
-def _trusted_spec_block(prog, task):
+def _trusted_spec_block(prog, task, rd=None):
     """Engine-trusted task specification rendered from contract.toml outside any
     untrusted span, with MARKER_RE escaped defensively."""
     if not prog or not task or not os.path.isdir(prog):
         return ""
     try:
         import contract as _ct_mod
-        ct = _ct_mod.load(prog)
+        ct = _ct_mod.load(prog, run_dir=rd)
         trows = _ct_mod.task_rows_for(ct, task)
     except Exception:
         return ""
@@ -245,7 +250,7 @@ def pack(attempt):
     except (OSError, ValueError):
         n_att = 1
     prog_p = meta.get("prog") or _prog_of(rd, task)
-    spec_block = _trusted_spec_block(prog_p, task)
+    spec_block = _trusted_spec_block(prog_p, task, rd=rd)
     parts = [f"# review pack: task {task}",
              f"attempt {meta['id']} seat {meta['seat']} grants {' '.join(meta['grants'])}",
              f"candidate {cand}",
@@ -456,7 +461,7 @@ def verdict(run_name, task, seat, verdict, note_file, key, attempt_dir):
             f"candidate for task {task!r} moved from {str(exp_cand)[:12]} to "
             f"{cand[:12]}; re-pack and review the current candidate"
         )
-    who = reviewer_of(prog, task)
+    who = reviewer_of(prog, task, rd=rd)
     if who is None:
         raise Refused(f"task {task!r} has no reviewer; nothing to verdict")
     if who != seat:
@@ -604,7 +609,7 @@ def gate_run(rd, task, cand):
     """The promote gate: None to proceed, or the refusal reason. A reviewed
     task delivers only on a verdict that is green, provenanced, and CURRENT."""
     prog = _prog_of(rd, task)
-    who = reviewer_of(prog, task)
+    who = reviewer_of(prog, task, rd=rd)
     if who is None:
         return None  # unreviewed rows ride the waiver law, not this gate
     hit = latest(rd, task)
@@ -701,7 +706,7 @@ def gate_for_row(parent, task):
     rd = os.path.dirname(os.path.abspath(parent or "."))
     if not os.path.isdir(os.path.join(rd, "reviews")):
         return "no verdict exists for the row (review.py dispatch or verdict)"
-    who = reviewer_of(_prog_of(rd, task), task)
+    who = reviewer_of(_prog_of(rd, task), task, rd=rd)
     if who is None:
         return "the row names no reviewer"
     hit = latest(rd, task)
@@ -725,7 +730,7 @@ def human_verdict(repo_dir, task):
     (docs/charter.md section 8): human here, reviewed-only otherwise."""
     rd = os.path.dirname(os.path.abspath(repo_dir or "."))
     prog = _prog_of(rd, task)
-    who = reviewer_of(prog, task)
+    who = reviewer_of(prog, task, rd=rd)
     if not prog or who is None:
         return False
     try:
@@ -809,7 +814,7 @@ def dispatch(run_name, task, timeout_s, locked=False):
     report), never from the record's own say-so."""
     rd = run_dir_of(run_name)
     prog = _prog_of(rd, task)
-    who = reviewer_of(prog, task)
+    who = reviewer_of(prog, task, rd=rd)
     if who is None:
         raise Refused(f"task {task!r} has no reviewer to dispatch")
     _, seats, contract = (spawn_mod.load_team(prog) if prog else ({}, {}, ([], [])))
@@ -822,7 +827,9 @@ def dispatch(run_name, task, timeout_s, locked=False):
         import team as _team_mod
         arm_hit = _rul_mod.newest(prog, "arm")
         if arm_hit is not None:
-            row_doc = next((r for r in contract[0] if r.get("id") == task), None)
+            import contract as _ct_disp
+            rows_d = _ct_disp.load(prog, run_dir=rd)["rows"] if _ct_disp.has_plan(rd) else contract[0]
+            row_doc = next((r for r in rows_d if r.get("id") == task), None)
             author = (row_doc or {}).get("seat")
             fam_a = _team_mod.model_family(seats.get(author))
             fam_r = _team_mod.model_family(seat)
@@ -871,7 +878,7 @@ def dispatch(run_name, task, timeout_s, locked=False):
             with open(rp, encoding="utf-8") as rf:
                 rbody = spawn_mod.MARKER_RE.sub("<ESC-untrusted-ESC>", rf.read())
             role_block = f"# persona: {who}\n\n{rbody.strip()}\n\n"
-    spec_disp = _trusted_spec_block(prog, task)
+    spec_disp = _trusted_spec_block(prog, task, rd=rd)
     spec_prefix = (spec_disp + "\n\n") if spec_disp else ""
     brief = os.path.join(adir, "compiled", "brief.md")
     with open(brief, "w", encoding="utf-8") as f:

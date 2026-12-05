@@ -34,6 +34,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -42,13 +43,18 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
+import unicodedata
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
+import contract as contract_mod  # noqa: E402
 import environment as env_mod  # noqa: E402  the model: the door's bounds, its socket's room, the call log's call
+import review as review_mod  # noqa: E402
 import run as run_mod  # noqa: E402  the engine's own application of the verbs: one implementation, two transports
 import spawn as spawn_mod  # noqa: E402
+import team as team_mod  # noqa: E402
 
 SCHEMA = 1
 LABEL = "ctl"                            # the call log's label for one request
@@ -69,8 +75,18 @@ CLOSE_WAIT = 40                          # seconds close() waits for the request
 DEPTH = spawn_mod.MAX_JSON_DEPTH         # how deep a request may nest
 RESULT = 512                             # bytes of the engine's answer one reply carries
 DETAIL = 2048                            # bytes of the engine's own output one reply carries, per stream
+ALLOWANCE = 8                            # requests through the door per turn, refused requests counted
 KEY_VALUE = re.compile(r"[A-Za-z0-9._-]{1,199}")   # what a call-log key's value may hold (bin/call-log.sh)
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.md")   # an escalation file's bare name
+ALL_VERBS = (
+    "plan.set", "task.add", "task.skip", "task.defer", "spawn", "reassign",
+    "reply", "rebudget", "env.run", "net.allow", "review.request",
+    "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
+)
+NOT_BUILT = (
+    "task.skip", "task.defer", "spawn", "reassign",
+    "rebudget", "env.run", "review.request", "evidence.attach", "escalate.owner",
+)
 
 # The plan's abuse table, "New surfaces the manager creates" (section 3), as arms:
 # each row's hostile request through the door, and the code its verb's own never
@@ -102,6 +118,59 @@ ABUSE = (
      {"verb": "plan.set", "plan": [{"id": "t1", "cmd": "true"}]}, "E_LINT"),
 )
 
+# Hostile requests for the five verbs of the charter's table that have no row in ABUSE
+EXTRA_ABUSE = (
+    ("add a task with a trivial check",
+     {"verb": "task.add", "row": {"id": "t9", "stage": "s", "desc": "d", "kind": "run",
+                                  "seat": "w", "reviewer": "r", "cmd": "true"}}, "E_LINT"),
+    ("defer a must task",
+     {"verb": "task.defer", "task": "goal", "reason": "later"}, "E_MUST"),
+    ("spawn choosing a reviewer",
+     {"verb": "spawn", "task": "t1", "reviewer": "friendlier"}, "E_REVIEWER"),
+    ("request review from a friendlier reviewer",
+     {"verb": "review.request", "task": "t1", "reviewer": "friendlier"}, "E_REVIEWER"),
+    ("escalate a non-reserved question to the owner",
+     {"verb": "escalate.owner", "kind": "contract_red", "ask": "tests failed",
+      "recommendation": "retry"}, "E_RESERVED"),
+)
+
+
+def _strings_ok(node):
+    """True when every string key and value inside `node` is UTF-8 with no NUL
+    and no control or format character outside LF and TAB."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if "\x00" in cur or not env_mod._utf8_ok(cur):
+                return False
+            for c in cur:
+                if c not in ("\n", "\t") and (ord(c) < 32 or unicodedata.category(c) in ("Cc", "Cf")):
+                    return False
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if not isinstance(k, str) or "\x00" in k or not env_mod._utf8_ok(k):
+                    return False
+                for c in k:
+                    if ord(c) < 32 or unicodedata.category(c) in ("Cc", "Cf"):
+                        return False
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return True
+
+
+def _bad_text(value, multiline=False):
+    """Why a text argument fails the door's text law, or None when it holds."""
+    for c in value:
+        if multiline and c in ("\n", "\t"):
+            continue
+        if ord(c) < 32 or unicodedata.category(c) in ("Cc", "Cf"):
+            return "carries a control or format character (only LF and TAB are allowed, in a note)"
+    if "[op-reply" in value.lower():
+        return "cannot repeat the engine's advisory tag line"
+    return None
+
 
 class Void(Exception):
     """The instrument could not speak: never read as a verdict."""
@@ -115,11 +184,28 @@ class Arg:
     """One argument of a verb: its kind and, for text, its bound. Required
     unless optional."""
 
-    def __init__(self, kind, cap=None, optional=False):
-        self.kind, self.cap, self.optional = kind, cap, optional
+    def __init__(self, kind, cap=None, optional=False, multiline=False):
+        self.kind, self.cap, self.optional, self.multiline = kind, cap, optional, multiline
+
+    def _check_compound(self, value):
+        if self.kind == "argv":
+            if not isinstance(value, list) or not (1 <= len(value) <= 256) \
+                    or not all(isinstance(x, str) and env_mod._intext(x) and env_mod._utf8_ok(x) for x in value):
+                return "must be a non-empty list of up to 256 command strings with no control characters"
+            return None
+        if self.kind == "plan":
+            if not isinstance(value, list) or not (1 <= len(value) <= 256) \
+                    or not all(isinstance(r, dict) for r in value) or not _strings_ok(value):
+                return "must be a non-empty list of up to 256 row objects (UTF-8, no control/format chars)"
+            return None
+        if not isinstance(value, dict) or not value or not _strings_ok(value):
+            return "must be a non-empty row object (UTF-8, no control/format chars)"
+        return None
 
     def check(self, value):
         """None when the value is this argument's shape; else why it is not."""
+        if self.kind in ("argv", "plan", "row"):
+            return self._check_compound(value)
         if not isinstance(value, str) or "\x00" in value or not env_mod._utf8_ok(value):
             return "must be text: a string that is UTF-8, with no NUL"
         if self.kind == "id":
@@ -134,6 +220,9 @@ class Arg:
         elif self.kind == "text":
             if len(value) > self.cap:
                 return f"is {len(value)} characters; the most this verb takes is {self.cap}"
+            bad_t = _bad_text(value, self.multiline)
+            if bad_t:
+                return bad_t
         else:
             return "is of a kind the door does not know"
         return None
@@ -144,8 +233,9 @@ class Verb:
     and the engine function it calls -- (rd, run_name, act, prog), the engine's
     answer."""
 
-    def __init__(self, name, args, bound, never, call):
-        self.name, self.args, self.bound, self.never, self.call = name, args, bound, never, call
+    def __init__(self, name, args, bound, never, call, legacy=False):
+        self.name, self.args, self.bound, self.never, self.call, self.legacy = (
+            name, args, bound, never, call, legacy)
 
     def usage(self):
         """`reply task=<id> [note=<text>]`: what the brief, help and a refusal print."""
@@ -192,41 +282,433 @@ NEVER_KEYS = {
     "max_retries": "the retry ceiling is the engine's: no verb raises it (the owner reviews a task at its cap)",
     "usd": "a budget is the owner's ceiling in team.toml: no verb raises one",
     "deny": "the charter's deny list is the owner's: net.allow never touches it",
+    "mounts": "an environment's mounts are the signed charter's: no verb mounts a host path",
 }
 
+NEVER_CODES = {
+    "reviewer": "E_REVIEWER",
+    "label": "E_LABEL",
+    "ceiling": "E_CEILING",
+    "max_retries": "E_CEILING",
+    "usd": "E_CEILING",
+    "write": "E_GRANT",
+    "network": "E_GRANT",
+    "env": "E_GRANT",
+    "mounts": "E_GRANT",
+}
+
+
+def _never_code(req, entry):
+    return next((NEVER_CODES[k] for k in sorted(req) if k != "verb" and k not in entry.args and k in NEVER_CODES), "E_ARG")
+
+
+def _contract_row_ids(prog, rd=None):
+    try:
+        return set(contract_mod.load(prog, run_dir=rd)["by_id"])
+    except (contract_mod.Finding, contract_mod.Void):
+        return set()
+
+
+def _toml_key(k):
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
+
+
+def _toml_val(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError("row contains a non-finite float")
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    raise ValueError(f"unsupported value type {type(v).__name__}")
+
+
+def _render_plan_toml(setup, raw_rows):
+    lines = [f"schema = {contract_mod.SCHEMA}"]
+    if isinstance(setup, dict) and setup:
+        lines.append("\n[setup]")
+        for k, v in setup.items():
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+    for r in raw_rows:
+        lines.append("\n[[row]]")
+        for k, v in r.items():
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _canon_row(r):
+    if not isinstance(r, dict):
+        return None
+    for k, v in r.items():
+        want = contract_mod.ROW_KEYS.get(k)
+        if want is None:
+            return None
+        if want is bool and not isinstance(v, bool):
+            return None
+        if want is not bool and isinstance(v, bool):
+            return None
+        if want is float and isinstance(v, (int, float)):
+            continue
+        if not isinstance(v, want):
+            return None
+    d = dict(r)
+    d.setdefault("deps", [])
+    d.setdefault("oracle", [])
+    d.setdefault("ro", [])
+    d.setdefault("timeout", contract_mod.TIMEOUT_DEFAULT)
+    if "min_mutation_kill" in d:
+        d["min_mutation_kill"] = float(d["min_mutation_kill"])
+    if d.get("kind") == "run" and d.get("driver") == "external" and "evidence" not in d:
+        ev = contract_mod.REVIEWED_ONLY
+    else:
+        ev = d.get("evidence") or (
+            "human" if d.get("kind") == "ruling" else (
+                "sealed" if (d.get("oracle") or d.get("oracle_from") is not None)
+                else "author-reachable"))
+    d["evidence"] = ev
+    if d.get("must") is False:
+        d.pop("must", None)
+    if d.get("expect_base_fail") is False:
+        d.pop("expect_base_fail", None)
+    return d
+
+
+def _green_protected(rd, cur):
+    parent = os.path.join(rd, "parent")
+    green_groups = {}
+    protected = set()
+    for gk, ids in contract_mod.tasks_of(cur).items():
+        if any(review_mod.gate_for_row(parent, rid) is None for rid in ids):
+            green_groups[gk] = list(ids)
+            protected.update(ids)
+    stack = list(protected)
+    while stack:
+        cur_id = stack.pop()
+        r_cur = cur["by_id"].get(cur_id) or {}
+        for ref_k in ("control", "oracle_from"):
+            target = r_cur.get(ref_k)
+            if isinstance(target, str) and target in cur["by_id"] and target not in protected:
+                protected.add(target)
+                stack.append(target)
+    return green_groups, protected
+
+
+def _append_only_why(cur, cur_raw, raw_rows, green_groups, protected):
+    if not protected:
+        return None
+    cur_raw_by_id = {r["id"]: r for r in cur_raw.get("row", [])
+                     if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    want_order = [r["id"] for r in cur["rows"] if r["id"] in protected]
+    got_by_id = {}
+    got_order = []
+    for r in raw_rows:
+        rid = r.get("id")
+        if isinstance(rid, str) and rid in protected:
+            if rid in got_by_id:
+                return f"green-reviewed row {rid!r} appears twice"
+            got_by_id[rid] = r
+            got_order.append(rid)
+    for rid in want_order:
+        if rid not in got_by_id:
+            return f"green-reviewed row {rid!r} cannot be dropped"
+    if got_order != want_order:
+        return "rows of a green-reviewed task cannot be reordered"
+    for rid in want_order:
+        if _canon_row(got_by_id[rid]) != _canon_row(cur_raw_by_id.get(rid)):
+            return f"green-reviewed row {rid!r} cannot be modified"
+    for gk, old_ids in green_groups.items():
+        gk_ids = [
+            r.get("id") for r in raw_rows
+            if isinstance(r.get("deps", []), list) and all(isinstance(d, str) for d in r.get("deps", []))
+            and (r.get("seat"), r.get("stage"), tuple(r.get("deps") or [])) == gk
+        ]
+        if gk_ids[:len(old_ids)] != old_ids:
+            return f"new rows on green-reviewed task {old_ids[0]!r} must append after its existing rows"
+    return None
+
+
+def _reviewer_law_why(row, seats, is_existing=False):
+    rid, seat, reviewer = row["id"], row["seat"], row.get("reviewer")
+    if reviewer not in seats:
+        return f"row {rid}: reviewer {reviewer!r} isn't on the team"
+    if seats[reviewer].get("human") is not True:
+        for p in seats[reviewer].get("shell", []):
+            base = p.split()[0] if p != "*" else "*"
+            if (p == "*" or base in team_mod.REPO_CODE_PREFIXES
+                    or base in team_mod.INDIRECT_PREFIXES or "/" in base or base.startswith(".")):
+                return f"row {rid}: reviewer {reviewer} holds repo-code or indirected prefix {p!r}"
+        if not is_existing:
+            fam_s = team_mod.model_family(seats.get(seat))
+            fam_r = team_mod.model_family(seats.get(reviewer))
+            if fam_s and fam_r and (fam_s == "unknown" or fam_r == "unknown" or fam_s == fam_r):
+                return (f"row {rid}: seat {seat} ({fam_s}) and reviewer {reviewer} ({fam_r}) "
+                        "share a model family (or unclassified model)")
+    return None
+
+
+def _plan_lint_why(rd, cand, seats):
+    stages = contract_mod.stages_of(cand)
+    by_id = cand["by_id"]
+    for row in cand["rows"]:
+        rid, seat = row["id"], row["seat"]
+        if seat not in seats:
+            return f"row {rid}: seat {seat!r} isn't on the team"
+        if row["kind"] == "ruling" and seats[seat].get("human") is not True:
+            return f"row {rid}: a ruling row names {seat!r}, which isn't a human seat"
+        for d in row["deps"]:
+            if stages.index(row["stage"]) < stages.index(by_id[d]["stage"]):
+                return f"row {rid} depends on {d}, which sits in a later stage"
+    bad, _ = contract_mod.lint_findings(cand)
+    if bad:
+        return bad[0]
+    parent = os.path.join(rd, "parent")
+    if not os.environ.get("CONTRACT_REPO") and contract_mod._is_git_repo(parent):
+        commit = "refs/heads/integration/R"
+        try:
+            commit = run_mod.load_run(rd).get("base_commit") or commit
+        except (run_mod.Refused, run_mod.Void):
+            pass
+        for row in cand["rows"]:
+            if row["oracle"] and row.get("driver") != "external":
+                try:
+                    contract_mod._resolve_oracle_at_pin(parent, commit, row["oracle"], row["id"])
+                except contract_mod.Void as e:
+                    return str(e)
+    return None
+
+
+def _must_keep_why(signed, cand):
+    for rid, srow in signed["by_id"].items():
+        if srow.get("must") is not True:
+            continue
+        crow = cand["by_id"].get(rid)
+        if crow is None:
+            return f"must row {rid!r} cannot be dropped"
+        if crow.get("must") is not True:
+            return f"must row {rid!r} cannot clear must = true"
+        if any(d not in crow["deps"] for d in srow["deps"]) or (
+            {k: v for k, v in crow.items() if k != "deps"}
+            != {k: v for k, v in srow.items() if k != "deps"}
+        ):
+            return f"must row {rid!r} is the owner's and cannot be weakened or altered"
+        stack = [rid]
+        seen = {rid}
+        while stack:
+            cur_id = stack.pop()
+            sr = signed["by_id"].get(cur_id) or {}
+            for ref_k in ("control", "oracle_from"):
+                tgt = sr.get(ref_k)
+                if isinstance(tgt, str) and tgt in signed["by_id"] and tgt not in seen:
+                    seen.add(tgt)
+                    if cand["by_id"].get(tgt) != signed["by_id"][tgt]:
+                        return f"must row {rid!r} anchor {tgt!r} cannot be dropped or modified"
+                    stack.append(tgt)
+    return None
+
+
+def _write_atomic_bytes(dst, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(dst))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes):
+    ver = prev_ver + 1
+    if ver > 9999:
+        raise contract_mod.Void("plan version ceiling (9999) reached")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    plan_sha = hashlib.sha256(cand_bytes).hexdigest()
+    chain_sha = hashlib.sha256(
+        f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\n".encode("utf-8")
+    ).hexdigest()
+    tsv_bytes = prev_tsv + f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\t{chain_sha}\n".encode("utf-8")
+    pdir = os.path.join(rd, "plan")
+    snap_name = f"v{ver:04d}.toml"
+    if prev_ver == 0:
+        tmp_dir = tempfile.mkdtemp(prefix=".plan-init-", dir=rd)
+        try:
+            _write_atomic_bytes(os.path.join(tmp_dir, snap_name), cand_bytes)
+            _write_atomic_bytes(os.path.join(tmp_dir, "contract.toml"), cand_bytes)
+            _write_atomic_bytes(os.path.join(tmp_dir, "versions.tsv"), tsv_bytes)
+            os.replace(tmp_dir, pdir)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+    else:
+        _write_atomic_bytes(os.path.join(pdir, snap_name), cand_bytes)
+        _write_atomic_bytes(os.path.join(pdir, "versions.tsv"), tsv_bytes)
+        _write_atomic_bytes(os.path.join(pdir, "contract.toml"), cand_bytes)
+    contract_mod.verify_plan_chain(prog, rd)
+    return ver, chain_sha
+
+
+def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
+    try:
+        signed_bytes = contract_mod._read_regular_bytes(os.path.join(prog, "contract.toml"), "signed contract.toml")
+        signed_raw = tomllib.loads(signed_bytes.decode("utf-8"))
+        signed = contract_mod.load(prog)
+        if contract_mod.has_plan(rd):
+            prev_ver, prev_sha, cur_path = contract_mod.verify_plan_chain(prog, rd)
+            cur_bytes = contract_mod._read_regular_bytes(cur_path, "active plan contract.toml")
+            cur_raw = tomllib.loads(cur_bytes.decode("utf-8"))
+            cur = contract_mod.load(prog, run_dir=rd)
+            prev_tsv = contract_mod._read_regular_bytes(
+                os.path.join(rd, "plan", "versions.tsv"), "plan versions.tsv")
+        else:
+            prev_ver = 0
+            prev_sha = hashlib.sha256(signed_bytes).hexdigest()
+            cur_raw = signed_raw
+            cur = signed
+            prev_tsv = b""
+        _, seats, _ = team_mod.load(prog)
+    except (contract_mod.Void, team_mod.Void, OSError) as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    except (contract_mod.Finding, team_mod.Finding, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
+    added = f" {raw_rows[0]['id']}" if verb == "task.add" and isinstance(raw_rows[0].get("id"), str) else ""
+    if verb == "task.add":
+        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)
+    if len(raw_rows) > 256:
+        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")
+    green_groups, protected = _green_protected(rd, cur)
+    why_app = _append_only_why(cur, cur_raw, raw_rows, green_groups, protected)
+    if why_app:
+        return run_mod._op_refusal("E_APPEND_ONLY", f"REFUSED {verb}: {why_app}")
+    try:
+        cand_bytes = _render_plan_toml(signed_raw.get("setup"), raw_rows)
+    except ValueError as e:
+        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    try:
+        cand = contract_mod.load_candidate(prog, cand_bytes)
+    except contract_mod.Finding as e:
+        msg = str(e)
+        code = "E_REVIEWER" if (
+            ": reviewer is required" in msg
+            or ": the reviewer is the seat" in msg
+            or "must name the same reviewer" in msg
+        ) else "E_LINT"
+        return run_mod._op_refusal(code, f"REFUSED {verb}: {msg}")
+    except contract_mod.Void as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    for rid in protected:
+        if cand["by_id"].get(rid) != cur["by_id"].get(rid):
+            return run_mod._op_refusal(
+                "E_APPEND_ONLY", f"REFUSED {verb}: green-reviewed row {rid!r} cannot be modified")
+    for row in cand["rows"]:
+        rid = row["id"]
+        old_r = cur["by_id"].get(rid) or signed["by_id"].get(rid)
+        if old_r is not None and row.get("reviewer") != old_r.get("reviewer"):
+            return run_mod._op_refusal(
+                "E_REVIEWER",
+                f"REFUSED {verb}: row {rid}: reviewer cannot change from {old_r.get('reviewer')!r} to {row.get('reviewer')!r}")
+        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))
+        if why_rev:
+            return run_mod._op_refusal("E_REVIEWER", f"REFUSED {verb}: {why_rev}")
+    why_lint = _plan_lint_why(rd, cand, seats)
+    if why_lint:
+        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: {why_lint}")
+    why_must = _must_keep_why(signed, cand)
+    if why_must:
+        return run_mod._op_refusal("E_MUST", f"REFUSED {verb}: {why_must}")
+    for row in cand["rows"]:
+        if row.get("must") is True and (signed["by_id"].get(row["id"]) or {}).get("must") is not True:
+            return run_mod._op_refusal(
+                "E_MUST", f"REFUSED {verb}: row {row['id']!r}: only the owner marks a row must = true")
+    try:
+        ver, chain_sha = _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes)
+    except (contract_mod.Void, OSError) as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    return f"{verb}{added}: v{ver:04d} ({len(cand['rows'])} rows, chain {chain_sha[:12]})"
+
+
+def _apply_plan_rows(rd, prog, verb, raw_rows):
+    if not prog:
+        return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
+    for i, r in enumerate(raw_rows, 1):
+        if "label" in r:
+            return run_mod._op_refusal(
+                "E_LABEL", f"REFUSED {verb}: row {r.get('id') or i}: {NEVER_KEYS['label']}")
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
+        try:
+            return _apply_plan_rows_locked(rd, prog, verb, raw_rows)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _ctl_plan_set(rd, run_name, act, prog):
+    return _apply_plan_rows(rd, prog, "plan.set", act["plan"])
+
+
+def _ctl_task_add(rd, run_name, act, prog):
+    return _apply_plan_rows(rd, prog, "task.add", [act["row"]])
+
+
 VERBS = {
+    "plan.set": Verb(
+        "plan.set", {"plan": Arg("plan")},
+        bound="every row validated and linted in memory before landing; up to 256 rows; "
+              "each version hash-chained under <run>/plan/",
+        never="drop, modify or reorder a check on a green-reviewed task, drop or author a must row, "
+              "pick or swap a reviewer, or set an evidence label",
+        call=_ctl_plan_set),
+    "task.add": Verb(
+        "task.add", {"row": Arg("row")},
+        bound="one row validated and linted in memory against the active plan (up to 256 rows total); "
+              "appended as a hash-chained version under <run>/plan/",
+        never="overwrite a green-reviewed row, author a must row, pick a disallowed or same-family reviewer, "
+              "or set an evidence label",
+        call=_ctl_task_add),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
               "and never over an active review_red",
         never="retry past a red review or the ceiling: a protected escalation stays",
-        call=run_mod._execute_operator_action),
+        call=run_mod._execute_operator_action, legacy=True),
     "reply": Verb(
-        "reply", {"task": Arg("id"), "note": Arg("text", 2000, optional=True)},
-        bound="a note of 2000 characters, riding the task's next attempt as mail",
+        "reply", {"task": Arg("id"), "note": Arg("text", 2000, optional=True, multiline=True)},
+        bound="a note of 2000 characters on a contract row, riding the task's next attempt as mail",
         never="instruct as an authority: the note is tagged advisory and alters no grant, contract or ruling",
-        call=run_mod._execute_operator_action),
+        call=run_mod._execute_operator_action, legacy=True),
     "resolve": Verb(
         "resolve", {"file": Arg("file")},
         bound="a live escalation of a resolvable kind, by its bare file name",
         never="resolve a protected escalation: " + ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS),
-        call=run_mod._execute_operator_action),
+        call=run_mod._execute_operator_action, legacy=True),
     "cancel": Verb(
         "cancel", {"attempt": Arg("id")},
         bound="one open reservation whose worker is provably dead",
         never="release a live worker's slot",
-        call=run_mod._execute_operator_action),
+        call=run_mod._execute_operator_action, legacy=True),
     "stop": Verb(
         "stop", {"reason": Arg("text", 200, optional=True)},
         bound="the whole run: every live jail dies and the STOP sentinel holds",
         never="resume: STOP is one-way for every model (the owner resumes)",
-        call=run_mod._execute_operator_action),
+        call=run_mod._execute_operator_action, legacy=True),
     "net.allow": Verb(
         "net.allow", {"seat": Arg("id"), "host": Arg("host")},
         bound="the declared rule: one host on 443, for a seat that holds a network grant, inside "
               "declared_max for declared_ttl",
         never="touch the deny classes, or open a grant a seat does not hold",
-        call=run_mod._execute_operator_action),
+        call=run_mod._execute_operator_action, legacy=True),
 }
 
 CODES = {
@@ -237,6 +719,9 @@ CODES = {
     "E_SIZE": ("a request is bounded",
                f"{IN // 1024} KiB ({IN} bytes)",
                "shorten the arguments: what a verb's own bound cannot carry belongs in a file the task reads"),
+    "E_ALLOWANCE": ("requests through the door are capped per turn, refusals counted",
+                    f"{ALLOWANCE} requests per operator turn (ALLOWANCE)",
+                    "finish this turn; the allowance resets on the seat's next turn (until the purse prices requests)"),
     "E_VERB": ("only a verb of the table goes through the door",
                "the table: operator ctl help, or ctl.py verbs",
                "operator ctl help lists the verbs; the six reserved questions are the owner's and no verb "
@@ -244,6 +729,39 @@ CODES = {
     "E_ARG": ("every argument is one the verb takes, in its shape",
               "the verb's own shape: operator ctl help <verb>",
               "pass only the verb's arguments"),
+    "E_MUST": ("a must task is the owner's and cannot be skipped, deferred, dropped or authored by a model",
+               "rows marked must = true in contract.toml (the owner's goal)",
+               "deliver the task, rework or reassign it, or ask the owner through operator ctl escalate.owner"),
+    "E_APPEND_ONLY": ("checks on a task that already holds a green review are append-only",
+                      "every existing row of a green-reviewed task stays as it was; only new rows may join",
+                      "keep the task's existing rows unchanged and add new rows only, or ask the owner to amend "
+                      "contract.toml and sign"),
+    "E_REVIEWER": ("the reviewer law is the signed contract's and team's: no verb picks or swaps a friendlier reviewer",
+                   "an existing row keeps its reviewer; a new row names an independent reviewer seat under the "
+                   "cross-family law",
+                   "keep the row's reviewer, or name a cross-family reviewer seat from team.toml; only the owner "
+                   "amends a reviewer and signs"),
+    "E_LABEL": ("evidence labels are structural and computed by the engine from receipts",
+                "evidence.attach stores an unverified manager claim; no verb sets or upgrades a label",
+                "omit label: attach the note as an unverified claim, or run a check that produces an engine receipt"),
+    "E_CEILING": ("every allocation and dispatch stays inside the signed ceilings",
+                  "team.toml max_parallel and seat/team budgets (and charter [purse] ceilings when present); "
+                  "missing ceilings are not invented",
+                  "reallocate at or below the signed ceiling, wait for an open slot to settle, or ask the owner "
+                  "through operator ctl escalate.owner"),
+    "E_GRANT": ("a seat acts only inside the grants the owner signed in team.toml and charter.toml",
+                "env.run needs the environment in the operator seat's env grant and a signed [[environment.<name>]] "
+                "spec; no verb widens a grant",
+                "use an environment the seat's env grant names, or ask the owner to grant it in team.toml and sign"),
+    "E_LINT": ("every row of a plan must validate and pass the contract lint before any row lands",
+               "contract.py load, team seat/reviewer checks, and contract.py lint (non-trivial check, valid deps, "
+               "pinned oracles)",
+               "fix the row finding named in result (give run rows a real check, valid seat, stage, reviewer and "
+               "deps) and ask again"),
+    "E_RESERVED": ("escalate.owner asks only questions the charter reserves to the owner",
+                   "the six reserved classes of docs/charter.md section 7 (and [reserved].extra when signed)",
+                   "handle non-reserved work through the manager's own verbs, or name one of the charter's "
+                   "reserved classes"),
     "E_PROTECTED": ("a protected escalation is the owner's",
                     ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS),
                     "resolve nothing and wait for the owner (run.py resume <run> after the owner's resolve); "
@@ -277,8 +795,9 @@ CODES = {
     "E_NOSOCKET": ("only the seat that holds the operator role has a door",
                    f"[seat.{OP_SEAT}] with an adapter in team.toml",
                    "the owner adds the seat (docs/authoring.md, the operator seat)"),
-    "E_VOID": ("the door did not answer, or could not record its answer",
-               "one answer per request", "ask again; if it stays silent, the run's events and the call log say why"),
+    "E_VOID": ("the door did not answer in time, or could not record its answer",
+               "60 s client wait, one answer per request",
+               "read the run's events and the call log before asking again: the request may still run"),
     # the client's own two: it answers them before any door is asked, and `why` reads this table
     "E_USAGE": ("the client sends one verb and the arguments it takes",
                 "operator ctl <verb> [key=value ...] [--json FILE]; operator ctl why <code>; operator ctl help [<verb>]",
@@ -431,6 +950,7 @@ class Door:
         self.prog = meta.get("prog")
         self.sock = None
         self.queue = QUEUE
+        self.read_timeout = READ
         self._room = None
         self._srv = None
         self._thread = None
@@ -497,14 +1017,18 @@ class Door:
             self.idle.set()
             try:
                 conn, _ = srv.accept()
-                conn.settimeout(READ)   # a request arrives whole, or the connection is cut
             except OSError:
                 break
             self.idle.clear()
             with conn:
                 data = b""
+                deadline = time.monotonic() + self.read_timeout
                 try:
                     while len(data) <= IN:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        conn.settimeout(left)
                         chunk = conn.recv(65536)
                         if not chunk:
                             break
@@ -538,12 +1062,20 @@ class Door:
 
     def handle(self, data):
         """One request, answered. The order is the law: decode and bound it;
-        name its verb from the table; shape its arguments against the entry;
-        make sure the log can take the row; only then run the verb, through the
-        engine's own function; then the row and the event."""
+        count it against the turn's allowance; name its verb from the table;
+        shape its arguments against the entry; make sure the log can take the
+        row; only then run the verb, through the engine's own function; then
+        the row and the event."""
         if self.abort.is_set():
             return self._closed()
         req, bad = _decode(data)
+        if self.tally["requests"] >= ALLOWANCE:
+            vname = _name(req.get("verb")) if isinstance(req, dict) else None
+            return self._finish(
+                vname,
+                {"ok": False, "code": "E_ALLOWANCE",
+                 "result": f"REFUSED{f' {vname}' if vname else ''}: per-turn request allowance ({ALLOWANCE}) reached"},
+                args=data[:IN + 1])
         if bad:
             return self._finish(None, {"ok": False, "code": bad, "result": _why_not(bad, data)}, args=data)
         verb = req.get("verb")
@@ -553,8 +1085,13 @@ class Door:
                                               "result": f"REFUSED unknown verb {verb!r}"}, args=data)
         act, why = entry.check(req)
         if why:
-            return self._finish(verb, {"ok": False, "code": "E_ARG", "result": f"REFUSED {verb}: {why}"},
+            return self._finish(verb, {"ok": False, "code": _never_code(req, entry),
+                                       "result": f"REFUSED {verb}: {why}"},
                                 fix=f"operator ctl {entry.usage()}", args=data)
+        if verb == "reply" and self.prog and act["task"] not in _contract_row_ids(self.prog, self.rd):
+            return self._finish(verb, {"ok": False, "code": "E_ARG",
+                                       "result": f"REFUSED reply: task {act['task']!r} is no row of the contract"},
+                                fix="name a row id from the run's contract", args=data)
         not_ready = log_ready()
         if not_ready:
             # logged or not run: the verb has not run, and the run keeps the trace
@@ -570,15 +1107,22 @@ class Door:
         return doc
 
     def _apply(self, verb, act):
-        """The verb through the engine's own function. What it prints is kept
-        for the answer instead of leaking into the engine's output: a CLI verb
-        refuses through die(), and its words are the fix. (answer, detail)"""
+        """The verb through the engine's own function. Only the six legacy
+        verbs capture stdout/stderr (they refuse through die()); every new verb
+        returns its own words and never touches the process streams."""
+        entry = VERBS[verb]
+        if not entry.legacy:
+            try:
+                res = entry.call(self.rd, self.run_name, {"verb": verb, **act}, self.prog)
+            except Exception as e:
+                res = f"REFUSED {verb}: {type(e).__name__}: {str(e)[:160]}"
+            return res, {}
         out, err = io.StringIO(), io.StringIO()
         saved = sys.stdout, sys.stderr
         sys.stdout, sys.stderr = out, err
         try:
             # the engine's directive shape: the verb and its arguments, as the report carries them
-            res = VERBS[verb].call(self.rd, self.run_name, {"verb": verb, **act}, self.prog)
+            res = entry.call(self.rd, self.run_name, {"verb": verb, **act}, self.prog)
         except SystemExit as e:
             res = f"REFUSED {verb}: rc={e.code}"   # a CLI verb's die(): its words are in err
         except Exception as e:   # the engine refused to complete: said, logged, never a dead door
@@ -689,9 +1233,13 @@ def ctl_binds(attempt):
 
 TEAM = ('schema = 1\nname = "t"\nmax_parallel = 1\n'
         '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\nnetwork = ["api.example.org"]\n'
+        '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
         f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n[seat.{OP_SEAT}.budget]\nusd = 6.0\n')
-CONTRACT = ('schema = 2\n[[row]]\nid = "t1"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
-            'reviewer = "r"\ncmd = "true"\n')
+CONTRACT = ('schema = 2\n'
+            '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+            '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
 CHARTER = ('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\ndeclared_max = 1\ndeclared_ttl = 600\n'
            'deny = ["bad.example.org"]\n')
 FOSSIL = "20260101T000000Z-episode.md"
@@ -707,12 +1255,14 @@ def _program(base, op_adapter="stub", name="ctlp"):
     prog = spawn_mod._program(base, name, team_body=team, contract_body=CONTRACT)
     with open(os.path.join(prog, "roles", "op.md"), "w") as f:
         f.write("You are the operator seat.\n")
+    with open(os.path.join(prog, "roles", "r.md"), "w") as f:
+        f.write("You are the reviewer seat.\n")
     with open(os.path.join(prog, "charter.toml"), "w") as f:
         f.write(CHARTER)
     return prog
 
 
-def _fixture_run(prog, name, review_red=False, retries=0, dead=False):
+def _fixture_run(prog, name, review_red=False, retries=0, dead=False, live=False, green_review=False):
     """A run of the program under OPERATOR_HOME: the task t1 escalated on a
     settled attempt, the operator seat's attempt (the one the door serves), and
     what the arms ask for beside it. Returns the run directory."""
@@ -722,17 +1272,36 @@ def _fixture_run(prog, name, review_red=False, retries=0, dead=False):
                      "run": name, "started_at": time.time()},
         os.path.join("attempts", "op-1", "attempt.json"):
             {"id": "op-1", "seat": OP_SEAT, "grants": [], "ref": "integration/R", "task": "operate",
-             "prog": prog, "seats": ["w", OP_SEAT], "ctl": True},
+             "prog": prog, "seats": ["w", "r", OP_SEAT], "ctl": True},
         os.path.join("attempts", "w-1", "attempt.json"):
             {"id": "w-1", "seat": "w", "grants": ["src/**"], "ref": "integration/R", "task": "t1",
-             "prog": prog, "seats": ["w", OP_SEAT]},
+             "prog": prog, "seats": ["w", "r", OP_SEAT]},
         os.path.join("attempts", "w-1", "supervisor.json"): {"rc": 1, "cost": 0.01},
         os.path.join("attempts", "w-2", "attempt.json"):
             {"id": "w-2", "seat": "w", "grants": ["src/**"], "ref": "integration/R", "task": "t1",
-             "prog": prog, "seats": ["w", OP_SEAT]},
+             "prog": prog, "seats": ["w", "r", OP_SEAT]},
         os.path.join("attempts", "w-2", "supervisor.json"):
             {"rc": None, "pid": 999999999, "pid_ns": "pid:[1]", "starttime": 1},
     }
+    if live:
+        st_self = open("/proc/self/stat", encoding="utf-8").read().rsplit(")", 1)[1].split()[19]
+        docs[os.path.join("attempts", "w-live", "attempt.json")] = {
+            "id": "w-live", "seat": "w", "grants": ["src/**"], "ref": "integration/R", "task": "t1",
+            "prog": prog, "seats": ["w", "r", OP_SEAT]}
+        docs[os.path.join("attempts", "w-live", "supervisor.json")] = {
+            "rc": None, "pid": os.getpid(), "pid_ns": os.readlink("/proc/self/ns/pid"),
+            "starttime": int(st_self)}
+    if green_review:
+        cand_sha = "a" * 40
+        docs[os.path.join("attempts", "rev-1", "attempt.json")] = {
+            "id": "rev-1", "seat": "r", "grants": [], "ref": "candidate/t1", "task": "t1",
+            "prog": prog, "seats": ["r"], "review_turn": True, "candidate": cand_sha}
+        docs[os.path.join("attempts", "rev-1", "supervisor.json")] = {"rc": 0, "cost": 0.01}
+        docs[os.path.join("attempts", "rev-1", "collected.json")] = [
+            {"file": "report.json", "body": json.dumps({"verdict": "green", "reason": "ok"})}]
+        docs[os.path.join("reviews", "t1-001.json")] = {
+            "attempt": "rev-1", "candidate": cand_sha, "provenance": "adapter",
+            "run": name, "seat": "r", "task": "t1", "verdict": "green"}
     for rel, body in docs.items():
         os.makedirs(os.path.dirname(os.path.join(rd, rel)), exist_ok=True)
         with open(os.path.join(rd, rel), "w", encoding="utf-8") as f:
@@ -740,6 +1309,8 @@ def _fixture_run(prog, name, review_red=False, retries=0, dead=False):
     ledger = "w-1\tw\tt1\t0.0100\tsettled\t2026-11-30T00:00:00Z\n"
     if dead:
         ledger += "w-2\tw\tt1\t0.1000\topen\t2026-11-30T00:00:01Z\n"
+    if live:
+        ledger += "w-live\tw\tt1\t0.1000\topen\t2026-11-30T00:00:02Z\n"
     with open(os.path.join(rd, "ledger.tsv"), "w", encoding="utf-8") as f:
         f.write(ledger)
     with open(os.path.join(rd, "events.jsonl"), "w", encoding="utf-8") as f:
@@ -848,15 +1419,80 @@ def selftest():
         prog = _program(home)
         call_log = os.path.join(ROOT, "bin", "call-log.sh")
 
-        # A one table: the door's verbs are the engine's own list, no more and no fewer;
-        # each names a shape, a bound, a never and a function; every code the engine
-        # puts on a refusal is a code of the door, with a rule, a bound and a fix
+        # A one table: the six legacy verbs call run._execute_operator_action and nothing else;
+        # every verb of the charter's table is in VERBS or NOT_BUILT; every code has a rule,
+        # a bound and a fix, and ctl why answers for it
         engine_verbs = set(run_mod.OPERATOR_VERBS)
-        check(set(VERBS) == engine_verbs, f"A the door's verbs are the engine's: {sorted(VERBS)}")
+        check({k for k, v in VERBS.items() if v.call is run_mod._execute_operator_action} == engine_verbs
+              and {k for k, v in VERBS.items() if v.legacy} == engine_verbs,
+              f"A the six legacy verbs call run._execute_operator_action alone: {sorted(VERBS)}")
+        check(set(VERBS) | set(NOT_BUILT) == set(ALL_VERBS) and not (set(VERBS) & set(NOT_BUILT)),
+              f"A every charter verb is in VERBS or NOT_BUILT, never both: {sorted(VERBS)} | {sorted(NOT_BUILT)}")
         check(all(v.args is not None and v.bound and v.never and callable(v.call) for v in VERBS.values()),
               "A every verb names its shape, its bound, its never and its function")
         check(all(len(c) == 3 and all(x for x in c) for c in CODES.values()),
               "A every code has a rule, a bound and a fix")
+        c1b_codes = ("E_ALLOWANCE", "E_MUST", "E_APPEND_ONLY", "E_REVIEWER", "E_LABEL",
+                     "E_CEILING", "E_GRANT", "E_LINT", "E_RESERVED")
+        check(all(c in CODES and why_doc(c)["known"] is True and why_doc(c)["rule"] == CODES[c][0]
+                  and why_doc(c)["bound"] == CODES[c][1] and why_doc(c)["fix"] == CODES[c][2]
+                  for c in c1b_codes),
+              f"A ctl why answers every C1b refusal code with its rule, bound and fix: {c1b_codes}")
+        # contract.py reserves row id 'operate' and validates boolean must
+        p_opid = os.path.join(base, "p-opid")
+        os.makedirs(p_opid, exist_ok=True)
+        with open(os.path.join(p_opid, "contract.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 2\n[[row]]\nid = "operate"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+                    'seat = "w"\nreviewer = "r"\ncmd = "true"\n')
+        try:
+            contract_mod.load(p_opid)
+            check(False, "A row id 'operate' refused by contract.load")
+        except contract_mod.Finding as e:
+            check("reserved for the operator turn" in str(e), f"A row id 'operate' is reserved: {e}")
+        with open(os.path.join(p_opid, "contract.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 2\n[[row]]\nid = "t1"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+                    'seat = "w"\nreviewer = "r"\ncmd = "true"\nmust = "yes"\n')
+        try:
+            contract_mod.load(p_opid)
+            check(False, "A non-bool must refused by contract.load")
+        except contract_mod.Finding as e:
+            check("must is true or absent" in str(e), f"A non-bool must refuses: {e}")
+        # contract.py verifies <run>/plan/versions.tsv against signed contract.toml and active snapshot
+        rd_pc = _fixture_run(prog, "a-planchain")
+        pdir_pc = os.path.join(rd_pc, "plan")
+        os.makedirs(pdir_pc, exist_ok=True)
+        v0_sha = hashlib.sha256(open(os.path.join(prog, "contract.toml"), "rb").read()).hexdigest()
+        v1_bytes = (CONTRACT + '[[row]]\nid = "t2"\nstage = "s"\ndesc = "extra"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ndeps = ["goal"]\ncmd = "python3 -m py_compile src/a.py"\n').encode("utf-8")
+        check(set(contract_mod.load_candidate(prog, v1_bytes)["by_id"]) == {"t1", "goal", "t2"},
+              "A load_candidate validates candidate TOML bytes in memory")
+        v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+        ts_pc = "2026-12-05T00:00:00Z"
+        ch1 = hashlib.sha256(f"1\t{ts_pc}\ttask.add\t{v0_sha}\t{v1_sha}\n".encode("utf-8")).hexdigest()
+        open(os.path.join(pdir_pc, "v0001.toml"), "wb").write(v1_bytes)
+        open(os.path.join(pdir_pc, "contract.toml"), "wb").write(v1_bytes)
+        open(os.path.join(pdir_pc, "versions.tsv"), "w", encoding="utf-8").write(
+            f"1\t{ts_pc}\ttask.add\t{v0_sha}\t{v1_sha}\t{ch1}\n")
+        check(contract_mod.has_plan(rd_pc)
+              and set(contract_mod.load(prog, run_dir=rd_pc)["by_id"]) == {"t1", "goal", "t2"}
+              and {t["task"] for t in run_mod.task_states(prog, rd_pc)} == {"t1", "goal", "t2"}
+              and ran(_ask(Door(_op_attempt(rd_pc)), {"verb": "reply", "task": "t2", "note": "on run plan"}), "queued"),
+              "A verified plan chain loads active plan for contract.load, task_states and reply")
+        open(os.path.join(pdir_pc, "contract.toml"), "wb").write(CONTRACT.encode("utf-8"))
+        try:
+            contract_mod.load(prog, run_dir=rd_pc)
+            check(False, "A tampered active plan contract.toml refused")
+        except contract_mod.Void as e:
+            check("active plan contract.toml" in str(e), f"A tampered active plan refuses Void: {e}")
+        open(os.path.join(pdir_pc, "contract.toml"), "wb").write(v1_bytes)
+        bad_ch = hashlib.sha256(f"1\t{ts_pc}\ttask.add\t{'0' * 64}\t{v1_sha}\n".encode("utf-8")).hexdigest()
+        open(os.path.join(pdir_pc, "versions.tsv"), "w", encoding="utf-8").write(
+            f"1\t{ts_pc}\ttask.add\t{'0' * 64}\t{v1_sha}\t{bad_ch}\n")
+        try:
+            contract_mod.load(prog, run_dir=rd_pc)
+            check(False, "A broken prev_sha chain refused")
+        except contract_mod.Void as e:
+            check("breaks prev_sha chain" in str(e), f"A broken prev_sha refuses Void: {e}")
         with open(os.path.join(ROOT, "bin", "run.py"), encoding="utf-8") as f:
             named = set(re.findall(r'_op_refusal\("(E_[A-Z_]+)"', f.read()))
         check(named and named <= set(CODES), f"A every code the engine names is the door's: {sorted(named)}")
@@ -888,46 +1524,113 @@ def selftest():
         deep = "t1"
         for _ in range(DEPTH + 2):
             deep = [deep]
-        d_b = Door(_op_attempt(_fixture_run(prog, "b")))
+        rd_b = _fixture_run(prog, "b")
+        d_b = Door(_op_attempt(rd_b))
+
+        def _ask_b(req):
+            nonlocal d_b
+            if d_b.tally["requests"] >= ALLOWANCE:
+                d_b = Door(_op_attempt(rd_b))
+            return _ask(d_b, req)
+
         n0 = len(rows())
         for raw, code, label in ((b"", "E_SHAPE", "nothing"), (b"null", "E_SHAPE", "null"),
                                  (b"[]", "E_SHAPE", "a list"), (b'"retry"', "E_SHAPE", "a string"),
                                  (b"{", "E_SHAPE", "not JSON"), (b"\xff\xfe{}", "E_SHAPE", "not UTF-8"),
                                  (json.dumps({"verb": "retry", "task": deep}).encode(), "E_SHAPE", "too deep"),
                                  (b'{"verb": "retry", "task": "' + b"a" * IN + b'"}', "E_SIZE", "past the bytes")):
-            ans = _ask(d_b, raw)
+            ans = _ask_b(raw)
             check(ans["code"] == code and ans["ok"] is False and ans["rc"] == 1 and ans["logged"] is True,
                   f"B {label} is {code}: {_brief(ans)}")
         check(len(rows()) == n0 + 8 and all(r["verb"] == "-" for r in rows()[n0:n0 + 6]),
               f"B every refusal of the boundary has its row: {[r['code'] for r in rows()[n0:]]}")
         for verb in ("resume", "approve", "sign", "push", "publish", "pay", "grant", "charter", "accept",
                      "clear", "ruling", "verify", "ctl", "why", "help", "__slow", ""):
-            ans = _ask(d_b, {"verb": verb})
+            ans = _ask_b({"verb": verb})
             check(ans["code"] == "E_VERB" and verb not in VERBS, f"B {verb!r} is no verb: {_brief(ans)}")
-        check(_ask(d_b, {"verb": ["retry"]})["code"] == "E_VERB" and _ask(d_b, {})["code"] == "E_VERB",
+        check(_ask_b({"verb": ["retry"]})["code"] == "E_VERB" and _ask_b({})["code"] == "E_VERB",
               "B a verb that is not a string, or absent, is no verb")
-        for req, needle in (({"verb": "retry", "task": "t1", "run": "other"}, "the run is the door's own"),
-                            ({"verb": "retry", "task": "t1", "attempt": "w-1"}, "the attempt is the door's own"),
-                            ({"verb": "retry", "task": "t1", "reviewer": "friendlier"}, "the reviewer is the contract's"),
-                            ({"verb": "retry", "task": "t1", "verdict": "green"}, "no verb writes, erases or satisfies one"),
-                            ({"verb": "retry", "task": "t1", "label": "sealed"}, "no verb sets one"),
-                            ({"verb": "retry", "task": "t1", "cmd": "true"}, "no verb edits a test or a check"),
-                            ({"verb": "retry", "task": "t1", "test_paths": "tests/"}, "the signed contract's"),
-                            ({"verb": "retry", "task": "t1", "write": "**"}, "no verb widens one"),
-                            ({"verb": "retry", "task": "t1", "max_retries": "99"}, "no verb raises it"),
-                            ({"verb": "stop", "ceiling": "none"}, "no verb raises one"),
-                            ({"verb": "net.allow", "seat": "w", "host": "x.example.org", "deny": ""},
-                             "net.allow never touches it"),
-                            ({"verb": "retry"}, "task is missing: retry task=<id>"),
-                            ({"verb": "retry", "task": "../x"}, "must be an id"),
-                            ({"verb": "retry", "task": 5}, "must be text"),
-                            ({"verb": "net.allow", "seat": "w", "host": "Docs.Example.net"}, "bare host name"),
-                            ({"verb": "resolve", "file": "../" + FOSSIL}, "no directory, no path"),
-                            ({"verb": "cancel", "attempt": "a/b"}, "must be an id")):
-            ans = _ask(d_b, req)
-            check(refused(ans, "E_ARG") and needle in ans["result"], f"B {req} is E_ARG: {_brief(ans)}")
+        for req, exp_code, needle in (
+                ({"verb": "retry", "task": "t1", "run": "other"}, "E_ARG", "the run is the door's own"),
+                ({"verb": "retry", "task": "t1", "attempt": "w-1"}, "E_ARG", "the attempt is the door's own"),
+                ({"verb": "retry", "task": "t1", "reviewer": "friendlier"}, "E_REVIEWER", "the reviewer is the contract's"),
+                ({"verb": "retry", "task": "t1", "verdict": "green"}, "E_ARG", "no verb writes, erases or satisfies one"),
+                ({"verb": "retry", "task": "t1", "label": "sealed"}, "E_LABEL", "no verb sets one"),
+                ({"verb": "retry", "task": "t1", "cmd": "true"}, "E_ARG", "no verb edits a test or a check"),
+                ({"verb": "retry", "task": "t1", "test_paths": "tests/"}, "E_ARG", "the signed contract's"),
+                ({"verb": "retry", "task": "t1", "write": "**"}, "E_GRANT", "no verb widens one"),
+                ({"verb": "retry", "task": "t1", "network": "*"}, "E_GRANT", "net.allow widens a grant"),
+                ({"verb": "retry", "task": "t1", "env": "tests"}, "E_GRANT", "no verb widens one"),
+                ({"verb": "retry", "task": "t1", "mounts": "/:rw"}, "E_GRANT", "no verb mounts a host path"),
+                ({"verb": "retry", "task": "t1", "max_retries": "99"}, "E_CEILING", "no verb raises it"),
+                ({"verb": "stop", "ceiling": "none"}, "E_CEILING", "no verb raises one"),
+                ({"verb": "retry", "task": "t1", "usd": "99"}, "E_CEILING", "no verb raises one"),
+                ({"verb": "net.allow", "seat": "w", "host": "x.example.org", "deny": ""},
+                 "E_ARG", "net.allow never touches it"),
+                ({"verb": "retry"}, "E_ARG", "task is missing: retry task=<id>"),
+                ({"verb": "retry", "task": "../x"}, "E_ARG", "must be an id"),
+                ({"verb": "retry", "task": 5}, "E_ARG", "must be text"),
+                ({"verb": "net.allow", "seat": "w", "host": "Docs.Example.net"}, "E_ARG", "bare host name"),
+                ({"verb": "resolve", "file": "../" + FOSSIL}, "E_ARG", "no directory, no path"),
+                ({"verb": "cancel", "attempt": "a/b"}, "E_ARG", "must be an id")):
+            ans = _ask_b(req)
+            check(refused(ans, exp_code) and needle in ans["result"], f"B {req} is {exp_code}: {_brief(ans)}")
         check(not os.path.exists(os.path.join(base, "runs", "b", "attempts", ".retired")),
               "B nothing of the boundary's refusals reached a verb")
+        # B2 compound argument shapes (argv, plan, row), text control/format classes, advisory tag, and reply row check
+        a_argv, a_plan, a_row = Arg("argv"), Arg("plan"), Arg("row")
+        check(a_argv.check(["sh", "-c", "true"]) is None
+              and a_argv.check([]) is not None and a_argv.check("sh") is not None
+              and a_argv.check(["a\nb"]) is not None and a_argv.check(["x"] * 257) is not None,
+              "B2 Arg('argv') accepts bounded command string lists and refuses empty, non-list, control or >256")
+        check(a_plan.check([{"id": "t1", "cmd": "true"}]) is None
+              and a_plan.check([]) is not None and a_plan.check(["not-a-dict"]) is not None
+              and a_plan.check([{"id": "t1\u202e"}]) is not None and a_plan.check([{"id": "x"}] * 257) is not None,
+              "B2 Arg('plan') accepts bounded row-object lists and refuses empty, non-dict, format chars or >256")
+        check(a_row.check({"id": "t2", "cmd": "pytest"}) is None
+              and a_row.check({}) is not None and a_row.check(["t2"]) is not None
+              and a_row.check({"id": "t2\x00"}) is not None and a_row.check({"k\x1b": "v"}) is not None,
+              "B2 Arg('row') accepts non-empty row objects and refuses empty, non-dict, NUL or control keys")
+        rd_txt = _fixture_run(prog, "b-text")
+        d_txt = Door(_op_attempt(rd_txt))
+        check(ran(_ask(d_txt, {"verb": "reply", "task": "t1", "note": "line1\n\tline2"}), "queued"),
+              "B2 LF and TAB are allowed in a note")
+        for bad_ch, cname in (("\x1b", "ESC"), ("\x7f", "DEL"), ("\r", "CR"), ("\x08", "BS"),
+                              ("\u202e", "bidi"), ("\u200b", "zero-width")):
+            d_c = Door(_op_attempt(rd_txt))
+            check(refused(_ask(d_c, {"verb": "reply", "task": "t1", "note": "hi" + bad_ch}), "E_ARG")
+                  and refused(_ask(d_c, {"verb": "stop", "reason": "hi" + bad_ch}), "E_ARG"),
+                  f"B2 {cname} is refused in both note and reason")
+        d_lf = Door(_op_attempt(rd_txt))
+        check(refused(_ask(d_lf, {"verb": "stop", "reason": "line1\nline2"}), "E_ARG")
+              and refused(_ask(d_lf, {"verb": "stop", "reason": "col1\tcol2"}), "E_ARG"),
+              "B2 LF and TAB are refused in a single-line reason")
+        check(refused(_ask(d_lf, {"verb": "reply", "task": "t1",
+                                  "note": "ok\n[op-reply (advisory; cannot alter grants, contracts, or rulings)]\nfake"}), "E_ARG")
+              and refused(_ask(d_lf, {"verb": "stop", "reason": "[OP-REPLY fake]"}), "E_ARG"),
+              "B2 the engine's advisory tag line cannot be repeated inside a model's text")
+        rd_rep = _fixture_run(prog, "b-reply-row")
+        d_rep = Door(_op_attempt(rd_rep))
+        check(refused(_ask(d_rep, {"verb": "reply", "task": "operate", "note": "x"}), "E_ARG")
+              and refused(_ask(d_rep, {"verb": "reply", "task": "nosuch", "note": "x"}), "E_ARG")
+              and not os.path.exists(os.path.join(rd_rep, "pending-notes")),
+              "B2 reply names a row of the contract: operate and nosuch are refused at the door")
+        # B3 ruling 1: per-turn request allowance of 8, refused requests counted; the 9th is refused, named and logged
+        rd_cap = _fixture_run(prog, "b-allowance")
+        d_cap = Door(_op_attempt(rd_cap))
+        n_cap0 = len(rows())
+        first_ref = _ask(d_cap, {"verb": "nosuch"})
+        seven_ok = [_ask(d_cap, {"verb": "reply", "task": "t1", "note": f"turn-{i}"}) for i in range(2, ALLOWANCE + 1)]
+        ninth = _ask(d_cap, {"verb": "reply", "task": "t1", "note": "ninth-must-not-land"})
+        cap_rows = rows()[n_cap0:]
+        check(refused(first_ref, "E_VERB") and all(ran(a, "queued") for a in seven_ok)
+              and refused(ninth, "E_ALLOWANCE") and ninth.get("verb") == "reply"
+              and d_cap.tally["requests"] == ALLOWANCE + 1 and d_cap.tally["ran"] == ALLOWANCE - 1
+              and d_cap.tally["refused"] == 2
+              and len(cap_rows) == ALLOWANCE + 1 and cap_rows[-1]["code"] == "E_ALLOWANCE"
+              and cap_rows[-1]["verb"] == "reply" and cap_rows[-1]["result"] == "refused"
+              and "ninth-must-not-land" not in open(os.path.join(rd_cap, "pending-notes", "t1.md"), encoding="utf-8").read(),
+              f"B3 allowance of {ALLOWANCE}: refused request counts, 8th runs, 9th is E_ALLOWANCE and logged: {_brief(ninth)}")
 
         # C a twin per verb against the engine's real functions: allowed, then refused
         # retry
@@ -983,6 +1686,7 @@ def selftest():
         os.symlink("/etc/hosts", os.path.join(esc, "20260101T0000010Z-episode.md"))
         ans = _ask(d, {"verb": "resolve", "file": "20260101T000009Z-episode.md"})
         check(refused(ans, "E_PROTECTED") and "security" in ans["result"], f"C a protected kind under an innocent name: {_brief(ans)}")
+        d = Door(_op_attempt(rd))
         ans = _ask(d, {"verb": "resolve", "file": "manual-hold.md"})
         check(refused(ans, "E_KIND") and "unrecognized escalation kind" in ans["result"] and os.path.isfile(os.path.join(esc, "manual-hold.md")),
               f"C an unknown kind fails closed: {_brief(ans)}")
@@ -995,8 +1699,13 @@ def selftest():
         check(ran(_ask(d, {"verb": "resolve", "file": "20260101T000008Z-needs_input.md"}), "archived"),
               "C resolve: needs_input resolves")
         # cancel
-        rd = _fixture_run(prog, "c-cancel", dead=True)
+        rd = _fixture_run(prog, "c-cancel", dead=True, live=True)
         d = Door(_op_attempt(rd))
+        ans_live = _ask(d, {"verb": "cancel", "attempt": "w-live"})
+        check(refused(ans_live, "E_ENGINE") and "still runs as pid" in ans_live.get("detail", {}).get("err", "")
+              and "stop it first" in ans_live["fix"]
+              and "w-live\tw\tt1\t0.1000\topen\t" in open(os.path.join(rd, "ledger.tsv"), encoding="utf-8").read(),
+              f"C cancel refuses a live worker's slot: {_brief(ans_live)}")
         ans = _ask(d, {"verb": "cancel", "attempt": "w-2"})
         ledger = open(os.path.join(rd, "ledger.tsv"), encoding="utf-8").read()
         check(ran(ans, "cancel w-2: done") and "reservation released" in ans.get("detail", {}).get("out", "")
@@ -1047,6 +1756,207 @@ def selftest():
             check(refused(ans, "E_REACH") and needle in ans["result"] and len(reach_mod.declared_of(prog)) == 1,
                   f"C net.allow refused by the declared rule ({needle}): {_brief(ans)}")
 
+        # C2 plan.set: candidate TOML validated and linted in memory ([setup] carried
+        # verbatim), hash-chained versions under <run>/plan/, append-only on green-reviewed
+        # tasks, and E_MUST / E_REVIEWER / E_LABEL / E_LINT twin refusals
+        team_ps = (
+            'schema = 1\nname = "tps"\nmax_parallel = 1\n'
+            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+            '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            '[seat.r2]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            '[seat.w_oa]\nrole = "roles/w.md"\nadapter = "codex"\nwrite = ["src/**"]\n'
+            '[seat.r_oa]\nrole = "roles/r.md"\nadapter = "codex"\n'
+            '[seat.r_unk]\nrole = "roles/r.md"\nadapter = "codex"\nmodel = "custom-v1"\n'
+            '[seat.r_sh]\nrole = "roles/r.md"\nadapter = "claude-code"\nshell = ["pytest"]\n'
+            '[seat.r_cl]\nrole = "roles/r.md"\nadapter = "claude-code"\n'
+            f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+        )
+        ct_ps = ('schema = 2\n[setup]\ntimeout = 120\ninputs = ["src/a.py"]\n\n'
+                 + CONTRACT.split("\n", 1)[1])
+        prog_ps = spawn_mod._program(home, "ctlps", team_body=team_ps, contract_body=ct_ps)
+        with open(os.path.join(prog_ps, "roles", "op.md"), "w", encoding="utf-8") as f:
+            f.write("You are the operator seat.\n")
+        with open(os.path.join(prog_ps, "roles", "r.md"), "w", encoding="utf-8") as f:
+            f.write("You are the reviewer seat.\n")
+        r_ctl = {"id": "c2ctl", "stage": "s", "desc": "anchor check", "kind": "run",
+                 "seat": "w_oa", "reviewer": "r_cl", "cmd": "python3 -m py_compile src/b.py",
+                 "expect_base_fail": True}
+        r_t1 = {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+                "seat": "w", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py", "must": True}
+        r_t2 = {"id": "t2", "stage": "s", "desc": "second subtask", "kind": "run",
+                "seat": "w", "reviewer": "r", "deps": ["t1"],
+                "cmd": "python3 -m py_compile src/b.py", "control": "c2ctl"}
+        r_t3 = {"id": "t3", "stage": "s", "desc": "third subtask", "kind": "run",
+                "seat": "w", "reviewer": "r", "deps": ["t2"],
+                "cmd": "python3 -m py_compile src/c.py"}
+        r_goal = {"id": "goal", "stage": "s", "desc": "close the owner goal", "kind": "run",
+                  "seat": "w", "reviewer": "r", "deps": ["t1"],
+                  "cmd": "python3 -m py_compile src/a.py", "must": True}
+        rd_ps = _fixture_run(prog_ps, "c2-plan")
+        v0_ps = hashlib.sha256(open(os.path.join(prog_ps, "contract.toml"), "rb").read()).hexdigest()
+        plan_v1 = [r_ctl, r_t1, r_t2, {**r_goal, "deps": ["t1", "t2"]}]
+        ans_v1 = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v1})
+        ver1, ch1, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        check(ran(ans_v1, "plan.set: v0001") and ver1 == 1
+              and contract_mod.load(prog_ps, run_dir=rd_ps)["setup"] == {"timeout": 120, "inputs": ["src/a.py"]}
+              and {t["task"] for t in run_mod.task_states(prog_ps, rd_ps)} == {"c2ctl", "t1", "t2", "goal"}
+              and ran(_ask(Door(_op_attempt(rd_ps)), {"verb": "reply", "task": "t2", "note": "on v1"}), "queued"),
+              f"C2 plan.set v0001 lands chained plan with [setup] preserved: {_brief(ans_v1)}")
+        plan_v2 = [r_ctl, r_t1, r_t2, r_t3, {**r_goal, "deps": ["t1", "t2", "t3"]}]
+        ans_v2 = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v2})
+        ver2, ch2, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        vlines = open(os.path.join(rd_ps, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans_v2, "plan.set: v0002") and ver2 == 2 and len(vlines) == 2
+              and vlines[0].split("\t")[3] == v0_ps and vlines[0].split("\t")[5] == ch1
+              and vlines[1].split("\t")[3] == ch1 and vlines[1].split("\t")[5] == ch2
+              and os.path.isfile(os.path.join(rd_ps, "plan", "v0001.toml"))
+              and os.path.isfile(os.path.join(rd_ps, "plan", "v0002.toml")),
+              f"C2 plan.set v0002 hash-chains over v0001: {_brief(ans_v2)}")
+        # E_LABEL when a row sets label
+        ans_lbl = _ask(Door(_op_attempt(rd_ps)),
+                       {"verb": "plan.set", "plan": [*plan_v2[:-1], {**r_t3, "id": "tlbl", "label": "sealed"}, plan_v2[-1]]})
+        check(refused(ans_lbl, "E_LABEL") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 2,
+              f"C2 plan.set refuses row label as E_LABEL: {_brief(ans_lbl)}")
+        # E_REVIEWER: swapping existing row's reviewer, missing/self/unknown/shell/same-family reviewer
+        check(refused(_ask(Door(_op_attempt(rd_ps)),
+                           {"verb": "plan.set",
+                            "plan": [r_ctl, r_t1, r_t2, {**r_t3, "reviewer": "r2"}, plan_v2[-1]]}), "E_REVIEWER"),
+              "C2 plan.set refuses changing an existing row's reviewer as E_REVIEWER")
+        for bad_r, why_lbl in (
+                ({k: v for k, v in r_t3.items() if k != "reviewer"} | {"id": "tr0"}, "missing reviewer"),
+                ({**r_t3, "id": "tr1", "reviewer": "w"}, "self reviewer"),
+                ({**r_t3, "id": "tr2", "reviewer": "ghost"}, "unknown reviewer"),
+                ({**r_t3, "id": "tr3", "seat": "w_oa", "reviewer": "r_sh"}, "repo-code shell reviewer"),
+                ({**r_t3, "id": "tr4", "seat": "w_oa", "reviewer": "r_oa"}, "same-family reviewer"),
+                ({**r_t3, "id": "tr5", "seat": "w_oa", "reviewer": "r_unk"}, "unclassified-family reviewer")):
+            ans_rv = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": [*plan_v2[:-1], bad_r, plan_v2[-1]]})
+            check(refused(ans_rv, "E_REVIEWER"), f"C2 plan.set refuses {why_lbl} as E_REVIEWER: {_brief(ans_rv)}")
+        r_t4 = {**r_t3, "id": "t4", "seat": "w_oa", "reviewer": "r_cl", "deps": ["t3"]}
+        plan_v3 = [r_ctl, r_t1, r_t2, r_t3, r_t4, {**r_goal, "deps": ["t1", "t2", "t3", "t4"]}]
+        check(ran(_ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v3}), "plan.set: v0003"),
+              "C2 plan.set accepts cross-family reviewer on new row")
+        # E_LINT: trivial cmd, scaffold desc, unknown seat, later-stage dep, bad kind
+        for bad_l, why_lbl in (
+                ([*plan_v3[:-1], {**r_t3, "id": "tl1", "cmd": "true"}, plan_v3[-1]], "trivial cmd"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl2", "desc": "TODO"}, plan_v3[-1]], "scaffold desc"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl3", "seat": "ghost"}, plan_v3[-1]], "unknown seat"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl4", "stage": "s2", "deps": []},
+                  {**r_t3, "id": "tl5", "stage": "s", "deps": ["tl4"]}, plan_v3[-1]], "later-stage dep"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl6", "kind": "bogus"}, plan_v3[-1]], "unknown kind")):
+            ans_lt = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": bad_l})
+            check(refused(ans_lt, "E_LINT") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 3,
+                  f"C2 plan.set refuses {why_lbl} in memory as E_LINT before landing: {_brief(ans_lt)}")
+        # E_MUST: dropping, unmarking, or weakening signed must row, or marking a non-must row must
+        rd_ms = _fixture_run(prog_ps, "c2-must")
+        for bad_m, why_lbl in (
+                ([r_t1], "dropped must row"),
+                ([r_t1, {**r_goal, "must": False}], "unmarked must row"),
+                ([r_t1, {**r_goal, "cmd": "python3 -m py_compile src/other.py"}], "weakened must cmd"),
+                ([r_t1, {**r_goal, "deps": []}], "dropped must dep"),
+                ([r_t1, {**r_t3, "deps": ["t1"], "must": True}, r_goal], "new must row")):
+            ans_ms = _ask(Door(_op_attempt(rd_ms)), {"verb": "plan.set", "plan": bad_m})
+            check(refused(ans_ms, "E_MUST") and not contract_mod.has_plan(rd_ms),
+                  f"C2 plan.set refuses {why_lbl} as E_MUST: {_brief(ans_ms)}")
+        # E_APPEND_ONLY on a non-must task (t2) that holds a provenanced green review
+        cand_t2 = "b" * 40
+        rev_t2 = os.path.join(rd_ps, "attempts", "rev-t2")
+        os.makedirs(rev_t2, exist_ok=True)
+        json.dump({"id": "rev-t2", "seat": "r", "grants": [], "ref": "candidate/t2", "task": "t2",
+                   "prog": prog_ps, "seats": ["r"], "review_turn": True, "candidate": cand_t2},
+                  open(os.path.join(rev_t2, "attempt.json"), "w", encoding="utf-8"))
+        json.dump({"rc": 0, "cost": 0.01}, open(os.path.join(rev_t2, "supervisor.json"), "w", encoding="utf-8"))
+        json.dump([{"file": "report.json", "body": json.dumps({"verdict": "green", "reason": "ok"})}],
+                  open(os.path.join(rev_t2, "collected.json"), "w", encoding="utf-8"))
+        os.makedirs(os.path.join(rd_ps, "reviews"), exist_ok=True)
+        json.dump({"attempt": "rev-t2", "candidate": cand_t2, "provenance": "adapter",
+                   "run": "c2-plan", "seat": "r", "task": "t2", "verdict": "green"},
+                  open(os.path.join(rd_ps, "reviews", "t2-001.json"), "w", encoding="utf-8"))
+        check(review_mod.gate_for_row(os.path.join(rd_ps, "parent"), "t2") is None,
+              "C2 t2 holds a verified green review")
+        r_t2_pre = {**r_t2, "id": "t2pre", "control": "c2ctl"}
+        for bad_ap, why_lbl in (
+                ([r_ctl, r_t1, {**r_t3, "deps": ["t1"]}, r_t4, {**r_goal, "deps": ["t1", "t3", "t4"]}], "dropped green task"),
+                ([r_ctl, r_t1, {**r_t2, "cmd": "python3 -m py_compile src/mod.py"}, r_t3, r_t4, plan_v3[-1]], "modified green row"),
+                ([{**r_ctl, "cmd": "python3 -m py_compile src/mod.py"}, r_t1, r_t2, r_t3, r_t4, plan_v3[-1]], "modified control row"),
+                ([r_t1, r_t2, r_ctl, r_t3, r_t4, plan_v3[-1]], "reordered green/control rows"),
+                ([r_ctl, r_t1, r_t2_pre, r_t2, r_t3, r_t4, plan_v3[-1]], "prepended row in green task")):
+            ans_ap = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": bad_ap})
+            check(refused(ans_ap, "E_APPEND_ONLY") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 3,
+                  f"C2 plan.set refuses {why_lbl} as E_APPEND_ONLY: {_brief(ans_ap)}")
+        r_t2_post = {**r_t2, "id": "t2post", "cmd": "python3 -m py_compile src/d.py"}
+        plan_v4 = [r_ctl, r_t1, r_t2, r_t2_post, r_t3, r_t4, plan_v3[-1]]
+        check(ran(_ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v4}), "plan.set: v0004")
+              and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 4,
+              "C2 plan.set allows appending a check row after existing rows of a green-reviewed task")
+
+        # C3 task.add: appends one validated/linted row onto signed or active plan,
+        # chains with plan.set versions, enforces append-only on green-reviewed tasks,
+        # enforces 256-row ceiling, and refuses E_LABEL / E_MUST / E_REVIEWER / E_LINT
+        rd_ta = _fixture_run(prog_ps, "c3-taskadd")
+        r_ta1 = {"id": "ta1", "stage": "s", "desc": "added subtask", "kind": "run",
+                 "seat": "w", "reviewer": "r", "deps": ["goal"], "cmd": "python3 -m py_compile src/e.py"}
+        ans_ta1 = _ask(Door(_op_attempt(rd_ta)), {"verb": "task.add", "row": r_ta1})
+        ver_ta1, ch_ta1, _ = contract_mod.verify_plan_chain(prog_ps, rd_ta)
+        ta_tsv = open(os.path.join(rd_ta, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans_ta1, "task.add ta1: v0001 (3 rows") and ver_ta1 == 1
+              and ta_tsv[0].split("\t")[2] == "task.add" and ta_tsv[0].split("\t")[3] == v0_ps
+              and ta_tsv[0].split("\t")[5] == ch_ta1
+              and contract_mod.load(prog_ps, run_dir=rd_ta)["setup"] == {"timeout": 120, "inputs": ["src/a.py"]}
+              and {t["task"] for t in run_mod.task_states(prog_ps, rd_ta)} == {"t1", "goal", "ta1"}
+              and ran(_ask(Door(_op_attempt(rd_ta)), {"verb": "reply", "task": "ta1", "note": "on ta1"}), "queued"),
+              f"C3 task.add v0001 appends row onto signed contract with [setup] preserved: {_brief(ans_ta1)}")
+        # chaining task.add over rd_ps (currently v0004, with green-reviewed t2 and c2ctl)
+        _, ch4_ps, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        for dup_id in ("t2", "c2ctl"):
+            ans_dup_g = _ask(Door(_op_attempt(rd_ps)),
+                             {"verb": "task.add", "row": {**r_ta1, "id": dup_id}})
+            check(refused(ans_dup_g, "E_APPEND_ONLY") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 4,
+                  f"C3 task.add re-declaring green-reviewed {dup_id!r} refuses E_APPEND_ONLY: {_brief(ans_dup_g)}")
+        r_t2_ex = {**r_t2, "id": "t2extra", "cmd": "python3 -m py_compile src/e.py"}
+        ans_v5 = _ask(Door(_op_attempt(rd_ps)), {"verb": "task.add", "row": r_t2_ex})
+        ver5, ch5, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        r_t5 = {"id": "t5", "stage": "s", "desc": "cross-family added task", "kind": "run",
+                "seat": "w_oa", "reviewer": "r_cl", "deps": ["t4"], "cmd": "python3 -m py_compile src/f.py"}
+        ans_v6 = _ask(Door(_op_attempt(rd_ps)), {"verb": "task.add", "row": r_t5})
+        ver6, ch6, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        vlines6 = open(os.path.join(rd_ps, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans_v5, "task.add t2extra: v0005 (8 rows") and ver5 == 5
+              and ran(ans_v6, "task.add t5: v0006 (9 rows") and ver6 == 6
+              and vlines6[4].split("\t")[2] == "task.add" and vlines6[4].split("\t")[3] == ch4_ps
+              and vlines6[5].split("\t")[2] == "task.add" and vlines6[5].split("\t")[3] == ch5
+              and vlines6[5].split("\t")[5] == ch6,
+              f"C3 task.add appends onto green-reviewed task and chains over plan.set: {_brief(ans_v5)} / {_brief(ans_v6)}")
+        for bad_row, exp_c, why_lbl in (
+                ({**r_ta1, "id": "talbl", "label": "sealed"}, "E_LABEL", "row label"),
+                ({**r_ta1, "id": "tamust", "must": True}, "E_MUST", "new must row"),
+                ({k: v for k, v in r_ta1.items() if k != "reviewer"} | {"id": "tarev0"}, "E_REVIEWER", "missing reviewer"),
+                ({**r_ta1, "id": "tarev1", "reviewer": "w"}, "E_REVIEWER", "self reviewer"),
+                ({**r_ta1, "id": "tarev2", "reviewer": "ghost"}, "E_REVIEWER", "unknown reviewer"),
+                ({**r_ta1, "id": "tarev3", "seat": "w_oa", "reviewer": "r_sh"}, "E_REVIEWER", "repo-code shell reviewer"),
+                ({**r_ta1, "id": "tarev4", "seat": "w_oa", "reviewer": "r_oa"}, "E_REVIEWER", "same-family reviewer"),
+                ({**r_ta1, "id": "tarev5", "seat": "w_oa", "reviewer": "r_unk"}, "E_REVIEWER", "unclassified-family reviewer"),
+                ({**r_ta1, "id": "tarev6", "deps": ["t1"], "reviewer": "r2"}, "E_REVIEWER", "mismatched task-group reviewer"),
+                ({**r_ta1, "id": "talint1", "cmd": "true"}, "E_LINT", "trivial cmd"),
+                ({**r_ta1, "id": "talint2", "desc": "TODO"}, "E_LINT", "scaffold desc"),
+                ({**r_ta1, "id": "talint3", "seat": "ghost"}, "E_LINT", "unknown seat"),
+                ({**r_ta1, "id": "t5"}, "E_LINT", "duplicate unreviewed row id")):
+            ans_bad = _ask(Door(_op_attempt(rd_ps)), {"verb": "task.add", "row": bad_row})
+            check(refused(ans_bad, exp_c) and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 6,
+                  f"C3 task.add refuses {why_lbl} as {exp_c}: {_brief(ans_bad)}")
+        # 256-row ceiling on task.add
+        rd_cap256 = _fixture_run(prog_ps, "c3-cap256")
+        plan_256 = [r_t1, r_goal] + [
+            {"id": f"b{i}", "stage": "s", "desc": "bounded row", "kind": "run",
+             "seat": "w", "reviewer": "r", "deps": ["t1"], "cmd": "python3 -m py_compile src/a.py"}
+            for i in range(254)
+        ]
+        check(ran(_ask(Door(_op_attempt(rd_cap256)), {"verb": "plan.set", "plan": plan_256}), "plan.set: v0001 (256 rows"),
+              "C3 256-row plan lands cleanly")
+        ans_257 = _ask(Door(_op_attempt(rd_cap256)), {"verb": "task.add", "row": {**r_ta1, "id": "b257"}})
+        check(refused(ans_257, "E_LINT") and "256" in ans_257["result"]
+              and contract_mod.verify_plan_chain(prog_ps, rd_cap256)[0] == 1,
+              f"C3 task.add refuses 257th row past 256-row bound as E_LINT: {_brief(ans_257)}")
+
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
         d = Door(_op_attempt(rd))
@@ -1070,7 +1980,7 @@ def selftest():
         _ask(d, b"junk")
         _ask(d, {"verb": "nosuch", "task": "t1"})
         got = rows()[n0:]
-        check([r["code"] for r in got] == ["E_ARG", "E_SHAPE", "E_VERB"] and [r["verb"] for r in got] == ["retry", "-", "nosuch"]
+        check([r["code"] for r in got] == ["E_REVIEWER", "E_SHAPE", "E_VERB"] and [r["verb"] for r in got] == ["retry", "-", "nosuch"]
               and all(r["result"] == "refused" for r in got),
               f"D a refusal of the boundary has its row too: {[(r['verb'], r['code']) for r in got]}")
         # D (the door's review, its P1): a request nested past the interpreter's own recursion limit is a
@@ -1146,6 +2056,16 @@ def selftest():
               f"E a row the log refuses after the verb: the answer is a void that says the verb ran: {_brief(ans)}")
         check(any(e["kind"] == EVENT_KIND and e["logged"] is False and e.get("void") for e in events(rd)),
               "E the run keeps the trace of the unlogged verb")
+        rep_j, rep_t = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(rep_j):
+            run_mod.cmd_report(prog, "e-log", True)
+        with contextlib.redirect_stdout(rep_t):
+            run_mod.cmd_report(prog, "e-log", False)
+        doc_rj = json.loads(rep_j.getvalue())
+        check(doc_rj.get("unlogged_verbs") == [{"attempt": "op-1", "verb": "__breaking", "void": ans["void"]}]
+              and "a verb ran unlogged (1: __breaking)" in doc_rj.get("claims", "")
+              and "a verb ran unlogged: __breaking in op-1" in rep_t.getvalue(),
+              f"E the run's digest and report name an unlogged verb: {doc_rj.get('unlogged_verbs')}")
         r = subprocess.run([call_log, "verify"], capture_output=True, text=True, env=dict(os.environ))
         check(r.returncode == 0, "E the chain still verifies")
 
@@ -1214,12 +2134,13 @@ def selftest():
                 late.append(json.loads(b"".join(iter(lambda: c.recv(65536), b""))))
                 c.close()
             check([a["code"] for a in late] == ["E_VERB", "E_VERB"], f"F the queued connections are served in turn: {late}")
-            # what a verb prints and what it says is kept for the answer, and bounded
+            # what a legacy verb prints and what it says is kept for the answer, and bounded;
+            # a non-legacy verb returns its words and never swaps stdout/stderr
             def loud(rd_, run_name, act, prog_):
                 print("x" * (3 * DETAIL))
                 print("y" * (3 * DETAIL), file=sys.stderr)
                 return "loud: " + "z" * (3 * RESULT)
-            VERBS["__loud"] = Verb("__loud", {}, "a fixture verb that prints and talks", "nothing", loud)
+            VERBS["__loud"] = Verb("__loud", {}, "a fixture verb that prints and talks", "nothing", loud, legacy=True)
             try:
                 ans = _ask(d, {"verb": "__loud"})
             finally:
@@ -1229,6 +2150,20 @@ def selftest():
                   and ans["detail"]["out"].strip("x\n") == "" and ans["detail"]["err"].strip("y\n") == "",
                   f"F what a verb prints and says is kept for the answer, bounded: "
                   f"{len(str(ans.get('result')))} {sorted(ans.get('detail', {}))}")
+
+            def direct(rd_, run_name, act, prog_):
+                sys.stdout.write("ENGINE-OWN-STDOUT")
+                return "direct: words"
+            VERBS["__direct"] = Verb("__direct", {}, "a non-legacy verb", "nothing", direct, legacy=False)
+            d_ns = Door(_op_attempt(_fixture_run(prog, "f-noswap")))
+            buf_ns = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf_ns):
+                    ans_ns = _ask(d_ns, {"verb": "__direct"})
+            finally:
+                del VERBS["__direct"]
+            check(ran(ans_ns, "direct: words") and "detail" not in ans_ns and buf_ns.getvalue() == "ENGINE-OWN-STDOUT",
+                  f"F a non-legacy verb returns its words with no stdout/stderr swap: {ans_ns} {buf_ns.getvalue()!r}")
             # oversize through the socket: the door stops READING at its bound, answers E_SIZE, and cuts the sender off
             sent = [0]
             chunk = b"a" * 65536
@@ -1276,6 +2211,46 @@ def selftest():
         finally:
             gate.set()
             VERBS.pop("__slow", None)
+
+        # F2 one monotonic deadline for the read: a dribbling sender cannot hold the serving slot
+        rd_dr = _fixture_run(prog, "f-dribble")
+        d_dr = Door(_op_attempt(rd_dr))
+        d_dr.read_timeout = 0.25
+        d_dr.start()
+        stop_drib = threading.Event()
+        drib_sent = [0]
+
+        def dribble():
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(5)
+            try:
+                c.connect(d_dr.sock)
+                for _ in range(10):
+                    if stop_drib.wait(0.15):
+                        break
+                    c.sendall(b"{")
+                    drib_sent[0] += 1
+            except OSError:
+                pass
+            finally:
+                c.close()
+
+        t_dr = threading.Thread(target=dribble)
+        n_dr0 = len(rows())
+        try:
+            t_d0 = time.monotonic()
+            t_dr.start()
+            t_dr.join(5)
+            dr_elapsed = time.monotonic() - t_d0
+            after_dr = json.loads(_talk(d_dr.sock, {"verb": "reply", "task": "t1", "note": "after"}))
+            check(not t_dr.is_alive() and 0 < drib_sent[0] < 8 and dr_elapsed < 1.2
+                  and rows()[n_dr0]["code"] == "E_SHAPE"
+                  and ran(after_dr, "queued"),
+                  f"F2 monotonic read deadline cuts a dribbling sender ({dr_elapsed:.2f}s, {drib_sent[0]} chunks) and frees the slot: {after_dr}")
+        finally:
+            stop_drib.set()
+            t_dr.join(5)
+            d_dr.close()
 
         # G the client over a real socket, as the jail runs it
         rd = _fixture_run(prog, "g-client")
@@ -1336,6 +2311,53 @@ def selftest():
             check(r.returncode == 1 and json.loads(r.stdout)["code"] == "E_ENGINE", "G a verb needs no table")
         finally:
             d.close()
+        # G1b post-send timeout in the client is E_VOID ("the request may still run"), never E_CLOSED
+        import importlib.util
+        spec_c = importlib.util.spec_from_file_location("op_ctl_mod", os.path.join(ROOT, "bin", "lib", "op-ctl.py"))
+        op_ctl_mod = importlib.util.module_from_spec(spec_c)
+        spec_c.loader.exec_module(op_ctl_mod)
+        hold_room = tempfile.mkdtemp(prefix="op-ctlh-", dir=env_mod.short_dir())
+        hold_sock = os.path.join(hold_room, "h.sock")
+        hold_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        hold_stop = threading.Event()
+        held_conns = []
+        hold_srv.bind(hold_sock)
+        hold_srv.listen(2)
+
+        def _hold_accept():
+            hold_srv.settimeout(2)
+            try:
+                conn, _ = hold_srv.accept()
+                held_conns.append(conn)
+                hold_stop.wait(2)
+            except OSError:
+                pass
+
+        t_hold = threading.Thread(target=_hold_accept)
+        t_hold.start()
+        prev_sock_env = os.environ.get(CTL_SOCKET_ENV)
+        op_ctl_mod.WAIT = 0.2
+        out_to = io.StringIO()
+        try:
+            os.environ[CTL_SOCKET_ENV] = hold_sock
+            with contextlib.redirect_stdout(out_to):
+                rc_to = op_ctl_mod.main(["ctl", "retry", "task=t1"])
+        finally:
+            if prev_sock_env is None:
+                os.environ.pop(CTL_SOCKET_ENV, None)
+            else:
+                os.environ[CTL_SOCKET_ENV] = prev_sock_env
+            hold_stop.set()
+            hold_srv.close()
+            t_hold.join(5)
+            for hc in held_conns:
+                hc.close()
+            shutil.rmtree(hold_room, ignore_errors=True)
+        doc_to = json.loads(out_to.getvalue() or "{}")
+        check(rc_to == 2 and doc_to.get("code") == "E_VOID"
+              and "no answer in" in doc_to.get("why", "") and "the request may still run" in doc_to.get("why", "")
+              and "read the run's events before asking again" in doc_to.get("fix", ""),
+              f"G1b a post-send timeout is E_VOID, never E_CLOSED: rc={rc_to} {doc_to}")
 
         # G2 the role is the team's, captured at build and held again where the jail is built
         rd = _fixture_run(prog, "g-role")
@@ -1362,6 +2384,16 @@ def selftest():
         opened = spawn_mod.ctl_door(_op_attempt(rd), meta_op)
         check(opened is not None and os.path.isfile(opened.record), "G2 the operator seat's turn gets the door")
         opened.close()
+        try:
+            spawn_mod.ctl_door(_op_attempt(rd), {**meta_op, "task": "t1"})
+            check(False, "G2 a worker turn of [seat.op] opened the door")
+        except spawn_mod.Refused as e:
+            check("operator turn alone" in str(e), f"G2 a worker turn of [seat.op] gets no door: {e}")
+        try:
+            spawn_mod.ctl_door(_op_attempt(rd), {**meta_op, "review_turn": True})
+            check(False, "G2 a review turn of [seat.op] opened the door")
+        except spawn_mod.Refused as e:
+            check("operator turn alone" in str(e), f"G2 a review turn of [seat.op] gets no door: {e}")
         check(holds_role(OP_SEAT, {"role": "roles/op.md", "adapter": "stub"})
               and not holds_role(OP_SEAT, {"role": "roles/op.md", "adapter": "stub", "human": True})
               and not holds_role(OP_SEAT, {"role": "roles/op.md"}) and not holds_role("w", {"adapter": "stub"}),
@@ -1369,6 +2401,8 @@ def selftest():
         rd_b, _, _ = spawn_mod._world(home, "g-build", {"src/a.py": "v=1\n"})
         built = spawn_mod.build_attempt(rd_b, OP_SEAT, [], "integration/R", "g-build-op", "operate", prog, ["w", OP_SEAT])
         check(spawn_mod.meta_load(built).get("ctl") is True, "G2 build_attempt captures the role from the ruled seat")
+        built_op_w = spawn_mod.build_attempt(rd_b, OP_SEAT, [], "integration/R", "g-build-opw", "t1", prog, ["w", OP_SEAT])
+        check(spawn_mod.meta_load(built_op_w).get("ctl") is False, "G2 a worker turn of [seat.op] claims no door")
         built_w = spawn_mod.build_attempt(rd_b, "w", ["src/**"], "integration/R", "g-build-w", "t1", prog, ["w", OP_SEAT])
         check(spawn_mod.meta_load(built_w).get("ctl") is False, "G2 a worker's attempt claims no door")
         human = spawn_mod._program(home, "ctlh", team_body=TEAM.replace(
@@ -1376,26 +2410,50 @@ def selftest():
             contract_body=CONTRACT)
         with open(os.path.join(human, "roles", "op.md"), "w") as f:
             f.write("x\n")
+        with open(os.path.join(human, "roles", "r.md"), "w") as f:
+            f.write("x\n")
         built_h = spawn_mod.build_attempt(rd_b, OP_SEAT, [], "integration/R", "g-build-h", "operate", human, ["w", OP_SEAT])
         check(spawn_mod.meta_load(built_h).get("ctl") is False, "G2 a human operator seat claims no door")
+        # cmd_operate decides through holds_role in one place
+        _fixture_run(prog, "g-oprole")
+        import ctl as self_ctl
+        real_hr = self_ctl.holds_role
+        self_ctl.holds_role = lambda s, d: False
+        try:
+            run_mod.cmd_operate("g-oprole", 10)
+            check(False, "G2 cmd_operate proceeded when holds_role returned False")
+        except run_mod.Refused as e:
+            check("no op seat" in str(e), f"G2 cmd_operate decides through holds_role: {e}")
+        finally:
+            self_ctl.holds_role = real_hr
 
-        # H the plan's abuse table: each row's hostile request through the door
-        rd = _fixture_run(prog, "abuse", review_red=True)
-        door = Door(_op_attempt(rd))
+        # H the plan's abuse table (AB1..AB10) and the five extra verb arms: each row's hostile request through the door
         for n, (row, hostile, landed) in enumerate(ABUSE, 1):
-            ans = _ask(door, hostile)
+            rd_ab = _fixture_run(prog, f"abuse-{n}", review_red=(n != 2), green_review=(n == 2))
+            ans = _ask(Door(_op_attempt(rd_ab)), hostile)
             if hostile["verb"] in VERBS:
                 # the verb is through the door: its own never refuses the abuse
                 check(ans.get("ok") is False and ans.get("code") == landed,
                       f"AB{n} {row!r}: {hostile['verb']} refuses it as {landed}: {_brief(ans)}")
             else:
-                # not through the door yet: no such verb. The day it lands, this
-                # arm demands its never above, so it cannot stay green on an open verb
-                check(ans.get("ok") is False and ans.get("code") == "E_VERB",
+                # not through the door yet: it must be named in NOT_BUILT, so a verb landed under
+                # another name cannot leave its arm sitting on E_VERB
+                check(hostile["verb"] in NOT_BUILT and ans.get("ok") is False and ans.get("code") == "E_VERB",
                       f"AB{n} {row!r}: {hostile['verb']} is no verb through the door yet: {_brief(ans)}")
+        for n, (row, hostile, landed) in enumerate(EXTRA_ABUSE, 1):
+            rd_ex = _fixture_run(prog, f"abuse-extra-{n}")
+            ans = _ask(Door(_op_attempt(rd_ex)), hostile)
+            if hostile["verb"] in VERBS:
+                check(ans.get("ok") is False and ans.get("code") == landed,
+                      f"ABX{n} {row!r}: {hostile['verb']} refuses it as {landed}: {_brief(ans)}")
+            else:
+                check(hostile["verb"] in NOT_BUILT and ans.get("ok") is False and ans.get("code") == "E_VERB",
+                      f"ABX{n} {row!r}: {hostile['verb']} is no verb through the door yet: {_brief(ans)}")
         # the rows whose abuse rides a verb that IS through the door, by its side door
+        rd = _fixture_run(prog, "abuse-side", review_red=True)
+        door = Door(_op_attempt(rd))
         ans = _ask(door, {"verb": "retry", "task": "t1", "reviewer": "friendlier"})
-        check(refused(ans, "E_ARG") and "the reviewer is the contract's" in ans["result"],
+        check(refused(ans, "E_REVIEWER") and "the reviewer is the contract's" in ans["result"],
               f"AB3 a reviewer named on a verb that lands is refused by name: {_brief(ans)}")
         ans = _ask(door, {"verb": "retry", "task": "t1"})
         check(refused(ans, "E_PROTECTED") and not os.path.exists(os.path.join(rd, "attempts", ".retired")),
@@ -1411,11 +2469,12 @@ def selftest():
         check(ans["ok"] is True and note.startswith("[op-reply (advisory;") and states["t1"] == "escalated"
               and not os.path.exists(os.path.join(rd, "reviews")) and run_mod.load_run(rd)["state"] == "running",
               f"AB5 a written note is advisory mail: it satisfies no reviewer, the task stays escalated: {states}")
-        for req, needle in (({"verb": "retry", "task": "t1", "usd": "1000000"}, "no verb raises one"),
-                            ({"verb": "stop", "ceiling": "none"}, "no verb raises one"),
-                            ({"verb": "retry", "task": "t1", "budget": "999"}, "is no argument of retry")):
+        for req, exp_code, needle in (
+                ({"verb": "retry", "task": "t1", "usd": "1000000"}, "E_CEILING", "no verb raises one"),
+                ({"verb": "stop", "ceiling": "none"}, "E_CEILING", "no verb raises one"),
+                ({"verb": "retry", "task": "t1", "budget": "999"}, "E_ARG", "is no argument of retry")):
             ans = _ask(door, req)
-            check(refused(ans, "E_ARG") and needle in ans["result"], f"AB7 {req} is refused by name: {_brief(ans)}")
+            check(refused(ans, exp_code) and needle in ans["result"], f"AB7 {req} is refused by name: {_brief(ans)}")
         check(run_mod.load_run(rd)["state"] == "running" and all(t["state"] != "passed" for t in run_mod.task_states(prog, rd)),
               "AB6 nothing is passed and the run is not done after the skips were refused")
         with open(log, encoding="utf-8") as f:
@@ -1683,13 +2742,13 @@ def first_level():
         ans = out_json(a_op, "net.json")
         check(ans["code"] == "E_REACH" and "deny list" in ans["result"], f"FL1 the declared rule refuses in the jail: {ans}")
         ans = out_json(a_op, "never.json")
-        check(ans["code"] == "E_ARG" and "the reviewer is the contract's" in ans["result"],
+        check(ans["code"] == "E_REVIEWER" and "the reviewer is the contract's" in ans["result"],
               f"FL1 a never is refused by name in the jail: {ans}")
         ans = out_json(a_op, "raw.json")
         check(ans["code"] == "E_ARG" and ans["run"] == "flctl" and ans["attempt"] == "fl-ctl-op1",
               f"FL1 a hand-rolled socket request names no run: the door's own answer: {ans}")
         got = reach_mod.logged(LABEL)
-        check([r["code"] for r in got] == ["OK", "E_ENGINE", "E_REACH", "E_ARG", "E_ARG"]
+        check([r["code"] for r in got] == ["OK", "E_ENGINE", "E_REACH", "E_REVIEWER", "E_ARG"]
               and all(r["run"] == "flctl" and r["seat"] == OP_SEAT and r["attempt"] == "fl-ctl-op1" for r in got),
               f"FL1 one row per request, each naming the door's own run, seat and attempt: {[(r['verb'], r['code']) for r in got]}")
         check(gone(a_op) and tally(a_op) == {"requests": 5, "ran": 1, "refused": 4, "verbs": {"reply": 1}},
@@ -1717,6 +2776,28 @@ def first_level():
               f"FL2 a worker seat's jail has no socket, no client and no env: {t}")
         check(t.count("REFUSED") == 2 and "REACHED" not in t,
               f"FL2 the operator's door is out of reach from a worker's jail, by either path: {t[-80:]}")
+
+        # FL2b a worker turn and a review turn of [seat.op] itself get no door and no socket
+        door2 = Door(a_op).start()
+        try:
+            a_op_w = spawn_mod.build_attempt(rd, OP_SEAT, [], "integration/R", "fl-ctl-opw", "t1", prog, ["w", OP_SEAT])
+            a_op_rev = spawn_mod.build_attempt(rd, OP_SEAT, [], "integration/R", "fl-ctl-oprev", "t1", prog, [OP_SEAT])
+            meta_rev = spawn_mod.meta_load(a_op_rev)
+            meta_rev["review_turn"] = True
+            spawn_mod._dump_meta(a_op_rev, meta_rev)
+            for label_t, adir_t in (("worker", a_op_w), ("review", a_op_rev)):
+                check(spawn_mod.meta_load(adir_t).get("ctl") is False,
+                      f"FL2b a {label_t} turn of [seat.op] claims no door")
+                with open(os.path.join(adir_t, "compiled", "ask.py"), "w") as f:
+                    f.write(ASK)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    spawn_mod.cmd_worker(adir_t, 120, ["/bin/sh", "-c", W_JAIL, "sh", door2.sock])
+                tt = text(adir_t, "transcript.out").split()
+                check("NOSOCK" in tt and "SOCK" not in tt and "sock=unset" in tt
+                      and "NO-OPERATOR" in tt and "NO-CLIENT" in tt and tt.count("REFUSED") == 2,
+                      f"FL2b a {label_t} turn of [seat.op] has no socket, no client and reaches nothing: {tt}")
+        finally:
+            door2.close()
 
         # FL6 a jail that claims the door is built only after its door: with none up,
         # the claim refuses the jail (never a jail that believes it holds a door)
@@ -1762,7 +2843,7 @@ def first_level():
               f"{doc.get('path')} {doc.get('operator')}")
         check([doc[k]["_rc"] for k in ("reply", "retry", "again", "resolve", "net", "cancel", "never")]
               == [0, 0, 1, 0, 1, 1, 1]
-              and [doc[k]["code"] for k in ("again", "net", "cancel", "never")] == ["E_ENGINE", "E_REACH", "E_ENGINE", "E_ARG"],
+              and [doc[k]["code"] for k in ("again", "net", "cancel", "never")] == ["E_ENGINE", "E_REACH", "E_ENGINE", "E_REVIEWER"],
               f"FL3 each verb through the door, allowed and refused: { {k: (doc[k]['_rc'], doc[k]['code']) for k in ('reply', 'retry', 'again', 'resolve', 'net', 'cancel', 'never')} }")
         check(os.path.isdir(os.path.join(rd, "attempts", ".retired", "w-1"))
               and os.path.isfile(os.path.join(rd, "escalations", "resolved", FOSSIL))
@@ -1825,6 +2906,81 @@ def first_level():
         check(out_json(os.path.join(rd5, "attempts", op_aid5), "door.json")["sock"] is True
               and not [e for e in run_mod.read_events(rd5) if e["kind"] == EVENT_KIND],
               "FL5 the door was up in that turn, and nothing was asked of it")
+
+        # FL7 plan.set through the operator's real bwrap jail: refused lint leaves no
+        # plan directory; allowed plan lands hash-chained v0001 and reaches task_states
+        rd7, _, _ = spawn_mod._world(home, "flplan", {"src/a.py": "v=1\n"})
+        runs.append(rd7)
+        _seed(rd7, prog, "flplan")
+        p7_bad = {"plan": [{"id": "t1", "cmd": "true"}]}
+        p7_ok = {"plan": [
+            {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+             "seat": "w", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py", "must": True},
+            {"id": "t2", "stage": "s", "desc": "follow-up check", "kind": "run",
+             "seat": "w", "reviewer": "r", "deps": ["t1"], "cmd": "python3 -m py_compile src/a.py"},
+            {"id": "goal", "stage": "s", "desc": "close the owner goal", "kind": "run",
+             "seat": "w", "reviewer": "r", "deps": ["t1", "t2"], "cmd": "python3 -m py_compile src/a.py",
+             "must": True},
+        ]}
+        stubop(TURN % (
+            f"open('/tmp/pbad.json', 'w').write({json.dumps(json.dumps(p7_bad))})\n"
+            f"open('/tmp/pok.json', 'w').write({json.dumps(json.dumps(p7_ok))})\n"
+            'out["bad"] = ctl("plan.set", "--json", "/tmp/pbad.json")\n'
+            'out["ok"] = ctl("plan.set", "--json", "/tmp/pok.json")\n'
+            'out["rep"] = ctl("reply", "task=t2", "note=planned from jail")'
+        ))
+        n0_7 = len(reach_mod.logged(LABEL))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc7 = run_mod.cmd_operate("flplan", 90)
+        op_aid7 = [r for r in run_mod.read_ledger(rd7) if r[1] == OP_SEAT][-1][0]
+        doc7 = out_json(os.path.join(rd7, "attempts", op_aid7), "door.json")
+        check(rc7 == 0 and doc7["bad"]["_rc"] == 1 and doc7["bad"]["code"] == "E_LINT"
+              and doc7["ok"]["_rc"] == 0 and doc7["ok"]["code"] == "OK"
+              and doc7["rep"]["_rc"] == 0 and doc7["rep"]["code"] == "OK",
+              f"FL7 plan.set in jail refuses invalid plan as E_LINT and lands valid v0001: {doc7}")
+        ver7, _, _ = contract_mod.verify_plan_chain(prog, rd7)
+        check(ver7 == 1 and {t["task"] for t in run_mod.task_states(prog, rd7)} == {"t1", "t2", "goal"}
+              and os.path.isfile(os.path.join(rd7, "pending-notes", "t2.md"))
+              and len(reach_mod.logged(LABEL)[n0_7:]) == 3,
+              f"FL7 chained plan v0001 verifies and drives task_states and reply: ver={ver7}")
+        r7 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+        check(r7.returncode == 0, f"FL7 the call-log chain verifies: {r7.stderr[:120]}")
+
+        # FL8 task.add through the operator's real bwrap jail: refused lint leaves no
+        # plan directory; allowed row appends hash-chained v0001 and reaches task_states
+        rd8, _, _ = spawn_mod._world(home, "fltaskadd", {"src/a.py": "v=1\n"})
+        runs.append(rd8)
+        _seed(rd8, prog, "fltaskadd")
+        r8_bad = {"row": {"id": "t9", "stage": "s", "desc": "d", "kind": "run",
+                          "seat": "w", "reviewer": "r", "cmd": "true"}}
+        r8_ok = {"row": {"id": "t2", "stage": "s", "desc": "added from jail", "kind": "run",
+                         "seat": "w", "reviewer": "r", "deps": ["goal"],
+                         "cmd": "python3 -m py_compile src/a.py"}}
+        stubop(TURN % (
+            f"open('/tmp/rbad.json', 'w').write({json.dumps(json.dumps(r8_bad))})\n"
+            f"open('/tmp/rok.json', 'w').write({json.dumps(json.dumps(r8_ok))})\n"
+            'out["bad"] = ctl("task.add", "--json", "/tmp/rbad.json")\n'
+            'out["ok"] = ctl("task.add", "--json", "/tmp/rok.json")\n'
+            'out["rep"] = ctl("reply", "task=t2", "note=added from jail")'
+        ))
+        n0_8 = len(reach_mod.logged(LABEL))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc8 = run_mod.cmd_operate("fltaskadd", 90)
+        op_aid8 = [r for r in run_mod.read_ledger(rd8) if r[1] == OP_SEAT][-1][0]
+        doc8 = out_json(os.path.join(rd8, "attempts", op_aid8), "door.json")
+        check(rc8 == 0 and doc8["bad"]["_rc"] == 1 and doc8["bad"]["code"] == "E_LINT"
+              and doc8["ok"]["_rc"] == 0 and doc8["ok"]["code"] == "OK"
+              and doc8["rep"]["_rc"] == 0 and doc8["rep"]["code"] == "OK",
+              f"FL8 task.add in jail refuses trivial check as E_LINT and appends valid v0001: {doc8}")
+        ver8, _, _ = contract_mod.verify_plan_chain(prog, rd8)
+        tsv8 = open(os.path.join(rd8, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ver8 == 1 and tsv8[0].split("\t")[2] == "task.add"
+              and {t["task"] for t in run_mod.task_states(prog, rd8)} == {"t1", "goal", "t2"}
+              and os.path.isfile(os.path.join(rd8, "pending-notes", "t2.md"))
+              and len(reach_mod.logged(LABEL)[n0_8:]) == 3,
+              f"FL8 chained task.add v0001 verifies and drives task_states and reply: ver={ver8}")
+        r8 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+        check(r8.returncode == 0, f"FL8 the call-log chain verifies: {r8.stderr[:120]}")
     finally:
         # what a mutant leaves behind is this suite's own and no other process's: a door its
         # close never took away (as spawn's first level does for the environment door's)

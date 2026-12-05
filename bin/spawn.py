@@ -622,6 +622,8 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
         read = list(seat_doc.get("read") or [])
         import ctl as ctl_mod
         ctl = ctl_mod.holds_role(seat, seat_doc)
+        if task != "operate":
+            ctl = False
     visible = grants + see
     stage_info = os.path.join(stage_repo, ".git", "info")
     os.makedirs(stage_info, exist_ok=True)
@@ -762,7 +764,10 @@ def compose_brief(attempt):
                               "a persona takes less")
             with open(rp, encoding="utf-8") as f:
                 parts.append(f"# persona: {meta['seat']}\n\n{f.read()}")
-        row = next((r for r in contract[0] if r.get("id") == (meta.get("task"))), None)
+        rd_p = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
+        import contract as _ct_plan
+        rows_p = _ct_plan.load(meta["prog"], run_dir=rd_p)["rows"] if _ct_plan.has_plan(rd_p) else contract[0]
+        row = next((r for r in rows_p if r.get("id") == (meta.get("task"))), None)
         if row:
             parts.append(f"# row {row.get('id')}\n\ndesc: {row.get('desc', '')}")
         # the memory snapshot rides the brief: the seat's self notes and the
@@ -1031,7 +1036,7 @@ def compose_brief(attempt):
                     if meta.get("prog") and os.path.isdir(meta["prog"]):
                         try:
                             import contract as _ct_fb
-                            ct_fb = _ct_fb.load(meta["prog"])
+                            ct_fb = _ct_fb.load(meta["prog"], run_dir=rd_ev)
                             ro_rows = {rid for rid, rdoc in ct_fb["by_id"].items() if rdoc.get("ro")}
                         except Exception:
                             ro_rows = set()
@@ -1963,6 +1968,9 @@ def ctl_door(attempt, meta):
         raise Refused(f"seat {meta['seat']!r} no longer holds the operator role in team.toml, "
                       "so this turn gets no manager's door: the operator seat is [seat.op] with "
                       "an adapter; rebuild the attempt")
+    if meta.get("task") != "operate" or meta.get("review_turn"):
+        raise Refused("the manager's door opens for the operator turn alone, never for a "
+                      "worker or review turn of the seat")
     return ctl_mod.Door(attempt).start()
 
 
