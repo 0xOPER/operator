@@ -2438,7 +2438,8 @@ def selftest():
               and rows_after == rows_before
               and st_sk["goal"]["state"] == "blocked",
               f"C4 task.skip holds tfree with its reason and its receipt, and the rows keep every result: {_brief(ans)}")
-        check(any(r["verb"] == "task.skip" and r["code"] == "OK" and r["task"] == "tfree"
+        check(any(r["verb"] == "task.skip" and r.get("code") == "OK" and r.get("task") == "tfree"
+                  and r["run"] == "c4-skip"
                   for r in reach_mod.logged(LABEL)),
               "C4 task.skip's hold is one call-log row carrying the task and the verb")
         ans = _ask(Door(_op_attempt(rd_sk)), {"verb": "task.skip", "task": "goal", "reason": "done enough"})
