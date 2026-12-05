@@ -5475,10 +5475,10 @@ NEUTERS = [
      '    path, ver = probe_binary("git", path_env=ENGINE_PATH)',
      '    path, ver = probe_binary("git")'),
     ("CT-git-missing-void", CT,
-     '    return run_with_git(argv, vclass=Void, capture_output=True, text=True,\n'
-     '                        stdin=subprocess.DEVNULL, **kw)',
-     '    return subprocess.run(argv, capture_output=True, text=True,\n'
-     '                         stdin=subprocess.DEVNULL, **kw)'),
+     '        return run_with_git(argv, vclass=Void, capture_output=True, text=True,\n'
+     '                            stdin=subprocess.DEVNULL, **kw)',
+     '        return subprocess.run(argv, capture_output=True, text=True,\n'
+     '                             stdin=subprocess.DEVNULL, **kw)'),
     # hygiene H2c item 8: the brief's refused hosts follow the ledger, not an mtime
     ("RN-refused-ledger-order", RN,
      '            rows.append(((1, order.get(name, 0), name) if name in order else (0, 0, name),\n'
