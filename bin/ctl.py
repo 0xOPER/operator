@@ -3566,9 +3566,12 @@ def first_level():
               and len(holds9) == 1 and holds9[0]["task"] == "tfree"
               and holds9[0]["state"] == "skipped" and holds9[0]["reason"] == "not needed after all",
               f"FL9 the holds through the jail: one skip lands, a must task refuses and no reason is E_ARG: {doc9}")
-        check(len(reach_mod.logged(LABEL)[n0_9:]) == 4
-              and {t["task"]: t["state"] for t in run_mod.task_states(prog9, rd9)}["tfree"] == "skipped",
-              "FL9 one row per request, and the task_states show the skip")
+        got9 = reach_mod.logged(LABEL)[n0_9:]
+        st9 = {t["task"]: t["state"] for t in run_mod.task_states(prog9, rd9)}
+        check(len(got9) == 5 and [r["verb"] for r in got9] == ["task.skip"] * 4 + ["task.defer"]
+              and [r["code"] for r in got9] == ["E_ARG", "E_MUST", "OK", "E_MUST", "E_MUST"]
+              and st9["tfree"] == "skipped",
+              f"FL9 one row per request, and the task_states show the skip: {[(r['verb'], r['code']) for r in got9]} {st9}")
         r9 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
         check(r9.returncode == 0, f"FL9 the call-log chain verifies: {r9.stderr[:120]}")
     finally:
