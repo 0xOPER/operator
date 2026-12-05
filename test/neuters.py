@@ -3725,11 +3725,11 @@ NEUTERS = [
     # a human row/stage ruling is this run's by its BINDING first, its stamp only when
     # unbound (the M3 verification's F31): one arm for the binding, one for the grace
     ('RN-human-by-run', RN,
-     '                    if bound == run_name:',
-     '                    if True:'),
+     '                if bound is not None and bound != run_name:',
+     '                if False:'),
     ('RN-human-by-stamp', RN,
-     '                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:',
-     '                    if ts_signed >= int(started):'),
+     '                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:',
+     '                    if False:'),
     ('CT-closure-run', CT,
      '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),
