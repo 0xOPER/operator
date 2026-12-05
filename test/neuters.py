@@ -5286,8 +5286,8 @@ NEUTERS = [
      '    import jail as _jail\n    return _jail.engine_env(commit)',
      '    return dict(os.environ, GIT_AUTHOR_NAME="d", GIT_COMMITTER_NAME="d", GIT_AUTHOR_EMAIL="d@x", GIT_COMMITTER_EMAIL="d@x")'),
     ("SP-seam-modules", SP,
-     '    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():',
-     '    for rel, (allowed, parent_only, launchers) in (("bin/spawn.py", SEAM_MODULES["bin/spawn.py"]),):'),
+     '    for rel in scanned_modules():',
+     '    for rel in ("bin/spawn.py",):'),
     ("PHW-sab-review-pack", RV,
      'def pack(attempt):\n',
      'def pack(attempt):\n    import subprocess as _s\n'
