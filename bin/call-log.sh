@@ -192,8 +192,10 @@ selftest() {
   "$self" record lbl -- >/dev/null 2>&1; [ $? = 2 ] || { echo "F3: record with no command"; rc=1; }
   "$self" bind >/dev/null 2>&1; [ $? = 2 ] || { echo "F3: bind with no id"; rc=1; }
   "$self" show >/dev/null 2>&1; [ $? = 2 ] || { echo "F3: show with no id"; rc=1; }
-  # F4 a row that can't be written is rc 2, so no receipt cites a row that doesn't exist
-  mkdir -p "$tmp/adir"; CALL_LOG_FILE="$tmp/adir" "$self" record lbl -- touch "$tmp/ran" >/dev/null 2>&1; { [ $? = 2 ] && [ ! -e "$tmp/ran" ]; } || { echo "F4: unwritable log, or the command ran anyway"; rc=1; }
+  # F4 a row that can't be written is rc 2, so no receipt cites a row that doesn't exist;
+  # the preflight's own sentence names the log (the newline check must not stand in for it)
+  mkdir -p "$tmp/adir"; CALL_LOG_FILE="$tmp/adir" "$self" record lbl -- touch "$tmp/ran" >/dev/null 2>"$tmp/f4err"; f4rc=$?
+  { [ "$f4rc" = 2 ] && [ ! -e "$tmp/ran" ] && grep -q "can't write" "$tmp/f4err"; } || { echo "F4: unwritable log, the command ran anyway, or the wrong refusal (rc=$f4rc err=$(cat "$tmp/f4err"))"; rc=1; }
   CALL_LOG_FILE="$tmp/gone.tsv" "$self" record lbl -- sh -c 'rm -f "$CALL_LOG_FILE"; mkdir "$CALL_LOG_FILE"' >/dev/null 2>&1; [ $? = 2 ] || { echo "F4: the command broke the log"; rc=1; }
   # F5 a builtin isn't a command, so no word can skip the row. The default path is used and created.
   [ "$("$self" record lbl -- return 0)" != "" ] || { echo "F5: return skipped the row"; rc=1; }
