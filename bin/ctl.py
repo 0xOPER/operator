@@ -2603,10 +2603,10 @@ def selftest():
                  'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
                  '[[row]]\nid = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w"\n'
                  'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/b.py"\n'
-                 '[[row]]\nid = "tmove"\nstage = "s"\ndesc = "moves between seats"\nkind = "run"\nseat = "w"\n'
-                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/c.py"\n'
                  '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
-                 'reviewer = "r"\ndeps = ["tfree", "tmove"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
+                 'reviewer = "r"\ndeps = ["tfree"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+                 '[[row]]\nid = "tmove"\nstage = "s2"\ndesc = "moves between seats"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/c.py"\n')
         prog_c5 = spawn_mod._program(home, name="ctlc5", team_body=team_c5, contract_body=ct_c5)
         for role in ("op.md", "r.md"):
             with open(os.path.join(prog_c5, "roles", role), "w", encoding="utf-8") as f:
