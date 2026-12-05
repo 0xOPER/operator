@@ -512,6 +512,30 @@ def _must_keep_why(signed, cand):
     return None
 
 
+def _door_grant_why(signed, cand):
+    for row in cand["rows"]:
+        rid = row["id"]
+        srow = signed["by_id"].get(rid)
+        want_gpu = bool(srow.get("gpu")) if srow is not None else False
+        if bool(row.get("gpu")) != want_gpu:
+            return ("E_GRANT",
+                    f"row {rid}: gpu is the owner's signed trust in contract.toml; "
+                    "no verb claims or alters gpu through the door "
+                    "(ask the owner via operator ctl escalate.owner)")
+        want_env = srow.get("env") if srow is not None else None
+        if row.get("env") != want_env:
+            return ("E_GRANT",
+                    f"row {rid}: env is the owner's signature in contract.toml; "
+                    "no verb claims or alters env through the door "
+                    "(ask the owner via operator ctl escalate.owner)")
+        if srow is None or row["ro"] != srow["ro"]:
+            try:
+                contract_mod.check_path_list(f"row {rid}", row["ro"], "an ro path")
+            except contract_mod.Finding as e:
+                return ("E_LINT", str(e))
+    return None
+
+
 def _write_atomic_bytes(dst, data):
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(dst))
     try:
@@ -608,6 +632,9 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
         if cand["by_id"].get(rid) != cur["by_id"].get(rid):
             return run_mod._op_refusal(
                 "E_APPEND_ONLY", f"REFUSED {verb}: green-reviewed row {rid!r} cannot be modified")
+    why_grant = _door_grant_why(signed, cand)
+    if why_grant:
+        return run_mod._op_refusal(why_grant[0], f"REFUSED {verb}: {why_grant[1]}")
     for row in cand["rows"]:
         rid = row["id"]
         old_r = cur["by_id"].get(rid) or signed["by_id"].get(rid)
@@ -668,14 +695,14 @@ VERBS = {
         bound="every row validated and linted in memory before landing; up to 256 rows; "
               "each version hash-chained under <run>/plan/",
         never="drop, modify or reorder a check on a green-reviewed task, drop or author a must row, "
-              "pick or swap a reviewer, or set an evidence label",
+              "claim or alter a row's gpu or env, pick or swap a reviewer, or set an evidence label",
         call=_ctl_plan_set),
     "task.add": Verb(
         "task.add", {"row": Arg("row")},
         bound="one row validated and linted in memory against the active plan (up to 256 rows total); "
               "appended as a hash-chained version under <run>/plan/",
-        never="overwrite a green-reviewed row, author a must row, pick a disallowed or same-family reviewer, "
-              "or set an evidence label",
+        never="overwrite a green-reviewed row, author a must row, claim gpu or env on the new row, "
+              "pick a disallowed or same-family reviewer, or set an evidence label",
         call=_ctl_task_add),
     "retry": Verb(
         "retry", {"task": Arg("id")},
@@ -749,15 +776,19 @@ CODES = {
                   "missing ceilings are not invented",
                   "reallocate at or below the signed ceiling, wait for an open slot to settle, or ask the owner "
                   "through operator ctl escalate.owner"),
-    "E_GRANT": ("a seat acts only inside the grants the owner signed in team.toml and charter.toml",
-                "env.run needs the environment in the operator seat's env grant and a signed [[environment.<name>]] "
-                "spec; no verb widens a grant",
-                "use an environment the seat's env grant names, or ask the owner to grant it in team.toml and sign"),
+    "E_GRANT": ("a seat or check acts only inside the grants, devices and environments the owner signed in "
+                "contract.toml, team.toml and charter.toml",
+                "a row's gpu and env come from signed contract.toml alone (door rows claim neither); env.run needs "
+                "the environment in the operator seat's env grant and a signed [[environment.<name>]] spec; "
+                "no verb widens a grant",
+                "keep signed rows' gpu and env unchanged and omit gpu/env on new rows (ask the owner via "
+                "operator ctl escalate.owner to sign them in contract.toml), or for env.run use an environment "
+                "the seat's env grant names"),
     "E_LINT": ("every row of a plan must validate and pass the contract lint before any row lands",
-               "contract.py load, team seat/reviewer checks, and contract.py lint (non-trivial check, valid deps, "
-               "pinned oracles)",
-               "fix the row finding named in result (give run rows a real check, valid seat, stage, reviewer and "
-               "deps) and ask again"),
+               "contract.py load, repo-relative ro paths on every row kind, team seat/stage checks, and "
+               "contract.py lint (non-trivial check, valid deps, pinned oracles)",
+               "fix the row finding named in result (use repo-relative ro paths only, give run rows a real check, "
+               "valid seat, stage, reviewer and deps) and ask again"),
     "E_RESERVED": ("escalate.owner asks only questions the charter reserves to the owner",
                    "the six reserved classes of docs/charter.md section 7 (and [reserved].extra when signed)",
                    "handle non-reserved work through the manager's own verbs, or name one of the charter's "
