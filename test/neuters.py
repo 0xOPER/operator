@@ -5726,6 +5726,7 @@ NEUTERS += [
 # reports it"), and a deferred one is still owed. The arm is bin/ctl.py's C4b.
 NEUTERS += [
     ("CD-skip-done", RN,
-     'CLOSED_FOR_DONE = ("passed", "skipped")',
-     'CLOSED_FOR_DONE = ("passed",)', CDS),
+     '    return bool(tasks) and any(t["state"] == "passed" for t in tasks) \\\n'
+     '        and all(t["state"] in CLOSED_FOR_DONE for t in tasks)',
+     '    return bool(tasks) and all(t["state"] == "passed" for t in tasks)', CDS),
 ]
