@@ -408,7 +408,7 @@ def skip_state_of(rd, task):
             continue
         if r["state"] == "spawn":
             held = None
-        else:
+        elif r["state"] in ("skipped", "deferred"):
             held = r
     return held
 
