@@ -2614,6 +2614,9 @@ def selftest():
         with open(os.path.join(prog_c5, "charter.toml"), "w") as f:
             f.write(CHARTER)
         rd_c5 = _fixture_run(prog_c5, "c5-spawn")
+        # t1 passes (its attempt is settled and promoted), so tfree is ready
+        os.makedirs(os.path.join(rd_c5, "attempts", "w-1"), exist_ok=True)
+        open(os.path.join(rd_c5, "attempts", "w-1", "promoted"), "w").write("t1\n")
         # a ledger with one open reservation: the ceiling of 1 is full
         open(os.path.join(rd_c5, "ledger.tsv"), "a").write(
             "w-live\tw\tt1\t0.1000\topen\t2026-11-30T00:00:02Z\n")
@@ -2709,7 +2712,7 @@ def selftest():
               and any(e["kind"] == "rebudget" and e.get("seat") == OP_SEAT for e in events(rd_c6)),
               f"C6 rebudget inside the ceiling lands and is an event: {_brief(ans)}")
         for req, needle in (({"verb": "rebudget", "seat": OP_SEAT, "usd": "6.5"},
-                             "above seat 'op''s ceiling of 6.0 usd".replace("''", "'")),
+                             "above seat 'op''s ceiling of 6.0 usd"),
                             ({"verb": "rebudget", "seat": OP_SEAT, "usd": "1000000"},
                              "ceiling of 6.0 usd")):
             ans = _ask(d_c6, req)
