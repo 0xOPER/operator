@@ -62,8 +62,8 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
-from jail import (GIT_IDENTITY, EngineGitMissing, bwrap_args, engine_env, generated_etc,  # noqa: E402
-                  nvidia_nodes, run_with_git)
+from jail import (GIT_IDENTITY, bwrap_args, engine_env, generated_etc, nvidia_nodes,  # noqa: E402
+                  run_with_git)
 
 # engine constants, named in LIMITATIONS: no team key moves them
 MAX_BYTES = 64 * 1024 * 1024      # blob bytes an attempt may move, summed per changed path
@@ -192,22 +192,22 @@ def disk_floor():
 def egit(repo, *args, commit=False):
     """Engine git on parent objects. Any failure is Void: a broken parent is the
     engine's to fix, never a verdict about a worker."""
-    r = run_with_git(["git", "-C", repo, *args], capture_output=True, text=True,
-                     env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     text=True, env=engine_env(commit))
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:160]}")
     return r.stdout
 
 
 def egit_ok(repo, *args, commit=False):
-    r = run_with_git(["git", "-C", repo, *args], capture_output=True, text=True,
-                     env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     text=True, env=engine_env(commit))
     return r.returncode == 0, r.stdout
 
 
 def egit_bytes(repo, *args, commit=False):
     """Raw-bytes twin of egit for -z NUL-delimited git output (never UTF-8 text=True)."""
-    r = run_with_git(["git", "-C", repo, *args], capture_output=True,
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
                      env=engine_env(commit))
     if r.returncode != 0:
         err = (r.stderr or r.stdout).decode("utf-8", "replace").strip()[:160]
@@ -579,7 +579,7 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
     for sub in ("out", "home", "seal", "compiled"):
         os.makedirs(os.path.join(adir, sub))
     stage_repo = os.path.join(adir, ".stage-repo")
-    r = run_with_git(["git", "clone", "-q", "--no-local", "--no-checkout", "--single-branch",
+    r = subprocess.run(["git", "clone", "-q", "--no-local", "--no-checkout", "--single-branch",
                         "--no-tags", "-b", ref, parent, stage_repo],
                        capture_output=True, text=True, env=engine_env())
     if r.returncode != 0:
@@ -638,7 +638,7 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
     os.makedirs(info, exist_ok=True)
     with open(os.path.join(info, "attributes"), "w") as f:
         f.write(ATTRIBUTES + "\n")
-    run_with_git(["git", "-C", repo, "add", "-f", "--all"],
+    subprocess.run(["git", "-C", repo, "add", "-f", "--all"],
                    check=True, capture_output=True, env=engine_env())
     egit(repo, "commit", "-q", "-m", "base", "--allow-empty", commit=True)
     # The engine's droppings list is written where the worker cannot write: the
@@ -916,7 +916,7 @@ def compose_brief(attempt):
             hidden = json.load(f)
         parent = parent_of(attempt)
         for name in hidden:
-            r = run_with_git(["git", "-C", parent, "show", f"{meta['start']}:{name}"],
+            r = subprocess.run(["git", "-C", parent, "show", f"{meta['start']}:{name}"],
                                capture_output=True, env=engine_env())
             if r.returncode == 0 and r.stdout:
                 if len(r.stdout) > FOREIGN_CAP:
@@ -2963,7 +2963,7 @@ def _import_gate(attempt):
     tip_parent = egit(parent, "rev-parse", f"{ref}^").strip() if count == "1" else ""
     if count != "1" or tip_parent != start:
         return refuse("not-one-commit")
-    zr = run_with_git(["git", "-C", parent, "diff-tree", "-r", "-z", "--no-renames",
+    zr = subprocess.run(["git", "-C", parent, "diff-tree", "-r", "-z", "--no-renames",
                          "--name-only", start, ref], capture_output=True, env=engine_env())
     if zr.returncode != 0:
         raise Void(f"git diff-tree failed on {ref}: {zr.stderr.decode('utf-8', 'replace')[:120]}")
@@ -2977,7 +2977,7 @@ def _import_gate(attempt):
     # blob bytes summed per changed path: a bundle under a megabyte can hold a
     # gigabyte when one blob sits at a thousand paths, so the sum walks the paths
     if changed_ids:
-        batch = run_with_git(["git", "-C", parent, "cat-file",
+        batch = subprocess.run(["git", "-C", parent, "cat-file",
                                 "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
                                input="\n".join(sorted(set(changed_ids))) + "\n",
                                capture_output=True, text=True, env=engine_env())
@@ -3022,9 +3022,9 @@ def _candidate(attempt, task):
     why = check_tree(parent, "integration/R", tree, meta["grants"])
     if why:
         return f"CONFLICT {why}"
-    z_r = run_with_git(["git", "-C", parent, "ls-tree", "-r", "-z", "--name-only", tree],
+    z_r = subprocess.run(["git", "-C", parent, "ls-tree", "-r", "-z", "--name-only", tree],
                          capture_output=True, env=engine_env())
-    zc_r = run_with_git(["git", "-C", parent, "diff-tree", "-r", "-z", "--no-renames",
+    zc_r = subprocess.run(["git", "-C", parent, "diff-tree", "-r", "-z", "--no-renames",
                            "--name-only", "integration/R", tree],
                           capture_output=True, env=engine_env())
     if z_r.returncode != 0 or zc_r.returncode != 0:
@@ -3293,8 +3293,6 @@ def main(argv):
             die(USAGE, 2)
     except Refused as e:
         die(str(e), 1)
-    except EngineGitMissing as e:
-        die(f"VOID, {e}", 2)
     except Void as e:
         die(f"VOID, {e}", 2)
     except json.JSONDecodeError as e:
@@ -3313,7 +3311,7 @@ def cmd_init_run(rd, source):
         # a program with NO repo: the engine owns one. The tree is imported as
         # the run's first commit under integration/R -- nothing the program
         # shipped crosses as history, only as files.
-        run_with_git(["git", "init", "-q", "-b", "integration/R", parent],
+        subprocess.run(["git", "init", "-q", "-b", "integration/R", parent],
                        capture_output=True, env=engine_env(), check=True)
         for dirpath, dirnames, files in os.walk(source):
             for n in dirnames + files:
@@ -3328,9 +3326,9 @@ def cmd_init_run(rd, source):
                 shutil.copytree(src, dst, symlinks=False)
             elif os.path.isfile(src):
                 shutil.copy2(src, dst)
-        run_with_git(["git", "-C", parent, "add", "-A"], capture_output=True,
+        subprocess.run(["git", "-C", parent, "add", "-A"], capture_output=True,
                        env=engine_env())
-        run_with_git(["git", "-C", parent, "commit", "-qm",
+        subprocess.run(["git", "-C", parent, "commit", "-qm",
                         "run start: the engine imported the program's tree"],
                        capture_output=True, env=engine_env(commit=True), check=True)
         info = os.path.join(parent, ".git", "info")
@@ -3339,7 +3337,7 @@ def cmd_init_run(rd, source):
             f.write(ATTRIBUTES + "\n")
         return parent
     if source:
-        r = run_with_git(["git", "clone", "-q", "--no-local", "--single-branch",
+        r = subprocess.run(["git", "clone", "-q", "--no-local", "--single-branch",
                             "--no-tags", source, parent], capture_output=True, text=True,
                            env=engine_env())
         if r.returncode != 0:
@@ -3347,9 +3345,9 @@ def cmd_init_run(rd, source):
         egit_ok(parent, "remote", "remove", "origin")
         egit_ok(parent, "branch", "-f", "integration/R", "HEAD")
     else:
-        run_with_git(["git", "init", "-q", "-b", "integration/R", parent],
+        subprocess.run(["git", "init", "-q", "-b", "integration/R", parent],
                        capture_output=True, env=engine_env(), check=True)
-        run_with_git(["git", "-C", parent, "commit", "-q", "--allow-empty", "-m", "run start"],
+        subprocess.run(["git", "-C", parent, "commit", "-q", "--allow-empty", "-m", "run start"],
                        capture_output=True, env=engine_env(commit=True), check=True)
     info = os.path.join(parent, ".git", "info")
     os.makedirs(info, exist_ok=True)
@@ -3381,7 +3379,7 @@ def _write(repo, path, text):
 def _stage(repo):
     """Stages through --sparse, as the seal does: hidden names stay stageable so the
     gate, not the sparse view, is what refuses them."""
-    return run_with_git(["git", "-C", repo, "add", "--sparse", "-A"],
+    return subprocess.run(["git", "-C", repo, "add", "--sparse", "-A"],
                           capture_output=True, env=engine_env()).returncode == 0
 
 
@@ -3390,11 +3388,11 @@ def _commit(repo, msg="c", stage=True):
     An empty commit fails loud, so no forged arm can pass vacuously."""
     if stage and not _stage(repo):
         return False
-    r = run_with_git(["git", "-C", repo, "commit", "-qm", msg],
+    r = subprocess.run(["git", "-C", repo, "commit", "-qm", msg],
                        capture_output=True, env=engine_env(commit=True))
     if r.returncode != 0:
         return False
-    d = run_with_git(["git", "-C", repo, "diff", "--quiet", "HEAD~1", "HEAD"],
+    d = subprocess.run(["git", "-C", repo, "diff", "--quiet", "HEAD~1", "HEAD"],
                        capture_output=True, env=engine_env())
     return d.returncode == 1
 
@@ -3439,7 +3437,7 @@ def _seal_room(attempt):
     bundle = os.path.join(attempt, "seal", "attempt.bundle")
     with tempfile.TemporaryDirectory(prefix="sroom.") as td:
         swork = os.path.join(td, "w")
-        run_with_git(["git", "clone", "-q", "--no-checkout", "--no-local", parent, swork],
+        subprocess.run(["git", "clone", "-q", "--no-checkout", "--no-local", parent, swork],
                        check=True, capture_output=True, env=engine_env())
         os.makedirs(os.path.join(swork, ".git", "info"), exist_ok=True)
         with open(os.path.join(swork, ".git", "info", "attributes"), "w") as f:
@@ -3450,19 +3448,19 @@ def _seal_room(attempt):
         gdir = os.path.join(swork, ".git")
         wtree = os.path.join(attempt, "repo")
         env = engine_env(commit=True)
-        run_with_git(["git", f"--git-dir={gdir}", "symbolic-ref", "HEAD", "refs/heads/attempt"],
+        subprocess.run(["git", f"--git-dir={gdir}", "symbolic-ref", "HEAD", "refs/heads/attempt"],
                        check=True, capture_output=True, env=env)
-        run_with_git(["git", f"--git-dir={gdir}", "update-ref", "refs/heads/attempt", meta["start"]],
+        subprocess.run(["git", f"--git-dir={gdir}", "update-ref", "refs/heads/attempt", meta["start"]],
                        check=True, capture_output=True, env=env)
-        run_with_git(["git", f"--git-dir={gdir}", "read-tree", meta["start"]],
+        subprocess.run(["git", f"--git-dir={gdir}", "read-tree", meta["start"]],
                        check=True, capture_output=True, env=env)
         for g in meta["grants"]:
-            run_with_git(["git", f"--git-dir={gdir}", f"--work-tree={wtree}", "add",
+            subprocess.run(["git", f"--git-dir={gdir}", f"--work-tree={wtree}", "add",
                             "--ignore-errors", "--", f":(glob){g}"],
                            cwd=wtree, capture_output=True, env=env)
-        run_with_git(["git", f"--git-dir={gdir}", "commit", "-qm", "attempt"],
+        subprocess.run(["git", f"--git-dir={gdir}", "commit", "-qm", "attempt"],
                        check=True, capture_output=True, env=env)
-        run_with_git(["git", f"--git-dir={gdir}", "bundle", "create", bundle,
+        subprocess.run(["git", f"--git-dir={gdir}", "bundle", "create", bundle,
                         "HEAD", "--not", meta["start"]],
                        check=True, capture_output=True, env=env)
     return bundle
@@ -3474,11 +3472,11 @@ def _forge(rd, parent, aid, start, grants, fn, ref="integration/R"):
     adir = build_attempt(rd, "w", grants, ref, aid, None, None, [])
     with tempfile.TemporaryDirectory(prefix="forge.") as td:
         frepo = os.path.join(td, "repo")
-        run_with_git(["git", "clone", "-q", "--no-local", "-b", ref, parent, frepo],
+        subprocess.run(["git", "clone", "-q", "--no-local", "-b", ref, parent, frepo],
                        check=True, capture_output=True, env=engine_env())
         fn(frepo)
         bundle = os.path.join(adir, "seal", "attempt.bundle")
-        run_with_git(["git", "-C", frepo, "bundle", "create", bundle, "HEAD", "--not", start],
+        subprocess.run(["git", "-C", frepo, "bundle", "create", bundle, "HEAD", "--not", start],
                        capture_output=True, env=engine_env(commit=True))
     return adir
 
@@ -4096,7 +4094,7 @@ def selftest():
             f.write("LEAK-8891\n")
         with contextlib_redirect():
             b_rt = _seal_room(a_rt)
-        run_with_git(["git", "-C", parent_of(a_rt), "fetch", "-q", "-f", b_rt,
+        subprocess.run(["git", "-C", parent_of(a_rt), "fetch", "-q", "-f", b_rt,
                         "HEAD:refs/attempts/e8excl"], check=True, env=engine_env())
         names_rt = egit(parent_of(a_rt), "ls-tree", "-r", "--name-only",
                         "refs/attempts/e8excl").split()
@@ -4116,12 +4114,12 @@ def selftest():
         _commit(parent_h, "drop old history note")
         adir_h = build_attempt(rd_h, "w", ["src/**"], "integration/R", "e1b", None, None, [])
         repo_h = os.path.join(adir_h, "repo")
-        r_show_h = run_with_git(["git", "-C", repo_h, "show", "HEAD:CLAUDE.md"],
+        r_show_h = subprocess.run(["git", "-C", repo_h, "show", "HEAD:CLAUDE.md"],
                                   capture_output=True, env=engine_env())
-        all_oids = run_with_git(["git", "-C", repo_h, "rev-list", "--objects", "--all"],
+        all_oids = subprocess.run(["git", "-C", repo_h, "rev-list", "--objects", "--all"],
                                   capture_output=True, text=True, env=engine_env()).stdout
         oid_lines = "\n".join(ln.split()[0] for ln in all_oids.splitlines() if ln.strip()) + "\n"
-        all_blobs = run_with_git(["git", "-C", repo_h, "cat-file", "--batch"],
+        all_blobs = subprocess.run(["git", "-C", repo_h, "cat-file", "--batch"],
                                    input=oid_lines.encode(), capture_output=True,
                                    env=engine_env()).stdout
         check(r_show_h.returncode != 0
@@ -4802,10 +4800,10 @@ def selftest():
         check("not-one-commit" in import_gate(a)[0], f"F two commits refused: {import_gate(a)[0]}")
 
         def plumbing(r):
-            blob = run_with_git(["git", "-C", r, "hash-object", "-w", "--stdin"],
+            blob = subprocess.run(["git", "-C", r, "hash-object", "-w", "--stdin"],
                                   input="pwn", capture_output=True, text=True,
                                   env=engine_env()).stdout.strip()
-            run_with_git(["git", "-C", r, "update-index", "--add", "--cacheinfo",
+            subprocess.run(["git", "-C", r, "update-index", "--add", "--cacheinfo",
                             "100644", blob, "docs/x.md"], capture_output=True,
                            env=engine_env())
             _commit(r, "plumb", stage=False)
@@ -4819,11 +4817,11 @@ def selftest():
             os.makedirs(os.path.join(r, "src"), exist_ok=True)
             with open(os.path.join(r, "src", "seed"), "wb") as f:
                 f.write(b"never-in-a-clone " * (size // 18))
-            run_with_git(["git", "-C", r, "add", "-A"], capture_output=True, env=engine_env())
-            blob = run_with_git(["git", "-C", r, "rev-parse", ":src/seed"],
+            subprocess.run(["git", "-C", r, "add", "-A"], capture_output=True, env=engine_env())
+            blob = subprocess.run(["git", "-C", r, "rev-parse", ":src/seed"],
                                   capture_output=True, text=True, env=engine_env()).stdout.strip()
             for i in range(n):
-                run_with_git(["git", "-C", r, "update-index", "--add", "--cacheinfo",
+                subprocess.run(["git", "-C", r, "update-index", "--add", "--cacheinfo",
                                 "100644", blob, f"src/f{i}"], capture_output=True,
                                env=engine_env())
             _commit(r, "dup", stage=False)
@@ -4836,10 +4834,10 @@ def selftest():
         check(import_gate(e)[0] == "EMPTY", "F no bundle is EMPTY")
 
         def gitlink(r):
-            blob = run_with_git(["git", "-C", r, "hash-object", "-w", "--stdin"],
+            blob = subprocess.run(["git", "-C", r, "hash-object", "-w", "--stdin"],
                                   input="x", capture_output=True, text=True,
                                   env=engine_env()).stdout.strip()
-            run_with_git(["git", "-C", r, "update-index", "--add", "--cacheinfo",
+            subprocess.run(["git", "-C", r, "update-index", "--add", "--cacheinfo",
                             "160000", blob, "src/sub"], capture_output=True,
                            env=engine_env())
             _commit(r, "gl", stage=False)
@@ -4851,7 +4849,7 @@ def selftest():
         def clean_tip(r):
             _write(r, "src/a.py", "v=2\n")
             _commit(r, "one")
-            run_with_git(["git", "-C", r, "checkout", "-q", "HEAD~1", "--", "src/a.py"],
+            subprocess.run(["git", "-C", r, "checkout", "-q", "HEAD~1", "--", "src/a.py"],
                            capture_output=True, env=engine_env())
             _commit(r, "clean tip")
 
@@ -4859,10 +4857,10 @@ def selftest():
         check("not-one-commit" in import_gate(a)[0],
               f"F a two-commit bundle with a clean tip: {import_gate(a)[0]}")
         clone = os.path.join(base, "later-clone")
-        run_with_git(["git", "clone", "-q", "--no-local", "--single-branch",
+        subprocess.run(["git", "clone", "-q", "--no-local", "--single-branch",
                         "--no-tags", "-b", "integration/R", parent, clone],
                        capture_output=True, env=engine_env())
-        r = run_with_git(["git", "-C", clone, "log", "--all", "-p"],
+        r = subprocess.run(["git", "-C", clone, "log", "--all", "-p"],
                            capture_output=True, text=True, env=engine_env())
         check("never-in-a-clone" not in r.stdout,
               "F a refused attempt's bytes reach no later clone")
@@ -5010,7 +5008,7 @@ def selftest():
             f.write("0.1\n")
         ce = dict(engine_env(commit=True))
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-            run_with_git(["git", "-C", core, *args], capture_output=True, env=ce)
+            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce)
         os.environ["RULING_CORE_GIT"] = core
         rd, parent, base_sha = _world(home, "w7", {"src/a.py": "a\n"})
         try:
@@ -5324,7 +5322,7 @@ def selftest():
             fired = os.path.join(base, "fsmonitor.fired")
             with open(cfg_p, "a", encoding="utf-8") as f:
                 f.write(f"\n[core]\n\tfsmonitor = sh -c 'touch {fired}'\n")
-            run_with_git(["git", "-C", os.path.join(aw8, "repo"), "ls-files", "--",
+            subprocess.run(["git", "-C", os.path.join(aw8, "repo"), "ls-files", "--",
                             "opencode.json"], capture_output=True, env=engine_env())
             check(os.path.isfile(fired),
                   "H3 the control: git run in that repository on this host fires the plant")
@@ -6555,8 +6553,8 @@ def selftest():
             bad_p = os.path.join(os.fsencode(frepo), b"src", b"bad-\xff.py")
             with open(bad_p, "wb") as bf:
                 bf.write(b"x = 1\n")
-            run_with_git(["git", "-C", frepo, "add", "-A"], check=True, capture_output=True, env=engine_env())
-            run_with_git(["git", "-C", frepo, "commit", "-qm", "nonutf8"], check=True, capture_output=True, env=engine_env(commit=True))
+            subprocess.run(["git", "-C", frepo, "add", "-A"], check=True, capture_output=True, env=engine_env())
+            subprocess.run(["git", "-C", frepo, "commit", "-qm", "nonutf8"], check=True, capture_output=True, env=engine_env(commit=True))
 
         nu_adir = _forge(nu_rd, nu_parent, "nu-01", nu_base, ["src/**"], _plant_nonutf8)
         nu_state, nu_rc = import_gate(nu_adir)
@@ -7016,14 +7014,14 @@ def selftest():
             a_cl = clones["dotgit"]
             r_ap = os.path.join(a_cl, "repo")
             fired_cl = os.path.join(base, "clone-fired")
-            blob_cl = run_with_git(["git", "-C", r_ap, "hash-object", "-w", "--stdin"],
+            blob_cl = subprocess.run(["git", "-C", r_ap, "hash-object", "-w", "--stdin"],
                                      input="SIDE-BRANCH-ONLY-7e2\n", capture_output=True, text=True,
                                      env=engine_env()).stdout.strip()
-            tree_cl = run_with_git(["git", "-C", r_ap, "mktree"],
+            tree_cl = subprocess.run(["git", "-C", r_ap, "mktree"],
                                      input=f"100644 blob {blob_cl}\tside-only.txt\n", capture_output=True,
                                      text=True, env=engine_env()).stdout.strip()
             side_cl = egit(r_ap, "commit-tree", tree_cl, "-m", "side", commit=True).strip()
-            run_with_git(["git", "-C", r_ap, "update-ref", "refs/heads/side", side_cl],
+            subprocess.run(["git", "-C", r_ap, "update-ref", "refs/heads/side", side_cl],
                            capture_output=True, env=engine_env(), check=True)
             with open(os.path.join(r_ap, "src", "a.py"), "w") as f:
                 f.write("v=2\n")
@@ -7049,7 +7047,7 @@ def selftest():
             has_blob, _ = egit_ok(parent_of(a_cl), "cat-file", "-e", blob_cl)
             check(not has_side and not has_blob,
                   "S-clone the parent never learns the clone's side branch or its blob")
-            run_with_git(["git", "-C", r_ap, "add", "-A"], capture_output=True, env=engine_env())
+            subprocess.run(["git", "-C", r_ap, "add", "-A"], capture_output=True, env=engine_env())
             check(os.path.exists(fired_cl),
                   "S-clone the control: git run in the clone on this host fires its plants")
             if os.path.exists(fired_cl):
@@ -7135,8 +7133,8 @@ def first_level():
         os.makedirs(pdir, exist_ok=True)
         with open(os.path.join(pdir, "settings.json"), "w") as f:
             f.write("{}\n")
-        run_with_git(["git", "-C", parent, "add", "-A"], capture_output=True, env=engine_env())
-        run_with_git(["git", "-C", parent, "commit", "-qm", "s"],
+        subprocess.run(["git", "-C", parent, "add", "-A"], capture_output=True, env=engine_env())
+        subprocess.run(["git", "-C", parent, "commit", "-qm", "s"],
                        capture_output=True, env=engine_env(commit=True))
 
         def spawn_attempt(aid, grants, ref="integration/R", task=None):
@@ -7612,10 +7610,10 @@ def first_level():
             # .git/info/attributes: the control fires it on its own, then adds with the key
             # taken out, as the walk's control does
             repo_fl = os.path.join(a_yes, "repo")
-            run_with_git(["git", "-C", repo_fl, "add", "-A"], capture_output=True)
+            subprocess.run(["git", "-C", repo_fl, "add", "-A"], capture_output=True)
             cfg_fl = os.path.join(marks, "CFG-RAN")
             fired_fl = os.path.exists(cfg_fl) and "filter-process" in open(cfg_fl, encoding="utf-8").read()
-            run_with_git(["git", "-C", repo_fl, "-c", "filter.evil.process=", "add", "-A"], capture_output=True)
+            subprocess.run(["git", "-C", repo_fl, "-c", "filter.evil.process=", "add", "-A"], capture_output=True)
             check(fired_fl and all(os.path.exists(os.path.join(marks, m_fl)) for m_fl in ("HOOK-RAN", "CFG-RAN")),
                   "S-clone the control: the plants the worker wrote from its jail are live where git "
                   f"runs in the clone on this host (fired={fired_fl})")
@@ -7699,7 +7697,7 @@ def first_level():
             with open(os.path.join(core_sb, "V"), "w") as f:
                 f.write("0.1\n")
             for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-                run_with_git(["git", "-C", core_sb, *args], capture_output=True,
+                subprocess.run(["git", "-C", core_sb, *args], capture_output=True,
                                env=engine_env(commit=True))
             rec_sb = os.path.join(base, "records-budget")
             os.makedirs(rec_sb)

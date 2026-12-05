@@ -81,7 +81,18 @@ def git_env(key):
     return env
 
 
+def _jail_mod():
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git":
+        return _jail_mod().run_with_git(argv, vclass=Void, capture_output=True,
+                                        text=True, **kw)
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
@@ -498,7 +509,7 @@ def selftest():
             hp = os.path.join(tdir, "hooks", hook)
             with open(hp, "w") as f:
                 f.write(f"#!/bin/sh\ntouch '{marks}/template-{hook}'\n")
-            os.chmod(hp, 0o755)
+            os.chmod(hp, 0o700)
         cfg = os.path.join(base, "gitconfig")
         with open(cfg, "w") as f:
             f.write(f"[core]\n\tfsmonitor = \"touch '{marks}/fsmonitor'\"\n"
@@ -507,7 +518,7 @@ def selftest():
         with open(sshs, "w") as f:
             f.write("#!/bin/sh\n" + f"touch '{marks}/ssh_cmd'\n"
                     'binding=ss"h"\nexec "$binding" "$@"\n')
-        os.chmod(sshs, 0o755)
+        os.chmod(sshs, 0o700)
         _saved = {k: os.environ.get(k) for k in
                   ("GIT_CONFIG_GLOBAL", "GIT_TEMPLATE_DIR", "GIT_SSH_COMMAND")}
         try:

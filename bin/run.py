@@ -51,7 +51,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
 import spawn as spawn_mod  # noqa: E402
-from jail import EngineGitMissing, run_with_git  # noqa: E402
 
 EVENTS_SCHEMA = 1
 JSON_SCHEMA = 1
@@ -3216,8 +3215,6 @@ def main(argv):
             die(USAGE, "", 2)
     except Refused as e:
         die(str(e), "fix what it names, then retry")
-    except EngineGitMissing as e:
-        die(f"VOID, {e}", "")
     except Void as e:
         die(f"VOID, {e}", "")
     except spawn_mod.Refused as e:

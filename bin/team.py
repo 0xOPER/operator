@@ -129,9 +129,10 @@ def sh(argv):
     kw = {}
     if argv and os.path.basename(argv[0]) == "git":
         kw["env"] = git_env()
-    jm = _jail_mod()
-    return jm.run_with_git(argv, vclass=Void, capture_output=True, text=True,
-                            stdin=subprocess.DEVNULL, **kw)
+        jm = _jail_mod()
+        return jm.run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, **kw)
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
 def engine_roots(include_cli=True):

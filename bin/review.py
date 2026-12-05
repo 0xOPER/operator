@@ -38,7 +38,6 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 import spawn as spawn_mod  # noqa: E402
-from jail import EngineGitMissing, run_with_git  # noqa: E402
 
 NAMESPACE = "operator-review"
 PACK_CAP = 128 * 1024        # a pack past 128 KiB is truncated and SAYS SO
@@ -177,7 +176,7 @@ def _strip_verified_lockfiles(parent, cand, diff_text):
                       if ln.startswith("+") and not ln.startswith("+++"))
             dels = sum(1 for ln in ch.splitlines()
                        if ln.startswith("-") and not ln.startswith("---"))
-            blob = run_with_git(["git", "-C", parent, "cat-file", "blob", f"{cand}:{bpath}"],
+            blob = subprocess.run(["git", "-C", parent, "cat-file", "blob", f"{cand}:{bpath}"],
                                   capture_output=True, env=spawn_mod.engine_env())
             bsha = hashlib.sha256(blob.stdout).hexdigest()[:16] if blob.returncode == 0 else "deleted"
             out.append(
@@ -2013,6 +2012,6 @@ if __name__ == "__main__":
     except (Refused, spawn_mod.Refused) as _e:
         print(f"review: REFUSED: {_e}", file=sys.stderr)
         sys.exit(1)
-    except (EngineGitMissing, Void, spawn_mod.Void) as _e:
+    except (Void, spawn_mod.Void) as _e:
         print(f"review: VOID: {_e}", file=sys.stderr)
         sys.exit(2)

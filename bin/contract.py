@@ -77,8 +77,8 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
-from jail import (EngineGitMissing, bwrap_args, generated_etc, nvidia_nodes,  # noqa: E402
-                  run_capped, run_with_git)
+from jail import (bwrap_args, generated_etc, nvidia_nodes, run_capped,  # noqa: E402
+                  run_with_git)
 
 SCHEMA = 2
 SETUP_KEYS = {"cmd": str, "inputs": list, "network": list, "timeout": int}
@@ -209,10 +209,12 @@ def git_env(commit=False):
 
 
 def sh(argv, **kw):
-    if argv and os.path.basename(argv[0]) == "git" and "env" not in kw:
-        kw["env"] = git_env()
-    return run_with_git(argv, vclass=Void, capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, **kw)
+    if argv and os.path.basename(argv[0]) == "git":
+        if "env" not in kw:
+            kw["env"] = git_env()
+        return run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, **kw)
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
 # --- loading and validation ----------------------------------------------------------
@@ -384,7 +386,7 @@ def changed_source(repo, base, commit, keep):
     """The candidate's changed Python source between `base` and `commit`, outside
     what `keep` names (the oracle, the row's own tests) and outside test files:
     [(path, bytes)], in path order."""
-    r = run_with_git(["git", "-C", repo, "diff-tree", "-r", "--no-renames",
+    r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames",
                         "--name-only", base, commit],
                        capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
@@ -394,7 +396,7 @@ def changed_source(repo, base, commit, keep):
     for rel in sorted(p for p in names if p.strip()):
         if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):
             continue
-        blob = run_with_git(["git", "-C", repo, "show", f"{commit}:{rel}"],
+        blob = subprocess.run(["git", "-C", repo, "show", f"{commit}:{rel}"],
                               capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
         if blob.returncode == 0:
             out.append((rel, blob.stdout))
@@ -1540,7 +1542,7 @@ def _assert_no_symlink_ancestors(root_dir, rel_path, ctx):
 
 
 def _git_ls_entries(repo, rev):
-    r = run_with_git(["git", "-C", repo, "ls-tree", "-r", "-t", "-z", rev],
+    r = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-t", "-z", rev],
                        capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git ls-tree failed on {rev[:12]}")
@@ -1610,7 +1612,7 @@ def _seat_allowed_writes(prog, row_id):
 def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_oracles, row_id):
     if pin == commit:
         return
-    r = run_with_git(["git", "-C", repo, "diff-tree", "-r", "--no-renames", "-z", pin, commit],
+    r = subprocess.run(["git", "-C", repo, "diff-tree", "-r", "--no-renames", "-z", pin, commit],
                        capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"row {row_id}: git diff-tree {pin[:12]}..{commit[:12]} failed")
@@ -1650,7 +1652,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
                 if not in_oracle:
                     raise Finding(f"row {row_id}: candidate planted forbidden mode {new_mode} at {rel_path!r}")
                 # Oracle symlinks are overwritten when binds_ok is True; materialize for vacuous-proof mode
-                blob = run_with_git(["git", "-C", repo, "cat-file", "blob", new_oid],
+                blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", new_oid],
                                       capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
                 _assert_no_symlink_ancestors(export, rel_path, f"row {row_id}")
                 _mkdir_parent_or_finding(dst, f"row {row_id}")
@@ -1667,7 +1669,7 @@ def _apply_candidate_diff(repo, pin, commit, export, allowed_writes, resolved_or
                 shutil.rmtree(dst, ignore_errors=True)
             elif os.path.lexists(dst):
                 os.unlink(dst)
-            blob = run_with_git(["git", "-C", repo, "cat-file", "blob", new_oid],
+            blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", new_oid],
                                   capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
             if blob.returncode != 0:
                 raise Void(f"row {row_id}: missing blob {new_oid[:12]} for {rel_path!r}")
@@ -2021,7 +2023,7 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
                     cand_cfg = os.path.join(export, rel_cfg)
                     pinfo = pin_entries.get(rel_cfg)
                     if pinfo and pinfo[1] == "blob" and pinfo[0] not in ("120000", "160000"):
-                        blob = run_with_git(["git", "-C", repo, "cat-file", "blob", pinfo[2]],
+                        blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", pinfo[2]],
                                               capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
                         if blob.returncode == 0:
                             _assert_no_symlink_ancestors(export, rel_cfg, f"row {row['id']}")
@@ -3861,15 +3863,15 @@ deps = ["tests.frozen"]
         e7 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_COMMITTER_NAME="t",
                   GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
         os.makedirs(r7, exist_ok=True)
-        run_with_git(["git", "-C", r7, "init", "-q"], capture_output=True, env=e7)
+        subprocess.run(["git", "-C", r7, "init", "-q"], capture_output=True, env=e7)
         os.makedirs(os.path.join(r7, ".git", "info"), exist_ok=True)
         with open(os.path.join(r7, ".git", "info", "attributes"), "w") as f:
             f.write(ATTRIBUTES + "\n")
         with open(os.path.join(r7, "out.tsv"), "w") as f:
             f.write("\n \n")
-        run_with_git(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
-        run_with_git(["git", "-C", r7, "commit", "-qm", "e"], capture_output=True, env=e7)
-        head = run_with_git(["git", "-C", r7, "rev-parse", "HEAD"],
+        subprocess.run(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
+        subprocess.run(["git", "-C", r7, "commit", "-qm", "e"], capture_output=True, env=e7)
+        head = subprocess.run(["git", "-C", r7, "rev-parse", "HEAD"],
                               capture_output=True, text=True, env=e7).stdout.strip()
         row7 = {"id": "a", "file": "out.tsv", "columns": 3}
         rc7, why7 = tsv_check(row7, tmp7, r7, head)
@@ -3878,9 +3880,9 @@ deps = ["tests.frozen"]
         # D7b a symlinked tsv target is refused (O_NOFOLLOW)
         os.unlink(os.path.join(r7, "out.tsv"))
         os.symlink("/etc/passwd", os.path.join(r7, "out.tsv"))
-        run_with_git(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
-        run_with_git(["git", "-C", r7, "commit", "-qm", "sym"], capture_output=True, env=e7)
-        head_sym = run_with_git(["git", "-C", r7, "rev-parse", "HEAD"],
+        subprocess.run(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
+        subprocess.run(["git", "-C", r7, "commit", "-qm", "sym"], capture_output=True, env=e7)
+        head_sym = subprocess.run(["git", "-C", r7, "rev-parse", "HEAD"],
                                   capture_output=True, text=True, env=e7).stdout.strip()
         rc7s, why7s = tsv_check(row7, tmp7, r7, head_sym)
         check(rc7s == 1 and "symlink" in why7s,
@@ -3891,9 +3893,9 @@ deps = ["tests.frozen"]
             f.write("a\tb\tc\n")
         os.unlink(os.path.join(r7, "out.tsv"))
         os.symlink(ext7, os.path.join(r7, "out.tsv"))
-        run_with_git(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
-        run_with_git(["git", "-C", r7, "commit", "-qm", "sym-valid"], capture_output=True, env=e7)
-        head_sym_ok = run_with_git(["git", "-C", r7, "rev-parse", "HEAD"],
+        subprocess.run(["git", "-C", r7, "add", "-A"], capture_output=True, env=e7)
+        subprocess.run(["git", "-C", r7, "commit", "-qm", "sym-valid"], capture_output=True, env=e7)
+        head_sym_ok = subprocess.run(["git", "-C", r7, "rev-parse", "HEAD"],
                                      capture_output=True, text=True, env=e7).stdout.strip()
         rc7v, why7v = tsv_check(row7, tmp7, r7, head_sym_ok)
         check(rc7v == 1,
@@ -3934,9 +3936,9 @@ deps = ["tests.frozen"]
     am_env = {k: v for k, v in os.environ.items()}
     am_env.update({"GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
                    "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_EMAIL": "t@x"})
-    run_with_git(["git", "-C", am_core, "init", "-q"], capture_output=True, env=am_env)
-    run_with_git(["git", "-C", am_core, "add", "-A"], capture_output=True, env=am_env)
-    run_with_git(["git", "-C", am_core, "commit", "-qm", "c"], capture_output=True, env=am_env)
+    subprocess.run(["git", "-C", am_core, "init", "-q"], capture_output=True, env=am_env)
+    subprocess.run(["git", "-C", am_core, "add", "-A"], capture_output=True, env=am_env)
+    subprocess.run(["git", "-C", am_core, "commit", "-qm", "c"], capture_output=True, env=am_env)
     am_prog = prog(SOUND)
     am_e = {**os.environ, "OPERATOR_HOME": am_home, "RULING_CORE_GIT": am_core}
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "amend", am_prog,
@@ -4107,14 +4109,14 @@ deps = ["tests.frozen"]
         os.makedirs(main35)
         ge35 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
                     GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
-        run_with_git(["git", "-C", main35, "init", "-q"], check=True, capture_output=True, env=ge35)
+        subprocess.run(["git", "-C", main35, "init", "-q"], check=True, capture_output=True, env=ge35)
         with open(os.path.join(main35, "README.md"), "w") as f:
             f.write("hi\n")
-        run_with_git(["git", "-C", main35, "add", "-A"], check=True, capture_output=True, env=ge35)
-        run_with_git(["git", "-C", main35, "commit", "-qm", "base"], check=True, capture_output=True, env=ge35)
-        pin35 = run_with_git(["git", "-C", main35, "rev-parse", "HEAD"], check=True,
+        subprocess.run(["git", "-C", main35, "add", "-A"], check=True, capture_output=True, env=ge35)
+        subprocess.run(["git", "-C", main35, "commit", "-qm", "base"], check=True, capture_output=True, env=ge35)
+        pin35 = subprocess.run(["git", "-C", main35, "rev-parse", "HEAD"], check=True,
                                capture_output=True, text=True).stdout.strip()
-        run_with_git(["git", "-C", main35, "worktree", "add", "-q", "-b", "wt", wt35, "HEAD"],
+        subprocess.run(["git", "-C", main35, "worktree", "add", "-q", "-b", "wt", wt35, "HEAD"],
                        check=True, capture_output=True, env=ge35)
         p35 = prog(
             'schema = 2\n'
@@ -4318,11 +4320,11 @@ deps = ["tests.frozen"]
         os.makedirs(adv_repo)
         adv_ge = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
                   "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_EMAIL": "t@x"}
-        run_with_git(["git", "-C", adv_repo, "init", "-q"], capture_output=True, env=adv_ge)
+        subprocess.run(["git", "-C", adv_repo, "init", "-q"], capture_output=True, env=adv_ge)
         os.makedirs(os.path.join(adv_repo, ".git", "info"), exist_ok=True)
         with open(os.path.join(adv_repo, ".git", "info", "attributes"), "w") as f:
             f.write(ATTRIBUTES + "\n")
-        run_with_git(["git", "-C", adv_repo, "commit", "--allow-empty", "-qm", "c"],
+        subprocess.run(["git", "-C", adv_repo, "commit", "--allow-empty", "-qm", "c"],
                        capture_output=True, env=adv_ge)
         adv_prog = prog('schema = 2\n[[row]]\nid = "t.row"\nstage = "s"\ndesc = "d"\n'
                         'kind = "tsv"\nseat = "w"\nreviewer = "r"\nfile = "missing.tsv"\n'
@@ -4445,23 +4447,23 @@ deps = ["tests.frozen"]
         e9 = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_COMMITTER_NAME="t",
                   GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
         os.makedirs(r9)
-        run_with_git(["git", "-C", r9, "init", "-q"], capture_output=True, env=e9)
+        subprocess.run(["git", "-C", r9, "init", "-q"], capture_output=True, env=e9)
         os.makedirs(os.path.join(r9, ".git", "info"), exist_ok=True)
         with open(os.path.join(r9, ".git", "info", "attributes"), "w") as f:
             f.write(ATTRIBUTES + "\n")
         for nm in ("tool.sh", "keep.sh"):
             with open(os.path.join(r9, nm), "w") as f:
                 f.write("#!/bin/sh\nexit 0\n")
-        run_with_git(["git", "-C", r9, "add", "-A"], capture_output=True, env=e9)
-        run_with_git(["git", "-C", r9, "commit", "-qm", "base"], capture_output=True, env=e9)
-        pin9 = run_with_git(["git", "-C", r9, "rev-parse", "HEAD"], capture_output=True,
+        subprocess.run(["git", "-C", r9, "add", "-A"], capture_output=True, env=e9)
+        subprocess.run(["git", "-C", r9, "commit", "-qm", "base"], capture_output=True, env=e9)
+        pin9 = subprocess.run(["git", "-C", r9, "rev-parse", "HEAD"], capture_output=True,
                               text=True, env=e9).stdout.strip()
         os.chmod(os.path.join(r9, "tool.sh"), 0o755)
         with open(os.path.join(r9, "keep.sh"), "a") as f:
             f.write("# touched by the candidate\n")
-        run_with_git(["git", "-C", r9, "add", "-A"], capture_output=True, env=e9)
-        run_with_git(["git", "-C", r9, "commit", "-qm", "candidate"], capture_output=True, env=e9)
-        cand9 = run_with_git(["git", "-C", r9, "rev-parse", "HEAD"], capture_output=True,
+        subprocess.run(["git", "-C", r9, "add", "-A"], capture_output=True, env=e9)
+        subprocess.run(["git", "-C", r9, "commit", "-qm", "candidate"], capture_output=True, env=e9)
+        cand9 = subprocess.run(["git", "-C", r9, "rev-parse", "HEAD"], capture_output=True,
                                text=True, env=e9).stdout.strip()
         x9 = os.path.join(tmp9, "x")
         os.mkdir(x9)
@@ -4642,7 +4644,7 @@ deps = ["tests.frozen"]
         with open(os.path.join(p12_run, "contract.toml"), "w", encoding="utf-8") as f:
             f.write('schema = 2\n[[row]]\nid = "t.tsv"\nstage = "s"\ndesc = "d"\n'
                     'kind = "tsv"\nseat = "w"\nreviewer = "r"\nfile = "out.tsv"\ncolumns = 2\nrows_min = 1\n')
-        run_with_git(["git", "-C", repo12, "init", "-q"], capture_output=True)
+        subprocess.run(["git", "-C", repo12, "init", "-q"], capture_output=True)
         os.makedirs(os.path.join(repo12, ".git", "info"), exist_ok=True)
         with open(os.path.join(repo12, ".git", "info", "attributes"), "w", encoding="utf-8") as f:
             f.write(ATTRIBUTES + "\n")
@@ -4650,9 +4652,9 @@ deps = ["tests.frozen"]
             f.write("a\tb\n1\t2\n")
         e12 = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
                "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_EMAIL": "t@x"}
-        run_with_git(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
-        run_with_git(["git", "-C", repo12, "commit", "-qm", "init"], capture_output=True, env=e12)
-        sha12 = run_with_git(["git", "-C", repo12, "rev-parse", "HEAD"],
+        subprocess.run(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
+        subprocess.run(["git", "-C", repo12, "commit", "-qm", "init"], capture_output=True, env=e12)
+        sha12 = subprocess.run(["git", "-C", repo12, "rev-parse", "HEAD"],
                                capture_output=True, text=True).stdout.strip()
         ok12, recs12, _ = evaluate_task_machine_rows(
             p12_run, repo12, sha12, sha12, "arm12", "t.tsv",
@@ -4714,9 +4716,9 @@ deps = ["tests.frozen"]
         os.makedirs(os.path.join(repo12, "src"), exist_ok=True)
         with open(os.path.join(repo12, "src", "m.py"), "w", encoding="utf-8") as f:
             f.write("x = 1\n")
-        run_with_git(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
-        run_with_git(["git", "-C", repo12, "commit", "-qm", "second"], capture_output=True, env=e12)
-        sha14 = run_with_git(["git", "-C", repo12, "rev-parse", "HEAD"],
+        subprocess.run(["git", "-C", repo12, "add", "-A"], capture_output=True, env=e12)
+        subprocess.run(["git", "-C", repo12, "commit", "-qm", "second"], capture_output=True, env=e12)
+        sha14 = subprocess.run(["git", "-C", repo12, "rev-parse", "HEAD"],
                                capture_output=True, text=True).stdout.strip()
         bogus_gd14 = os.path.join(tmp12, "not-a-git-dir")
         os.makedirs(bogus_gd14)
@@ -4920,7 +4922,7 @@ def first_level():
                GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
     os.makedirs(os.path.join(rt_repo, "reports"), exist_ok=True)
     os.makedirs(rt_repo, exist_ok=True)
-    run_with_git(["git", "-C", rt_repo, "init", "-q"],
+    subprocess.run(["git", "-C", rt_repo, "init", "-q"],
                    capture_output=True, env=e8v)
     os.makedirs(os.path.join(rt_repo, ".git", "info"), exist_ok=True)
     with open(os.path.join(rt_repo, ".git", "info", "attributes"), "w") as f:
@@ -4948,9 +4950,9 @@ def first_level():
     def rt_commit(report_body, msg):
         with open(os.path.join(rt_repo, "reports", "report.md"), "w") as f:
             f.write(report_body)
-        run_with_git(["git", "-C", rt_repo, "add", "-A"],
+        subprocess.run(["git", "-C", rt_repo, "add", "-A"],
                        capture_output=True, env=e8v)
-        c = run_with_git(["git", "-C", rt_repo, "commit", "-qm", msg],
+        c = subprocess.run(["git", "-C", rt_repo, "commit", "-qm", msg],
                            capture_output=True, text=True, env=e8v)
         if c.returncode != 0:
             check(False, f"D8 the fixture commit refused: {c.stderr.strip()[:120]}")
@@ -4985,7 +4987,7 @@ def first_level():
     _ghost_host = "never-fetched-9x" + ".example"
     rt_commit("U\n\n> quoted text here [1]\n\n1. https://" + _ghost_host + "/x\n",
               "unfetched")
-    _unf = run_with_git(["git", "-C", rt_repo, "rev-parse", "HEAD"],
+    _unf = subprocess.run(["git", "-C", rt_repo, "rev-parse", "HEAD"],
                          capture_output=True, text=True).stdout.strip()
     rt_run("report.write")
     r4 = rt_run("citations.check")
@@ -5092,14 +5094,14 @@ def first_level():
                GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
 
     def p_commit(msg):
-        run_with_git(["git", "-C", p_repo, "add", "-A"], capture_output=True, env=e9v)
-        run_with_git(["git", "-C", p_repo, "commit", "-qm", msg],
+        subprocess.run(["git", "-C", p_repo, "add", "-A"], capture_output=True, env=e9v)
+        subprocess.run(["git", "-C", p_repo, "commit", "-qm", msg],
                        capture_output=True, env=e9v)
-        return run_with_git(["git", "-C", p_repo, "rev-parse", "HEAD"],
+        return subprocess.run(["git", "-C", p_repo, "rev-parse", "HEAD"],
                               capture_output=True, text=True).stdout.strip()
 
     os.makedirs(os.path.join(p_repo, "src"), exist_ok=True)
-    run_with_git(["git", "-C", p_repo, "init", "-q"],
+    subprocess.run(["git", "-C", p_repo, "init", "-q"],
                    capture_output=True, env=e9v)
     os.makedirs(os.path.join(p_repo, ".git", "info"), exist_ok=True)
     with open(os.path.join(p_repo, ".git", "info", "attributes"), "w") as f:
@@ -6191,8 +6193,6 @@ def main(argv):
             cmd_forge(prog, flag(argv, "--out"))
     except Finding as e:
         die(str(e), 1)
-    except EngineGitMissing as e:
-        die(f"VOID, {e}", 2)
     except Void as e:
         die(f"VOID, {e}", 2)
 
