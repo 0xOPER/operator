@@ -2730,10 +2730,10 @@ def selftest():
         ans = _ask(d_c6, {"verb": "rebudget", "seat": "ghost", "usd": "1"})
         check(refused(ans, "E_ARG") and "isn't on the team" in ans["result"],
               f"C6 rebudget of a seat not on the team is E_ARG: {_brief(ans)}")
-        for bad in ("6.5e1", "-1", "lots", "1.2.3"):
-            ans = _ask(Door(_op_attempt(rd_c6)), {"verb": "rebudget", "seat": OP_SEAT, "usd": bad})
+        for bad_usd in ("6.5e1", "-1", "lots", "1.2.3"):
+            ans = _ask(Door(_op_attempt(rd_c6)), {"verb": "rebudget", "seat": OP_SEAT, "usd": bad_usd})
             check(refused(ans, "E_ARG") and "must be a number" in ans["result"],
-                  f"C6 rebudget refuses usd {bad!r} as no number: {_brief(ans)}")
+                  f"C6 rebudget refuses usd {bad_usd!r} as no number: {_brief(ans)}")
         # a team whose max_parallel is absent: spawn names the ceiling it lacks, no number
         team_c6n = ('schema = 1\nname = "tc6n"\n'
                     '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
