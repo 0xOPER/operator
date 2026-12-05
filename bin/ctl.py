@@ -512,10 +512,21 @@ def _must_keep_why(signed, cand):
     return None
 
 
-def _door_grant_why(signed, cand):
+def _door_grant_why(signed, signed_raw, cand, raw_rows, seats):
+    signed_raw_by_id = {r["id"]: r for r in signed_raw.get("row", [])
+                        if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    raw_by_id = {r["id"]: r for r in raw_rows
+                 if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    timeout_cap = max(
+        [contract_mod.TIMEOUT_DEFAULT]
+        + ([signed["setup"]["timeout"]] if "timeout" in signed["setup"] else [])
+        + [r["timeout"] for r in signed["rows"]]
+    )
     for row in cand["rows"]:
         rid = row["id"]
         srow = signed["by_id"].get(rid)
+        sraw = signed_raw_by_id.get(rid)
+        raw_r = raw_by_id.get(rid) or {}
         want_gpu = bool(srow.get("gpu")) if srow is not None else False
         if bool(row.get("gpu")) != want_gpu:
             return ("E_GRANT",
@@ -533,6 +544,34 @@ def _door_grant_why(signed, cand):
                 contract_mod.check_path_list(f"row {rid}", row["ro"], "an ro path")
             except contract_mod.Finding as e:
                 return ("E_LINT", str(e))
+        want_oracle = srow["oracle"] if srow is not None else []
+        want_of = srow.get("oracle_from") if srow is not None else None
+        if row["oracle"] != want_oracle or row.get("oracle_from") != want_of:
+            return ("E_LABEL",
+                    f"row {rid}: oracle and oracle_from come from signed contract.toml alone; "
+                    "a door row carries no oracle and reads author-reachable")
+        want_ev = sraw.get("evidence") if sraw is not None else None
+        if raw_r.get("evidence") != want_ev:
+            return ("E_LABEL",
+                    f"row {rid}: evidence is derived by the engine or signed in contract.toml; "
+                    "no verb writes or alters an evidence key through the door")
+        want_ruling = (srow["kind"] == "ruling") if srow is not None else False
+        if (row["kind"] == "ruling") != want_ruling:
+            return ("E_LABEL",
+                    f"row {rid}: kind = 'ruling' comes from signed contract.toml alone "
+                    "(ask a reserved question via operator ctl escalate.owner)")
+        got_human_seat = row["seat"] if (seats.get(row["seat"]) or {}).get("human") is True else None
+        want_human_seat = srow["seat"] if (
+            srow is not None and (seats.get(srow["seat"]) or {}).get("human") is True
+        ) else None
+        if got_human_seat != want_human_seat:
+            return ("E_LINT",
+                    f"row {rid}: seat {row['seat']!r} is a human seat; "
+                    "door rows assign work to worker seats only")
+        if row["timeout"] > timeout_cap:
+            return ("E_CEILING",
+                    f"row {rid}: timeout {row['timeout']}s exceeds the signed contract's ceiling "
+                    f"of {timeout_cap}s (ask the owner via operator ctl escalate.owner)")
     return None
 
 
@@ -632,7 +671,7 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
         if cand["by_id"].get(rid) != cur["by_id"].get(rid):
             return run_mod._op_refusal(
                 "E_APPEND_ONLY", f"REFUSED {verb}: green-reviewed row {rid!r} cannot be modified")
-    why_grant = _door_grant_why(signed, cand)
+    why_grant = _door_grant_why(signed, signed_raw, cand, raw_rows, seats)
     if why_grant:
         return run_mod._op_refusal(why_grant[0], f"REFUSED {verb}: {why_grant[1]}")
     for row in cand["rows"]:
@@ -692,17 +731,17 @@ def _ctl_task_add(rd, run_name, act, prog):
 VERBS = {
     "plan.set": Verb(
         "plan.set", {"plan": Arg("plan")},
-        bound="every row validated and linted in memory before landing; up to 256 rows; "
-              "each version hash-chained under <run>/plan/",
-        never="drop, modify or reorder a check on a green-reviewed task, drop or author a must row, "
-              "claim or alter a row's gpu or env, pick or swap a reviewer, or set an evidence label",
+        bound="every row validated and linted in memory before landing; up to 256 rows and the signed timeout "
+              "ceiling; each version hash-chained under <run>/plan/",
+        never="drop, modify or reorder a check on a green-reviewed task, drop or author a must or ruling row, "
+              "claim or alter gpu, env, oracle or evidence, assign work to a human seat, or swap a reviewer",
         call=_ctl_plan_set),
     "task.add": Verb(
         "task.add", {"row": Arg("row")},
-        bound="one row validated and linted in memory against the active plan (up to 256 rows total); "
-              "appended as a hash-chained version under <run>/plan/",
-        never="overwrite a green-reviewed row, author a must row, claim gpu or env on the new row, "
-              "pick a disallowed or same-family reviewer, or set an evidence label",
+        bound="one worker row validated and linted in memory against the active plan (up to 256 rows and the "
+              "signed timeout ceiling); appended as a hash-chained version under <run>/plan/",
+        never="overwrite a green-reviewed row, author a must or ruling row, claim gpu, env, oracle or evidence, "
+              "assign work to a human seat, or pick a disallowed or same-family reviewer",
         call=_ctl_task_add),
     "retry": Verb(
         "retry", {"task": Arg("id")},
@@ -768,14 +807,18 @@ CODES = {
                    "cross-family law",
                    "keep the row's reviewer, or name a cross-family reviewer seat from team.toml; only the owner "
                    "amends a reviewer and signs"),
-    "E_LABEL": ("evidence labels are structural and computed by the engine from receipts",
-                "evidence.attach stores an unverified manager claim; no verb sets or upgrades a label",
-                "omit label: attach the note as an unverified claim, or run a check that produces an engine receipt"),
-    "E_CEILING": ("every allocation and dispatch stays inside the signed ceilings",
-                  "team.toml max_parallel and seat/team budgets (and charter [purse] ceilings when present); "
+    "E_LABEL": ("evidence labels, pinned oracles and ruling rows are structural or signed in contract.toml; "
+                "the engine derives labels from receipts",
+                "door rows carry no oracle, oracle_from, evidence or kind = 'ruling' (reading author-reachable, "
+                "measured by twins); evidence.attach stores an unverified claim; no verb sets or upgrades a label",
+                "omit label, evidence, oracle and oracle_from on new rows (keep signed rows' values unchanged), "
+                "and ask human questions via operator ctl escalate.owner rather than kind = 'ruling'"),
+    "E_CEILING": ("every allocation, dispatch and row timeout stays inside the signed ceilings",
+                  "a row's timeout is at most the largest timeout signed contract.toml holds across its rows and "
+                  "[setup] (or the 600s default); team.toml max_parallel and seat/team budgets (and charter [purse]); "
                   "missing ceilings are not invented",
-                  "reallocate at or below the signed ceiling, wait for an open slot to settle, or ask the owner "
-                  "through operator ctl escalate.owner"),
+                  "keep timeout at or below the signed contract's ceiling, reallocate at or below the signed "
+                  "budget/parallel ceiling, or ask the owner through operator ctl escalate.owner"),
     "E_GRANT": ("a seat or check acts only inside the grants, devices and environments the owner signed in "
                 "contract.toml, team.toml and charter.toml",
                 "a row's gpu and env come from signed contract.toml alone (door rows claim neither); env.run needs "
@@ -785,10 +828,10 @@ CODES = {
                 "operator ctl escalate.owner to sign them in contract.toml), or for env.run use an environment "
                 "the seat's env grant names"),
     "E_LINT": ("every row of a plan must validate and pass the contract lint before any row lands",
-               "contract.py load, repo-relative ro paths on every row kind, team seat/stage checks, and "
-               "contract.py lint (non-trivial check, valid deps, pinned oracles)",
-               "fix the row finding named in result (use repo-relative ro paths only, give run rows a real check, "
-               "valid seat, stage, reviewer and deps) and ask again"),
+               "contract.py load, repo-relative ro paths on every row kind, worker seats (no human seat on new "
+               "work rows), team seat/stage checks, and contract.py lint (non-trivial check, valid deps, pinned oracles)",
+               "fix the row finding named in result (assign new rows to worker seats, use repo-relative ro paths "
+               "only, give run rows a real check, valid seat, stage, reviewer and deps) and ask again"),
     "E_RESERVED": ("escalate.owner asks only questions the charter reserves to the owner",
                    "the six reserved classes of docs/charter.md section 7 (and [reserved].extra when signed)",
                    "handle non-reserved work through the manager's own verbs, or name one of the charter's "
