@@ -2672,7 +2672,7 @@ def selftest():
             check(got is not None and fix_anc in got, f"V22e a CLI prefix above a room root refuses: {got}")
             check(room_refusal("/data_probe/op-tmp/mine") is None
                   and mount_refusal("/data_probe/op-tmp/mine", read_roots(prog)) is None,
-                  "V22c a directory below a room root stays the program's to name")
+                  "V22e a directory below a room root stays the program's to name")
         finally:
             tempfile.tempdir = real_tempdir
             globals()["room_roots"] = room_roots_real
