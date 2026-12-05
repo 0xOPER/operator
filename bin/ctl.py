@@ -1631,7 +1631,8 @@ def selftest():
             ok[0] += 1
         else:
             bad[0] += 1
-            print(f"FAIL {label}", file=sys.stderr)
+            # the process's own stderr: a verb's stream swap must not swallow a failure
+            print(f"FAIL {label}", file=sys.__stderr__)
 
     base = tempfile.mkdtemp(prefix="ctl-rt.")
     keys = ("OPERATOR_HOME", "CALL_LOG_FILE", "OPERATOR_MAX_RETRIES")
