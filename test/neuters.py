@@ -5452,4 +5452,8 @@ NEUTERS = [
     ("RC-store-cmd-rc", RC,
      '    rollback()\n    if call_id:',
      '    if call_id:'),
+    # hygiene H2c item 3: a ruling counts in the autonomy metrics only where it verifies
+    ("RN-human-verifies", RN,
+     '                if why is not None:',
+     '                if False:'),
 ]
