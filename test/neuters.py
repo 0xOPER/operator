@@ -5446,4 +5446,8 @@ NEUTERS = [
     ("CL-unterm-nul", CL,
      '  if [ -s "$LOG" ] && _unterminated "$LOG"; then',
      '  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then'),
+    # hygiene H2c item 2: a declaration its own recorded command could not record
+    ("RC-store-cmd-rc", RC,
+     '    rollback()\n    if call_id:',
+     '    if call_id:'),
 ]
