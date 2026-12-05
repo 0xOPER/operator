@@ -4212,28 +4212,31 @@ def selftest():
         check(_refused_egress(_opd) == [("w", "docs.example.net", 2)],
               f"OP1c the refused hosts of each seat, never an allowed row or a bad seat: {_refused_egress(_opd)}")
         # OP1c2 (hygiene H2c item 8, M3-F33's law): the order is the ledger's,
-        # not a directory mtime's: a step-back that makes an old attempt look
-        # newer changes nothing, and the ledger-latest attempt takes the slice
+        # not a directory mtime's and not a name's. The ledger is appended in a
+        # fixed order of its own, and every directory's mtime is set by hand,
+        # one second apart and ascending with its name, as a quiet filesystem
+        # would leave them: so the three orders differ whatever the host's
+        # clock does (left to the filesystem on 2026-12-05, CI's runner agreed
+        # with the ledger and the row survived its leg 2)
+        _seq = (0, 13, 8, 3, 16, 11, 6, 1, 14, 9, 4, 17, 12, 7, 2, 15, 10, 5)
         _ord_rd = os.path.join(_opd, "ord")
         os.makedirs(_ord_rd)
-        _old_ord = 1
+        _t_ord = int(time.time()) - 7200
         for _k in range(18):
-            _an = f"a-{_k:03d}"
-            _ad = os.path.join(_ord_rd, "attempts", _an)
+            _ad = os.path.join(_ord_rd, "attempts", f"a-{_k:03d}")
             os.makedirs(os.path.join(_ad, "egress"))
             with open(os.path.join(_ad, "attempt.json"), "w") as f:
                 f.write('{"seat": "w"}')
             with open(os.path.join(_ad, "egress", "egress.log"), "w") as f:
                 f.write(f"2026-11-27T03:00:00Z refused h{_k:03d}.example:443 sent=0 recv=0 secs=0.0 x\n")
+            os.utime(_ad, (_t_ord + _k, _t_ord + _k))
+        for _k in _seq:
             with open(os.path.join(_ord_rd, "ledger.tsv"), "a") as f:
-                f.write(f"{_an}\tw\tt\t0.0100\tsettled\t2026-11-27T03:00:00Z\n")
-        _t_ord = time.time()
-        os.utime(os.path.join(_ord_rd, "attempts", "a-017"), (_t_ord + 3600, _t_ord + 3600))
-        os.utime(os.path.join(_ord_rd, "attempts", "a-000"), (_t_ord - 3600, _t_ord - 3600))
-        _got_ord = _refused_egress(_ord_rd)
-        check(len(_got_ord) == 16 and _got_ord[0][1] == "h017.example"
-              and _got_ord[-1][1] == "h002.example",
-              f"OP1c2 the refused hosts are the ledger's last sixteen, never an mtime's: {_got_ord}")
+                f.write(f"a-{_k:03d}\tw\tt\t0.0100\tsettled\t2026-11-27T03:00:00Z\n")
+        _want_ord = [("w", f"h{_k:03d}.example", 1) for _k in reversed(_seq[2:])]
+        check(_refused_egress(_ord_rd) == _want_ord,
+              "OP1c2 the refused hosts are the ledger's last sixteen in its order, never an mtime's or a name's: "
+              f"{_refused_egress(_ord_rd)}")
         b_eg = _operator_brief("rx", [], [], [], _refused_egress(_opd))
         check("docs.example.net x2" in b_eg and "## egress refused" in b_eg
               and "pypi.org" not in b_eg and "other.example.net" not in b_eg and "<bad host>" not in b_eg,
