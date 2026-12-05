@@ -3743,8 +3743,8 @@ NEUTERS = [
     # the contract's own seat-write fence returns a list on every path (the M3 review's N13):
     # a seat that may write nothing writes nothing; a team file that does not load raises
     ('CT-seat-readonly', CT,
-     '    return list((seats_doc.get(row["seat"]) or {}).get("write") or [])',
-     '    return list((seats_doc.get(row["seat"]) or {}).get("write")) if (seats_doc.get(row["seat"]) or {}).get("write") else None',
+     '    return list((seats_doc.get(sname) or {}).get("write") or [])',
+     '    return list((seats_doc.get(sname) or {}).get("write")) if (seats_doc.get(sname) or {}).get("write") else None',
      'test/evidence-check.py'),
     ('CT-seat-team-raises', CT,
      '    except team_mod.Finding as e:\n        raise Finding(f"the team no longer loads: {e}")',
