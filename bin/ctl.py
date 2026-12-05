@@ -298,9 +298,9 @@ def _never_code(req, entry):
     return next((NEVER_CODES[k] for k in sorted(req) if k != "verb" and k not in entry.args and k in NEVER_CODES), "E_ARG")
 
 
-def _contract_row_ids(prog):
+def _contract_row_ids(prog, rd=None):
     try:
-        return set(contract_mod.load(prog)["by_id"])
+        return set(contract_mod.load(prog, run_dir=rd)["by_id"])
     except (contract_mod.Finding, contract_mod.Void):
         return set()
 
@@ -717,7 +717,7 @@ class Door:
             return self._finish(verb, {"ok": False, "code": _never_code(req, entry),
                                        "result": f"REFUSED {verb}: {why}"},
                                 fix=f"operator ctl {entry.usage()}", args=data)
-        if verb == "reply" and self.prog and act["task"] not in _contract_row_ids(self.prog):
+        if verb == "reply" and self.prog and act["task"] not in _contract_row_ids(self.prog, self.rd):
             return self._finish(verb, {"ok": False, "code": "E_ARG",
                                        "result": f"REFUSED reply: task {act['task']!r} is no row of the contract"},
                                 fix="name a row id from the run's contract", args=data)
@@ -1086,6 +1086,42 @@ def selftest():
             check(False, "A non-bool must refused by contract.load")
         except contract_mod.Finding as e:
             check("must is true or absent" in str(e), f"A non-bool must refuses: {e}")
+        # contract.py verifies <run>/plan/versions.tsv against signed contract.toml and active snapshot
+        rd_pc = _fixture_run(prog, "a-planchain")
+        pdir_pc = os.path.join(rd_pc, "plan")
+        os.makedirs(pdir_pc, exist_ok=True)
+        v0_sha = hashlib.sha256(open(os.path.join(prog, "contract.toml"), "rb").read()).hexdigest()
+        v1_bytes = (CONTRACT + '[[row]]\nid = "t2"\nstage = "s"\ndesc = "extra"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ndeps = ["goal"]\ncmd = "python3 -m py_compile src/a.py"\n').encode("utf-8")
+        check(set(contract_mod.load_candidate(prog, v1_bytes)["by_id"]) == {"t1", "goal", "t2"},
+              "A load_candidate validates candidate TOML bytes in memory")
+        v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+        ts_pc = "2026-12-05T00:00:00Z"
+        ch1 = hashlib.sha256(f"1\t{ts_pc}\ttask.add\t{v0_sha}\t{v1_sha}\n".encode("utf-8")).hexdigest()
+        open(os.path.join(pdir_pc, "v0001.toml"), "wb").write(v1_bytes)
+        open(os.path.join(pdir_pc, "contract.toml"), "wb").write(v1_bytes)
+        open(os.path.join(pdir_pc, "versions.tsv"), "w", encoding="utf-8").write(
+            f"1\t{ts_pc}\ttask.add\t{v0_sha}\t{v1_sha}\t{ch1}\n")
+        check(contract_mod.has_plan(rd_pc)
+              and set(contract_mod.load(prog, run_dir=rd_pc)["by_id"]) == {"t1", "goal", "t2"}
+              and {t["task"] for t in run_mod.task_states(prog, rd_pc)} == {"t1", "goal", "t2"}
+              and ran(_ask(Door(_op_attempt(rd_pc)), {"verb": "reply", "task": "t2", "note": "on run plan"}), "queued"),
+              "A verified plan chain loads active plan for contract.load, task_states and reply")
+        open(os.path.join(pdir_pc, "contract.toml"), "wb").write(CONTRACT.encode("utf-8"))
+        try:
+            contract_mod.load(prog, run_dir=rd_pc)
+            check(False, "A tampered active plan contract.toml refused")
+        except contract_mod.Void as e:
+            check("active plan contract.toml" in str(e), f"A tampered active plan refuses Void: {e}")
+        open(os.path.join(pdir_pc, "contract.toml"), "wb").write(v1_bytes)
+        bad_ch = hashlib.sha256(f"1\t{ts_pc}\ttask.add\t{'0' * 64}\t{v1_sha}\n".encode("utf-8")).hexdigest()
+        open(os.path.join(pdir_pc, "versions.tsv"), "w", encoding="utf-8").write(
+            f"1\t{ts_pc}\ttask.add\t{'0' * 64}\t{v1_sha}\t{bad_ch}\n")
+        try:
+            contract_mod.load(prog, run_dir=rd_pc)
+            check(False, "A broken prev_sha chain refused")
+        except contract_mod.Void as e:
+            check("breaks prev_sha chain" in str(e), f"A broken prev_sha refuses Void: {e}")
         with open(os.path.join(ROOT, "bin", "run.py"), encoding="utf-8") as f:
             named = set(re.findall(r'_op_refusal\("(E_[A-Z_]+)"', f.read()))
         check(named and named <= set(CODES), f"A every code the engine names is the door's: {sorted(named)}")
