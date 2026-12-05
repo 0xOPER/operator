@@ -4019,7 +4019,8 @@ def _module_functions(source, allowed=()):
 # element; `-W`, `-X`, `-Q` and `--check-hash-based-pycs` take one and are findings:
 # the scan will not guess which element is their value (item 3 of the second scanner
 # order, the integrator's ruling of 2026-12-05).
-PY_VALUELESS = frozenset("I B S E s u O OO q v x P b d i R".split())
+PY_VALUELESS = frozenset("I B S E s u O Oq v x P b d i R OO".split())
+PY_VALUELESS_LETTERS = frozenset("IbBSEsuOqvxPbdRi")
 PY_VALUE_TAKING = ("-W", "-X", "-Q", "--check-hash-based-pycs")
 
 
@@ -4029,25 +4030,28 @@ def _is_sys_executable(head):
 
 
 def _py_option_code(el):
-    """Whether a pre-script element carries code to the interpreter: `-c`, `-m`, `-` or
-    a short-option cluster with `c` or `m` in it (`-Ic`, `-BSc`, `-c...` attached):
-    it runs code the scan cannot read. None for a valueless flag or a cluster of
-    valueless letters; a value-taking flag is its own kind."""
+    """What a pre-script element is to the interpreter: "stdin" for `-`, "code" for `-c`
+    or `-m` alone or attached (`-c...`, `-m...`), "option" for a short-option cluster
+    that is not all valueless letters (`-Ic`, `-BSc` carry a `c`; a `-W`/`-X`/`-Q`
+    cluster takes a value), "value" for a long flag that takes one
+    (`--check-hash-based-pycs`), "flag" for a valueless flag or a cluster of valueless
+    letters, and None for anything that is not a string short of a dash."""
     if not (isinstance(el, ast.Constant) and isinstance(el.value, str)):
         return None
     v = el.value
-    if v == "-" or v == "-c" or v.startswith("-c") or v == "-m" or v.startswith("-m"):
+    if v == "-":
+        return "stdin"
+    if v == "-c" or v.startswith("-c"):
+        return "code"
+    if v == "-m" or v.startswith("-m"):
         return "code"
     if v.startswith("--"):
-        return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else None
+        return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else "flag"
     if v.startswith("-") and len(v) > 1:
         letters = v[1:]
-        if any(c in "cm" for c in letters.split("=", 1)[0]):
-            return "code"
-        if letters in PY_VALUELESS:
-            return None
-        if letters[0] == "W" or letters[0] == "X" or letters[0] == "Q":
-            return "value"
+        if all(c in PY_VALUELESS_LETTERS for c in letters):
+            return "flag"      # a valueless cluster before the script
+        return "option"        # c's and m's, or a letter that takes a value
     return None
 
 
@@ -4290,18 +4294,17 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                         break
                     if isinstance(el, ast.Constant) and isinstance(el.value, str):
                         kind = _py_option_code(el)
-                        if kind == "code":
-                            if fn.name not in ("selftest", "first_level"):
-                                out.append((fn.name, call.lineno))
-                            script_at = "found"
-                            break
-                        if kind == "value":
-                            if fn.name not in ("selftest", "first_level"):
-                                out.append((fn.name, call.lineno))
-                            script_at = "found"
-                            break
-                        if kind is None and el.value.startswith("-") and len(el.value) > 1:
+                        if kind == "flag":
                             continue        # a valueless flag before the script
+                        if kind is None:
+                            script_at = i  # a word without a dash is the script
+                            break
+                        # stdin, inline code, a module, a cluster carrying code or a
+                        # value-taking flag: the scan cannot read what it runs
+                        if fn.name not in ("selftest", "first_level"):
+                            out.append((fn.name, call.lineno))
+                        script_at = "found"
+                        break
                     script_at = i
                     break
                 if script_at == "found":
@@ -6150,29 +6153,51 @@ def selftest():
             # with c or m) is a finding in every function, the suites' own excepted;
             # options are read up to the script, and the skip is granted only when
             # the script resolves to a file the scan reads
+            # one case per kind, so a row on any one branch of the option reader is
+            # visible: the option is followed by a script the scan reads, so the only
+            # finding the case can carry is the option itself (an unresolvable script
+            # would mask it)
             py_roads = (
-                "    subprocess.run([sys.executable, '-c', 'x'])",
-                "    subprocess.run([sys.executable, '-Ic', 'x'])",
-                "    subprocess.run([sys.executable, '-BSc', 'x'])",
-                "    subprocess.run([sys.executable, '-cimport os'])",
-                "    subprocess.run([sys.executable, '-m', 'mod'])",
-                "    subprocess.run([sys.executable, '-Im', 'mod'])",
-                "    subprocess.run([sys.executable, '-'])",
-                "    subprocess.run([sys.executable, '-I', '-'])",
-                "    subprocess.run([sys.executable, '-W', 'ignore', 'x.py'])",
-                "    subprocess.run([sys.executable, '--check-hash-based-pycs', 'always', 'x.py'])",
+                ("-c_alone", "    subprocess.run([sys.executable, '-c', 'bin/memory.py'])"),
+                ("-m_alone", "    subprocess.run([sys.executable, '-m', 'bin/memory.py'])"),
+                ("cluster_c", "    subprocess.run([sys.executable, '-Ic', 'bin/memory.py'])"),
+                ("cluster_c_long", "    subprocess.run([sys.executable, '-BSc', 'bin/memory.py'])"),
+                ("cluster_m", "    subprocess.run([sys.executable, '-Im', 'bin/memory.py'])"),
+                ("stdin", "    subprocess.run([sys.executable, '-', 'bin/memory.py'])"),
+                ("value_short", "    subprocess.run([sys.executable, '-W', 'bin/memory.py'])"),
+                ("value_long", "    subprocess.run([sys.executable, '--check-hash-based-pycs', 'bin/memory.py'])"),
             )
-            check(all(git_calls_outside(f"import subprocess, sys\ndef f(repo):\n{stmt}\n",
-                                        set(), ()) and
-                      git_calls_outside(f"def f(repo):\n{stmt}\n", {"f"}, ())
-                      for stmt in py_roads),
-                  "G-git4 refuses -c/-m/stdin/value-taking flags in every function, allowed or not")
+            for tag_py, stmt in py_roads:
+                check(git_calls_outside(f"import subprocess, sys\ndef f(repo):\n{stmt}\n",
+                                        {"f"}, (), here="bin/memory.py")
+                      and git_calls_outside(f"import subprocess, sys\ndef f(repo):\n{stmt}\n",
+                                            set(), (), here="bin/memory.py"),
+                      f"G-git4 refuses the interpreter road {tag_py} in every function, allowed or not")
             check(all(not git_calls_outside(
-                f"import subprocess, sys\ndef selftest():\n{stmt}\n", (), ())
+                f"import subprocess, sys\ndef selftest():\n{stmt}\n", (), (), here="bin/memory.py")
                 and not git_calls_outside(
-                    f"import subprocess, sys\ndef first_level():\n{stmt}\n", (), ())
-                for stmt in py_roads),
+                    f"import subprocess, sys\ndef first_level():\n{stmt}\n", (), (),
+                    here="bin/memory.py")
+                for _tag, stmt in py_roads),
                 "G-git4 leaves -c/-m/stdin to the suites, which start throwaway code in rooms")
+            # the suites' own -c arms (their inline helpers) stay quiet; the machine
+            # above is what a non-suite pays
+            check(not git_calls_outside(
+                "import subprocess, sys\ndef selftest():\n"
+                "    subprocess.run([sys.executable, '-I', '-c', 'x'])\n", (), ())
+                and git_calls_outside(
+                    "import subprocess, sys\ndef f():\n"
+                    "    subprocess.run([sys.executable, '-I', '-c', 'x'])\n", (), ()),
+                "G-git4 grants the suites their own -c helpers and refuses them elsewhere")
+            # a cluster of valueless letters is not a road, and a value-taking letter in
+            # a cluster is: the two disagree by construction
+            check(not git_calls_outside(
+                "import sys\ndef f(repo):\n    subprocess.run([sys.executable, '-IB', 'bin/memory.py'])\n",
+                {"f"}, (), here="bin/memory.py")
+                and git_calls_outside(
+                    "import sys\ndef f(repo):\n    subprocess.run([sys.executable, '-IW', 'bin/memory.py'])\n",
+                    {"f"}, (), here="bin/memory.py"),
+                "G-git4 skips a valueless cluster and refuses a cluster with a value-taking letter")
             py_scripts = (
                 "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'memory.py')])",
                 "    subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'lib', 'jail.py'), 'a'])",
@@ -6221,6 +6246,11 @@ def selftest():
                     "    subprocess.run([sys.executable, '-I', 'bin/memory.py', *args, '-'])\n",
                     {"f"}, ()),
                 "G-git4 reads what follows the script as the script's own and refuses a starred script")
+            check(all(git_calls_outside(
+                f"import sys\ndef f(repo):\n    subprocess.run([sys.executable, {star}])\n",
+                {"f"}, ()) == [("f", 3)]
+                for star in ("*argv", "'-I', *argv")),
+                "G-git4 refuses a starred script element before the script")
             check(git_calls_outside(
                 "def leak(attempt):\n"
                 "    review_mod.sh(['git', '-C', attempt, 'status'])\n"
