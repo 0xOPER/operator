@@ -934,7 +934,9 @@ NEUTERS = [
      '            src = None\n'),
     # the credential scrub covers encodings
     ("SP-scrub-encodings", SP,
-     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n                _b64a.hexlify(cred.encode()).decode()):',
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode().upper()):',
      '    for enc in ():'),
     # an empty tsv is never green
     ("CT-tsv-floor", CT,
@@ -997,7 +999,7 @@ NEUTERS = [
      '    if not meta.get("gpu"):\n        return []',
      '    if True:\n        return []', SPF),
     ("SP-seat-ro", SP,
-     '    flat += ro_binds(attempt, meta)\n',
+     '    flat += ro_binds(attempt, meta, fds)\n',
      '    pass\n', SPF),
     ("TM-seat-flags", TM,
      '                for p in (v, real):\n'
@@ -1088,7 +1090,7 @@ NEUTERS = [
      '                                      f"own mounts; bind a data path instead")\n'
      '                # then the ro path law asked here and again where the jail is\n'
      '                # built (ro_refusal): engine tree/state either way, and no link\n'
-     '                why = ro_refusal(v)\n'
+     '                why = ro_refusal(v, prog, walk=walk)\n'
      '                if why:\n'
      '                    raise Finding(f"seat {sname}: ro {why}")\n'
      '                if not os.path.exists(v):\n'
@@ -2672,7 +2674,7 @@ NEUTERS = [
     # their own path -- the path law (environment.py), the charter's list (reach.py,
     # team.py), and the door where every worker jail is built (spawn.py) ---
     ('EN-read-mountlaw', 'bin/environment.py',
-     '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
+     '    why = mount_refusal(host, roots, homes)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
      '    why = _credential_home_link_refusal(host, homes)\n'),
     # at or above an engine root (the program included) refuses on the mount
     # fence's line: the read class's own check was answered first by it once
@@ -2742,7 +2744,7 @@ NEUTERS = [
     # fence does: a link to a room root binds the rooms, and a root named
     # through a link is the root (arms V22, V22b)
     ('EN-room-root', 'bin/environment.py',
-     '    return room_refusal(host)\n',
+     '    return room_refusal(host) or _credential_home_link_refusal(host, homes)\n',
      '    return None\n'),
     ('EN-room-root-real', 'bin/environment.py',
      '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
@@ -2842,7 +2844,7 @@ NEUTERS = [
     # opened (--ro-bind-fd, one open for both questions), and the grant is
     # today's: the ruled team's seat and the manifest's tested_classes
     ('SP-ro-recheck', 'bin/spawn.py',
-     '        why = team_mod.ro_refusal(p)\n',
+     '        why = team_mod.ro_refusal(p, prog)\n',
      '        why = None\n'),
     ('SP-read-recheck', 'bin/spawn.py',
      '        _, seats_doc, _ = load_team(prog)\n'
@@ -5480,4 +5482,78 @@ NEUTERS = [
      '            if (isinstance(doc, dict) and doc.get("prefix") == p\n'
      '                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):',
      '            if isinstance(doc, dict) and doc.get("prefix") == p:'),
+    # question 3: one path law for every host mount -- mount_refusal asks
+    # _credential_home_link_refusal too, and 1-arg mount_refusal(host) asks
+    # extra_roots() by default (arm V20o)
+    ("EN-mount-cred-home-link", EN,
+     '    return room_refusal(host) or _credential_home_link_refusal(host, homes)\n',
+     '    return room_refusal(host)\n'),
+    ("EN-mount-default-roots", EN,
+     '    if roots is None:\n        roots = extra_roots()\n',
+     '    if roots is None:\n        roots = ()\n'),
+    # question 5: legacy ro keeps its team.toml authority rule and meets read's
+    # host-safety fence -- /boot, /lib32 and /snap in JAIL_OWNED, mount_refusal
+    # and validate-time walk in ro_refusal, and --ro-bind-fd + fd walk in
+    # ro_binds (arms F1c, R-ro, R-recheck)
+    ("TM-jail-owned-boot", TM,
+     'JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib32",\n'
+     '              "/lib64", "/sbin", "/boot", "/snap", "/tmp", "/run", "/var", "/w",\n'
+     '              "/work", "/engine", "/env", "/prog", "/opt", "/root")',
+     'JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib",\n'
+     '              "/lib64", "/sbin", "/tmp", "/run", "/var", "/w",\n'
+     '              "/work", "/engine", "/env", "/prog", "/opt", "/root")'),
+    ("TM-ro-mountlaw", TM,
+     '    why = env_mod.mount_refusal(v, roots, homes)\n',
+     '    why = None\n'),
+    ("TM-ro-walk", TM,
+     '    if walk and os.path.isdir(p):\n',
+     '    if False:\n'),
+    ("SP-ro-fd", SP,
+     '            binds += ["--ro-bind-fd", str(fd), p]\n',
+     '            binds += ["--ro-bind", p, p]\n'),
+    ("SP-ro-fd-walk", SP,
+     '            held = env_mod.read_root_refusal(p, fd)\n',
+     '            held = None\n'),
+    # M2-F29: require_signed run_name/run_dir, _read_walk nested subpath,
+    # engine_roots symlinked files, relative paths and non-path broker vars,
+    # open_read_root O_CLOEXEC, jail_binds_for fd cleanup on error, and
+    # scrub_credential uppercase hex (arms F1e, V20k, R-roots, R-fd, E3)
+    ("EN-require-signed-run", EN,
+     '            ruling_mod.verify_one(prog, name, doc, run_name=rname)\n',
+     '            ruling_mod.verify_one(prog, name, doc)\n'),
+    ("EN-require-signed-rundir", EN,
+     '    rname = run_name if run_name is not None else (\n'
+     '        os.path.basename(os.path.normpath(run_dir)) if run_dir else None)\n',
+     '    rname = run_name\n'),
+    ("EN-read-walk-subpath", EN,
+     '                why, stop = _read_walk(sub, os.path.join(host, e.name), depth + 1, budget, links=links)\n',
+     '                why, stop = _read_walk(sub, host, depth + 1, budget, links=links)\n'),
+    ("TM-roots-symlink-file", TM,
+     '            out.append(os.path.dirname(os.path.realpath(af)))\n',
+     '            pass\n'),
+    ("TM-roots-relative-file", TM,
+     '            af = os.path.abspath(f)\n',
+     '            if not f.startswith("/"):\n                continue\n            af = f\n'),
+    ("TM-roots-relative-dir", TM,
+     '            ad = os.path.abspath(d)\n',
+     '            if not d.startswith("/"):\n                continue\n            ad = d\n'),
+    ("TM-roots-broker-nonpath", TM,
+     '             if k.startswith("OPERATOR_BROKER") and k not in non_path_broker\n'
+     '             and v and not v.startswith(("http://", "https://"))]\n',
+     '             if k.startswith("OPERATOR_BROKER") and v]\n'),
+    ("SP-open-cloexec", SP,
+     '            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)\n',
+     '            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n'),
+    ("SP-jail-binds-fd-cleanup", SP,
+     '    except Exception:\n        if not own:\n',
+     '    except Exception:\n        if False:\n'),
+    ("SP-jail-binds-fd-slice", SP,
+     '            del fds[start:]\n',
+     '            fds.clear()\n'),
+    ("SP-scrub-upper-hex", SP,
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode().upper()):',
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode()):'),
 ]
