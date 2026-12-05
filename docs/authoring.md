@@ -670,10 +670,9 @@ The `shell-allowed` conformance cell measures the granted side at the pins
 (`test/conformance.sh <adapter> shell-allowed`, run by CI's conformance job
 for `claude-code`, `codex` and `opencode`). Its no-grant twin runs the same
 two commands on a seat with no `shell` key and expects the same two answers.
-That twin is new in this change and has not run in CI as this is written, so
-"a seat with no `shell` key runs the same commands" rests, until it is green,
-on two measurements that are not it: the engine's (above), and `claude-code`
-at the pin running a write into an existing directory with no rule. The
+CI runs that twin green on all three adapters (first on 2026-12-05);
+`claude-code` runs it with the CLI's permissions bypassed, so the jail is what
+it measures, beside the engine's own measurement above. The
 grammar still takes a prefix or `*` (`bin/team.py`), for an adapter that can
 keep a law. The key gates one shell-class feature, the writable clone
 (below): it is asked for where the worker jail is built, and the key opens
