@@ -5462,4 +5462,11 @@ NEUTERS = [
     ("WR-git-env-scrub", WR,
      '    env = _jail.engine_env(commit=True)\n    if key:',
      '    env = dict(os.environ)\n    if key:'),
+    # hygiene H2c item 5: the advance lock and the setup egress log open without a link
+    ("CT-adv-lock-nofollow", CT,
+     '                       os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)',
+     '                       os.O_WRONLY | os.O_CREAT | cloexec, 0o600)'),
+    ("CT-egress-log-nofollow", CT,
+     '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600)',
+     '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)'),
 ]

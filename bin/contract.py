@@ -4798,6 +4798,18 @@ deps = ["tests.frozen"]
         check(first15 != second15 and first15.startswith(os.path.join(p15c, "runs", "setup." + "a" * 12 + "."))
               and os.path.getsize(first15) == 0,
               f"K15c two setup egress logs of one commit are distinct, empty files: {first15} {second15}")
+        toks15 = iter([b"\xcc" * 6, b"\xdd" * 6])
+        os.urandom = lambda n: next(toks15) if n == 6 else orig_urandom12(n)
+        link15 = os.path.join(p15c, "runs", "setup." + "a" * 12 + "." + ("cc" * 6) + ".egress.log")
+        os.symlink(victim15c, link15)
+        try:
+            made15 = _egress_log_path(p15c, "a" * 40)
+        finally:
+            os.urandom = orig_urandom12
+        check(made15.endswith("." + ("dd" * 6) + ".egress.log")
+              and open(victim15c, encoding="utf-8").read() == "UNTOUCHED\n",
+              f"K15d a link at the first token is never followed or truncated: {made15} "
+              f"victim={open(victim15c, encoding='utf-8').read()!r}")
     finally:
         os.urandom = orig_urandom12
         globals()["DISK_FLOOR"] = orig_dfloor12
