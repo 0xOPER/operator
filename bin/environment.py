@@ -2643,35 +2643,35 @@ def selftest():
         # system trees, as the verifier's probe does, so the ancestor exists only
         # in the law and nothing walks it
         room_roots_real = room_roots
-        globals()["room_roots"] = lambda: ("/data_probe/op-tmp",)
-        tempfile.tempdir = "/data_probe/op-tmp"
+        globals()["room_roots"] = lambda: ("/data/op-tmp",)
+        tempfile.tempdir = "/data/op-tmp"
         try:
             fix_anc = "is above the engine's own rooms"
-            for anc in ("/data_probe", "/data"):
+            for anc in ("/data", "/"):
                 got = room_refusal(anc)
                 check(got is not None and fix_anc in got,
                       f"V22e an ancestor of a room root is refused: {anc} {got}")
-            got = room_refusal("/data_probe/op-tmp/")
+            got = room_refusal("/data/op-tmp/")
             check(got is not None and "is the engine's own rooms" in got,
                   f"V22e a room root written with a trailing slash is still the root: {got}")
-            got = room_refusal("/data_probe/op-tmp")
+            got = room_refusal("/data/op-tmp")
             check(got is not None and "is the engine's own rooms" in got,
                   f"V22e the room root itself keeps its own sentence: {got}")
-            got = room_refusal("/data_probe")
-            check(got is not None and fix_anc in got and "/data_probe/op-tmp" in got,
+            got = room_refusal("/data")
+            check(got is not None and fix_anc in got and "/data/op-tmp" in got,
                   f"V22e an ancestor names the root it holds: {got}")
-            got = mount_refusal("/data_probe", read_roots(prog))
+            got = mount_refusal("/data", read_roots(prog))
             check(got is not None and fix_anc in got, f"V22e a mount above a room root refuses: {got}")
-            got = read_refusal("/data_probe", read_roots(prog), walk=False)
+            got = read_refusal("/data", read_roots(prog), walk=False)
             check(got is not None and fix_anc in got, f"V22e a read above a room root refuses: {got}")
             import team as team_mod
-            got = team_mod.ro_refusal("/data_probe")
+            got = team_mod.ro_refusal("/data")
             check(got is not None and fix_anc in got, f"V22e a seat's ro above a room root refuses: {got}")
             import spawn as spawn_mod
-            got = spawn_mod.cli_prefix_refusal("/data_probe", prog, walk=False)
+            got = spawn_mod.cli_prefix_refusal("/data", prog, walk=False)
             check(got is not None and fix_anc in got, f"V22e a CLI prefix above a room root refuses: {got}")
-            check(room_refusal("/data_probe/op-tmp/mine") is None
-                  and mount_refusal("/data_probe/op-tmp/mine", read_roots(prog)) is None,
+            check(room_refusal("/data/op-tmp/mine") is None
+                  and mount_refusal("/data/op-tmp/mine", read_roots(prog)) is None,
                   "V22e a directory below a room root stays the program's to name")
         finally:
             tempfile.tempdir = real_tempdir
