@@ -3725,8 +3725,8 @@ NEUTERS = [
      '            if when and ruling_mod.in_retired_window(when, d0, d1):',
      '            if when and d0 <= when <= d1:'),
     ('RN-row-ruling-run', RN,
-     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
-     '                ruling_mod.verify_one(prog, fn, doc)'),
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
+     '            ruling_mod.verify_one(prog, name, doc)'),
     # a human row/stage ruling is this run's by its BINDING first, its stamp only when
     # unbound (the M3 verification's F31): one arm for the binding, one for the grace
     ('RN-human-by-stamp', RN,
