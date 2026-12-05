@@ -2586,6 +2586,80 @@ def selftest():
               and f"receipt {sk[0]['receipt']}" in pack_txt,
               f"C4 the reviewer's pack shows the hold: {pack_txt[-200:]!r}")
 
+        # C4b a skipped task is CLOSED for done (charter section 7: "task cannot be done:
+        # task.skip with a reason; the run finishes and reports it"), and a deferred one
+        # is not: the goal stays green by its own rows. The three runs disagree by
+        # construction -- one non-must task skipped, the same task deferred, and the same
+        # task left ready -- and the whole answer is compared (the loop's end state, next's
+        # advice, and the digest's skip line).
+        def _seed_closed(name, verb=None):
+            rd_cb = _fixture_run(prog_sk, name)
+            for tid in ("t1", "tfree", "goal"):
+                w_cb = os.path.join(rd_cb, "attempts", f"w-{tid}")
+                os.makedirs(w_cb, exist_ok=True)
+                with open(os.path.join(w_cb, "attempt.json"), "w", encoding="utf-8") as f:
+                    json.dump({"id": f"w-{tid}", "seat": "w", "grants": [], "ref": "integration/R",
+                               "task": tid, "prog": prog_sk, "seats": ["w", "r", OP_SEAT]}, f)
+                with open(os.path.join(w_cb, "supervisor.json"), "w", encoding="utf-8") as f:
+                    json.dump({"rc": 0, "cost": 0.01}, f)
+                open(os.path.join(w_cb, "promoted"), "w").close()
+                with open(os.path.join(rd_cb, "ledger.tsv"), "a", encoding="utf-8") as f:
+                    f.write(f"w-{tid}\tw\t{tid}\t0.0100\tsettled\t2026-12-05T00:00:00Z\n")
+            if verb is not None:
+                ans_h = _ask(Door(_op_attempt(rd_cb)),
+                             {"verb": verb, "task": "tfree", "reason": "the feature moved to t1"})
+                assert ans_h.get("ok") is True, ans_h
+            return rd_cb
+
+        rd_skip_end = _seed_closed("c4b-skip", "task.skip")
+        rd_def_end = _seed_closed("c4b-defer", "task.defer")
+        rd_ready_end = _seed_closed("c4b-ready")
+        # no manifests: the ticks judge the end states and dispatch nothing
+        empty_ad = os.path.join(base, "no-adapters")
+        os.makedirs(empty_ad, exist_ok=True)
+        old_ad = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = empty_ad
+        try:
+            for n_cb in ("c4b-skip", "c4b-defer", "c4b-ready"):
+                buf_l = io.StringIO()
+                with contextlib.redirect_stdout(buf_l):
+                    run_mod.cmd_loop(prog_sk, n_cb, interval=0.05, max_ticks=1)
+        finally:
+            if old_ad is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = old_ad
+        ends = {n: run_mod.load_run(os.path.join(home, "runs", n)).get("state")
+                for n in ("c4b-skip", "c4b-defer", "c4b-ready")}
+
+        def _next_doc(name):
+            buf_n = io.StringIO()
+            with contextlib.redirect_stdout(buf_n):
+                run_mod.cmd_next(prog_sk, name, True)
+            return json.loads(buf_n.getvalue())
+
+        nxt = {n: _next_doc(n) for n in ends}
+        rep_cb = io.StringIO()
+        with contextlib.redirect_stdout(rep_cb):
+            run_mod.cmd_report(prog_sk, "c4b-skip", True)
+        doc_cb = json.loads(rep_cb.getvalue())
+        check(ends == {"c4b-skip": "done", "c4b-defer": "running", "c4b-ready": "running"}
+              and (nxt["c4b-skip"]["action"], nxt["c4b-skip"]["reason"])
+              == ("done", "every task is closed (1 skipped with its reason)")
+              and (nxt["c4b-defer"]["action"], nxt["c4b-defer"]["reason"])
+              == ("wait", "no task is ready: t1 is passed; tfree is deferred; goal is blocked")
+              and (nxt["c4b-ready"]["action"], nxt["c4b-ready"]["reason"]) == ("advance", "a ready task can dispatch (the next tick drives it)")
+              and {t["task"]: t["state"] for t in nxt["c4b-skip"]["tasks"]}
+              == {"t1": "passed", "tfree": "skipped", "goal": "passed"}
+              and doc_cb["state"] == "done"
+              and [(h["task"], h["state"], h["reason"]) for h in doc_cb["skipped"]]
+              == [("tfree", "skipped", "the feature moved to t1")]
+              and "skipped 1 with a reason (the run closes on them)" in doc_cb["claims"],
+              f"C4b a skipped task closes the run (done) and a deferred one does not: {ends} "
+              f"{(nxt['c4b-skip']['action'], nxt['c4b-skip']['reason'])} "
+              f"{(nxt['c4b-defer']['action'], nxt['c4b-defer']['reason'])} "
+              f"{(nxt['c4b-ready']['action'], nxt['c4b-ready']['reason'])} {doc_cb.get('claims')}")
+
         # C5 spawn and reassign (ruling 8): spawn dispatches inside max_parallel and changes
         # no row; a reviewer named on either is E_REVIEWER; reassign moves the row's seat
         # and nothing else, through the same locked pipeline as plan.set (a chained version,

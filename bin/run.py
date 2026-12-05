@@ -413,6 +413,18 @@ def skip_state_of(rd, task):
     return held
 
 
+# what a run's end counts as closed: a passed task, or a skipped one (charter section 7:
+# "task cannot be done: task.skip with a reason; the run finishes and reports it").
+# A deferred task is not closed: it is still owed.
+CLOSED_FOR_DONE = ("passed", "skipped")
+
+
+def closed_for_done(tasks):
+    """Whether every task is closed, so the run may end done: each passed, or skipped
+    with its reason. No task at all is no run's end."""
+    return bool(tasks) and all(t["state"] in CLOSED_FOR_DONE for t in tasks)
+
+
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
     call-log row, so it carries that row's receipt."""
@@ -1864,7 +1876,7 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
             if st == "done-uncontained":
                 print("loop: terminal state=done-uncontained")
                 return 1
-            if st == "running" and tasks_now and all(t["state"] == "passed" for t in tasks_now):
+            if st == "running" and closed_for_done(tasks_now):
                 def _mark_done():
                     r_cur = load_run(rd)
                     if r_cur.get("state") == "running" and not os.path.exists(os.path.join(rd, "STOP")):
@@ -2002,7 +2014,7 @@ def _tick(prog, run_name, rd, run):
     drove = _drive(prog, run_name, rd, tasks, adapters)
     rows = settle(rd, prog)  # the books close over what this tick drove
     tasks_after = task_states(prog, rd)
-    if tasks_after and all(t["state"] == "passed" for t in tasks_after):
+    if tasks_after and closed_for_done(tasks_after):
         run["state"] = "done"
         run["finished_at"] = time.time()
         _save_run(rd, run)
@@ -2555,8 +2567,10 @@ def cmd_next(prog, run_name, as_json):
         if passed and signed is None and any(r["kind"] == "ruling" for r in _ct_mod.task_rows_for(ct, t["task"])):
             signed, _unverified = _signed_rows(prog, run_name, rd)
         t["evidence"] = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
-    if all(t["state"] == "passed" for t in tasks) and tasks:
-        action, reason = "done", "every task passed"
+    if closed_for_done(tasks):
+        n_skipped = sum(1 for t in tasks if t["state"] == "skipped")
+        action, reason = "done", ("every task passed" if not n_skipped else
+                                  f"every task is closed ({n_skipped} skipped with its reason)")
     elif any(t["state"] == "escalated" for t in tasks):
         action, reason = "escalate", next(t["detail"] for t in tasks if t["state"] == "escalated")
     elif any(t["state"] in ("running",) for t in tasks):
@@ -3244,6 +3258,8 @@ def cmd_report(prog, run_name, as_json):
                 + (f"; a verb ran unlogged ({len(unlogged_verbs)}: "
                    f"{' '.join(str(u.get('verb') or '-') for u in unlogged_verbs)})"
                    if unlogged_verbs else "")
+                + (f"; skipped {len(doc.get('skipped') or [])} with a reason (the run closes on them)"
+                   if doc.get("skipped") else "")
                 + (f"; not counted: {closure}" if closure else ""))
         except (_ct_mod.Finding, _ct_mod.Void) as e:
             # a refused contract is not "none yet" (the M3 review's F6): the digest
