@@ -2672,7 +2672,7 @@ NEUTERS = [
     # their own path -- the path law (environment.py), the charter's list (reach.py,
     # team.py), and the door where every worker jail is built (spawn.py) ---
     ('EN-read-mountlaw', 'bin/environment.py',
-     '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
+     '    why = mount_refusal(host, roots, homes)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
      '    why = _credential_home_link_refusal(host, homes)\n'),
     # at or above an engine root (the program included) refuses on the mount
     # fence's line: the read class's own check was answered first by it once
@@ -2742,7 +2742,7 @@ NEUTERS = [
     # fence does: a link to a room root binds the rooms, and a root named
     # through a link is the root (arms V22, V22b)
     ('EN-room-root', 'bin/environment.py',
-     '    return room_refusal(host)\n',
+     '    return room_refusal(host) or _credential_home_link_refusal(host, homes)\n',
      '    return None\n'),
     ('EN-room-root-real', 'bin/environment.py',
      '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
