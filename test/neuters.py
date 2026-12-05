@@ -5480,4 +5480,11 @@ NEUTERS = [
      '            if (isinstance(doc, dict) and doc.get("prefix") == p\n'
      '                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):',
      '            if isinstance(doc, dict) and doc.get("prefix") == p:'),
+    # M3-F42: a baseline hollow twin that timed out, lacked its runner, died by a
+    # signal or was killed for memory measured nothing, so pin_twin answers None
+    # and the row is named unmeasured, never a red twin (arm P1 in evidence-check)
+    ('CT-pin-twin-unmeasured', CT,
+     '    if (green is False and type(rc) is int and rc != 0\n'
+     '            and not _twin_unmeasured(rc)):',
+     '    if green is False and type(rc) is int and rc != 0:', 'test/evidence-check.py'),
 ]

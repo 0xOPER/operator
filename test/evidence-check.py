@@ -1676,14 +1676,40 @@ def main():
     def rec(g, r):
         return {"hollow_green": g, "hollow_rc": r}
 
+    # a twin that did not run there -- a timeout or a runner code, a death by signal, a
+    # kill for memory -- measured nothing, so it is unknown, never red (the M3
+    # verification's F42: judge_twin's law, _twin_unmeasured, asked here too)
     check(ct.pin_twin(rec(True, 0)) == TWIN_GREEN and ct.pin_twin(rec(False, 1)) == TWIN_RED
-          and ct.pin_twin(rec(False, 124)) == TWIN_RED
+          and ct.pin_twin(rec(False, 124)) is None and ct.pin_twin(rec(False, 125)) is None
+          and ct.pin_twin(rec(False, 126)) is None and ct.pin_twin(rec(False, 127)) is None
+          and ct.pin_twin(rec(False, 137)) is None and ct.pin_twin(rec(False, -9)) is None
           and ct.pin_twin(rec(None, None)) is None and ct.pin_twin(rec(True, 1)) is None
           and ct.pin_twin(rec(True, None)) is None and ct.pin_twin(rec(False, 0)) is None
           and ct.pin_twin({"id": "x"}) is None and ct.pin_twin(None) is None
           and ct.pin_twin(rec("true", 0)) is None
           and ct.pin_twin(rec(True, False)) is None,
-          "P1 the pin's record is believed only whole: a green with rc 0, a red with another rc")
+          "P1 the pin's record is believed only whole: a green with rc 0, a red with a verdict rc, "
+          "an unmeasured twin unknown")
+    # P1b a derived row whose baseline twin ended 124, 127, 137 or -9 earns no sealed and is
+    # named unmeasured on the lines that show the evidence, where one that ended 1 stays a
+    # red twin and keeps its own label (the M3 verification's F42: the verifier read
+    # `pin_twin='hollow-red' unrun=[] all_unknown=[] ev='sealed'` for rc=124)
+    p1b_body = ('schema = 2\n[[row]]\nid = "make.test"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+                'seat = "w"\nreviewer = "r"\ncmd = "make test"\noracle = ["Makefile"]\n')
+    marks3 = {"twin": TWIN_RED, "line": LINE_RED, "oracle": ORACLE_RED}
+    p1b = {}
+    b1 = None
+    for p1b_rc in (1, 124, 127, 137, -9):
+        b1 = load(prog(p1b_body), hollow={"make.test": rec(False, p1b_rc)})["by_id"]["make.test"]
+        p1b[p1b_rc] = (b1["pin_twin"], ct.label_of(b1), result_evidence(b1, 0, marks3),
+                       ct.unrun_rows([b1]), task_mix([b1]).get("twin_unrun"))
+    check(p1b[1] == (TWIN_RED, "sealed", "sealed", [], None)
+          and all(v == (None, REVIEWED_ONLY, REVIEWED_ONLY, ["make.test"], ["make.test"])
+                  for k, v in p1b.items() if k != 1)
+          and "the hollow twin did not run for make.test (unknown, never clean)"
+          in format_mix(task_mix([b1])),
+          f"P1b a baseline twin that timed out, lacked its runner, or was killed earns no "
+          f"sealed and is named unmeasured; a red one is a red: {p1b}")
     # P2 the label: a derived row whose twin stayed green at the pin is reviewed-only at
     # most, by shape before it runs and by result after. So is one whose twin did not run
     # there: unknown is the weakest label (the M3 review's F5). A twin that went red
