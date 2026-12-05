@@ -934,7 +934,9 @@ NEUTERS = [
      '            src = None\n'),
     # the credential scrub covers encodings
     ("SP-scrub-encodings", SP,
-     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n                _b64a.hexlify(cred.encode()).decode()):',
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode().upper()):',
      '    for enc in ():'),
     # an empty tsv is never green
     ("CT-tsv-floor", CT,
