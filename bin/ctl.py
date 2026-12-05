@@ -2149,6 +2149,178 @@ def selftest():
               and "escalate.owner" in w_grant["fix"]
               and "repo-relative ro" in w_lint["bound"] and "repo-relative ro" in w_lint["fix"],
               f"C3 ctl why answers for E_GRANT and E_LINT door row refusals: {w_grant} / {w_lint}")
+        # C3 evidence law, human-seat lint, and timeout ceiling on door rows:
+        # new rows refuse oracle/oracle_from, explicit evidence, and kind = "ruling" as E_LABEL,
+        # human seat as E_LINT, and timeout past the signed contract's ceiling as E_CEILING;
+        # signed rows keep their signed oracle, ruling/human-seat, and timeout when re-submitted
+        team_ev = (
+            'schema = 1\nname = "tev"\nmax_parallel = 1\n'
+            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+            '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            '[seat.own]\nhuman = true\n'
+            f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+        )
+        ct_ev = (
+            'schema = 2\n[setup]\ntimeout = 120\ninputs = ["src/a.py"]\n\n'
+            '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+            '[[row]]\nid = "soracle"\nstage = "s"\ndesc = "signed pinned check"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/o.py"\noracle = ["src/a.py"]\n'
+            '[[row]]\nid = "sruling"\nstage = "s"\ndesc = "signed owner ruling"\nkind = "ruling"\nseat = "own"\n'
+            'reviewer = "r"\ndeps = ["soracle"]\n'
+            '[[row]]\nid = "stime"\nstage = "s"\ndesc = "signed long check"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ndeps = ["sruling"]\ncmd = "python3 -m py_compile src/t.py"\ntimeout = 900\n'
+            '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ndeps = ["stime"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+        )
+        prog_ev = spawn_mod._program(home, "ctlev", team_body=team_ev, contract_body=ct_ev)
+        with open(os.path.join(prog_ev, "roles", "op.md"), "w", encoding="utf-8") as f:
+            f.write("You are the operator seat.\n")
+        with open(os.path.join(prog_ev, "roles", "r.md"), "w", encoding="utf-8") as f:
+            f.write("You are the reviewer seat.\n")
+        re_t1 = {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+                 "seat": "w", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py", "must": True}
+        re_soracle = {"id": "soracle", "stage": "s", "desc": "signed pinned check", "kind": "run",
+                      "seat": "w", "reviewer": "r", "deps": ["t1"],
+                      "cmd": "python3 -m py_compile src/o.py", "oracle": ["src/a.py"]}
+        re_sruling = {"id": "sruling", "stage": "s", "desc": "signed owner ruling", "kind": "ruling",
+                      "seat": "own", "reviewer": "r", "deps": ["soracle"]}
+        re_stime = {"id": "stime", "stage": "s", "desc": "signed long check", "kind": "run",
+                    "seat": "w", "reviewer": "r", "deps": ["sruling"],
+                    "cmd": "python3 -m py_compile src/t.py", "timeout": 900}
+        re_goal = {"id": "goal", "stage": "s", "desc": "close the owner goal", "kind": "run",
+                   "seat": "w", "reviewer": "r", "deps": ["stime"],
+                   "cmd": "python3 -m py_compile src/a.py", "must": True}
+        re_plain = {"id": "eplain", "stage": "s", "desc": "new row at ceiling", "kind": "run",
+                    "seat": "w", "reviewer": "r", "deps": ["stime"],
+                    "cmd": "python3 -m py_compile src/p.py", "timeout": 900}
+        rd_ev = _fixture_run(prog_ev, "c3-evidence")
+        # passing twins: signed oracle, signed ruling on human seat, and signed timeout = 900
+        # re-submitted via plan.set land; new row at ceiling (900) and external row via task.add land
+        plan_ev1 = [re_t1, re_soracle, re_sruling, re_stime, re_plain, {**re_goal, "deps": ["stime", "eplain"]}]
+        ans_ev1 = _ask(Door(_op_attempt(rd_ev)), {"verb": "plan.set", "plan": plan_ev1})
+        ans_ev2 = _ask(Door(_op_attempt(rd_ev)),
+                       {"verb": "task.add", "row": {**re_plain, "id": "eceil2", "deps": ["goal"], "timeout": 900}})
+        ans_ev3 = _ask(Door(_op_attempt(rd_ev)),
+                       {"verb": "task.add", "row": {"id": "eext", "stage": "s", "desc": "verdict closes it",
+                                                    "kind": "run", "driver": "external", "seat": "w",
+                                                    "reviewer": "r", "deps": ["goal"]}})
+        loaded_ev = contract_mod.load(prog_ev, run_dir=rd_ev)["by_id"]
+        check(ran(ans_ev1, "plan.set: v0001") and ran(ans_ev2, "task.add eceil2: v0002")
+              and ran(ans_ev3, "task.add eext: v0003")
+              and contract_mod.verify_plan_chain(prog_ev, rd_ev)[0] == 3
+              and loaded_ev["soracle"]["evidence"] == "sealed"
+              and loaded_ev["sruling"]["evidence"] == "human"
+              and loaded_ev["stime"]["timeout"] == 900
+              and loaded_ev["eplain"]["evidence"] == "author-reachable" and loaded_ev["eplain"]["timeout"] == 900
+              and loaded_ev["eext"]["evidence"] == "reviewed-only",
+              f"C3 signed oracle, ruling and timeout re-submitted via plan.set and new row at ceiling land: "
+              f"{_brief(ans_ev1)} / {_brief(ans_ev2)} / {_brief(ans_ev3)}")
+        # [setup] timeout ceiling and 600s default ceiling
+        ct_scap = ('schema = 2\n[setup]\ntimeout = 1500\n\n' + CONTRACT.split("\n", 1)[1])
+        prog_scap = spawn_mod._program(home, "ctlscap", team_body=team_ev, contract_body=ct_scap)
+        with open(os.path.join(prog_scap, "roles", "op.md"), "w", encoding="utf-8") as f:
+            f.write("You are the operator seat.\n")
+        with open(os.path.join(prog_scap, "roles", "r.md"), "w", encoding="utf-8") as f:
+            f.write("You are the reviewer seat.\n")
+        rd_scap = _fixture_run(prog_scap, "c3-scap")
+        check(ran(_ask(Door(_op_attempt(rd_scap)),
+                       {"verb": "task.add", "row": {**re_plain, "id": "sc1", "deps": ["goal"], "timeout": 1500}}),
+                  "task.add sc1: v0001"),
+              "C3 [setup] timeout = 1500 sets the ceiling when higher than row timeouts")
+        ans_sc_over = _ask(Door(_op_attempt(rd_scap)),
+                           {"verb": "task.add", "row": {**re_plain, "id": "sc2", "deps": ["goal"], "timeout": 1501}})
+        check(refused(ans_sc_over, "E_CEILING") and "1500s" in ans_sc_over["result"],
+              f"C3 timeout above [setup] ceiling refuses E_CEILING naming 1500s: {_brief(ans_sc_over)}")
+        rd_defcap = _fixture_run(prog, "c3-defcap")
+        check(ran(_ask(Door(_op_attempt(rd_defcap)),
+                       {"verb": "task.add", "row": {**re_plain, "id": "dc1", "deps": ["goal"], "timeout": 600}}),
+                  "task.add dc1: v0001"),
+              "C3 default ceiling of 600s allows timeout = 600")
+        ans_dc_over = _ask(Door(_op_attempt(rd_defcap)),
+                           {"verb": "task.add", "row": {**re_plain, "id": "dc2", "deps": ["goal"], "timeout": 601}})
+        check(refused(ans_dc_over, "E_CEILING") and "600s" in ans_dc_over["result"],
+              f"C3 timeout above 600s default ceiling refuses E_CEILING naming 600s: {_brief(ans_dc_over)}")
+        # refusal 1 (CD-door-oracle): oracle and oracle_from on new rows or gained/altered on signed rows -> E_LABEL
+        for req_or, lbl_or in (
+                ({"verb": "task.add", "row": {**re_plain, "id": "nor1", "deps": ["goal"], "oracle": ["src/a.py"]}},
+                 "task.add new oracle"),
+                ({"verb": "task.add", "row": {**re_plain, "id": "nor2", "deps": ["goal"], "oracle_from": "soracle"}},
+                 "task.add new oracle_from"),
+                ({"verb": "plan.set", "plan": [*plan_ev1[:-1], {**re_plain, "id": "nor3", "oracle": ["src/a.py"]}, plan_ev1[-1]]},
+                 "plan.set new oracle"),
+                ({"verb": "plan.set", "plan": [{**re_t1, "oracle": ["src/a.py"]}, *plan_ev1[1:]]},
+                 "plan.set gain oracle on signed"),
+                ({"verb": "plan.set", "plan": [{**re_t1, "oracle_from": "soracle"}, *plan_ev1[1:]]},
+                 "plan.set gain oracle_from on signed"),
+                ({"verb": "plan.set", "plan": [re_t1, {k: v for k, v in re_soracle.items() if k != "oracle"}, *plan_ev1[2:]]},
+                 "plan.set drop signed oracle")):
+            ans_o = _ask(Door(_op_attempt(rd_ev)), req_or)
+            check(refused(ans_o, "E_LABEL") and contract_mod.verify_plan_chain(prog_ev, rd_ev)[0] == 3,
+                  f"C3 {lbl_or} refuses E_LABEL: {_brief(ans_o)}")
+        # refusal 2 (CD-door-evidence): explicit evidence key on new row or gained on signed row -> E_LABEL
+        for req_ek, lbl_ek in (
+                ({"verb": "task.add", "row": {**re_plain, "id": "nev1", "deps": ["goal"], "evidence": "author-reachable"}},
+                 "task.add explicit evidence"),
+                ({"verb": "plan.set", "plan": [*plan_ev1[:-1], {**re_plain, "id": "nev2", "evidence": "author-reachable"}, plan_ev1[-1]]},
+                 "plan.set explicit evidence"),
+                ({"verb": "plan.set", "plan": [{**re_t1, "evidence": "author-reachable"}, *plan_ev1[1:]]},
+                 "plan.set gain evidence on signed")):
+            ans_ek = _ask(Door(_op_attempt(rd_ev)), req_ek)
+            check(refused(ans_ek, "E_LABEL") and contract_mod.verify_plan_chain(prog_ev, rd_ev)[0] == 3,
+                  f"C3 {lbl_ek} refuses E_LABEL: {_brief(ans_ek)}")
+        # refusal 3 (CD-door-ruling): kind = "ruling" on new row or gained on signed row -> E_LABEL
+        re_new_ruling = {"id": "nrul1", "stage": "s", "desc": "ask human", "kind": "ruling",
+                         "seat": "own", "reviewer": "r", "deps": ["goal"]}
+        for req_rl, lbl_rl in (
+                ({"verb": "task.add", "row": re_new_ruling}, "task.add new ruling"),
+                ({"verb": "plan.set", "plan": [*plan_ev1[:-1], {**re_new_ruling, "deps": ["stime"]}, plan_ev1[-1]]},
+                 "plan.set new ruling"),
+                ({"verb": "plan.set", "plan": [{"id": "t1", "stage": "s", "desc": "deliver the feature",
+                                                "kind": "ruling", "seat": "own", "reviewer": "r", "must": True},
+                                               *plan_ev1[1:]]},
+                 "plan.set turn signed into ruling")):
+            ans_rl = _ask(Door(_op_attempt(rd_ev)), req_rl)
+            check(refused(ans_rl, "E_LABEL") and "escalate.owner" in ans_rl["result"]
+                  and contract_mod.verify_plan_chain(prog_ev, rd_ev)[0] == 3,
+                  f"C3 {lbl_rl} refuses E_LABEL naming escalate.owner: {_brief(ans_rl)}")
+        # refusal 4 (CD-door-human-seat): work row on human seat (new or moved signed) -> E_LINT
+        for req_hs, lbl_hs in (
+                ({"verb": "task.add", "row": {**re_plain, "id": "nhum1", "deps": ["goal"], "seat": "own"}},
+                 "task.add human seat"),
+                ({"verb": "plan.set", "plan": [*plan_ev1[:-1], {**re_plain, "id": "nhum2", "seat": "own"}, plan_ev1[-1]]},
+                 "plan.set human seat"),
+                ({"verb": "plan.set", "plan": [{**re_t1, "seat": "own"}, *plan_ev1[1:]]},
+                 "plan.set move signed row to human seat")):
+            ans_hs = _ask(Door(_op_attempt(rd_ev)), req_hs)
+            check(refused(ans_hs, "E_LINT") and "human seat" in ans_hs["result"]
+                  and contract_mod.verify_plan_chain(prog_ev, rd_ev)[0] == 3,
+                  f"C3 {lbl_hs} refuses E_LINT: {_brief(ans_hs)}")
+        # refusal 5 (CD-door-timeout): timeout above signed ceiling (900s) on new or signed row -> E_CEILING
+        for req_to, lbl_to in (
+                ({"verb": "task.add", "row": {**re_plain, "id": "nto1", "deps": ["goal"], "timeout": 901}},
+                 "task.add timeout 901"),
+                ({"verb": "task.add", "row": {**re_plain, "id": "nto2", "deps": ["goal"], "timeout": 10 ** 9}},
+                 "task.add timeout 1e9"),
+                ({"verb": "plan.set", "plan": [*plan_ev1[:-1], {**re_plain, "id": "nto3", "timeout": 901}, plan_ev1[-1]]},
+                 "plan.set new timeout 901"),
+                ({"verb": "plan.set", "plan": [re_t1, re_soracle, re_sruling, {**re_stime, "timeout": 901},
+                                               re_plain, plan_ev1[-1]]},
+                 "plan.set raise signed stime"),
+                ({"verb": "plan.set", "plan": [{**re_t1, "timeout": 901}, *plan_ev1[1:]]},
+                 "plan.set raise signed t1")):
+            ans_to = _ask(Door(_op_attempt(rd_ev)), req_to)
+            check(refused(ans_to, "E_CEILING") and "900s" in ans_to["result"]
+                  and contract_mod.verify_plan_chain(prog_ev, rd_ev)[0] == 3,
+                  f"C3 {lbl_to} refuses E_CEILING naming 900s ceiling: {_brief(ans_to)}")
+        # ctl why answers for E_LABEL, E_CEILING and E_LINT name the new door row cases
+        w_lbl, w_ceil, w_lint2 = why_doc("E_LABEL"), why_doc("E_CEILING"), why_doc("E_LINT")
+        check("oracle" in w_lbl["bound"] and "oracle_from" in w_lbl["bound"] and "evidence" in w_lbl["bound"]
+              and "ruling" in w_lbl["bound"] and "escalate.owner" in w_lbl["fix"]
+              and "timeout" in w_ceil["bound"] and "contract.toml" in w_ceil["bound"]
+              and "escalate.owner" in w_ceil["fix"]
+              and "human seat" in w_lint2["bound"],
+              f"C3 ctl why answers for E_LABEL, E_CEILING and E_LINT new cases: {w_lbl} / {w_ceil}")
 
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
