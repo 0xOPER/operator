@@ -3918,6 +3918,12 @@ def roster_gaps(mods, seam=SEAM_MODULES, nogit=NO_GIT_MODULES):
     return [rel for rel in mods if rel not in seam and rel not in nogit]
 
 
+def roster_key_missing(seam=SEAM_MODULES, nogit=NO_GIT_MODULES):
+    """Keys of either dict that name no file: a list entry nobody can read is a lie."""
+    return [rel for rel in list(seam) + list(nogit)
+            if not os.path.isfile(os.path.join(ROOT, rel))]
+
+
 def roster_stale(sources, seam=SEAM_MODULES):
     """Entries a SEAM list names that the scan cannot see: an `allowed` function with no
     git call at all (a stale entry, bar the two suite names every module may carry) and
@@ -5654,10 +5660,8 @@ def selftest():
                   f"G-git6 the module walk reads bin/*.py and bin/lib/*.py: {len(mods9)}")
             check(not roster_gaps(mods9),
                   f"G-git6 every module is in one dict: {roster_gaps(mods9)}")
-            check(all(os.path.isfile(os.path.join(ROOT, rel))
-                      for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES)),
-                  f"G-git6 every dict key names a file: "
-                  f"{[rel for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES) if not os.path.isfile(os.path.join(ROOT, rel))]}")
+            check(not roster_key_missing(),
+                  f"G-git6 every dict key names a file: {roster_key_missing()}")
             seam_src9 = {}
             for rel9 in SEAM_MODULES:
                 with open(os.path.join(ROOT, rel9), encoding="utf-8") as f9:
@@ -5674,6 +5678,21 @@ def selftest():
                       list(SEAM_MODULES) + list(NO_GIT_MODULES))
                   and not os.path.isfile(os.path.join(ROOT, "bin/no-such-module.py")),
                   "G-git6 a key that names no file fails the file check")
+            check(roster_key_missing({"bin/invented.py": ((), (), ())}) == ["bin/invented.py"],
+                  "G-git6 a key with no file behind it is named")
+            # a no-git module is read with the empty list, so a leak in one is a finding,
+            # and the same leak in an allowed function of a SEAM module is not
+            leak9 = ("\nimport subprocess\ndef pack(attempt):\n"
+                     "    subprocess.run(['git', '-C', attempt, 'status'])\n")
+            nogit9 = next(rel for rel in scanned_modules() if rel not in SEAM_MODULES)
+            check([(r, fn) for r, fn, _ in seam_stray({nogit9: open(
+                      os.path.join(ROOT, nogit9), encoding="utf-8").read() + leak9})]
+                  == [(nogit9, "pack")],
+                  f"G-git6 a no-git module is scanned with the empty list: {nogit9}")
+            seam9 = "bin/review.py"
+            seam9_src = open(os.path.join(ROOT, seam9), encoding="utf-8").read() + leak9
+            check(seam_stray({seam9: seam9_src}) == [],
+                  f"G-git6 a SEAM module keeps its lists: {seam9}")
             grown = ("import subprocess\ndef grown(repo):\n"
                      "    subprocess.run(['git', '-C', repo, 'status'])\n")
             check(git_calls_outside(grown, (), ()) == [("grown", 3)],
