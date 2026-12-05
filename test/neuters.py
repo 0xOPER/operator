@@ -5702,4 +5702,33 @@ NEUTERS = [
      '                                           "--config-env="))):\n',
      '            elif sub_at is None and e.value in (\n'
      '                    "-c", "--exec-path", "--namespace", "--super-prefix", "--config-env"):\n'),
+    # scanner-2 item 3 (M2-F33 shape 2; M4, Q9_LIVE_SYS_EXEC_IC): the interpreter's
+    # own roads, the option reader and the script's membership in the scanned set
+    ("SP-git-py-code-option", SP,
+     '        if any(c in "cm" for c in letters.split("=", 1)[0]):\n',
+     '        if any(c in "m" for c in letters.split("=", 1)[0]):\n'),
+    ("SP-git-py-value-flag", SP,
+     '    if v.startswith("--"):\n'
+     '        return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else None\n',
+     '    if v.startswith("--"):\n'
+     '        return None\n'),
+    ("SP-git-py-script-read", SP,
+     '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
+     '        return under_root(node.value)\n',
+     '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
+     '        return True\n'),
+    ("SP-git-py-unreadable", SP,
+     '                    if fn.name in ("selftest", "first_level"):\n'
+     '                        continue\n'
+     '                    if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n',
+     '                    if fn.name in ("selftest", "first_level"):\n'
+     '                        continue\n'
+     '                    if False:\n'),
+    ("SP-git-py-starred", SP,
+     '                if isinstance(body[0] if body else None, ast.Starred):\n'
+     '                    if fn.name not in ("selftest", "first_level"):\n'
+     '                        out.append((fn.name, call.lineno))\n'
+     '                    continue\n',
+     '                if isinstance(body[0] if body else None, ast.Starred):\n'
+     '                    continue\n'),
 ]

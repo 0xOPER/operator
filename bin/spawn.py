@@ -6150,6 +6150,73 @@ def selftest():
                     {"_import_gate"}, ("_import_gate",)),
                 "G-git4 refuses the attached forms of --exec-path, --namespace, "
                 "--super-prefix and --config-env in a parent-only function")
+            # scanner-2 item 3 (M2-F33 shape 2; M4, Q9_LIVE_SYS_EXEC_IC): the
+            # interpreter's own roads. A code-carrying option (-c, -m, -, a cluster
+            # with c or m) is a finding in every function, the suites' own excepted;
+            # options are read up to the script, and the skip is granted only when
+            # the script resolves to a file the scan reads
+            py_roads = (
+                "    subprocess.run([sys.executable, '-c', 'x'])",
+                "    subprocess.run([sys.executable, '-Ic', 'x'])",
+                "    subprocess.run([sys.executable, '-BSc', 'x'])",
+                "    subprocess.run([sys.executable, '-cimport os'])",
+                "    subprocess.run([sys.executable, '-m', 'mod'])",
+                "    subprocess.run([sys.executable, '-Im', 'mod'])",
+                "    subprocess.run([sys.executable, '-'])",
+                "    subprocess.run([sys.executable, '-I', '-'])",
+                "    subprocess.run([sys.executable, '-W', 'ignore', 'x.py'])",
+                "    subprocess.run([sys.executable, '--check-hash-based-pycs', 'always', 'x.py'])",
+            )
+            check(all(git_calls_outside(f"import subprocess, sys\ndef f(repo):\n{stmt}\n",
+                                        set(), ()) and
+                      git_calls_outside(f"def f(repo):\n{stmt}\n", {"f"}, ())
+                      for stmt in py_roads),
+                  "G-git4 refuses -c/-m/stdin/value-taking flags in every function, allowed or not")
+            check(all(not git_calls_outside(
+                f"import subprocess, sys\ndef selftest():\n{stmt}\n", (), ())
+                and not git_calls_outside(
+                    f"import subprocess, sys\ndef first_level():\n{stmt}\n", (), ())
+                for stmt in py_roads),
+                "G-git4 leaves -c/-m/stdin to the suites, which start throwaway code in rooms")
+            py_scripts = (
+                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'x.py')])",
+                "    subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'lib', 'x.py'), 'a'])",
+                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'x.py')])",
+                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), 'x.py')])",
+                "    subprocess.run([sys.executable, os.path.abspath(__file__)])",
+                "    subprocess.run([sys.executable, __file__])",
+                "    subprocess.run([sys.executable, '-I', '-B', 'x.py'])",
+            )
+            check(all(not git_calls_outside(f"import os\ndef f(repo):\n{stmt}\n", {"f"}, ())
+                      for stmt in py_scripts),
+                  "G-git4 grants the skip when the script resolves to a scanned file")
+            check(all(git_calls_outside(f"import sys\ndef f(repo):\n{stmt}\n", set(), ())
+                      for stmt in (
+                          "    subprocess.run([sys.executable, me, 'x'])",
+                          "    subprocess.run([sys.executable, os.path.join(os.getcwd(), 'x.py')])",
+                          "    subprocess.run([sys.executable, os.path.basename(__file__)])",
+                      ))
+                  and git_calls_outside(
+                      "import sys\ndef _import_gate(repo, parent):\n"
+                      "    subprocess.run([sys.executable, me])\n",
+                      {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 3)]
+                  and not git_calls_outside(
+                      "import sys\ndef f(repo):\n    subprocess.run([sys.executable, me, 'x'])\n",
+                      {"f"}, (), here="bin/f.py"),
+                  "G-git4 refuses a script element it cannot resolve to a scanned file")
+            check(not git_calls_outside(
+                "import sys, os\ndef f(repo):\n"
+                "    subprocess.run([sys.executable, __file__])\n"
+                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'x.py'), '-'])\n",
+                {"f"}, (), here="bin/f.py")
+                and git_calls_outside(
+                    "import sys\ndef f(repo):\n    subprocess.run([sys.executable, *argv])\n",
+                    {"f"}, ()) == [("f", 3)]
+                and not git_calls_outside(
+                    "import sys\ndef f(repo):\n"
+                    "    subprocess.run([sys.executable, '-I', 'x.py', *args, '-'])\n",
+                    {"f"}, ()),
+                "G-git4 reads what follows the script as the script's own and refuses a starred script")
             check(git_calls_outside(
                 "def leak(attempt):\n"
                 "    review_mod.sh(['git', '-C', attempt, 'status'])\n"
