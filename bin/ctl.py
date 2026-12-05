@@ -1625,6 +1625,8 @@ def selftest():
     import subprocess
     import tempfile
     ok, bad, failed = [0], [0], []
+    global basedir_
+    basedir_ = tempfile.gettempdir()
 
     def check(cond, label):
         if cond:
@@ -1633,7 +1635,8 @@ def selftest():
             bad[0] += 1
             # the process's own stderr: a verb's stream swap must not swallow a failure
             print(f"FAIL {label}", file=sys.__stderr__)
-            failed.append(label)
+            with open(str(basedir_) + "/failed.txt", "a") as ffb:
+                ffb.write(label + "\n")
 
     base = tempfile.mkdtemp(prefix="ctl-rt.")
     keys = ("OPERATOR_HOME", "CALL_LOG_FILE", "OPERATOR_MAX_RETRIES")
