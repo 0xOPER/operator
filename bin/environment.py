@@ -127,8 +127,6 @@ SYSTEM_PATHS = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32",
                 "/var", "/var/lib", "/var/lib/containers", "/var/lib/docker",
                 "/var/lib/podman", "/var/run", "/run/docker", "/run/podman",
                 "/run/user", "/snap")
-SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker",
-                   "/var/lib/containers", "/var/lib/podman", "/var/lib/kubelet")
 # the host's own roots, as subtrees, by whole path segments (M2-F2): /etc/ssl,
 # /boot/grub, /usr/local/etc and /var/log are all inside one of these, and
 # /developer is not /dev. Each is refused whole, literal and resolved. /home is
@@ -138,13 +136,6 @@ SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker
 # /home/runner). /root is here: no environment runs as root.
 SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
                 "/root", "/snap", "/var", "/run", "/proc", "/sys", "/dev")
-# the trees under /var and /run that are the container daemons' own state and
-# the runtime's sockets, named so the refusal names them when /var or /run is
-# not the first thing the path meets (the review's table)
-SYSTEM_SUBTREES = ("/var/log", "/var/lib/docker", "/var/lib/containers",
-                   "/var/lib/podman", "/var/lib/kubelet", "/var/run",
-                   "/run/docker", "/run/podman", "/run/user", "/run/containers",
-                   "/run/systemd", "/run/dbus")
 SOCKETS = ("docker.sock", "podman.sock", "containerd.sock", "crio.sock",
            "containers.sock")
 # the door's own paths INSIDE a container: a spec never mounts a host directory
@@ -675,7 +666,7 @@ def _read_walk(dfd, host, depth, budget, links=False):
             except OSError:
                 return None, "unreadable"
             try:
-                why, stop = _read_walk(sub, host, depth + 1, budget, links=links)
+                why, stop = _read_walk(sub, os.path.join(host, e.name), depth + 1, budget, links=links)
             finally:
                 os.close(sub)
             if why or stop:
@@ -945,9 +936,11 @@ def require_signed(prog, run_name=None, run_dir=None):
         raise Refused(f"no arm ruling exists for {prog}: sign the program first "
                       "(operator ruling sign <dir> --kind arm)")
     name, doc = newest
+    rname = run_name if run_name is not None else (
+        os.path.basename(os.path.normpath(run_dir)) if run_dir else None)
     try:
         with ruled_base(doc, run_name, run_dir):
-            ruling_mod.verify_one(prog, name, doc)
+            ruling_mod.verify_one(prog, name, doc, run_name=rname)
     except ruling_mod.Refused as e:
         base = ((doc.get("closure") or {}).get("base") or "")[:12]
         how = (f"The ruling closes over base {base} of the work repository: pass the "
@@ -2331,8 +2324,9 @@ def selftest():
         os.makedirs(os.path.join(holds, "deepfifo", "a", "b"))
         os.mkfifo(os.path.join(holds, "deepfifo", "a", "b", "p"))
         got_df = read_root_refusal(os.path.join(holds, "deepfifo"))
-        check(got_df is not None and "holds a FIFO" in got_df,
-              f"V20k a FIFO below a subdirectory refuses it: {got_df}")
+        check(got_df is not None and "holds a FIFO" in got_df
+              and os.path.join(holds, "deepfifo", "a", "b", "p") in got_df,
+              f"V20k a FIFO below a subdirectory refuses it and names the nested path: {got_df}")
         os.makedirs(os.path.join(holds, "sock"))
         _s_ok = True
         try:
@@ -3314,6 +3308,28 @@ def selftest():
               f"rc={fr_rc} {fr_err[-160:]!r}")
         refused(lambda: run_recorded(prog, "t", work, ["true"]), f"closes over base {e_sha[:12]}",
                 "F1d with neither the values nor the run, the refusal names the ruled base and the fix")
+        # F1e require_signed passes run_name (and derives it from run_dir when
+        # given) to ruling.verify_one (M2-F29): an arm ruling signed for another
+        # run refuses both on require_signed(run_name=...) and on run_dir=...
+        os.environ["CONTRACT_REPO"] = e_parent
+        with contextlib.redirect_stdout(sys.stderr):
+            ruling_mod.sign(prog, "arm", None, key, run="other-run")
+        os.environ.pop("CONTRACT_REPO", None)
+        try:
+            refused(lambda: require_signed(prog, run_name="w1", run_dir=e_rd),
+                    "binds run 'other-run', not 'w1'",
+                    "F1e require_signed enforces run_name against the arm ruling's run")
+            refused(lambda: require_signed(prog, run_dir=e_rd),
+                    "binds run 'other-run', not 'w1'",
+                    "F1e require_signed derives the run name from run_dir too")
+            require_signed(prog, run_name="other-run", run_dir=e_rd)
+        finally:
+            os.environ["CONTRACT_REPO"] = e_parent
+            sign()
+            os.environ.pop("CONTRACT_REPO", None)
+        check(not hasattr(sys.modules[__name__], "SYSTEM_PREFIXES")
+              and not hasattr(sys.modules[__name__], "SYSTEM_SUBTREES"),
+              "F29 dead SYSTEM_PREFIXES and SYSTEM_SUBTREES constants stay gone")
         write(os.path.join(door.work, "note.txt"), "staged\n")
         a = ask(door.sock, "--env", "t", "--", "sh", "-c", "cat note.txt")
         check(a.returncode == 0 and a.stdout == "staged\n",

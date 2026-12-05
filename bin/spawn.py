@@ -1533,7 +1533,7 @@ def open_read_root(path):
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for part in [p for p in os.path.normpath(path).split("/") if p]:
-            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             os.close(fd)
             fd = nxt
     except OSError:
@@ -1874,38 +1874,6 @@ def _jail_seat_binds(attempt, meta, fds):
     flat += ro_binds(attempt, meta, fds)
     if meta.get("read") is not None:
         flat += read_binds(attempt, meta, fds)
-    return flat
-
-
-def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
-    """The jail's flat bwrap pairs. `fds`, when given, collects the descriptors
-    the read and ro binds ride (--ro-bind-fd): the caller hands them to
-    supervise's pass_fds and closes them when the run returns. A caller that
-    passes none (an argv a room's test builds, an arm) still gets the binds, with
-    the descriptors closed at once; nothing is bound that was not checked."""
-    meta = meta_load(attempt)
-    binds = repo_binds(attempt, meta, repo_rw) + [
-             ("--bind", os.path.join(attempt, "out"), "/w/out"),
-             ("--bind", os.path.join(attempt, "home"), "/w/home"),
-             ("--ro-bind", os.path.join(attempt, "compiled"), "/w/compiled")]
-    flat = []
-    for flagname, src, dst in binds:
-        flat += [flagname, src, dst]
-    for f in ("passwd", "hosts", "machine-id", "hostname"):
-        flat += ["--ro-bind", os.path.join(etc_dir, f), f"/etc/{f}"]
-    # the seat's own flags reach every jail shape from this one place: the
-    # gpu nodes (or the named refusal), the seat's ro data paths (the rule of
-    # two beside a network grant asked here, as the read class asks it), and
-    # its read directories (the read class, its law held again here)
-    own = fds is None
-    if own:
-        fds = []
-    try:
-        flat += _jail_seat_binds(attempt, meta, fds)
-    finally:
-        if own:
-            for fd in fds:
-                os.close(fd)
     if meta.get("env"):
         # the environment door's own rule of two (M2-F1 part 1): a seat whose
         # environment mounts a host directory beside a network grant is asked
@@ -1929,6 +1897,49 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
         except OSError:
             raise Refused("the manager's door isn't up for this attempt: it starts with "
                           "the turn (ctl_door), never without it")
+    return flat
+
+
+def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
+    """The jail's flat bwrap pairs. `fds`, when given, collects the descriptors
+    the read and ro binds ride (--ro-bind-fd): the caller hands them to
+    supervise's pass_fds and closes them when the run returns. A caller that
+    passes none (an argv a room's test builds, an arm) still gets the binds, with
+    the descriptors closed at once; and if any later step raises, descriptors
+    opened during this call are closed and removed from `fds` before re-raising."""
+    meta = meta_load(attempt)
+    binds = repo_binds(attempt, meta, repo_rw) + [
+             ("--bind", os.path.join(attempt, "out"), "/w/out"),
+             ("--bind", os.path.join(attempt, "home"), "/w/home"),
+             ("--ro-bind", os.path.join(attempt, "compiled"), "/w/compiled")]
+    flat = []
+    for flagname, src, dst in binds:
+        flat += [flagname, src, dst]
+    for f in ("passwd", "hosts", "machine-id", "hostname"):
+        flat += ["--ro-bind", os.path.join(etc_dir, f), f"/etc/{f}"]
+    # the seat's own flags reach every jail shape from this one place: the
+    # gpu nodes (or the named refusal), the seat's ro data paths (the rule of
+    # two beside a network grant asked here, as the read class asks it), and
+    # its read directories (the read class, its law held again here)
+    own = fds is None
+    if own:
+        fds = []
+    start = len(fds)
+    try:
+        flat += _jail_seat_binds(attempt, meta, fds)
+    except Exception:
+        if not own:
+            for fd in fds[start:]:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            del fds[start:]
+        raise
+    finally:
+        if own:
+            for fd in fds:
+                os.close(fd)
     return flat
 
 
@@ -3232,7 +3243,8 @@ def scrub_credential(text, cred):
     import binascii as _b64a
     out = text.replace(cred, "[credential-masked]")
     for enc in (_b64.b64encode(cred.encode()).decode(),
-                _b64a.hexlify(cred.encode()).decode()):
+                _b64a.hexlify(cred.encode()).decode(),
+                _b64a.hexlify(cred.encode()).decode().upper()):
         if len(enc) >= 16:  # a short key's encoding would false-positive
             out = out.replace(enc, "[credential-masked]")
     return out
@@ -4250,6 +4262,9 @@ def selftest():
         check(scrub_credential("hex " + _hexe.hexlify(credx.encode()).decode(), credx)
               .startswith("hex [credential-masked]"),
               "E3 the hex of the key is masked too")
+        check(scrub_credential("uhex " + _hexe.hexlify(credx.encode()).decode().upper(), credx)
+              .startswith("uhex [credential-masked]"),
+              "E3 uppercase hex of the key is masked too (M2-F29)")
         # E3b the collector masks _seat_broker_token(attempt) beside
         # OPERATOR_CREDENTIAL (both, whichever exist; plain and encoded; M2-F20)
         _old_e3b = {k: os.environ.get(k) for k in ("OPERATOR_CREDENTIAL",
@@ -6872,6 +6887,61 @@ def selftest():
         check(len(seam) == 1 and seam[0][0] == seam[0][1] and len(seam[0][0]) == 1,
               f"R-fd the walk and the --ro-bind-fd bind are the same descriptor, one open "
               f"for both questions: {seam}")
+        # M2-F29: open_read_root sets O_CLOEXEC on every component open, and
+        # jail_binds_for closes and removes newly opened fds when a later step
+        # (env_rule_of_two / door_binds / ctl_binds) raises
+        _real_os_open = os.open
+        _open_flags = []
+
+        def _spy_open(path, flags, *a, **kw):
+            _open_flags.append(flags)
+            return _real_os_open(path, flags, *a, **kw)
+
+        os.open = _spy_open
+        try:
+            _fd_c = open_read_root(rd_x)
+            os.close(_fd_c)
+        finally:
+            os.open = _real_os_open
+        check(len(_open_flags) >= 2 and all(f & os.O_CLOEXEC for f in _open_flags),
+              f"R-fd open_read_root passes O_CLOEXEC on every component: {_open_flags}")
+        _leak_ad = os.path.join(base, "read-leak")
+        for _sub in ("repo/.git", "out", "home", "compiled", "etc"):
+            os.makedirs(os.path.join(_leak_ad, _sub), exist_ok=True)
+        for _fn in ("passwd", "hosts", "machine-id", "hostname"):
+            open(os.path.join(_leak_ad, "etc", _fn), "w").close()
+        with open(os.path.join(_leak_ad, "attempt.json"), "w") as f:
+            json.dump({"id": "read-leak", "seat": "w", "grants": ["src/**"], "prog": rd_prog,
+                       "ro": [rd_x], "read": [rd_x], "env": ["e"]}, f)
+        globals()["READ_WALK_SEAM"] = _leak_seam = []
+        _pre_fd = open_read_root(rd_ds)
+        _caller_fds = [_pre_fd]
+        _got_leak_err = False
+        try:
+            jail_binds_for(_leak_ad, os.path.join(_leak_ad, "etc"), fds=_caller_fds)
+        except Refused:
+            _got_leak_err = True
+        finally:
+            globals()["READ_WALK_SEAM"] = None
+
+        def _is_closed_fd(fd_num):
+            try:
+                os.fstat(fd_num)
+                return False
+            except OSError:
+                return True
+
+        _opened_leak_fds = [fd for pair in _leak_seam for fd in pair[1]]
+        _closed_ok = bool(_opened_leak_fds) and all(_is_closed_fd(_fd) for _fd in _opened_leak_fds)
+        _pre_ok = not _is_closed_fd(_pre_fd)
+        for _lfd in _caller_fds:
+            try:
+                os.close(_lfd)
+            except OSError:
+                pass
+        check(_got_leak_err and _caller_fds == [_pre_fd] and _pre_ok and _closed_ok,
+              f"R-fd jail_binds_for closes and drops newly opened fds on error while keeping "
+              f"prior fds: err={_got_leak_err} caller_fds={_caller_fds} pre={_pre_ok} closed={_closed_ok}")
         # a root holding a FIFO: the charter cannot list it either, now that the
         # charter's own findings walk every entry (V20k), so the FIFO is
         # planted AFTER the charter is written and the read grant is taken as

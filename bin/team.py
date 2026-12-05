@@ -143,16 +143,21 @@ def engine_roots(include_cli=True):
              os.environ.get("CALL_LOG_FILE"))
     dirs = (os.environ.get("OPERATOR_ADAPTERS"),
             os.environ.get("OPERATOR_CLI_DIR") if include_cli else None)
+    non_path_broker = ("OPERATOR_BROKER_CREDENTIAL", "OPERATOR_BROKER_ORIGIN",
+                       "OPERATOR_BROKER_SEAT_KEY")
     socks = [v for k, v in os.environ.items()
-             if k.startswith("OPERATOR_BROKER") and v.startswith("/")]
-    for f in files:
-        if f and f.startswith("/"):
-            out.append(os.path.realpath(os.path.dirname(f)))
+             if k.startswith("OPERATOR_BROKER") and k not in non_path_broker
+             and v and not v.startswith(("http://", "https://"))]
+    for f in (*files, *socks):
+        if f:
+            af = os.path.abspath(f)
+            out.append(os.path.realpath(os.path.dirname(af)))
+            out.append(os.path.dirname(os.path.realpath(af)))
     for d in dirs:
-        if d and d.startswith("/"):
-            out.append(os.path.realpath(d))
-    for x in socks:
-        out.append(os.path.realpath(os.path.dirname(x)))
+        if d:
+            ad = os.path.abspath(d)
+            out.append(os.path.realpath(ad))
+            out.append(ad)
     return tuple(dict.fromkeys(out))
 
 
@@ -998,6 +1003,46 @@ human = true
                   f"R-roots {_k}'s directory is an engine root: {_dir}")
             check(crosses_engine(os.path.realpath(os.path.dirname(_dir))),
                   f"R-roots and an ancestor of {_k}'s directory crosses it too")
+        # M2-F29: symlinked file/socket vars protect BOTH the link's parent and
+        # the target's parent; relative paths resolve against cwd instead of
+        # skipping; non-path OPERATOR_BROKER* values do not add cwd
+        _sym_base = tempfile.mkdtemp(prefix="tm-roots-sym.")
+        _cwd_prev = os.getcwd()
+        try:
+            _real_sig = os.path.join(_sym_base, "real-sig")
+            _link_sig = os.path.join(_sym_base, "link-sig")
+            _rel_cwd = os.path.join(_sym_base, "cwd")
+            os.makedirs(_real_sig, exist_ok=True)
+            os.makedirs(_link_sig, exist_ok=True)
+            os.makedirs(os.path.join(_rel_cwd, "rel-sig"), exist_ok=True)
+            os.makedirs(os.path.join(_rel_cwd, "rel-adpt"), exist_ok=True)
+            open(os.path.join(_real_sig, "allowed_signers"), "w").close()
+            os.symlink(os.path.join(_real_sig, "allowed_signers"),
+                       os.path.join(_link_sig, "allowed_signers"))
+            os.chdir(_rel_cwd)
+            os.environ["OPERATOR_SIGNERS"] = os.path.join(_link_sig, "allowed_signers")
+            check(crosses_engine(os.path.realpath(_real_sig))
+                  and crosses_engine(os.path.realpath(_link_sig)),
+                  "R-roots symlinked OPERATOR_SIGNERS protects both link parent and real parent")
+            os.environ["OPERATOR_SIGNERS"] = os.path.join("rel-sig", "allowed_signers")
+            os.environ["OPERATOR_ADAPTERS"] = "rel-adpt"
+            check(crosses_engine(os.path.realpath(os.path.join(_rel_cwd, "rel-sig")))
+                  and crosses_engine(os.path.realpath(os.path.join(_rel_cwd, "rel-adpt"))),
+                  "R-roots relative OPERATOR_SIGNERS and OPERATOR_ADAPTERS resolve into engine_roots")
+            os.environ.pop("OPERATOR_SIGNERS", None)
+            os.environ.pop("OPERATOR_ADAPTERS", None)
+            os.environ["OPERATOR_BROKER"] = "http://127.0.0.1:9"
+            os.environ["OPERATOR_BROKER_ORIGIN"] = "https://127.0.0.1:9"
+            os.environ["OPERATOR_BROKER_CREDENTIAL"] = "cred-secret"
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "seat-secret"
+            check(os.path.realpath(_rel_cwd) not in engine_roots(),
+                  f"R-roots non-path OPERATOR_BROKER* values do not add cwd: {engine_roots()}")
+        finally:
+            os.chdir(_cwd_prev)
+            for _bk in ("OPERATOR_BROKER_ORIGIN", "OPERATOR_BROKER_CREDENTIAL",
+                        "OPERATOR_BROKER_SEAT_KEY"):
+                os.environ.pop(_bk, None)
+            shutil.rmtree(_sym_base, ignore_errors=True)
         for _k, _v in _saved_roots.items():
             if _v is None:
                 os.environ.pop(_k, None)
