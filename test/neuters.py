@@ -5652,7 +5652,8 @@ NEUTERS = [
 ]
 
 # Turn 2, part 1: task.skip and task.defer (M4 C1b, ruling 7). Each row kills a guard
-# whose arm is in bin/ctl.py's selftest (C4) or first-level (FL9) or run.py's arms.
+# whose arm is bin/ctl.py's C4 (a run.py or review.py needle drives through the door, so
+# the row runs the ctl selftest) or, for the door's own text bound, the ctl selftest itself.
 NEUTERS += [
     ("CD-skip-must", RN,
      '    if any(r.get("must") is True for r in trows):\n'
@@ -5660,23 +5661,23 @@ NEUTERS += [
      '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "',
      '    if False:\n'
      '        return _op_refusal(\n'
-     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "'),
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "', CDS),
     ("CD-skip-red", RN,
      '    if verdict == "red":',
-     '    if False:'),
+     '    if False:', CDS),
     ("CD-skip-state", RN,
      '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
-     '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "'),
+     '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "', CDS),
     ("CD-skip-digest", RN,
      '            holds = skip_rows(rd)',
-     '            holds = []'),
+     '            holds = []', CDS),
     ("CD-skip-reason", CD,
      '            if self.nonempty and not value.strip():',
      '            if False:'),
     ("CD-skip-pack", RV,
      '            held = _run_mod.skip_state_of(rd, task)',
-     '            held = None'),
+     '            held = None', CDS),
     ("CD-skip-wait", RN,
      '        if t["state"] in ("passed", "skipped", "deferred"):',
-     '        if t["state"] == "passed":'),
+     '        if t["state"] == "passed":', CDS),
 ]
