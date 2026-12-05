@@ -5650,3 +5650,33 @@ NEUTERS = [
      '        if row["timeout"] > timeout_cap:',
      '        if False:'),
 ]
+
+# Turn 2, part 1: task.skip and task.defer (M4 C1b, ruling 7). Each row kills a guard
+# whose arm is in bin/ctl.py's selftest (C4) or first-level (FL9) or run.py's arms.
+NEUTERS += [
+    ("CD-skip-must", RN,
+     '    if any(r.get("must") is True for r in trows):\n'
+     '        return _op_refusal(\n'
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "'),
+    ("CD-skip-red", RN,
+     '    if verdict == "red":',
+     '    if False:'),
+    ("CD-skip-state", RN,
+     '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
+     '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "'),
+    ("CD-skip-digest", RN,
+     '            holds = skip_rows(rd)',
+     '            holds = []'),
+    ("CD-skip-reason", CD,
+     '            if self.nonempty and not value.strip():',
+     '            if False:'),
+    ("CD-skip-pack", RV,
+     '            held = _run_mod.skip_state_of(rd, task)',
+     '            held = None'),
+    ("CD-skip-wait", RN,
+     '        if t["state"] in ("passed", "skipped", "deferred"):',
+     '        if t["state"] == "passed":'),
+]
