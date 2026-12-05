@@ -4283,30 +4283,27 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             # own (item 3 of the second scanner order, the ruling of 2026-12-05).
             if _is_sys_executable(first):
                 body = argv.elts[1:]
-                if isinstance(body[0] if body else None, ast.Starred):
-                    if fn.name not in ("selftest", "first_level"):
-                        out.append((fn.name, call.lineno))
-                    continue
                 script_at = None
                 for i, el in enumerate(body):
                     if isinstance(el, ast.Starred):
                         script_at = i
                         break
-                    kind = _py_option_code(el)
-                    if kind == "code":
-                        if fn.name not in ("selftest", "first_level"):
-                            out.append((fn.name, call.lineno))
-                        script_at = "found"
-                        break
-                    if kind == "value":
-                        if fn.name not in ("selftest", "first_level"):
-                            out.append((fn.name, call.lineno))
-                        script_at = "found"
-                        break
-                    if kind is None and not (isinstance(el, ast.Constant)
-                                             and isinstance(el.value, str)):
-                        script_at = i
-                        break
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str):
+                        kind = _py_option_code(el)
+                        if kind == "code":
+                            if fn.name not in ("selftest", "first_level"):
+                                out.append((fn.name, call.lineno))
+                            script_at = "found"
+                            break
+                        if kind == "value":
+                            if fn.name not in ("selftest", "first_level"):
+                                out.append((fn.name, call.lineno))
+                            script_at = "found"
+                            break
+                        if kind is None and el.value.startswith("-") and len(el.value) > 1:
+                            continue        # a valueless flag before the script
+                    script_at = i
+                    break
                 if script_at == "found":
                     continue
                 if script_at is None:
@@ -6177,15 +6174,16 @@ def selftest():
                 for stmt in py_roads),
                 "G-git4 leaves -c/-m/stdin to the suites, which start throwaway code in rooms")
             py_scripts = (
-                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'x.py')])",
-                "    subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'lib', 'x.py'), 'a'])",
-                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'x.py')])",
-                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), 'x.py')])",
-                "    subprocess.run([sys.executable, os.path.abspath(__file__)])",
-                "    subprocess.run([sys.executable, __file__])",
-                "    subprocess.run([sys.executable, '-I', '-B', 'x.py'])",
+                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'memory.py')])",
+                "    subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'lib', 'jail.py'), 'a'])",
+                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'memory.py')])",
+                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), 'memory.py')])",
+                "    subprocess.run([sys.executable, os.path.abspath(__file__), 'x'])",
+                "    subprocess.run([sys.executable, __file__, 'x'])",
+                "    subprocess.run([sys.executable, '-I', '-B', 'bin/memory.py'])",
             )
-            check(all(not git_calls_outside(f"import os\ndef f(repo):\n{stmt}\n", {"f"}, ())
+            check(all(not git_calls_outside(f"import os\ndef f(repo):\n{stmt}\n", {"f"}, (),
+                                            here="bin/memory.py")
                       for stmt in py_scripts),
                   "G-git4 grants the skip when the script resolves to a scanned file")
             check(all(git_calls_outside(f"import sys\ndef f(repo):\n{stmt}\n", set(), ())
@@ -6198,7 +6196,7 @@ def selftest():
                       "import sys\ndef _import_gate(repo, parent):\n"
                       "    subprocess.run([sys.executable, me])\n",
                       {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 3)]
-                  and not git_calls_outside(
+                  and git_calls_outside(
                       "import sys\ndef f(repo):\n    subprocess.run([sys.executable, me, 'x'])\n",
                       {"f"}, (), here="bin/f.py")
                   and git_calls_outside(
@@ -6212,15 +6210,15 @@ def selftest():
                   "G-git4 refuses a script element it cannot resolve to a scanned file")
             check(not git_calls_outside(
                 "import sys, os\ndef f(repo):\n"
-                "    subprocess.run([sys.executable, __file__])\n"
-                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'x.py'), '-'])\n",
-                {"f"}, (), here="bin/f.py")
+                "    subprocess.run([sys.executable, __file__, '-'])\n"
+                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'memory.py'), '-'])\n",
+                {"f"}, (), here="bin/memory.py")
                 and git_calls_outside(
                     "import sys\ndef f(repo):\n    subprocess.run([sys.executable, *argv])\n",
                     {"f"}, ()) == [("f", 3)]
                 and not git_calls_outside(
                     "import sys\ndef f(repo):\n"
-                    "    subprocess.run([sys.executable, '-I', 'x.py', *args, '-'])\n",
+                    "    subprocess.run([sys.executable, '-I', 'bin/memory.py', *args, '-'])\n",
                     {"f"}, ()),
                 "G-git4 reads what follows the script as the script's own and refuses a starred script")
             check(git_calls_outside(
