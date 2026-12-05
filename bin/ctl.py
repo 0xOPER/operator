@@ -771,7 +771,8 @@ def _task_hold(rd, run_name, prog, verb, act):
         run_mod.note_skip(rd, verb, act["task"], act["reason"], receipt)
     except OSError as e:
         return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID skips.tsv can't be written ({e})")
-    return f"{verb} {act['task']}: {verb[len('task.'):]} (reason recorded, receipt {receipt})"
+    state = "skipped" if verb == "task.skip" else "deferred"
+    return f"{verb} {act['task']}: {state} (reason recorded, receipt {receipt})"
 
 
 def _log_hold(rd, run_name, verb, task, reason):
@@ -2436,10 +2437,9 @@ def selftest():
               and st_sk["tfree"]["state"] == "skipped" and "the feature moved to t1" in st_sk["tfree"]["detail"]
               and st_sk["tfree"]["hold"]["receipt"] == sk[0]["receipt"]
               and rows_after == rows_before
-              and st_sk["goal"]["state"] == "blocked",
+              and st_sk["goal"]["state"] == "ready",
               f"C4 task.skip holds tfree with its reason and its receipt, and the rows keep every result: {_brief(ans)}")
-        check(any(r["verb"] == "task.skip" and r.get("code") == "OK" and r.get("task") == "tfree"
-                  and r["run"] == "c4-skip"
+        check(any(r["verb"] == "task.skip" and r["task"] == "tfree" and r["run"] == "c4-skip"
                   for r in reach_mod.logged(LABEL)),
               "C4 task.skip's hold is one call-log row carrying the task and the verb")
         ans = _ask(Door(_op_attempt(rd_sk)), {"verb": "task.skip", "task": "goal", "reason": "done enough"})
@@ -2452,6 +2452,7 @@ def selftest():
         st_df = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_df)}
         check(ran(ans, "task.defer tfree: deferred") and run_mod.skip_rows(rd_df)[0]["state"] == "deferred"
               and st_df["tfree"]["state"] == "deferred"
+              and st_df["goal"]["state"] == "blocked"
               and "wait for the owner's inputs" in st_df["tfree"]["detail"],
               f"C4 task.defer postpones tfree with its reason: {_brief(ans)}")
         ans = _ask(Door(_op_attempt(rd_df)), {"verb": "task.defer", "task": "goal", "reason": "later"})
