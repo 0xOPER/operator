@@ -421,8 +421,13 @@ team's signature alone: no charter lists them, and it is not `read`. It was
 the stated exfiltration path with no waiver at all (measured: one turn read a
 host directory with the proxy in the same jail). So beside a `network` grant
 the door now asks for the same signed `rule-of-two` waiver, with the same
-named fix: the jail is not built without it. What `ro` binds on its own does
-not change. Each directory the engine's own rooms may live in (`/tmp` and the
+named fix: the jail is not built without it. `ro` keeps its authority rule
+(`team.toml` alone; no `[reach].read` entry and no `read` tested-class, so
+existing teams stay valid) and meets `read`'s host-safety fence: `/boot`,
+`/lib32` and `/snap` sit among `JAIL_OWNED`, `ro_refusal` asks the mount,
+credential, home and link laws and walks at validate, and `ro_binds` walks the
+opened descriptor and binds by `--ro-bind-fd` just as `read_binds` does. Each
+directory the engine's own rooms may live in (`/tmp` and the
 temp dir) is never read or bound `ro` whole, on any host: every door's socket
 room is inside it, and a directory below it is the program's to name. The CLI
 prefix (`OPERATOR_CLI_DIR`, which every adapter jail binds whole, read-only, at

@@ -43,9 +43,9 @@ GRANT_KEYS = {"write", "read", "network", "shell", "mcp", "model"}
 INERT_KEYS = ("memory", "skills", "mcp")
 AUTONOMY = ("attended", "unattended")
 # mounts the jail itself owns: a seat's ro paths never land on or under these
-JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib64",
-              "/sbin", "/tmp", "/run", "/var", "/w", "/work", "/engine", "/env",
-              "/prog", "/opt", "/root")
+JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib32",
+              "/lib64", "/sbin", "/boot", "/snap", "/tmp", "/run", "/var", "/w",
+              "/work", "/engine", "/env", "/prog", "/opt", "/root")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$")
 PATH_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/*-]*$")
@@ -156,31 +156,33 @@ def engine_roots(include_cli=True):
     return tuple(dict.fromkeys(out))
 
 
-def ro_refusal(v):
-    """Why a seat's ro path is no data path this engine binds, or None when it is:
-    what can MOVE under it after the build. ONE law, asked at validate (load,
-    which also asks the jail's own mounts there, JAIL_OWNED: those are the jail's
-    fixed layout, not something a later swap changes) and again where the jail is
-    built (bin/spawn.py's ro_binds, M2-F7): the engine's own rooms, then the
-    engine's tree and state in either direction, on the literal and the resolved
-    path, then a link anywhere on the path. The threat: an attempt.json whose ro
-    path was swapped for a link to the engine's own state between the build and
-    the bind bound it."""
+def ro_refusal(v, prog=None, walk=False, homes=None):
+    """Why a seat's ro path is no data path this engine binds, or None when it is
+    (M2-F7, question 5): ro keeps its authority rule (team.toml alone; no
+    [reach].read entry) and meets read's host-safety fence at validate and where
+    the jail is built (bin/spawn.py's ro_binds): the engine's own rooms, then the
+    engine's tree, state and program in either direction on the literal and the
+    resolved path, then mount_refusal (one clean absolute path, system paths and
+    subtrees, container sockets, door-reserved subtrees, credential and SSH
+    directories, homes and home ancestors, another user's home, and any link on
+    the path), and when `walk=True` (validate) what the root holds."""
     import environment as env_mod
     why = env_mod.room_refusal(v)
     if why:
         return why
+    roots = env_mod.read_roots(prog)
     for p in (os.path.normpath(v), os.path.realpath(v)):
-        if p == os.sep or crosses_engine(p):
+        if p == os.sep or crosses_engine(p, roots):
             return (f"{v!r} touches the engine's own tree or state (or names an ancestor of "
                     "it); bind a data path instead")
-    parts = os.path.normpath(v).split("/")[1:]
-    for i in range(1, len(parts) + 1):
-        cur = "/".join([""] + parts[:i])
-        if os.path.islink(cur):
-            return f"{v!r} has a link on its path ({cur!r}): name the real directory"
-        if not os.path.lexists(cur):
-            break
+    why = env_mod.mount_refusal(v, roots, homes)
+    if why:
+        return why
+    p = os.path.normpath(v)
+    if walk and os.path.isdir(p):
+        held = env_mod.read_root_refusal(p)
+        if held:
+            return f"{v!r} {held}"
     return None
 
 
@@ -320,7 +322,7 @@ def load(prog, walk=False):
                                       f"own mounts; bind a data path instead")
                 # then the ro path law asked here and again where the jail is
                 # built (ro_refusal): engine tree/state either way, and no link
-                why = ro_refusal(v)
+                why = ro_refusal(v, prog, walk=walk)
                 if why:
                     raise Finding(f"seat {sname}: ro {why}")
                 if not os.path.exists(v):
@@ -1175,6 +1177,9 @@ human = true
         (f'ro = ["{_ro_dir}", "{_ro_dir}"]', "names the same path twice"),
         ('ro = ["relative/models"]', "absolute host path"),
         ('ro = ["/usr/share/models"]', "jail's own mounts"),
+        ('ro = ["/boot/grub"]', "jail's own mounts"),
+        ('ro = ["/lib32/x"]', "jail's own mounts"),
+        ('ro = ["/snap/x"]', "jail's own mounts"),
         ('ro = ["/tmp/' 'models"]', "jail's own mounts"),
         ('ro = ["/no/such/dir"]', "doesn't exist"),
         (f'ro = ["{ROOT}"]', _rootwhy),
@@ -1211,6 +1216,23 @@ human = true
             _sh1e.rmtree(_anc, ignore_errors=True)
     else:
         print("skipped: F1c crown leg (no legal writable dir on this host)")
+    # question 5: ro_refusal asks mount_refusal (system trees, door-reserved
+    # subtrees, credential/SSH dirs, homes and links) and, when walk=True
+    # (validate), what the root holds
+    _ro_fifo = os.path.join(_ro_dir, "fifo-sub")
+    os.makedirs(_ro_fifo, exist_ok=True)
+    os.mkfifo(os.path.join(_ro_fifo, "p"))
+    _ro_homes = [(os.getuid(), "/xhomes/me"), (os.getuid() + 1, "/xhomes/other")]
+    check("is a system path" in (ro_refusal("/etc/ssl") or "")
+          and "is a path the door uses" in (ro_refusal("/w/sub") or "")
+          and "credential or SSH directory" in (ro_refusal(os.path.join(_ro_dir, ".ssh")) or "")
+          and "inside another user's home" in (ro_refusal("/xhomes/other/ds", homes=_ro_homes) or "")
+          and "is a home directory" in (ro_refusal("/xhomes/me", homes=_ro_homes) or "")
+          and ro_refusal("/xhomes/me/ds", homes=_ro_homes) is None
+          and "touches the engine's own" in (ro_refusal(os.path.join(d, "roles"), prog=d) or "")
+          and ro_refusal(_ro_fifo, walk=False) is None
+          and "holds a FIFO" in (ro_refusal(_ro_fifo, walk=True) or ""),
+          "F1c ro_refusal enforces read's host-safety fence and walks at validate")
     import shutil as _sh1c
     _sh1c.rmtree(_ro_dir, ignore_errors=True)
     # F1e the engine's ONE fence, shared with an environment's mounts

@@ -1639,50 +1639,72 @@ def read_binds(attempt, meta, fds=None):
     return out
 
 
-def ro_binds(attempt, meta):
+def ro_binds(attempt, meta, fds=None):
     """The seat's ro data paths where every worker jail is built: read-only, at each
-    path's own place, as before. Beside a network grant they are the same
-    exfiltration path a read grant is (the same worker, the same host directory),
-    so the same door asks for the same signed rule-of-two waiver (rule_of_two).
-    ro is not the read class: no charter lists it, but its path law is asked AGAIN
-    here, on the literal and the resolved path (M2-F7): an attempt.json whose ro
-    path was swapped for a link to the engine's own state since the build binds
-    nothing. A refusal names it."""
+    path's own place, through the descriptor the check opened (--ro-bind-fd, M2-F29,
+    question 5). Beside a network grant they are the same exfiltration path a read
+    grant is (the same worker, the same host directory), so the same door asks for
+    the same signed rule-of-two waiver (rule_of_two). ro keeps its authority rule
+    (team.toml alone; no charter lists it, and it is not the read class) and meets
+    read's host-safety fence here too: ro_refusal on the literal and resolved path,
+    open_read_root one component at a time with O_NOFOLLOW, read_root_refusal on
+    that descriptor, and --ro-bind-fd on that same descriptor so no check-to-mount
+    window remains. `fds` collects the descriptors for supervise's pass_fds."""
     paths = meta.get("ro") or []
     if not paths:
         return []
+    import environment as env_mod
     import team as team_mod
+    prog = meta.get("prog")
     for p in paths:
         if not isinstance(p, str) or not p.startswith("/"):
             raise Refused(f"the seat's ro grant names {p!r}, which is not an absolute "
                           "host path: rebuild the attempt")
-        why = team_mod.ro_refusal(p)
+        why = team_mod.ro_refusal(p, prog)
         if why:
             raise Refused(f"the seat's ro path {why}; rebuild the attempt")
         if not os.path.exists(p):
             raise Refused(f"the seat's ro path {p!r} no longer exists on this host: "
                           "rebuild the attempt")
     if meta.get("network"):
-        if not meta.get("prog"):
+        if not prog:
             raise Refused("the seat's ro grant beside a network grant needs the program "
                           "directory: the owner signs the waiver (operator ruling sign "
                           "<dir> --kind arm --waive rule-of-two)")
         rule_of_two(attempt, meta, "an ro path")
-    for p in paths:
-        try:
-            fd = open_read_root(p)
-        except OSError as e:
-            raise Refused(f"the seat's ro path {p!r} can't be opened for the bind "
-                          f"({e.strerror or e}): rebuild the attempt")
-        # the descriptor proves the path is the one that was checked just above
-        # (each component opened O_NOFOLLOW); the bind itself is by path, as it
-        # always was, so what ro binds on its own does not change
-        st = os.fstat(fd)
-        os.close(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise Refused(f"the seat's ro path {p!r} is not a directory on this host: "
-                          "bind a data directory, and rebuild the attempt")
-    return [x for p in paths for x in ("--ro-bind", p, p)]
+    binds, opened, ro_walked = [], [], []
+    try:
+        for p in paths:
+            try:
+                fd = open_read_root(p)
+            except OSError as e:
+                raise Refused(f"the seat's ro path {p!r} can't be opened for the bind "
+                              f"({e.strerror or e}): rebuild the attempt")
+            opened.append(fd)
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise Refused(f"the seat's ro path {p!r} is not a directory on this host: "
+                              "bind a data directory, and rebuild the attempt")
+            held = env_mod.read_root_refusal(p, fd)
+            ro_walked.append(fd)
+            if held:
+                raise Refused(f"the seat's ro path {p!r} {held}; rebuild the attempt")
+            binds += ["--ro-bind-fd", str(fd), p]
+    except Exception:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if fds is not None:
+        fds.extend(opened)
+    else:
+        for fd in opened:
+            os.close(fd)
+    if READ_WALK_SEAM is not None:
+        bound = [int(binds[i]) for i in range(1, len(binds), 3)]
+        READ_WALK_SEAM.append((list(ro_walked), bound))
+    return binds
 
 
 _CLI_PREFIX_FIX = ("set OPERATOR_CLI_DIR to a dedicated prefix of the engine's own "
@@ -1847,13 +1869,20 @@ def repo_binds(attempt, meta, repo_rw=True):
     return [("--bind", rel, "/w/repo")]
 
 
+def _jail_seat_binds(attempt, meta, fds):
+    flat = seat_gpu_binds(meta)
+    flat += ro_binds(attempt, meta, fds)
+    if meta.get("read") is not None:
+        flat += read_binds(attempt, meta, fds)
+    return flat
+
+
 def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
     """The jail's flat bwrap pairs. `fds`, when given, collects the descriptors
-    the read class's binds ride (read_binds' --ro-bind-fd): the caller hands
-    them to supervise's pass_fds and closes them when the run returns. A caller
-    that passes none (an argv a room's test builds, an arm) still gets the
-    binds, with the descriptors closed at once; nothing is bound that was not
-    checked."""
+    the read and ro binds ride (--ro-bind-fd): the caller hands them to
+    supervise's pass_fds and closes them when the run returns. A caller that
+    passes none (an argv a room's test builds, an arm) still gets the binds, with
+    the descriptors closed at once; nothing is bound that was not checked."""
     meta = meta_load(attempt)
     binds = repo_binds(attempt, meta, repo_rw) + [
              ("--bind", os.path.join(attempt, "out"), "/w/out"),
@@ -1868,13 +1897,11 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
     # gpu nodes (or the named refusal), the seat's ro data paths (the rule of
     # two beside a network grant asked here, as the read class asks it), and
     # its read directories (the read class, its law held again here)
-    flat += seat_gpu_binds(meta)
-    flat += ro_binds(attempt, meta)
     own = fds is None
     if own:
         fds = []
     try:
-        flat += read_binds(attempt, meta, fds)
+        flat += _jail_seat_binds(attempt, meta, fds)
     finally:
         if own:
             for fd in fds:
@@ -6765,11 +6792,13 @@ def selftest():
         # R-ro the older seat key ro: beside a network grant it is the same
         # exfiltration path (a worker that reads a host path and talks to the
         # network), so the same door asks for the same signed waiver
-        # (rule_of_two). What ro binds on its own does not change, and it is
-        # still not the read class: no charter and no path law here
+        # (rule_of_two). It keeps its authority rule (no charter entry) and meets
+        # read's host-safety fence and --ro-bind-fd bind (question 5)
         ro_alone = read_jail(ro=[rd_x])
-        check(ro_alone.count(rd_x) == 2 and "REFUSED" not in str(ro_alone),
-              f"R-ro an ro path binds alone, no ruling asked: {str(ro_alone)[:120]}")
+        ro_i = ro_alone.index(rd_x) if isinstance(ro_alone, list) and rd_x in ro_alone else -1
+        check(isinstance(ro_alone, list) and ro_alone.count(rd_x) == 1 and ro_i > 1
+              and ro_alone[ro_i - 2] == "--ro-bind-fd" and ro_alone[ro_i - 1].isdigit(),
+              f"R-ro an ro path binds alone through --ro-bind-fd, no ruling asked: {str(ro_alone)[:120]}")
         with contextlib_redirect():
             ruling_mod.sign(rd_prog, "arm", None, k)
         r_jail = read_jail(ro=[rd_x], network=["pypi.org"])
@@ -6782,18 +6811,18 @@ def selftest():
         with contextlib_redirect():
             ruling_mod.sign(rd_prog, "arm", None, k, waivers=["rule-of-two"])
         r_jail = read_jail(ro=[rd_x], network=["pypi.org"])
-        check(r_jail.count(rd_x) == 2 and "REFUSED" not in str(r_jail),
+        check(r_jail.count(rd_x) == 1 and "REFUSED" not in str(r_jail),
               f"R-ro the signed waiver opens ro beside network: {str(r_jail)[:120]}")
         check(read_jail(ro=[rd_x]) == ro_alone, "R-ro the waiver leaves an ro-only seat as it was")
         r_jail = read_jail(ro=[rd_x], read=[rd_x], network=["pypi.org"])
-        check(r_jail.count(rd_x) == 3 and "REFUSED" not in str(r_jail),
+        check(r_jail.count(rd_x) == 2 and "REFUSED" not in str(r_jail),
               f"R-ro ro and read beside network: the one waiver covers both: {str(r_jail)[:120]}")
         # R-recheck the path is asked again where the jail is built, and bound by
-        # what was checked (M2-F7). The ro path swapped for a link to the
-        # engine's own state since the build binds nothing; the read root's
-        # walk and its bind are the SAME descriptor number (the seam), because
-        # there is one open for both questions; and a root holding a FIFO still
-        # refuses before any bind
+        # what was checked (M2-F7, question 5). The ro path swapped for a link to
+        # the engine's own state since the build binds nothing; an edited
+        # attempt.json naming /etc/ssl, /boot, a credential directory or a root
+        # holding a FIFO refuses at ro_binds; and ro's walk and --ro-bind-fd bind
+        # share one descriptor
         ro_swap = os.path.join(base, "ro-swap")
         os.makedirs(ro_swap)
         os.rename(ro_swap, ro_swap + ".real")
@@ -6805,8 +6834,27 @@ def selftest():
               f"nothing: {str(r_jail)[:200]}")
         os.unlink(ro_swap)
         os.rename(ro_swap + ".real", ro_swap)
-        check(read_jail(ro=[ro_swap]).count(ro_swap) == 2,
+        check(read_jail(ro=[ro_swap]).count(ro_swap) == 1,
               "R-recheck the same path, unswapped, binds again")
+        ro_cred = os.path.join(base, ".ssh")
+        os.makedirs(ro_cred, exist_ok=True)
+        ro_fifo = os.path.join(base, "ro-fifo")
+        os.makedirs(ro_fifo, exist_ok=True)
+        os.mkfifo(os.path.join(ro_fifo, "p"))
+        for bad_ro, why_ro in (("/etc/ssl", "is a system path"),
+                               ("/boot", "is the host's own /boot"),
+                               (ro_cred, "credential or SSH directory"),
+                               (ro_fifo, "holds a FIFO")):
+            rj = read_jail(ro=[bad_ro])
+            check(isinstance(rj, str) and rj.startswith("REFUSED") and why_ro in rj,
+                  f"R-ro ro_binds refuses {bad_ro!r} ({why_ro}): {str(rj)[:200]}")
+        globals()["READ_WALK_SEAM"] = ro_seam = []
+        try:
+            read_jail(ro=[rd_x])
+        finally:
+            globals()["READ_WALK_SEAM"] = None
+        check(len(ro_seam) == 1 and ro_seam[0][0] == ro_seam[0][1] and len(ro_seam[0][0]) == 1,
+              f"R-ro the ro walk and --ro-bind-fd bind use the same descriptor: {ro_seam}")
         # R-fd the PATH law is the door's own question (not only the team's): an
         # attempt.json naming a real system directory the ruled team does not
         # name refuses with the path law's words. The team loads (it names
@@ -7529,18 +7577,19 @@ def first_level():
                                              if not any(os.path.expanduser("~") == p or
                                                          os.path.expanduser("~").startswith(p + "/")
                                                          for p in ("/proc", "/sys", "/dev", "/usr", "/etc",
-                                                                   "/bin", "/lib", "/lib64", "/sbin", "/tmp",
-                                                                   "/run", "/var", "/w", "/work", "/engine",
-                                                                   "/env", "/prog", "/opt", "/root"))
+                                                                   "/bin", "/lib", "/lib32", "/lib64", "/sbin",
+                                                                   "/boot", "/snap", "/tmp", "/run", "/var",
+                                                                   "/w", "/work", "/engine", "/env", "/prog",
+                                                                   "/opt", "/root"))
                                              else tempfile.gettempdir()))
             # the fallback (home under a jail-owned mount) only skips the ro
             # leg: gpu still needs proving, and CI/home runners always land legal
             h8ro = f'\nro = ["{h8models}"]' \
                 if not any(h8models == p or h8models.startswith(p + "/")
                            for p in ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin",
-                                     "/lib", "/lib64", "/sbin", "/tmp", "/run", "/var",
-                                     "/w", "/work", "/engine", "/env", "/prog", "/opt",
-                                     "/root")) else ""
+                                     "/lib", "/lib32", "/lib64", "/sbin", "/boot", "/snap",
+                                     "/tmp", "/run", "/var", "/w", "/work", "/engine",
+                                     "/env", "/prog", "/opt", "/root")) else ""
             if not h8ro:
                 print("skipped: H8 ro leg (no legal writable data dir on this host)")
             with open(os.path.join(h8models, "weights.txt"), "w") as f:
