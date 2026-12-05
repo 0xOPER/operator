@@ -5692,8 +5692,8 @@ def selftest():
                   "G-git6 a script that grows a git word is seen")
             # G-git5 control: a stray git call in any post-worker module (via sh,
             # module-qualified egit_ok, raw subprocess, or inside a class method) is seen
-            other_mods = ("bin/review.py", "bin/panel.py", "bin/run.py", "bin/ctl.py",
-                          "bin/census.py", "bin/compose-fence.py", "bin/memory.py")
+            other_mods = ("bin/census.py", "bin/compose-fence.py", "bin/ctl.py", "bin/memory.py",
+                          "bin/panel.py", "bin/review.py", "bin/run.py")
             injected_srcs = {}
             for m_rel in other_mods:
                 with open(os.path.join(ROOT, m_rel), encoding="utf-8") as f_m:
