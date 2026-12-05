@@ -593,7 +593,7 @@ def verify_plan_chain(prog, run_dir):
         ver_s, ts_s, verb_s, got_prev, plan_sha, chain_sha = parts
         if ver_s != str(idx):
             raise Void(f"plan versions.tsv line {idx} names version {ver_s!r}, want {idx}")
-        if verb_s not in ("plan.set", "task.add"):
+        if verb_s not in ("plan.set", "task.add", "reassign"):
             raise Void(f"plan versions.tsv line {idx} names unknown verb {verb_s!r}")
         if got_prev != prev_sha:
             raise Void(f"plan versions.tsv line {idx} breaks prev_sha chain")

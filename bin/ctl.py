@@ -2607,7 +2607,7 @@ def selftest():
                  'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/c.py"\n'
                  '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
                  'reviewer = "r"\ndeps = ["tfree", "tmove"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
-        prog_c5 = spawn_mod._program(home, "ctlc5", team_body=team_c5, contract_body=ct_c5)
+        prog_c5 = spawn_mod._program(home, name="ctlc5", team_body=team_c5, contract_body=ct_c5)
         for role in ("op.md", "r.md"):
             with open(os.path.join(prog_c5, "roles", role), "w", encoding="utf-8") as f:
                 f.write("You are a seat.\n")
@@ -2657,7 +2657,7 @@ def selftest():
         # a human seat refuses (E_LINT), an unknown seat and a task that is no row refuse (E_ARG)
         team_c5h = team_c5.replace('[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n',
                                    '[seat.own]\nhuman = true\n[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
-        prog_c5h = spawn_mod._program(home, "ctlc5h", team_body=team_c5h, contract_body=ct_c5)
+        prog_c5h = spawn_mod._program(home, name="ctlc5h", team_body=team_c5h, contract_body=ct_c5)
         for role in ("op.md", "r.md"):
             with open(os.path.join(prog_c5h, "roles", role), "w", encoding="utf-8") as f:
                 f.write("You are a seat.\n")
@@ -2682,7 +2682,7 @@ def selftest():
                                    '[seat.w2]\nrole = "roles/w.md"\nadapter = "codex"\n')
         team_c5p = team_c5p.replace('[seat.w3]\nrole = "roles/w.md"\nadapter = "stub"\n',
                                     '[seat.w3]\nrole = "roles/w.md"\nadapter = "claude-code"\n')
-        prog_c5p = spawn_mod._program(home, "ctlc5p", team_body=team_c5p, contract_body=ct_c5p)
+        prog_c5p = spawn_mod._program(home, name="ctlc5p", team_body=team_c5p, contract_body=ct_c5p)
         for role in ("op.md", "r.md"):
             with open(os.path.join(prog_c5p, "roles", role), "w", encoding="utf-8") as f:
                 f.write("You are a seat.\n")
@@ -2731,7 +2731,7 @@ def selftest():
                     '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
                     '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
                     f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n')
-        prog_c6n = spawn_mod._program(home, "ctlc6n", team_body=team_c6n, contract_body=ct_c5)
+        prog_c6n = spawn_mod._program(home, name="ctlc6n", team_body=team_c6n, contract_body=ct_c5)
         for role in ("op.md", "r.md"):
             with open(os.path.join(prog_c6n, "roles", role), "w", encoding="utf-8") as f:
                 f.write("You are a seat.\n")
