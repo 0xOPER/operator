@@ -105,10 +105,10 @@ NEUTERS = [
     ("CL-badverb", CL, "| sed 's/^# \\{0,1\\}//' >&2; exit 2 ;;", "| sed 's/^# \\{0,1\\}//' >&2; exit 0 ;;"),
     ("CL-rowenv", CL, '''ID="$1" awk -F'\\t' '$2==ENVIRON["ID"]{print; exit}' "$LOG"''', '''awk -F'\\t' -v id="$1" '$2==id{print; exit}' "$LOG"'''),
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
-    ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
+    ("CL-unterm", CL, '''if [ -s "$LOG" ] && _unterminated "$LOG"; then''', "if false; then"),
     ("CL-newline-under-lock", CL,
      '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
-  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
+  if [ -s "$LOG" ] && _unterminated "$LOG"; then''',
      '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
     :; fi
   if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
@@ -120,7 +120,7 @@ NEUTERS = [
      'exec 9>&-; return 3; fi',
      'return 3; fi'),
     ("CL-unterm-precheck", CL,
-     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\
+     '''  [ -s "$LOG" ] && _unterminated "$LOG" \\
     && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }''',
      '  :'),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
