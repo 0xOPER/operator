@@ -1625,18 +1625,16 @@ def selftest():
     import subprocess
     import tempfile
     ok, bad, failed = [0], [0], []
-    global basedir_
-    basedir_ = tempfile.gettempdir()
 
     def check(cond, label):
         if cond:
             ok[0] += 1
         else:
             bad[0] += 1
-            # the process's own stderr: a verb's stream swap must not swallow a failure
+            # the process's own stderr, and the labels the end names: a verb's stream
+            # swap must not swallow a failure
             print(f"FAIL {label}", file=sys.__stderr__)
-            with open(str(basedir_) + "/failed.txt", "a") as ffb:
-                ffb.write(label + "\n")
+            failed.append(label)
 
     base = tempfile.mkdtemp(prefix="ctl-rt.")
     keys = ("OPERATOR_HOME", "CALL_LOG_FILE", "OPERATOR_MAX_RETRIES")
@@ -3366,10 +3364,8 @@ def selftest():
 
     for label in failed:
         print(f"FAILED: {label}")
-    if bad[0]:
-        import traceback
-        print(f"FAILED: {bad[0]} check(s); labels={failed!r}")
-        traceback.print_stack(file=sys.stdout)
+    if bad[0] and not failed:
+        print(f"FAILED: {bad[0]} check(s) without a label (see stderr)")
     print(f"selftest: OK ({ok[0]} checks)") if ok[0] and not bad[0] else print(f"selftest: FAIL ({bad[0]} bad)")
     return 0 if ok[0] and not bad[0] else 1
 
