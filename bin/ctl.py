@@ -84,8 +84,7 @@ ALL_VERBS = (
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
 NOT_BUILT = (
-    "spawn", "reassign",
-    "rebudget", "env.run", "review.request", "evidence.attach", "escalate.owner",
+    "env.run", "review.request", "evidence.attach", "escalate.owner",
 )
 
 # The plan's abuse table, "New surfaces the manager creates" (section 3), as arms:
@@ -636,7 +635,7 @@ def _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes
     return ver, chain_sha
 
 
-def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
+def _apply_plan_rows_locked(rd, prog, verb, raw_rows, pair_new=False):
     try:
         signed_bytes = contract_mod._read_regular_bytes(os.path.join(prog, "contract.toml"), "signed contract.toml")
         signed_raw = tomllib.loads(signed_bytes.decode("utf-8"))
@@ -698,7 +697,9 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
             return run_mod._op_refusal(
                 "E_REVIEWER",
                 f"REFUSED {verb}: row {rid}: reviewer cannot change from {old_r.get('reviewer')!r} to {row.get('reviewer')!r}")
-        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))
+        # reassign keeps the reviewer and makes a new pair: the cross-family law a new
+        # row's pair obeys applies, without the reviewer's own seat law re-judged
+        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))
         if why_rev:
             return run_mod._op_refusal("E_REVIEWER", f"REFUSED {verb}: {why_rev}")
     why_lint = _plan_lint_why(rd, cand, seats)
@@ -718,7 +719,7 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
     return f"{verb}{added}: v{ver:04d} ({len(cand['rows'])} rows, chain {chain_sha[:12]})"
 
 
-def _apply_plan_rows(rd, prog, verb, raw_rows):
+def _apply_plan_rows(rd, prog, verb, raw_rows, pair_new=False):
     if not prog:
         return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
     for i, r in enumerate(raw_rows, 1):
@@ -732,7 +733,7 @@ def _apply_plan_rows(rd, prog, verb, raw_rows):
         except BlockingIOError:
             return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
         try:
-            return _apply_plan_rows_locked(rd, prog, verb, raw_rows)
+            return _apply_plan_rows_locked(rd, prog, verb, raw_rows, pair_new=pair_new)
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
@@ -743,6 +744,66 @@ def _ctl_plan_set(rd, run_name, act, prog):
 
 def _ctl_task_add(rd, run_name, act, prog):
     return _apply_plan_rows(rd, prog, "task.add", [act["row"]])
+
+
+def _ctl_spawn(rd, run_name, act, prog):
+    """`spawn` (ruling 8): dispatch a task inside the concurrency ceiling, or lift its
+    deferral; it changes no row. The engine's own function, then the digest names it."""
+    return run_mod.spawn_task(rd, run_name, "spawn", act["task"], prog)
+
+
+def _ctl_rebudget(rd, run_name, act, prog):
+    """`rebudget` (ruling 9): an allocation inside the seat's signed ceiling; a raise
+    refuses with E_CEILING naming the ceiling."""
+    return run_mod.rebudget(rd, run_name, "rebudget", act["seat"], act["usd"], prog)
+
+
+def _ctl_reassign(rd, run_name, act, prog):
+    """One row's seat moves and nothing else (ruling 8): the row (its reviewer too)
+    goes through the same locked pipeline as plan.set, so the version chain records
+    it and every guard holds -- no human seat, no green-reviewed row
+    (E_APPEND_ONLY), the row's claims unchanged (the door's grant guard), and the
+    pair of the new seat and the kept reviewer under the law a new row's pair
+    obeys. The reviewer is never a request key (E_REVIEWER)."""
+    return _reassign(rd, prog, act["task"], act["seat"])
+
+
+def _reassign(rd, prog, task, seat):
+    if not prog:
+        return run_mod._op_refusal("E_ENGINE", "REFUSED reassign: attempt names no program")
+    try:
+        if contract_mod.has_plan(rd):
+            _, _, cur_path = contract_mod.verify_plan_chain(prog, rd)
+            cur_bytes = contract_mod._read_regular_bytes(cur_path, "active plan contract.toml")
+        else:
+            cur_bytes = contract_mod._read_regular_bytes(
+                os.path.join(prog, "contract.toml"), "signed contract.toml")
+        cur_raw = tomllib.loads(cur_bytes.decode("utf-8"))
+        cur = contract_mod.load(prog, run_dir=rd)
+        _, seats, _ = team_mod.load(prog)
+    except (contract_mod.Void, team_mod.Void, OSError) as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED reassign: VOID {e}")
+    except (contract_mod.Finding, team_mod.Finding, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        return run_mod._op_refusal("E_ENGINE", f"REFUSED reassign: {e}")
+    trows = contract_mod.task_rows_for(cur, task)
+    if not trows:
+        return run_mod._op_refusal("E_ARG", f"REFUSED reassign: task {task!r} is no row of the contract")
+    seat_doc = seats.get(seat)
+    if seat_doc is None:
+        return run_mod._op_refusal("E_ARG", f"REFUSED reassign: seat {seat!r} isn't on the team")
+    if seat_doc.get("human") is True:
+        return run_mod._op_refusal(
+            "E_LINT", f"REFUSED reassign: seat {seat!r} is a human seat; work rows go to worker seats")
+    ids = {t["id"] for t in trows}
+    old_seats = {rid: (cur["by_id"].get(rid) or {}).get("seat") for rid in ids}
+    raw_rows = [{**r, "seat": seat} if isinstance(r, dict) and r.get("id") in ids else r
+                for r in cur_raw.get("row", [])]
+    if all(old_seats.get(rid) == seat for rid in ids):
+        return run_mod._op_refusal(
+            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")
+    # the pipeline's other guards run as plan.set's; the pair of the new seat and the
+    # kept reviewer is judged by the law a new row's pair obeys (a new pair)
+    return _apply_plan_rows(rd, prog, "reassign", raw_rows, pair_new=True)
 
 
 def _ctl_task_skip(rd, run_name, act, prog):
@@ -827,6 +888,29 @@ VERBS = {
         never="erase a red verdict or a non-goal, or postpone a must task: the task's rows keep every result "
               "and the verdict stands red in the receipts, the gate and the report",
         call=_ctl_task_defer),
+    "spawn": Verb(
+        "spawn", {"task": Arg("id")},
+        bound="one ready task of the run's contract (or one it may lift the deferral of), inside "
+              "team.toml's max_parallel ceiling; the dispatch itself is the next tick's, as every "
+              "dispatch is (run.py _drive under the run's lock)",
+        never="choose or change the reviewer (a request that names one is E_REVIEWER); dispatch past "
+              "the concurrency ceiling (E_CEILING, naming it); dispatch a passed task",
+        call=_ctl_spawn),
+    "reassign": Verb(
+        "reassign", {"task": Arg("id"), "seat": Arg("id")},
+        bound="one task's rows move to another worker seat on the team, through the locked plan pipeline "
+              "(a hash-chained version); the reviewer stays and the new seat/reviewer pair obeys the "
+              "cross-family and reviewer-seat law a new row's pair does",
+        never="choose or change the reviewer (a request that names one is E_REVIEWER), move a green-reviewed "
+              "row (E_APPEND_ONLY), assign work to a human seat, or alter any other key of the row",
+        call=_ctl_reassign),
+    "rebudget": Verb(
+        "rebudget", {"seat": Arg("id"), "usd": Arg("num")},
+        bound="an allocation at or below the seat's own usd ceiling in team.toml (until C2's purse "
+              "holds the ceilings); never above it",
+        never="raise a ceiling: a raise refuses with E_CEILING naming the ceiling, and a ceiling "
+              "that does not exist is named, never invented",
+        call=_ctl_rebudget),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
@@ -2499,6 +2583,165 @@ def selftest():
         check("task hold: skipped -- the feature moved to t1" in pack_txt
               and f"receipt {sk[0]['receipt']}" in pack_txt,
               f"C4 the reviewer's pack shows the hold: {pack_txt[-200:]!r}")
+
+        # C5 spawn and reassign (ruling 8): spawn dispatches inside max_parallel and changes
+        # no row; a reviewer named on either is E_REVIEWER; reassign moves the row's seat
+        # and nothing else, through the same locked pipeline as plan.set (a chained version,
+        # the green-reviewed row protected, no human seat, the new pair judged cross-family)
+        team_c5 = (
+            'schema = 1\nname = "tc5"\nmax_parallel = 1\n'
+            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+            '[seat.w2]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+            '[seat.w3]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+            '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            '[seat.r_oa]\nrole = "roles/r.md"\nadapter = "codex"\n'
+            '[seat.r_cl]\nrole = "roles/r.md"\nadapter = "claude-code"\n'
+            f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+        )
+        ct_c5 = ('schema = 2\n'
+                 '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+                 '[[row]]\nid = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/b.py"\n'
+                 '[[row]]\nid = "tmove"\nstage = "s"\ndesc = "moves between seats"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/c.py"\n'
+                 '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["tfree", "tmove"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
+        prog_c5 = spawn_mod._program(home, "ctlc5", team_body=team_c5, contract_body=ct_c5)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_c5, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_c5, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_c5 = _fixture_run(prog_c5, "c5-spawn")
+        # a ledger with one open reservation: the ceiling of 1 is full
+        open(os.path.join(rd_c5, "ledger.tsv"), "a").write(
+            "w-live\tw\tt1\t0.1000\topen\t2026-11-30T00:00:02Z\n")
+        ans = _ask(Door(_op_attempt(rd_c5)), {"verb": "spawn", "task": "tfree"})
+        check(refused(ans, "E_CEILING") and "max_parallel 1" in ans["result"]
+              and "w-live" in ans["result"] and "1 open" in ans["result"],
+              f"C5 spawn past the concurrency ceiling is E_CEILING naming it: {_brief(ans)}")
+        os.replace(os.path.join(rd_c5, "ledger.tsv"), os.path.join(rd_c5, "ledger.tsv.hold"))
+        os.remove(os.path.join(rd_c5, "ledger.tsv.hold"))
+        open(os.path.join(rd_c5, "ledger.tsv"), "w").write(
+            "w-1\tw\tt1\t0.0100\tsettled\t2026-11-30T00:00:00Z\n")
+        ans = _ask(Door(_op_attempt(rd_c5)), {"verb": "spawn", "task": "tfree"})
+        check(ran(ans, "spawn tfree: queued for the next tick") and "1/1 open" in ans["result"]
+              and any(e["kind"] == "spawn" and e.get("task") == "tfree" for e in events(rd_c5))
+              and contract_mod.has_plan(rd_c5) is False,
+              f"C5 spawn inside the ceiling readies the task and changes no row: {_brief(ans)}")
+        ans = _ask(Door(_op_attempt(rd_c5)), {"verb": "spawn", "task": "t1"})
+        check(refused(ans, "E_ENGINE") and "escalated" in ans["result"],
+              f"C5 spawn of a task the ladder does not dispatch is refused by state: {_brief(ans)}")
+        # a reviewer named on either spawn or reassign is E_REVIEWER, by name
+        for req in ({"verb": "spawn", "task": "tfree", "reviewer": "friendlier"},
+                    {"verb": "reassign", "task": "tmove", "seat": "w2", "reviewer": "friendlier"}):
+            ans = _ask(Door(_op_attempt(rd_c5)), req)
+            check(refused(ans, "E_REVIEWER") and "the reviewer is the contract's" in ans["result"],
+                  f"C5 {req['verb']} naming a reviewer is E_REVIEWER: {_brief(ans)}")
+        # reassign moves the row's seat, keeps its reviewer, and chains a version
+        before = contract_mod.load(prog_c5, run_dir=rd_c5)["by_id"]["tmove"]
+        ans = _ask(Door(_op_attempt(rd_c5)), {"verb": "reassign", "task": "tmove", "seat": "w2"})
+        after = contract_mod.load(prog_c5, run_dir=rd_c5)["by_id"]["tmove"]
+        ver_c5, _, _ = contract_mod.verify_plan_chain(prog_c5, rd_c5)
+        tsv_c5 = open(os.path.join(rd_c5, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans, "reassign: v0001") and ver_c5 == 1 and tsv_c5[0].split("\t")[2] == "reassign"
+              and after["seat"] == "w2" and after["reviewer"] == before["reviewer"] == "r"
+              and {k: v for k, v in after.items() if k != "seat"} == {k: v for k, v in before.items() if k != "seat"},
+              f"C5 reassign moves the seat and nothing else, keeping the reviewer: {_brief(ans)}")
+        # a row on a task that holds a green review cannot be moved (E_APPEND_ONLY)
+        rd_c5g = _fixture_run(prog_c5, "c5-green", green_review=True)
+        ans = _ask(Door(_op_attempt(rd_c5g)), {"verb": "reassign", "task": "t1", "seat": "w2"})
+        check(refused(ans, "E_APPEND_ONLY") and contract_mod.has_plan(rd_c5g) is False,
+              f"C5 reassign of a green-reviewed row is E_APPEND_ONLY and lands nothing: {_brief(ans)}")
+        # a human seat refuses (E_LINT), an unknown seat and a task that is no row refuse (E_ARG)
+        team_c5h = team_c5.replace('[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n',
+                                   '[seat.own]\nhuman = true\n[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
+        prog_c5h = spawn_mod._program(home, "ctlc5h", team_body=team_c5h, contract_body=ct_c5)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_c5h, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_c5h, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_c5h = _fixture_run(prog_c5h, "c5-human")
+        ans = _ask(Door(_op_attempt(rd_c5h)), {"verb": "reassign", "task": "tmove", "seat": "own"})
+        check(refused(ans, "E_LINT") and "human seat" in ans["result"],
+              f"C5 reassign onto a human seat is E_LINT: {_brief(ans)}")
+        for req, code, needle in (
+                ({"verb": "reassign", "task": "tmove", "seat": "ghost"}, "E_ARG", "isn't on the team"),
+                ({"verb": "reassign", "task": "nosuch", "seat": "w2"}, "E_ARG", "no row of the contract"),
+                ({"verb": "reassign", "task": "tmove", "seat": "w"}, "E_ARG", "already sits on seat")):
+            ans = _ask(Door(_op_attempt(rd_c5h)), req)
+            check(refused(ans, code) and needle in ans["result"],
+                  f"C5 reassign refuses {needle}: {_brief(ans)}")
+        # the new pair: the moved row on a codex seat keeps claude-code's reviewer (cross
+        # family, an existing reviewer not re-judged); the same-family pair refuses
+        ct_c5p = ct_c5.replace('reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/c.py"',
+                               'reviewer = "r_cl"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/c.py"')
+        team_c5p = team_c5.replace('[seat.w2]\nrole = "roles/w.md"\nadapter = "stub"\n',
+                                   '[seat.w2]\nrole = "roles/w.md"\nadapter = "codex"\n')
+        team_c5p = team_c5p.replace('[seat.w3]\nrole = "roles/w.md"\nadapter = "stub"\n',
+                                    '[seat.w3]\nrole = "roles/w.md"\nadapter = "claude-code"\n')
+        prog_c5p = spawn_mod._program(home, "ctlc5p", team_body=team_c5p, contract_body=ct_c5p)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_c5p, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_c5p, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_c5p = _fixture_run(prog_c5p, "c5-pair")
+        ans = _ask(Door(_op_attempt(rd_c5p)), {"verb": "reassign", "task": "tmove", "seat": "w2"})
+        moved_p = contract_mod.load(prog_c5p, run_dir=rd_c5p)["by_id"]["tmove"]
+        check(ran(ans, "reassign: v0001") and moved_p["seat"] == "w2" and moved_p["reviewer"] == "r_cl",
+              f"C5 the new pair (codex seat, claude-code reviewer) obeys the cross-family law: {_brief(ans)}")
+        rd_c5s = _fixture_run(prog_c5p, "c5-same")
+        ans = _ask(Door(_op_attempt(rd_c5s)), {"verb": "reassign", "task": "tmove", "seat": "w3"})
+        check(refused(ans, "E_REVIEWER") and "share a model family" in ans["result"]
+              and contract_mod.has_plan(rd_c5s) is False,
+              f"C5 a moved row whose new pair shares a model family is E_REVIEWER: {_brief(ans)}")
+
+        # C6 rebudget (ruling 9): an allocation at or below the seat's own usd ceiling in
+        # team.toml lands; a raise refuses with E_CEILING naming the ceiling; a seat whose
+        # budget holds no usd ceiling is refused, named (the purse, C2, does not exist yet)
+        rd_c6 = _fixture_run(prog, "c6-rebudget")
+        d_c6 = Door(_op_attempt(rd_c6))
+        ans = _ask(d_c6, {"verb": "rebudget", "seat": OP_SEAT, "usd": "4.5"})
+        check(ran(ans, f"rebudget {OP_SEAT}: 4.5 of 6.0 usd allocated")
+              and any(e["kind"] == "rebudget" and e.get("seat") == OP_SEAT for e in events(rd_c6)),
+              f"C6 rebudget inside the ceiling lands and is an event: {_brief(ans)}")
+        for req, needle in (({"verb": "rebudget", "seat": OP_SEAT, "usd": "6.5"},
+                             "above seat 'op''s ceiling of 6.0 usd".replace("''", "'")),
+                            ({"verb": "rebudget", "seat": OP_SEAT, "usd": "1000000"},
+                             "ceiling of 6.0 usd")):
+            ans = _ask(d_c6, req)
+            check(refused(ans, "E_CEILING") and needle in ans["result"],
+                  f"C6 rebudget's raise is E_CEILING naming the ceiling: {_brief(ans)}")
+        ans = _ask(d_c6, {"verb": "rebudget", "seat": "w", "usd": "1"})
+        check(refused(ans, "E_CEILING") and "no usd ceiling" in ans["result"]
+              and "purse" in ans["result"],
+              f"C6 a seat with no ceiling in team.toml is refused and named, never given a number: {_brief(ans)}")
+        ans = _ask(d_c6, {"verb": "rebudget", "seat": "ghost", "usd": "1"})
+        check(refused(ans, "E_ARG") and "isn't on the team" in ans["result"],
+              f"C6 rebudget of a seat not on the team is E_ARG: {_brief(ans)}")
+        for bad in ("6.5e1", "-1", "lots", "1.2.3"):
+            ans = _ask(Door(_op_attempt(rd_c6)), {"verb": "rebudget", "seat": OP_SEAT, "usd": bad})
+            check(refused(ans, "E_ARG") and "must be a number" in ans["result"],
+                  f"C6 rebudget refuses usd {bad!r} as no number: {_brief(ans)}")
+        # a team whose max_parallel is absent: spawn names the ceiling it lacks, no number
+        team_c6n = ('schema = 1\nname = "tc6n"\n'
+                    '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                    '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+                    f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n')
+        prog_c6n = spawn_mod._program(home, "ctlc6n", team_body=team_c6n, contract_body=ct_c5)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_c6n, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_c6n, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_c6n = _fixture_run(prog_c6n, "c6-noceil")
+        ans = _ask(Door(_op_attempt(rd_c6n)), {"verb": "spawn", "task": "tfree"})
+        check(refused(ans, "E_CEILING") and "no max_parallel" in ans["result"]
+              and "does not exist yet" in ans["result"],
+              f"C6 spawn with no max_parallel names the ceiling it lacks: {_brief(ans)}")
 
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")

@@ -465,6 +465,99 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     return f"{verb} {task}: {'skipped' if verb == 'task.skip' else 'deferred'} with its reason"
 
 
+def _open_reservations(rd):
+    """The run's open ledger rows: (attempt id, seat, task)."""
+    return [(r[0], r[1], r[2]) for r in read_ledger(rd) if r[4] == "open"]
+
+
+def concurrency_ceiling(doc):
+    """The concurrency ceiling `spawn` and `rebudget` are bounded by, or (None, why)
+    when the program holds none. Until the purse (C2) the ceiling is team.toml's
+    max_parallel (the engine's default of 1 when it is absent, spawn._reserve_locked's
+    own law); a charter [purse].concurrency is C2's to enforce, and this verb names
+    the ceiling it reads rather than inventing one."""
+    v = doc.get("max_parallel") if isinstance(doc, dict) else None
+    if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+        return None, ("team.toml holds no max_parallel (the concurrency ceiling this verb is bounded "
+                      "by); it does not exist yet, so nothing is dispatched: the owner adds it to team.toml")
+    return v, None
+
+
+def spawn_task(rd, run_name, verb, task, prog):
+    """`spawn` (ruling 8): dispatch a task inside the concurrency ceiling, or lift
+    its deferral. It changes no row: the task is the contract's. A ceiling that does
+    not exist refuses with E_CEILING and names it; a task that is not the contract's
+    is E_ARG; a task that is not ready (or deferred) has nothing to dispatch."""
+    if verb != "spawn":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+        team_doc, _seats, _ = spawn_mod.load_team(prog)
+    except (contract_mod.Finding, contract_mod.Void, spawn_mod.Refused, spawn_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
+    if not contract_mod.task_rows_for(ct, task):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    ceiling, why = concurrency_ceiling(team_doc)
+    if ceiling is None:
+        return _op_refusal("E_CEILING", f"REFUSED {verb}: {why}")
+    states = {t["task"]: t for t in task_states(prog, rd)}
+    t = states.get(task)
+    if t is None:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no task of this run")
+    if t["state"] == "passed":
+        return _op_refusal("E_ENGINE", f"REFUSED {verb} {task}: the task already passed; nothing to dispatch")
+    deferral = skip_state_of(rd, task)
+    if t["state"] not in ("ready", "deferred") and not (deferral and deferral["state"] == "deferred"):
+        return _op_refusal(
+            "E_ENGINE", f"REFUSED {verb} {task}: the task is {t['state']}, which a spawn does not dispatch "
+                        "(it dispatches a ready task, or lifts a deferral)")
+    open_now = _open_reservations(rd)
+    if len(open_now) >= ceiling:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "
+                         f"({', '.join(a for a, _, _ in open_now)})")
+    # the dispatch happens on the next tick, as every dispatch does (the ladder under
+    # the run's lock, run.py _drive): spawn readies the task and records the request
+    if deferral and deferral["state"] == "deferred":
+        with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
+            f.write("\t".join(["spawn", task, "dispatched", "op",
+                               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-"]) + "\n")
+    log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
+    return (f"{verb} {task}: queued for the next tick (seat {t['seat']}, "
+            f"{len(open_now) + 1}/{ceiling} open)")
+
+
+def rebudget(rd, run_name, verb, seat, usd, prog):
+    """`rebudget` (ruling 9): move allocation between seats and tasks inside the
+    ceilings. Until the purse (C2) the ceilings are team.toml's: a seat's allocation
+    cannot go above the ceiling the seat's own budget holds in team.toml, and an
+    allocation above it refuses with E_CEILING naming the ceiling. No ceiling the
+    verb needs exists yet -> E_CEILING naming it; no number is invented."""
+    if verb != "rebudget":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    try:
+        team_doc, seats, _ = spawn_mod.load_team(prog)
+    except (spawn_mod.Refused, spawn_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the team does not load: {e}")
+    del team_doc
+    s = seats.get(seat)
+    if s is None:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: seat {seat!r} isn't on the team")
+    ceiling = ((s.get("budget") or {}).get("usd"))
+    if ceiling is None:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml's "
+                         "budget; C2's purse is the ceiling once it exists, and this verb "
+                         "invents no number")
+    if usd > ceiling:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb}: {usd} usd is above seat {seat!r}'s ceiling of "
+                         f"{ceiling} usd in team.toml; a raise is the owner's (no verb raises a ceiling)")
+    log_event(rd, "rebudget", seat=seat, usd=usd, ceiling=ceiling)
+    return f"{verb} {seat}: {usd} of {ceiling} usd allocated (inside the signed ceiling)"
+
+
 # --- task states (computed, never stored) ----------------------------------------------
 
 
