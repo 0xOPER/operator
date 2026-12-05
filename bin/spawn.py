@@ -3966,7 +3966,20 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             on_subprocess = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
                              and head.value.id == "subprocess")
             on_sh = isinstance(head, ast.Name) and head.id == "sh" and bool(args)
-            if not (helper or on_subprocess or on_sh):
+            on_rwg = ((isinstance(head, ast.Name) and head.id == "run_with_git")
+                      or (isinstance(head, ast.Attribute) and head.attr == "run_with_git"))
+            if not (helper or on_subprocess or on_sh or on_rwg):
+                on_os = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
+                         and head.value.id == "os")
+                if not on_os:
+                    cands = ([args[0]] if args else []) + [
+                        kw.value for kw in call.keywords if kw.arg in ("argv", "args")]
+                    if any(isinstance(v, (ast.List, ast.Tuple)) and v.elts
+                           and isinstance(v.elts[0], ast.Constant)
+                           and isinstance(v.elts[0].value, str)
+                           and os.path.basename(v.elts[0].value) == "git"
+                           for v in cands):
+                        out.append((f"{fn.name}:{ast.unparse(head)}", call.lineno))
                 continue
             if helper:
                 if fn.name not in allowed:
@@ -5676,13 +5689,41 @@ def selftest():
                  "def f(repo):\n"
                  "    __import__('os').system('git status')\n",
                  set(), ()),
+                ("32_undeclared_git_wrapper",
+                 "def _import_gate(repo, parent):\n"
+                 "    wrap_git(['git', '-C', parent, 'status'])\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("33_undeclared_git_kwarg",
+                 "def fine(repo):\n"
+                 "    mod.wrap(argv=('/usr/bin/git', '-C', repo, 'status'))\n",
+                 {"fine"}, ()),
+                ("34_run_with_git_stray",
+                 "def _import_gate(attempt, parent):\n"
+                 "    run_with_git(['git', '-C', attempt, 'status'], env=engine_env())\n",
+                 {"_import_gate"}, ("_import_gate",)),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(git_calls_outside(
+                "def fine(repo):\n"
+                "    wrap_git(['git', '-C', repo, 'status'])\n"
+                "    mod.wrap(args=('/usr/bin/git', 'status'))\n",
+                {"fine"}, ()) == [("fine:wrap_git", 2), ("fine:mod.wrap", 3)]
+                and not git_calls_outside(
+                    "def _import_gate(parent):\n"
+                    "    run_with_git(['git', '-C', parent, 'status'], env=engine_env())\n"
+                    "    jail.run_with_git(['git', '-C', parent, 'status'], env=engine_env())\n",
+                    {"_import_gate"}, ("_import_gate",))
+                and git_calls_outside(
+                    "def leak(repo):\n    jail.run_with_git(['git', '-C', repo, 'status'])\n",
+                    set(), ()) == [("leak", 2)],
+                "G-git4 names undeclared literal-git wrappers and keeps run_with_git readable")
             check(all(git_calls_outside(src_b, set(), ()) for src_b in (
                 "import asyncio\ndef supervise(repo):\n    asyncio.create_subprocess_shell('git status')\n",
                 "import pty\ndef supervise(repo):\n    pty.spawn(['git', 'status'])\n",
+                "import pty\ndef f():\n    pty.spawn(['/bin/sh'])\n",
+                "def f():\n    import subprocess as _s\n    _s.run(['ls'])\n",
                 "import importlib\ndef supervise(repo):\n    importlib.import_module('os').system('git status')\n",
                 "def supervise(repo):\n    __import__('subprocess').run(['git', 'status'])\n",
                 "import importlib\ndef f(mod):\n    importlib.import_module(mod)\n",

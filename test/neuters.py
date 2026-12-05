@@ -5619,4 +5619,12 @@ NEUTERS = [
      '            if in_subtree(r, (c,)):',
      '        for r in ():\n'
      '            if in_subtree(r, (c,)):'),
+    # scanner-2 item 2 (M2-F36): undeclared literal-git wrappers and readable run_with_git
+    ("SP-git-undeclared-wrapper", SP,
+     '                if not on_os:\n',
+     '                if False:\n'),
+    ("SP-git-run-with-git", SP,
+     '            if not (helper or on_subprocess or on_sh or on_rwg):\n',
+     '            if on_rwg:\n                continue\n'
+     '            if not (helper or on_subprocess or on_sh):\n'),
 ]
