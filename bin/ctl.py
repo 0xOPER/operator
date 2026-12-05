@@ -3569,7 +3569,7 @@ def first_level():
         got9 = reach_mod.logged(LABEL)[n0_9:]
         st9 = {t["task"]: t["state"] for t in run_mod.task_states(prog9, rd9)}
         check(len(got9) == 5 and [r["verb"] for r in got9] == ["task.skip"] * 4 + ["task.defer"]
-              and [r.get("code") for r in got9] == ["E_ARG", "E_MUST", "OK", None, "E_MUST"]
+              and [r.get("code") for r in got9] == ["E_ARG", "E_MUST", None, "OK", "E_MUST"]
               and st9["tfree"] == "skipped",
               f"FL9 one row per request, and the task_states show the skip: "
               f"{[(r['verb'], r.get('code')) for r in got9]} {st9}")
