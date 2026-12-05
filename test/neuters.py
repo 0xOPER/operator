@@ -5480,4 +5480,13 @@ NEUTERS = [
      '            if (isinstance(doc, dict) and doc.get("prefix") == p\n'
      '                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):',
      '            if isinstance(doc, dict) and doc.get("prefix") == p:'),
+    # question 3: one path law for every host mount -- mount_refusal asks
+    # _credential_home_link_refusal too, and 1-arg mount_refusal(host) asks
+    # extra_roots() by default (arm V20o)
+    ("EN-mount-cred-home-link", EN,
+     '    return room_refusal(host) or _credential_home_link_refusal(host, homes)\n',
+     '    return room_refusal(host)\n'),
+    ("EN-mount-default-roots", EN,
+     '    if roots is None:\n        roots = extra_roots()\n',
+     '    if roots is None:\n        roots = ()\n'),
 ]
