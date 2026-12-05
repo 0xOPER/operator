@@ -5487,4 +5487,13 @@ NEUTERS = [
      '    if (green is False and type(rc) is int and rc != 0\n'
      '            and not _twin_unmeasured(rc)):',
      '    if green is False and type(rc) is int and rc != 0:', 'test/evidence-check.py'),
+    # M2-F34: a directory ABOVE a room root binds the rooms with it. One law in
+    # room_refusal serves every caller: the mount and read laws, the seat's ro
+    # path, and spawn's CLI prefix (arm V22e scripts TMPDIR outside the system
+    # trees and asks each)
+    ('EN-room-ancestor', EN,
+     '        for r in mine:\n'
+     '            if in_subtree(r, (c,)):',
+     '        for r in ():\n'
+     '            if in_subtree(r, (c,)):'),
 ]
