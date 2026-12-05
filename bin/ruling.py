@@ -866,7 +866,7 @@ def selftest():
     retired = os.path.join(home, "signers", "retired")
     os.makedirs(retired, exist_ok=True)
     _shutil.copy(k1 + ".pub", os.path.join(retired, fp1.replace("/", "_") + ".pub"))
-    now = _dt.datetime.utcnow()
+    now = _dt.datetime.now(_dt.timezone.utc)
     with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
         f.write(f"{fp1}\t2020-01-01T00:00:00Z\t"
                 f"{(now + _dt.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')}\n")
