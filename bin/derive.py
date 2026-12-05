@@ -59,6 +59,8 @@ import tomllib
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+from jail import run_with_git  # noqa: E402
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 
 PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "conftest.py")
@@ -98,11 +100,15 @@ def git_env(commit=False):
 
 def sh(argv, cwd=None):
     env = git_env() if argv and os.path.basename(argv[0]) == "git" else None
+    if env is not None:
+        return run_with_git(argv, vclass=Void, capture_output=True, text=True, cwd=cwd,
+                            stdin=subprocess.DEVNULL, env=env)
     return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL, env=env)
 
 
 def _git(repo, *args, binary=False):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])} refused in {repo}: "
                    f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -355,7 +361,8 @@ def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
     env = git_env(commit=True)
 
     def git(*args, stdin=None):
-        r = subprocess.run(["git", "-C", clone, *args], input=stdin, capture_output=True, env=env)
+        r = run_with_git(["git", "-C", clone, *args], vclass=Void, input=stdin,
+                         capture_output=True, env=env)
         if r.returncode != 0:
             raise Void(f"git {' '.join(args[:2])} failed on the hollow twin: "
                        f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")

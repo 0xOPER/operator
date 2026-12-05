@@ -39,6 +39,8 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+from jail import run_with_git  # noqa: E402
 
 CLOSURE_SCHEMA = 1
 ENVELOPE_SCHEMA = 1
@@ -75,8 +77,11 @@ def git_env(commit=False):
 
 
 def sh(argv, **kw):
-    if argv and os.path.basename(argv[0]) == "git" and "env" not in kw:
-        kw["env"] = git_env()
+    if argv and os.path.basename(argv[0]) == "git":
+        if "env" not in kw:
+            kw["env"] = git_env()
+        return run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, **kw)
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
@@ -863,7 +868,7 @@ def selftest():
     retired = os.path.join(home, "signers", "retired")
     os.makedirs(retired, exist_ok=True)
     _shutil.copy(k1 + ".pub", os.path.join(retired, fp1.replace("/", "_") + ".pub"))
-    now = _dt.datetime.utcnow()
+    now = _dt.datetime.now(_dt.timezone.utc)
     with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
         f.write(f"{fp1}\t2020-01-01T00:00:00Z\t"
                 f"{(now + _dt.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')}\n")

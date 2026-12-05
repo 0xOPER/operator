@@ -8,6 +8,11 @@ The default test is the tool's own --selftest. The old text must appear exactly 
 # arm can see clearenv's break anymore, and the row survived the full ratchet. The flag
 # stays in jail.py as defense-in-depth; SP-pid1-environ pins the law.
 #
+# Deleted 2026-12-05 (hygiene H2c item 3): RN-human-by-run -- the metrics' own run-binding
+# check. The metrics now verify every ruling through ruling.verify_one, which refuses a
+# ruling bound to another run itself (`--run-binding` law), so no mutant of the outer
+# check can be seen; RN-human-by-stamp and the forged-ruling arm pin the law it stood for.
+#
 # Deleted 2026-12-01 (the proxy's second package, the M2 verification's F23): EP-hello-sni --
 # a server name's length against its extension. With the list's own length checked against
 # the extension (EP-hello-listlen) and against the entry (EP-hello-entrylen), the guard could
@@ -105,10 +110,10 @@ NEUTERS = [
     ("CL-badverb", CL, "| sed 's/^# \\{0,1\\}//' >&2; exit 2 ;;", "| sed 's/^# \\{0,1\\}//' >&2; exit 0 ;;"),
     ("CL-rowenv", CL, '''ID="$1" awk -F'\\t' '$2==ENVIRON["ID"]{print; exit}' "$LOG"''', '''awk -F'\\t' -v id="$1" '$2==id{print; exit}' "$LOG"'''),
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
-    ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
+    ("CL-unterm", CL, '''if [ -s "$LOG" ] && _unterminated "$LOG"; then''', "if false; then"),
     ("CL-newline-under-lock", CL,
      '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
-  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
+  if [ -s "$LOG" ] && _unterminated "$LOG"; then''',
      '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
     :; fi
   if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
@@ -120,7 +125,7 @@ NEUTERS = [
      'exec 9>&-; return 3; fi',
      'return 3; fi'),
     ("CL-unterm-precheck", CL,
-     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\
+     '''  [ -s "$LOG" ] && _unterminated "$LOG" \\
     && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }''',
      '  :'),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
@@ -2530,7 +2535,7 @@ NEUTERS = [
      '    if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):',
      '    if False:'),
     ('RC-netallow-row', RC,
-     '    if call_id:',
+     '    if call_id and r.returncode == 0:',
      '    if True:'),
     ('EN-reach-dot', 'bin/environment.py',
      'HOST_RE = re.compile(r"^\\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")',
@@ -3722,16 +3727,13 @@ NEUTERS = [
      '            if when and ruling_mod.in_retired_window(when, d0, d1):',
      '            if when and d0 <= when <= d1:'),
     ('RN-row-ruling-run', RN,
-     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
-     '                ruling_mod.verify_one(prog, fn, doc)'),
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
+     '            ruling_mod.verify_one(prog, name, doc)'),
     # a human row/stage ruling is this run's by its BINDING first, its stamp only when
     # unbound (the M3 verification's F31): one arm for the binding, one for the grace
-    ('RN-human-by-run', RN,
-     '                    if bound == run_name:',
-     '                    if True:'),
     ('RN-human-by-stamp', RN,
-     '                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:',
-     '                    if ts_signed >= int(started):'),
+     '                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:',
+     '                    if False:'),
     ('CT-closure-run', CT,
      '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),
@@ -3822,17 +3824,16 @@ NEUTERS = [
     # on disk is verified with ruling.verify_one over the base it closed over, what does
     # not verify is dropped and named, and a ruling row is counted once
     ('RN-human-verify', RN,
-     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
-     '                pass'),
-    ('RN-digest-human', RN,
-     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
-     '            failed.append((fn, str(e)))\n'
-     '            continue',
-     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            pass'),
+    ('RN-digest-human', RN,
+     '    except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '        return str(e)',
+     '    except (ruling_mod.Refused, ruling_mod.Void):\n'
+     '        return None'),
     ('RN-human-shape', RN,
-     '            if "sig" not in doc or "closure_bytes" not in doc:',
-     '            if False:'),
+     '    if "sig" not in doc or "closure_bytes" not in doc:',
+     '    if False:'),
     ('CT-mix-human-once', CT,
      '                if signed is None or row["id"] in signed:\n                    counts["human"] += 1',
      '                if signed is None or row["id"] in signed:\n                    counts["human"] += 2',
@@ -5233,8 +5234,8 @@ NEUTERS = [
      '    if call_id:\n        return call_id\n'
      '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")'),
     ("RC-record-id", RC,
-     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id',
-     '    call_id = r.stdout.strip()\n    if r.returncode == 0 and call_id:\n        return call_id'),
+     '    if call_id and r.returncode == 0:\n        return call_id',
+     '    if call_id:\n        return call_id'),
     # item 3: call-log record closes fd 9 on write failure alone (arm L2c)
     ("CL-close-fd9-writefail", CL,
      '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }',
@@ -5245,8 +5246,8 @@ NEUTERS = [
      '    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow',
      '    file_flags = os.O_WRONLY | os.O_TRUNC | os.O_CREAT | nofollow'),
     ("CT-runfile-nofollow", CT,
-     '    nofollow = getattr(os, "O_NOFOLLOW", 0)',
-     '    nofollow = 0'),
+     '    nofollow = getattr(os, "O_NOFOLLOW", 0)\n    dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow',
+     '    nofollow = 0\n    dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow'),
     ("CT-runfile-rundir", CT,
      '    d = os.path.join(run_dir, "checks") if run_dir else os.path.join(prog, "runs")',
      '    d = os.path.join(prog, "runs")'),
@@ -5556,4 +5557,48 @@ NEUTERS = [
      '                _b64a.hexlify(cred.encode()).decode().upper()):',
      '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
      '                _b64a.hexlify(cred.encode()).decode()):'),
+    # hygiene H2c item 1: the last-byte check reads a NUL as unterminated, once per check
+    ("CL-unterm-nul-precheck", CL,
+     '''  [ -s "$LOG" ] && _unterminated "$LOG" \\''',
+     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\'''),
+    ("CL-unterm-nul", CL,
+     '  if [ -s "$LOG" ] && _unterminated "$LOG"; then',
+     '  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then'),
+    # hygiene H2c item 2: a declaration its own recorded command could not record
+    ("RC-store-cmd-rc", RC,
+     '    rollback()\n    if call_id:',
+     '    if call_id:'),
+    # hygiene H2c item 3: a ruling counts in the autonomy metrics only where it verifies
+    ("RN-human-verifies", RN,
+     '                if why is not None:',
+     '                if False:'),
+    # hygiene H2c item 4: team.py and wire.py run host git under the engine's environment
+    ("TM-git-env-scrub", TM,
+     '    return _jail_mod().engine_env(commit)',
+     '    return dict(os.environ)'),
+    ("WR-git-env-scrub", WR,
+     '    env = _jail.engine_env(commit=True)\n    if key:',
+     '    env = dict(os.environ)\n    if key:'),
+    # hygiene H2c item 5: the advance lock and the setup egress log open without a link
+    ("CT-adv-lock-nofollow", CT,
+     '                       os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)',
+     '                       os.O_WRONLY | os.O_CREAT | cloexec, 0o600)'),
+    ("CT-egress-log-nofollow", CT,
+     '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600)',
+     '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)'),
+    # hygiene H2c item 6: the front door probes git on the engine's PATH, and a
+    # missing engine git is a Void naming the fix
+    ("CK-git-engine-path", "bin/check.py",
+     '    path, ver = probe_binary("git", path_env=ENGINE_PATH)',
+     '    path, ver = probe_binary("git")'),
+    ("CT-git-missing-void", CT,
+     '        return run_with_git(argv, vclass=Void, capture_output=True, text=True,\n'
+     '                            stdin=subprocess.DEVNULL, **kw)',
+     '        return subprocess.run(argv, capture_output=True, text=True,\n'
+     '                             stdin=subprocess.DEVNULL, **kw)'),
+    # hygiene H2c item 8: the brief's refused hosts follow the ledger, not an mtime
+    ("RN-refused-ledger-order", RN,
+     '            rows.append(((1, order.get(name, 0), name) if name in order else (0, 0, name),\n'
+     '                         seat, counts))',
+     '            rows.append((os.path.getmtime(adir), seat, counts))'),
 ]

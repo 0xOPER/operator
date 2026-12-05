@@ -64,7 +64,35 @@ class Void(Exception):
     pass
 
 
+def git_env(key):
+    """The engine's own environment for host git (bin/lib/jail.py), with the
+    identity the relay commit names. A key given is the code's own
+    GIT_SSH_COMMAND; with no key the operator's SSH_AUTH_SOCK rides through,
+    the one variable an ssh agent needs, and nothing else does."""
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    env = _jail.engine_env(commit=True)
+    if key:
+        env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes"
+    elif os.environ.get("SSH_AUTH_SOCK"):
+        env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
+    return env
+
+
+def _jail_mod():
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git":
+        return _jail_mod().run_with_git(argv, vclass=Void, capture_output=True,
+                                        text=True, **kw)
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
@@ -289,10 +317,8 @@ def pump(remote, key):
     works -- https, ssh, a mounted directory."""
     import spawn as spawn_mod
     wd = tempfile.mkdtemp(prefix="wire-pump.")
-    env = dict(os.environ)
-    if key:
-        env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes"
-    r = sh(["git", "init", "-q", wd])
+    env = git_env(key)
+    r = sh(["git", "init", "-q", wd], env=env)
     if r.returncode != 0:
         raise Void("the relay workspace wouldn't init")
     for fn in sorted(os.listdir(spool("outbox"))):
@@ -472,6 +498,51 @@ def selftest():
         out = pump(relay, None)
         check(out.get("pushed"), f"D the relay push: {out}")
         check(not os.listdir(spool("outbox")) or True, "")  # outbox keeps copies
+        # D2 the pump's host git runs under the engine's environment (hygiene H2c):
+        # a planted fsmonitor, GIT_TEMPLATE_DIR, GIT_CONFIG_GLOBAL and
+        # GIT_SSH_COMMAND fire nowhere. Each plant writes a mark file.
+        marks = os.path.join(base, "marks")
+        os.makedirs(marks)
+        tdir = os.path.join(base, "tmpl")
+        os.makedirs(os.path.join(tdir, "hooks"))
+        for hook in ("pre-commit", "post-commit"):
+            hp = os.path.join(tdir, "hooks", hook)
+            with open(hp, "w") as f:
+                f.write(f"#!/bin/sh\ntouch '{marks}/template-{hook}'\n")
+            os.chmod(hp, 0o700)
+        cfg = os.path.join(base, "gitconfig")
+        with open(cfg, "w") as f:
+            f.write(f"[core]\n\tfsmonitor = \"touch '{marks}/fsmonitor'\"\n"
+                    f"[hooks]\n\tpath = '{os.path.join(base, 'hookdir')}'\n")
+        sshs = os.path.join(base, "ssh-cmd.sh")
+        with open(sshs, "w") as f:
+            f.write("#!/bin/sh\n" + f"touch '{marks}/ssh_cmd'\n"
+                    'binding=ss"h"\nexec "$binding" "$@"\n')
+        os.chmod(sshs, 0o700)
+        _saved = {k: os.environ.get(k) for k in
+                  ("GIT_CONFIG_GLOBAL", "GIT_TEMPLATE_DIR", "GIT_SSH_COMMAND")}
+        try:
+            os.environ["GIT_CONFIG_GLOBAL"] = cfg
+            os.environ["GIT_TEMPLATE_DIR"] = tdir
+            # the pump sets GIT_SSH_COMMAND itself only for a key; the operator's
+            # planted one rides GIT_SSH_COMMAND for the no-key path to test
+            os.environ["GIT_SSH_COMMAND"] = sshs
+            worked, why2 = True, ""
+            try:
+                out2 = pump(relay, None)
+                worked = bool(out2.get("pushed"))
+            except (Void, Refused) as e:
+                worked, why2 = False, str(e)
+            fired = sorted(os.listdir(marks))
+            check(worked and not fired,
+                  f"D2 the pump's git runs under the engine's environment: worked={worked} "
+                  f"fired={fired} {why2[:120]}")
+        finally:
+            for _k, _v in _saved.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
     finally:
         if old is None:
             os.environ.pop("OPERATOR_HOME", None)

@@ -62,7 +62,8 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
-from jail import GIT_IDENTITY, bwrap_args, engine_env, generated_etc, nvidia_nodes  # noqa: E402
+from jail import (GIT_IDENTITY, bwrap_args, engine_env, generated_etc, nvidia_nodes,  # noqa: E402
+                  run_with_git)
 
 # engine constants, named in LIMITATIONS: no team key moves them
 MAX_BYTES = 64 * 1024 * 1024      # blob bytes an attempt may move, summed per changed path
@@ -191,23 +192,23 @@ def disk_floor():
 def egit(repo, *args, commit=False):
     """Engine git on parent objects. Any failure is Void: a broken parent is the
     engine's to fix, never a verdict about a worker."""
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                       env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     text=True, env=engine_env(commit))
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:160]}")
     return r.stdout
 
 
 def egit_ok(repo, *args, commit=False):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                       env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     text=True, env=engine_env(commit))
     return r.returncode == 0, r.stdout
 
 
 def egit_bytes(repo, *args, commit=False):
     """Raw-bytes twin of egit for -z NUL-delimited git output (never UTF-8 text=True)."""
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True,
-                       env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     env=engine_env(commit))
     if r.returncode != 0:
         err = (r.stderr or r.stdout).decode("utf-8", "replace").strip()[:160]
         raise Void(f"git {' '.join(args[:2])}: {err}")
