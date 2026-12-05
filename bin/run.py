@@ -381,6 +381,9 @@ def task_states(prog, rd):
     task rule), each with the state the ledger and the parent's refs compute."""
     doc, seats, contract = spawn_mod.load_team(prog)
     rows = contract[0]
+    if rd and os.path.lexists(os.path.join(rd, "plan")):
+        import contract as _ct_plan
+        rows = _ct_plan.load(prog, run_dir=rd)["rows"]
     tasks = {}
     for row in rows:
         key = (row.get("seat"), row.get("stage"), tuple(row.get("deps") or []))
@@ -432,7 +435,7 @@ def task_states(prog, rd):
                     try:
                         import review as review_mod
                         who = review_mod.reviewer_of(
-                            spawn_mod.meta_load(adir).get("prog"), tid)
+                            spawn_mod.meta_load(adir).get("prog"), tid, rd=rd)
                     except Exception:
                         who = None
                     st = "reviewing"
@@ -2050,7 +2053,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 continue
             # the reviewer: an adapter seat verdicts in its own turn; a human
             # seat's verdict waits (the promote gate refuses until it comes)
-            who = review_mod.reviewer_of(prog, task)
+            who = review_mod.reviewer_of(prog, task, rd=rd)
             if who and (seats.get(who) or {}).get("human") is True:
                 settle(rd, prog)
                 pack_p = review_mod.pack(adir)
@@ -2347,6 +2350,8 @@ def cmd_next(prog, run_name, as_json):
     # the pin's record of the derived rows' hollow twins rides the contract, so a
     # line that shows the evidence carries what the twin did (or that it did not run)
     ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(load_run(rd)))
+    if os.path.lexists(os.path.join(rd, "plan")):
+        ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(load_run(rd)))
     signed = None
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
@@ -2919,6 +2924,8 @@ def cmd_report(prog, run_name, as_json):
             _, seats, _ = spawn_mod.load_team(prog)
             # with the pin's record of the derived rows' hollow twins (see cmd_next)
             ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
+            if os.path.lexists(os.path.join(rd, "plan")):
+                ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
             # the evidence mix (docs/charter.md section 8): the label each row's

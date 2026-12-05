@@ -763,7 +763,12 @@ def compose_brief(attempt):
                               "a persona takes less")
             with open(rp, encoding="utf-8") as f:
                 parts.append(f"# persona: {meta['seat']}\n\n{f.read()}")
-        row = next((r for r in contract[0] if r.get("id") == (meta.get("task"))), None)
+        rd_p = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
+        rows_p = contract[0]
+        if os.path.lexists(os.path.join(rd_p, "plan")):
+            import contract as _ct_plan
+            rows_p = _ct_plan.load(meta["prog"], run_dir=rd_p)["rows"]
+        row = next((r for r in rows_p if r.get("id") == (meta.get("task"))), None)
         if row:
             parts.append(f"# row {row.get('id')}\n\ndesc: {row.get('desc', '')}")
         # the memory snapshot rides the brief: the seat's self notes and the
@@ -1032,7 +1037,7 @@ def compose_brief(attempt):
                     if meta.get("prog") and os.path.isdir(meta["prog"]):
                         try:
                             import contract as _ct_fb
-                            ct_fb = _ct_fb.load(meta["prog"])
+                            ct_fb = _ct_fb.load(meta["prog"], run_dir=rd_ev)
                             ro_rows = {rid for rid, rdoc in ct_fb["by_id"].items() if rdoc.get("ro")}
                         except Exception:
                             ro_rows = set()
