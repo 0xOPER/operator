@@ -555,7 +555,7 @@ def cmd_start(prog, run_name, autonomy, source=None):
     if source:
         # the engine's ref is integration/R whatever the source called its
         # branch: every attempt, seal and promote speaks it
-        run_with_git(["git", "-C", os.path.join(rd, "parent"), "branch",
+        subprocess.run(["git", "-C", os.path.join(rd, "parent"), "branch",
                         "-m", "integration/R"], capture_output=True,
                        env=spawn_mod.engine_env())
     base_commit = spawn_mod.egit(os.path.join(rd, "parent"),
@@ -3261,7 +3261,7 @@ def selftest():
             f.write("0.1\n")
         ce = dict(spawn_mod.engine_env(commit=True))
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-            run_with_git(["git", "-C", core, *args], capture_output=True, env=ce)
+            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce)
         os.environ["RULING_CORE_GIT"] = core
         r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"), "sign",
                             prog, "--kind", "arm", "--key", k],
@@ -5021,8 +5021,8 @@ def selftest():
         par7 = os.path.join(rd7, "parent")
         with open(os.path.join(par7, "out.tsv"), "w", encoding="utf-8") as f:
             f.write("a\tb\n1\t2\n")
-        run_with_git(["git", "-C", par7, "add", "-A"], capture_output=True, env=ce)
-        run_with_git(["git", "-C", par7, "commit", "-qm", "tsv"], capture_output=True, env=ce)
+        subprocess.run(["git", "-C", par7, "add", "-A"], capture_output=True, env=ce)
+        subprocess.run(["git", "-C", par7, "commit", "-qm", "tsv"], capture_output=True, env=ce)
         sha7 = spawn_mod.egit(par7, "rev-parse", "HEAD").strip()
         rdoc7 = load_run(rd7)
         ok7, recs7, _ = _gate(p7, par7, sha7, rdoc7["base_commit"], rdoc7["arm_hash"], "r1", rd7, rdoc7)
@@ -5195,7 +5195,7 @@ def first_level():
             f.write("0.1\n")
         ce = dict(spawn_mod.engine_env(commit=True))
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-            run_with_git(["git", "-C", core, *args], capture_output=True, env=ce)
+            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce)
         os.environ["RULING_CORE_GIT"] = core
         r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
                             "sign", prog_l, "--kind", "arm", "--key", k],
@@ -5255,7 +5255,7 @@ def first_level():
             # the work repo is a git tree: a signed program's start verifies its
             # closure against it
             for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "base")):
-                run_with_git(["git", "-C", kr_src, *a], capture_output=True, check=True,
+                subprocess.run(["git", "-C", kr_src, *a], capture_output=True, check=True,
                                env=spawn_mod.engine_env(commit=True))
             # a program closes over its work repo's base commit, so it is signed
             # with that repo named, as a real start names it
