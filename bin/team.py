@@ -110,8 +110,22 @@ class Finding(Exception):
     pass
 
 
+def git_env(commit=False):
+    """The engine's own environment for host git (bin/lib/jail.py): no ambient
+    GIT_DIR, GIT_CONFIG_* or hooks reaches it. Every git call in this module
+    runs under it (docs/charter.md section 10)."""
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv):
-    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    kw = {}
+    if argv and os.path.basename(argv[0]) == "git":
+        kw["env"] = git_env()
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
 def engine_roots(include_cli=True):
@@ -1364,6 +1378,52 @@ human = true
     finally:
         open(os.path.join(d, "contract.toml"), "w").write(c_ok)
         open(os.path.join(d, "team.toml"), "w").write(base_t)
+
+    # F2 the base-tree checks run host git under the engine's own environment
+    # (hygiene H2c): a planted GIT_DIR would otherwise point ls-tree and show at
+    # a clean decoy and validate would miss filter=lfs in the real base
+    def _git(repo, *args):
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
+                              env=git_env(commit=True))
+    _b = tempfile.mkdtemp(prefix="tm-base.")
+    _lfs = os.path.join(_b, "lfs")
+    _decoy = os.path.join(_b, "decoy")
+    try:
+        for _r in (_lfs, _decoy):
+            os.makedirs(_r)
+            _git(_r, "init", "-q")
+        with open(os.path.join(_lfs, ".gitattributes"), "w") as f:
+            f.write("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+        for _r in (_lfs, _decoy):
+            with open(os.path.join(_r, "a.txt"), "w") as f:
+                f.write("x\n")
+            _git(_r, "add", "-A")
+            _git(_r, "commit", "-qm", "c")
+        d2 = prog(BASE, roles=("worker.md", "reviewer.md"))
+        _old_repo = os.environ.get("CONTRACT_REPO")
+        _old_dir = os.environ.get("GIT_DIR")
+        try:
+            os.environ["CONTRACT_REPO"] = _lfs
+            os.environ.pop("GIT_DIR", None)
+            r = run_(d2)
+            check(r.returncode == 1 and "filter=lfs" in r.stderr,
+                  f"F2 the base tree's filter=lfs refuses: rc={r.returncode} {r.stderr[:160]}")
+            os.environ["GIT_DIR"] = os.path.join(_decoy, ".git")
+            r = run_(d2)
+            check(r.returncode == 1 and "filter=lfs" in r.stderr,
+                  f"F2 a planted GIT_DIR does not hide the base tree's filter=lfs: "
+                  f"rc={r.returncode} {r.stderr[:160]}")
+        finally:
+            if _old_repo is None:
+                os.environ.pop("CONTRACT_REPO", None)
+            else:
+                os.environ["CONTRACT_REPO"] = _old_repo
+            if _old_dir is None:
+                os.environ.pop("GIT_DIR", None)
+            else:
+                os.environ["GIT_DIR"] = _old_dir
+    finally:
+        shutil.rmtree(_b, ignore_errors=True)
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1
