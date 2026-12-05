@@ -373,6 +373,94 @@ def report_of(adir):
     return None
 
 
+# --- task holds: a task's skip or defer, and the digest's row for it ------------------
+
+SKIP_FILE = "skips.tsv"     # <run>/skips.tsv: one row per skip or defer (verb, task, reason,
+                            # actor, time, the call log's receipt)
+SKIP_VERBS = ("task.skip", "task.defer")
+
+
+def skip_rows(rd):
+    """The run's skips and defers, oldest first, each as a dict: (state, task, reason,
+    actor, ts, the call log's receipt). A `spawn` row lifts a task's deferral. A row
+    the engine cannot read is a Void, never a task that reads unskipped."""
+    p = os.path.join(rd, SKIP_FILE)
+    if not os.path.isfile(p):
+        return []
+    out = []
+    with open(p, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) != 6 or parts[0] not in ("skipped", "deferred", "spawn"):
+                raise Void(f"{SKIP_FILE} line {n} is not a hold row; inspect {p} by hand")
+            out.append({"state": parts[0], "task": parts[1], "reason": parts[2],
+                        "actor": parts[3], "ts": parts[4], "receipt": parts[5]})
+    return out
+
+
+def skip_state_of(rd, task):
+    """The task's own hold that still stands, or None. A skip is final for the run; a
+    deferral is lifted by the manager's next dispatch of the task (a `spawn` row for it)
+    and either is superseded by a later hold of the task."""
+    held = None
+    for r in skip_rows(rd):
+        if r["task"] != task:
+            continue
+        if r["state"] == "spawn":
+            held = None
+        else:
+            held = r
+    return held
+
+
+def note_skip(rd, verb, task, reason, receipt, actor="op"):
+    """The digest's row for one task.skip or one task.defer: written after the door's own
+    call-log row, so it carries that row's receipt."""
+    if verb not in SKIP_VERBS:
+        raise Void(f"{verb!r} is no hold verb")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    p = os.path.join(rd, SKIP_FILE)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write("\t".join([verb[len("task."):], task, reason[:500], actor, ts,
+                           receipt or "-"]) + "\n")
+    log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
+              receipt=receipt or "-")
+
+
+def task_hold(rd, run_name, verb, task, reason, prog):
+    """task.skip and task.defer (docs/charter.md section 6): one task closes or
+    postpones with its reason. A hold erases nothing: the task's rows keep every result,
+    a red verdict stays red in the receipts, the gate and the report. Never on a task
+    the contract marks must (the owner's goal), never over a red review verdict (the
+    reviewer's), and the reason is required (the door bounds it: text, at most 500)."""
+    if verb not in SKIP_VERBS:
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+    except (contract_mod.Finding, contract_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
+    trows = contract_mod.task_rows_for(ct, task)
+    if not trows:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    if any(r.get("must") is True for r in trows):
+        return _op_refusal(
+            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner's); deliver it, "
+                      "rework or reassign it, or ask the owner via operator ctl escalate.owner")
+    try:
+        import review as _rv
+        hit = _rv.latest(rd, task)
+    except (Void, OSError):
+        hit = None
+    verdict = str(hit[1].get("verdict") or "") if hit else ""
+    if verdict == "red":
+        return _op_refusal(
+            "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
+                           "erases nothing and the verdict stands in the receipts, the gate and "
+                           "the report (rework it, or ask the owner)")
+    return f"{verb} {task}: {'skipped' if verb == 'task.skip' else 'deferred'} with its reason"
+
+
 # --- task states (computed, never stored) ----------------------------------------------
 
 
@@ -492,6 +580,16 @@ def task_states(prog, rd):
                 st, detail = "passed", f"attempt {latest} promoted"
         rec_t = {"task": tid, "seat": seat, "stage": stage, "deps": list(deps),
                  "state": st, "detail": detail}
+        held = skip_state_of(rd, tid)
+        if held is not None:
+            # the task's own hold (task.skip or task.defer, section 6): its state is its
+            # own, the reason rides it, and nothing it holds is erased -- a passed task
+            # keeps passed (a skip of finished work erases nothing and changes no gate)
+            if st != "passed":
+                rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
+                                                                 f"receipt {held['receipt']})")
+            rec_t["hold"] = {"state": held["state"], "reason": held["reason"],
+                             "ts": held["ts"], "receipt": held["receipt"]}
         out.append(rec_t)
         for tr in trows:
             if tr.get("id"):
@@ -500,10 +598,10 @@ def task_states(prog, rd):
     # are not ALL passed is blocked -- the dispatcher and `next` read the
     # same states, so nothing dispatches ahead of its deps
     for t in out:
-        if t["state"] == "passed":
-            continue
+        if t["state"] in ("passed", "skipped", "deferred"):
+            continue    # a skipped or deferred task's state is its own, and it is no wait
         unmet = [d for d in t["deps"] if by_id.get(d) is not t
-                 and by_id.get(d, {}).get("state") != "passed"]
+                 and by_id.get(d, {}).get("state") not in ("passed", "skipped")]
         if unmet:
             t["state"] = "blocked"
             t["detail"] = (f"waits on {' '.join(unmet)}"
@@ -3025,6 +3123,13 @@ def cmd_report(prog, run_name, as_json):
             if run.get("known_red_error"):
                 doc["known_red_error"] = run["known_red_error"]
             doc["autonomy_metrics"] = _compute_autonomy_metrics(prog, rd, run, rows, ct, ts)
+            holds = skip_rows(rd)
+            if holds:
+                # every skip and defer is a row of the digest (charter section 6): the verb,
+                # the task, the reason, the actor, the time and the call-log id
+                doc["holds"] = holds
+                doc["skipped"] = [h for h in holds if h["state"] == "skipped"]
+                doc["deferred"] = [h for h in holds if h["state"] == "deferred"]
             unlogged_verbs = [
                 {"attempt": e.get("attempt"), "verb": e.get("verb"), "void": e.get("void")}
                 for e in read_events(rd)
@@ -3070,6 +3175,9 @@ def cmd_report(prog, run_name, as_json):
                       f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
+            for hv in doc.get("holds") or []:
+                print(f"  {hv['state']}: {hv['task']} -- {hv['reason']} "
+                      f"({hv['actor']}, {hv['ts']}, receipt {hv['receipt']})")
             for uv in doc.get("unlogged_verbs") or []:
                 print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"
                       + (f" ({uv['void']})" if uv.get("void") else ""))

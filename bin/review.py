@@ -157,6 +157,21 @@ def _trusted_spec_block(prog, task, rd=None):
         if extras:
             line += " (" + ", ".join(extras) + ")"
         lines.append(line)
+    if rd:
+        # the task's own hold (task.skip or task.defer, docs/charter.md section 6): the
+        # reviewer reads it beside the rows; the hold erases none of the evidence
+        try:
+            import run as _run_mod
+            held = _run_mod.skip_state_of(rd, task)
+            unread = None
+        except Exception as e:   # noqa: BLE001 -- an unread hold is named, never read as none
+            held, unread = None, str(e)[:160]
+        if held is not None:
+            why = spawn_mod.MARKER_RE.sub("<ESC-untrusted-ESC>", str(held.get("reason") or ""))
+            lines.append(f"- task hold: {held['state']} -- {why} "
+                         f"({held.get('ts', '?')}, receipt {held.get('receipt', '-')})")
+        elif unread:
+            lines.append(f"- task hold: unreadable ({unread})")
     return "\n".join(lines)
 
 

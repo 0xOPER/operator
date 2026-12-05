@@ -84,7 +84,7 @@ ALL_VERBS = (
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
 NOT_BUILT = (
-    "task.skip", "task.defer", "spawn", "reassign",
+    "spawn", "reassign",
     "rebudget", "env.run", "review.request", "evidence.attach", "escalate.owner",
 )
 
@@ -182,10 +182,11 @@ class Locked(Exception):
 
 class Arg:
     """One argument of a verb: its kind and, for text, its bound. Required
-    unless optional."""
+    unless optional. `nonempty` refuses a text of no characters (a reason)."""
 
-    def __init__(self, kind, cap=None, optional=False, multiline=False):
+    def __init__(self, kind, cap=None, optional=False, multiline=False, nonempty=False):
         self.kind, self.cap, self.optional, self.multiline = kind, cap, optional, multiline
+        self.nonempty = nonempty
 
     def _check_compound(self, value):
         if self.kind == "argv":
@@ -220,9 +221,22 @@ class Arg:
         elif self.kind == "text":
             if len(value) > self.cap:
                 return f"is {len(value)} characters; the most this verb takes is {self.cap}"
+            if self.nonempty and not value.strip():
+                return "must say something: an empty text is no reason"
             bad_t = _bad_text(value, self.multiline)
             if bad_t:
                 return bad_t
+        elif self.kind == "num":
+            if isinstance(value, str):
+                # the client sends key=value words as strings: a decimal word is a number
+                if not re.fullmatch(r"[0-9]{1,18}(\.[0-9]{1,9})?", value):
+                    return "must be a number (a decimal word, no sign, no exponent)"
+                return None
+            if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                    or not math.isfinite(value):
+                return "must be a number"
+            if value < 0:
+                return "must not be negative"
         else:
             return "is of a kind the door does not know"
         return None
@@ -259,7 +273,10 @@ class Verb:
             bad = self.args[k].check(req[k])
             if bad:
                 return None, f"{k} {bad}"
-            act[k] = req[k]
+            val = req[k]
+            if self.args[k].kind == "num" and isinstance(val, str):
+                val = float(val) if "." in val else int(val)
+            act[k] = val
         for k, a in self.args.items():
             if k not in act and not a.optional:
                 return None, f"{k} is missing: {self.usage()}"
@@ -728,6 +745,58 @@ def _ctl_task_add(rd, run_name, act, prog):
     return _apply_plan_rows(rd, prog, "task.add", [act["row"]])
 
 
+def _ctl_task_skip(rd, run_name, act, prog):
+    """One task closes with its reason (ruling 7): the task's rows, results and verdicts
+    stay where they are; the digest gains the row; a must task refuses with E_MUST and a
+    task holding a red review verdict refuses with E_PROTECTED."""
+    return _task_hold(rd, run_name, prog, "task.skip", act)
+
+
+def _ctl_task_defer(rd, run_name, act, prog):
+    """One task postpones with its reason; lifted by the next `spawn` row of it."""
+    return _task_hold(rd, run_name, prog, "task.defer", act)
+
+
+def _task_hold(rd, run_name, prog, verb, act):
+    """The engine's own task_hold (run.py, one law for the digest, the states and the
+    pack), then the digest's row carrying this request's call-log receipt."""
+    res = run_mod.task_hold(rd, run_name, verb, act["task"], act["reason"], prog)
+    if not (isinstance(res, str) and res.startswith(verb + " ")):
+        return res    # a refusal: the engine's words, its code
+    receipt = _log_hold(rd, run_name, verb, act["task"], act["reason"])
+    if receipt is None:
+        return run_mod._op_refusal(
+            "E_UNLOGGED", f"REFUSED {verb}: the call log refused the row; the task is not held")
+    try:
+        run_mod.note_skip(rd, verb, act["task"], act["reason"], receipt)
+    except OSError as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID skips.tsv can't be written ({e})")
+    return f"{verb} {act['task']}: {verb[len('task.'):]} (reason recorded, receipt {receipt})"
+
+
+def _log_hold(rd, run_name, verb, task, reason):
+    """The hold's own call-log row (label ctl, the task and the reason as keys), or None
+    when the log refused it."""
+    keys = [("run", run_name), ("seat", OP_SEAT), ("task", _key(task)),
+            ("verb", _key(verb) or "-"), ("reason", _key(reason[:199]) or "-")]
+    fd, ansfile = tempfile.mkstemp(prefix="ctlskip.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(json.dumps({"verb": verb, "task": task, "reason": reason},
+                               sort_keys=True).encode("utf-8"))
+        argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", LABEL]
+        for k, v in keys:
+            argv += ["--key", f"{k}={v}"]
+        argv += ["--", "cat", ansfile]
+        try:
+            r = env_mod.sh(argv)
+        except OSError:
+            return None
+        return r.stdout.strip() or None
+    finally:
+        os.unlink(ansfile)
+
+
 VERBS = {
     "plan.set": Verb(
         "plan.set", {"plan": Arg("plan")},
@@ -743,6 +812,20 @@ VERBS = {
         never="overwrite a green-reviewed row, author a must or ruling row, claim gpu, env, oracle or evidence, "
               "assign work to a human seat, or pick a disallowed or same-family reviewer",
         call=_ctl_task_add),
+    "task.skip": Verb(
+        "task.skip", {"task": Arg("id"), "reason": Arg("text", 500, nonempty=True)},
+        bound="one task of the run's contract, never a must task, with a reason of at most 500 characters; "
+              "the skip is a row in the run's digest (skips.tsv) carrying its call-log receipt",
+        never="erase a red verdict or a non-goal, or close a must task: the task's rows keep every result and "
+              "the verdict stands red in the receipts, the gate and the report",
+        call=_ctl_task_skip),
+    "task.defer": Verb(
+        "task.defer", {"task": Arg("id"), "reason": Arg("text", 500, nonempty=True)},
+        bound="one task of the run's contract, never a must task, with a reason of at most 500 characters; "
+              "the deferral is a row in the run's digest (skips.tsv) and the next `spawn` of the task lifts it",
+        never="erase a red verdict or a non-goal, or postpone a must task: the task's rows keep every result "
+              "and the verdict stands red in the receipts, the gate and the report",
+        call=_ctl_task_defer),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
@@ -836,10 +919,11 @@ CODES = {
                    "the six reserved classes of docs/charter.md section 7 (and [reserved].extra when signed)",
                    "handle non-reserved work through the manager's own verbs, or name one of the charter's "
                    "reserved classes"),
-    "E_PROTECTED": ("a protected escalation is the owner's",
-                    ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS),
+    "E_PROTECTED": ("a protected escalation, and a task's red verdict, are the owner's",
+                    ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS) + "; and no task holding a red review "
+                    "verdict takes a skip or a defer",
                     "resolve nothing and wait for the owner (run.py resume <run> after the owner's resolve); "
-                    "reply to the task naming what must happen"),
+                    "reply to the task naming what must happen, or rework a red-verdicted task"),
     "E_KIND": ("an escalation of a kind the engine does not know fails closed",
                ", ".join(run_mod.RESOLVABLE_ESC_KINDS) + " resolve; anything else does not",
                "leave the file: a person reads it and names its kind"),
@@ -2321,6 +2405,86 @@ def selftest():
               and "escalate.owner" in w_ceil["fix"]
               and "human seat" in w_lint2["bound"],
               f"C3 ctl why answers for E_LABEL, E_CEILING and E_LINT new cases: {w_lbl} / {w_ceil}")
+
+        # C4 task.skip and task.defer (ruling 7): a task closes or postpones with its reason;
+        # never on a must task (E_MUST) and never over a red verdict (E_PROTECTED); the
+        # digest gains the row (verb, task, reason, actor, time, the call-log id); the
+        # task's rows keep every result and its evidence mix is unchanged
+        rd_sk = _fixture_run(prog, "c4-skip")
+        d_sk = Door(_op_attempt(rd_sk))
+        mix_before = {t["task"]: t for t in run_mod.task_states(prog, rd_sk)}
+        rows_before = {r["id"]: r for r in contract_mod.load(prog, run_dir=rd_sk)["by_id"].values()}
+        ans = _ask(d_sk, {"verb": "task.skip", "task": "t1", "reason": "the feature moved to t2"})
+        sk = run_mod.skip_rows(rd_sk)
+        mix_after = {t["task"]: t for t in run_mod.task_states(prog, rd_sk)}
+        rows_after = {r["id"]: r for r in contract_mod.load(prog, run_dir=rd_sk)["by_id"].values()}
+        check(ran(ans, "task.skip t1: skipped") and len(sk) == 1
+              and sk[0]["state"] == "skipped" and sk[0]["task"] == "t1"
+              and sk[0]["reason"] == "the feature moved to t2" and sk[0]["actor"] == OP_SEAT
+              and mix_after["t1"]["state"] == "skipped" and "the feature moved to t2" in mix_after["t1"]["detail"]
+              and mix_after["t1"]["hold"]["receipt"] == sk[0]["receipt"]
+              and rows_after == rows_before
+              and mix_after["t1"].get("evidence") == mix_before["t1"].get("evidence"),
+              f"C4 task.skip holds t1 with its reason and its receipt, and the rows keep every result: {_brief(ans)}")
+        check(any(r["verb"] == "task.skip" and r["code"] == "OK" and r["task"] == "t1"
+                  for r in reach_mod.logged(LABEL)),
+              "C4 task.skip's hold is one call-log row carrying the task and the verb")
+        ans = _ask(d_sk, {"verb": "task.skip", "task": "goal", "reason": "done enough"})
+        check(refused(ans, "E_MUST") and "must = true" in ans["result"]
+              and [r["state"] for r in run_mod.skip_rows(rd_sk)] == ["skipped"],
+              f"C4 task.skip on a must task is E_MUST and holds nothing: {_brief(ans)}")
+        rd_df = _fixture_run(prog, "c4-defer")
+        d_df = Door(_op_attempt(rd_df))
+        ans = _ask(d_df, {"verb": "task.defer", "task": "t1", "reason": "wait for the owner's inputs"})
+        st_df = {t["task"]: t for t in run_mod.task_states(prog, rd_df)}
+        check(ran(ans, "task.defer t1: deferred") and run_mod.skip_rows(rd_df)[0]["state"] == "deferred"
+              and st_df["t1"]["state"] == "deferred"
+              and "wait for the owner's inputs" in st_df["t1"]["detail"],
+              f"C4 task.defer postpones t1 with its reason: {_brief(ans)}")
+        ans = _ask(d_df, {"verb": "task.defer", "task": "goal", "reason": "later"})
+        check(refused(ans, "E_MUST") and len(run_mod.skip_rows(rd_df)) == 1,
+              f"C4 task.defer on a must task is E_MUST and holds nothing: {_brief(ans)}")
+        # (b) a task holding a red review verdict refuses the skip with E_PROTECTED
+        rd_red = _fixture_run(prog, "c4-red")
+        os.makedirs(os.path.join(rd_red, "reviews"), exist_ok=True)
+        json.dump({"schema": 1, "task": "t1", "run": "c4-red", "seat": "r", "verdict": "red",
+                   "note": "the work does not hold", "candidate": "c" * 40,
+                   "signed_at": "2026-12-05T00:00:00Z", "signed": False},
+                  open(os.path.join(rd_red, "reviews", "t1-001.json"), "w", encoding="utf-8"))
+        for verb in ("task.skip", "task.defer"):
+            ans = _ask(Door(_op_attempt(rd_red)), {"verb": verb, "task": "t1", "reason": "move on"})
+            check(refused(ans, "E_PROTECTED") and "red review verdict" in ans["result"]
+                  and run_mod.skip_rows(rd_red) == [],
+                  f"C4 {verb} over a red verdict is E_PROTECTED and holds nothing: {_brief(ans)}")
+        # (c) the reason is the door's text argument: required, at most 500, no LF or control
+        for req, needle in (
+                ({"verb": "task.skip", "task": "t1"}, "reason is missing"),
+                ({"verb": "task.skip", "task": "t1", "reason": ""}, "must say something"),
+                ({"verb": "task.skip", "task": "t1", "reason": "x" * 501}, "501"),
+                ({"verb": "task.skip", "task": "t1", "reason": "line1\nline2"}, "control or format"),
+                ({"verb": "task.defer", "task": "t1", "reason": "tab\there"}, "control or format")):
+            ans = _ask(Door(_op_attempt(rd_sk)), req)
+            check(refused(ans, "E_ARG") and needle in ans["result"],
+                  f"C4 {req.get('verb')} refuses its reason ({needle}): {_brief(ans)}")
+        ans = _ask(Door(_op_attempt(rd_sk)), {"verb": "task.skip", "task": "nosuch", "reason": "x"})
+        check(refused(ans, "E_ARG") and "no row of the contract" in ans["result"],
+              f"C4 task.skip names a row of the contract: {_brief(ans)}")
+        # (d) the digest and the reviewer's pack carry the hold
+        buf_sk, buf_txt = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_sk):
+            run_mod.cmd_report(prog, "c4-skip", True)
+        with contextlib.redirect_stdout(buf_txt):
+            run_mod.cmd_report(prog, "c4-skip", False)
+        doc_sk = json.loads(buf_sk.getvalue())
+        check(doc_sk.get("holds") and doc_sk["holds"][0]["task"] == "t1"
+              and doc_sk["holds"][0]["reason"] == "the feature moved to t2"
+              and doc_sk["skipped"][0]["receipt"] == sk[0]["receipt"]
+              and "skipped: t1 -- the feature moved to t2" in buf_txt.getvalue(),
+              f"C4 the digest gains the skip's row: {doc_sk.get('holds')}")
+        pack_txt = review_mod._trusted_spec_block(prog, "t1", rd=rd_sk)
+        check("task hold: skipped -- the feature moved to t2" in pack_txt
+              and f"receipt {sk[0]['receipt']}" in pack_txt,
+              f"C4 the reviewer's pack shows the hold: {pack_txt[-200:]!r}")
 
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
