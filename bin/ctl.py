@@ -2594,7 +2594,7 @@ def selftest():
         # advice, and the digest's skip line).
         def _seed_closed(name, verb=None):
             rd_cb = _fixture_run(prog_sk, name)
-            for tid in ("t1", "tfree", "goal"):
+            for tid in ("t1", "goal"):
                 w_cb = os.path.join(rd_cb, "attempts", f"w-{tid}")
                 os.makedirs(w_cb, exist_ok=True)
                 with open(os.path.join(w_cb, "attempt.json"), "w", encoding="utf-8") as f:
@@ -2614,13 +2614,29 @@ def selftest():
         rd_skip_end = _seed_closed("c4b-skip", "task.skip")
         rd_def_end = _seed_closed("c4b-defer", "task.defer")
         rd_ready_end = _seed_closed("c4b-ready")
+        # every task skipped, none passed: a contract with no must row (a must row cannot
+        # be skipped, so only this shape can reach "all closed, none passed") does not
+        # end done -- the plan's first ending is the goal green, and nothing ran
+        ct_sk2 = ct_sk.replace('cmd = "python3 -m py_compile src/a.py" must = true\n',
+                               'cmd = "python3 -m py_compile src/a.py"\n')
+        prog_sk2 = spawn_mod._program(home, "ctlsk2", team_body=TEAM, contract_body=ct_sk2)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_sk2, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_sk2, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_allskip_end = _fixture_run(prog_sk2, "c4b-allskip")
+        for tid in ("t1", "tfree", "goal"):
+            ans_as = _ask(Door(_op_attempt(rd_allskip_end)),
+                          {"verb": "task.skip", "task": tid, "reason": "nothing behind it"})
+            assert ans_as.get("ok") is True, ans_as
         # no manifests: the ticks judge the end states and dispatch nothing
         empty_ad = os.path.join(base, "no-adapters")
         os.makedirs(empty_ad, exist_ok=True)
         old_ad = os.environ.get("OPERATOR_ADAPTERS")
         os.environ["OPERATOR_ADAPTERS"] = empty_ad
         try:
-            for n_cb in ("c4b-skip", "c4b-defer", "c4b-ready"):
+            for n_cb in ("c4b-skip", "c4b-defer", "c4b-ready", "c4b-allskip"):
                 buf_l = io.StringIO()
                 with contextlib.redirect_stdout(buf_l):
                     run_mod.cmd_loop(prog_sk, n_cb, interval=0.05, max_ticks=1)
@@ -2630,20 +2646,24 @@ def selftest():
             else:
                 os.environ["OPERATOR_ADAPTERS"] = old_ad
         ends = {n: run_mod.load_run(os.path.join(home, "runs", n)).get("state")
-                for n in ("c4b-skip", "c4b-defer", "c4b-ready")}
+                for n in ("c4b-skip", "c4b-defer", "c4b-ready", "c4b-allskip")}
 
-        def _next_doc(name):
+        def _next_doc(name, prg=None):
             buf_n = io.StringIO()
             with contextlib.redirect_stdout(buf_n):
-                run_mod.cmd_next(prog_sk, name, True)
+                run_mod.cmd_next(prg or prog_sk, name, True)
             return json.loads(buf_n.getvalue())
 
-        nxt = {n: _next_doc(n) for n in ends}
+        nxt = {n: _next_doc(n) for n in ends if n != "c4b-allskip"}
+        nxt["c4b-allskip"] = _next_doc("c4b-allskip", prog_sk2)
         rep_cb = io.StringIO()
         with contextlib.redirect_stdout(rep_cb):
             run_mod.cmd_report(prog_sk, "c4b-skip", True)
         doc_cb = json.loads(rep_cb.getvalue())
-        check(ends == {"c4b-skip": "done", "c4b-defer": "running", "c4b-ready": "running"}
+        check(ends == {"c4b-skip": "done", "c4b-defer": "running", "c4b-ready": "running",
+                       "c4b-allskip": "running"}
+              and (nxt["c4b-allskip"]["action"], nxt["c4b-allskip"]["reason"])
+              == ("wait", "every task is closed and none is passed: a run ends done only when the goal is green")
               and (nxt["c4b-skip"]["action"], nxt["c4b-skip"]["reason"])
               == ("done", "every task is closed (1 skipped with its reason)")
               and (nxt["c4b-defer"]["action"], nxt["c4b-defer"]["reason"])

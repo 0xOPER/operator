@@ -421,8 +421,11 @@ CLOSED_FOR_DONE = ("passed", "skipped")
 
 def closed_for_done(tasks):
     """Whether every task is closed, so the run may end done: each passed, or skipped
-    with its reason. No task at all is no run's end."""
-    return bool(tasks) and all(t["state"] in CLOSED_FOR_DONE for t in tasks)
+    with its reason, and at least one passed. A run whose every task was skipped has
+    no work behind it and is not the goal green (the plan's first ending); a run with
+    no task at all is no run's end."""
+    return bool(tasks) and any(t["state"] == "passed" for t in tasks) \
+        and all(t["state"] in CLOSED_FOR_DONE for t in tasks)
 
 
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
@@ -2571,6 +2574,11 @@ def cmd_next(prog, run_name, as_json):
         n_skipped = sum(1 for t in tasks if t["state"] == "skipped")
         action, reason = "done", ("every task passed" if not n_skipped else
                                   f"every task is closed ({n_skipped} skipped with its reason)")
+    elif tasks and all(t["state"] in CLOSED_FOR_DONE for t in tasks):
+        # every task closed and none passed: the goal is not green (the plan's first
+        # ending), and no task is left to dispatch -- the owner's look, named
+        action, reason = "wait", ("every task is closed and none is passed: a run ends "
+                                  "done only when the goal is green")
     elif any(t["state"] == "escalated" for t in tasks):
         action, reason = "escalate", next(t["detail"] for t in tasks if t["state"] == "escalated")
     elif any(t["state"] in ("running",) for t in tasks):
