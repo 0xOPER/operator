@@ -1624,7 +1624,7 @@ def selftest():
     import shutil
     import subprocess
     import tempfile
-    ok, bad = [0], [0]
+    ok, bad, failed = [0], [0], []
 
     def check(cond, label):
         if cond:
@@ -1633,6 +1633,7 @@ def selftest():
             bad[0] += 1
             # the process's own stderr: a verb's stream swap must not swallow a failure
             print(f"FAIL {label}", file=sys.__stderr__)
+            failed.append(label)
 
     base = tempfile.mkdtemp(prefix="ctl-rt.")
     keys = ("OPERATOR_HOME", "CALL_LOG_FILE", "OPERATOR_MAX_RETRIES")
@@ -3360,6 +3361,8 @@ def selftest():
                 os.environ[k] = v
         shutil.rmtree(base, ignore_errors=True)
 
+    for label in failed:
+        print(f"FAILED: {label}")
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else f"selftest: FAIL ({bad[0]} bad)")
     return 0 if ok[0] and not bad[0] else 1
 
