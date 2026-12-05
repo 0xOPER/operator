@@ -1987,6 +1987,125 @@ def selftest():
         check(refused(ans_257, "E_LINT") and "256" in ans_257["result"]
               and contract_mod.verify_plan_chain(prog_ps, rd_cap256)[0] == 1,
               f"C3 task.add refuses 257th row past 256-row bound as E_LINT: {_brief(ans_257)}")
+        # C3 grant guard on door rows: new rows refuse gpu = true and env = <name> with E_GRANT
+        # (even when the seat itself holds gpu = true and env = [...] in team.toml) and any
+        # absolute ro path on any row kind with E_LINT in the lint's own words; signed rows
+        # keep their signed gpu, env and ro when re-submitted through plan.set, and refuse if
+        # gpu or env differs from contract.toml; ctl why answers for both codes
+        hostdir_gr = os.path.join(base, "host-data", "keys")
+        os.makedirs(hostdir_gr, exist_ok=True)
+        team_gr = (
+            'schema = 1\nname = "tgr"\nmax_parallel = 1\n'
+            '[seat.wg]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\ngpu = true\n'
+            'env = ["tests", "other"]\n'
+            '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+        )
+        ct_gr = (
+            'schema = 2\n'
+            '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "wg"\n'
+            'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+            '[[row]]\nid = "sgpu"\nstage = "s"\ndesc = "signed gpu check"\nkind = "run"\nseat = "wg"\n'
+            'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/g.py"\ngpu = true\nro = ["tools"]\n'
+            '[[row]]\nid = "senv"\nstage = "s"\ndesc = "signed env check"\nkind = "run"\nseat = "wg"\n'
+            'reviewer = "r"\ndeps = ["sgpu"]\ncmd = "python3 -m py_compile src/e.py"\nenv = "tests"\n'
+            '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "wg"\n'
+            'reviewer = "r"\ndeps = ["senv"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+        )
+        charter_gr = (
+            'schema = 1\nname = "stgr"\n'
+            '[[environment.tests]]\n'
+            'image = "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"\n'
+            'runtime = "docker"\nuser = "1000:1000"\n'
+            'limits = { memory = "512m", cpus = 1, pids = 32, wall = 900 }\n'
+            '[[environment.other]]\n'
+            'image = "busybox@sha256:2222222222222222222222222222222222222222222222222222222222222222"\n'
+            'runtime = "docker"\nuser = "1000:1000"\n'
+            'limits = { memory = "512m", cpus = 1, pids = 32, wall = 900 }\n'
+        )
+        prog_gr = spawn_mod._program(home, "ctlgr", team_body=team_gr, contract_body=ct_gr)
+        with open(os.path.join(prog_gr, "roles", "op.md"), "w", encoding="utf-8") as f:
+            f.write("You are the operator seat.\n")
+        with open(os.path.join(prog_gr, "roles", "r.md"), "w", encoding="utf-8") as f:
+            f.write("You are the reviewer seat.\n")
+        with open(os.path.join(prog_gr, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write(charter_gr)
+        rg_t1 = {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+                 "seat": "wg", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py", "must": True}
+        rg_sgpu = {"id": "sgpu", "stage": "s", "desc": "signed gpu check", "kind": "run",
+                   "seat": "wg", "reviewer": "r", "deps": ["t1"],
+                   "cmd": "python3 -m py_compile src/g.py", "gpu": True, "ro": ["tools"]}
+        rg_senv = {"id": "senv", "stage": "s", "desc": "signed env check", "kind": "run",
+                   "seat": "wg", "reviewer": "r", "deps": ["sgpu"],
+                   "cmd": "python3 -m py_compile src/e.py", "env": "tests"}
+        rg_goal = {"id": "goal", "stage": "s", "desc": "close the owner goal", "kind": "run",
+                   "seat": "wg", "reviewer": "r", "deps": ["senv"],
+                   "cmd": "python3 -m py_compile src/a.py", "must": True}
+        rg_plain = {"id": "tplain", "stage": "s", "desc": "plain subtask", "kind": "run",
+                    "seat": "wg", "reviewer": "r", "deps": ["senv"],
+                    "cmd": "python3 -m py_compile src/p.py", "ro": ["tools"]}
+        rd_gr = _fixture_run(prog_gr, "c3-grants")
+        # passing twins: signed gpu = true, signed env = "tests" and signed ro re-submitted via plan.set land;
+        # new plain row with repo-relative ro added via task.add lands
+        plan_gr1 = [rg_t1, rg_sgpu, rg_senv, rg_plain, {**rg_goal, "deps": ["senv", "tplain"]}]
+        ans_gr1 = _ask(Door(_op_attempt(rd_gr)), {"verb": "plan.set", "plan": plan_gr1})
+        ans_gr2 = _ask(Door(_op_attempt(rd_gr)),
+                       {"verb": "task.add", "row": {**rg_plain, "id": "tplain2", "deps": ["goal"]}})
+        check(ran(ans_gr1, "plan.set: v0001") and ran(ans_gr2, "task.add tplain2: v0002")
+              and contract_mod.verify_plan_chain(prog_gr, rd_gr)[0] == 2,
+              f"C3 signed gpu, env and ro re-submitted via plan.set and repo-relative ro via task.add land: "
+              f"{_brief(ans_gr1)} / {_brief(ans_gr2)}")
+        # refusal 1 (CD-door-gpu): new row gpu = true and altered signed gpu refuse E_GRANT even on gpu-granted seat wg
+        for req_gpu, lbl_gpu in (
+                ({"verb": "task.add", "row": {**rg_plain, "id": "ngpu1", "deps": ["goal"], "gpu": True}}, "task.add new gpu"),
+                ({"verb": "plan.set", "plan": [*plan_gr1[:-1], {**rg_plain, "id": "ngpu2", "gpu": True}, plan_gr1[-1]]}, "plan.set new gpu"),
+                ({"verb": "plan.set", "plan": [{**rg_t1, "gpu": True}, rg_sgpu, rg_senv, rg_plain, plan_gr1[-1]]}, "plan.set add gpu to signed"),
+                ({"verb": "plan.set", "plan": [rg_t1, {k: v for k, v in rg_sgpu.items() if k != "gpu"},
+                                               rg_senv, rg_plain, plan_gr1[-1]]}, "plan.set drop signed gpu")):
+            ans_g = _ask(Door(_op_attempt(rd_gr)), req_gpu)
+            check(refused(ans_g, "E_GRANT") and "contract.toml" in ans_g["result"]
+                  and "escalate.owner" in ans_g["result"]
+                  and contract_mod.verify_plan_chain(prog_gr, rd_gr)[0] == 2,
+                  f"C3 {lbl_gpu} refuses E_GRANT naming contract.toml and escalate.owner: {_brief(ans_g)}")
+        # refusal 2 (CD-door-env): new row env = "tests" and altered signed env refuse E_GRANT even on env-granted seat wg
+        for req_env, lbl_env in (
+                ({"verb": "task.add", "row": {**rg_plain, "id": "nenv1", "deps": ["goal"], "env": "tests"}}, "task.add new env"),
+                ({"verb": "plan.set", "plan": [*plan_gr1[:-1], {**rg_plain, "id": "nenv2", "env": "tests"}, plan_gr1[-1]]}, "plan.set new env"),
+                ({"verb": "plan.set", "plan": [{**rg_t1, "env": "tests"}, rg_sgpu, rg_senv, rg_plain, plan_gr1[-1]]}, "plan.set add env to signed"),
+                ({"verb": "plan.set", "plan": [rg_t1, rg_sgpu, {**rg_senv, "env": "other"}, rg_plain, plan_gr1[-1]]}, "plan.set swap signed env"),
+                ({"verb": "plan.set", "plan": [rg_t1, rg_sgpu, {k: v for k, v in rg_senv.items() if k != "env"},
+                                               rg_plain, plan_gr1[-1]]}, "plan.set drop signed env")):
+            ans_e = _ask(Door(_op_attempt(rd_gr)), req_env)
+            check(refused(ans_e, "E_GRANT") and "contract.toml" in ans_e["result"]
+                  and "escalate.owner" in ans_e["result"]
+                  and contract_mod.verify_plan_chain(prog_gr, rd_gr)[0] == 2,
+                  f"C3 {lbl_env} refuses E_GRANT naming contract.toml and escalate.owner: {_brief(ans_e)}")
+        # refusal 3 (CD-door-abs-ro): absolute ro path on tsv, git and external rows refuses E_LINT in the lint's own words
+        rg_tsv_abs = {"id": "tsvabs", "stage": "s", "desc": "tsv shape", "kind": "tsv",
+                      "seat": "wg", "reviewer": "r", "deps": ["goal"], "file": "out.tsv", "columns": 2,
+                      "ro": [hostdir_gr]}
+        rg_git_abs = {"id": "gitabs", "stage": "s", "desc": "git shape", "kind": "git",
+                      "seat": "wg", "reviewer": "r", "deps": ["goal"], "require": ["src/**"],
+                      "ro": [hostdir_gr]}
+        rg_ext_abs = {"id": "extabs", "stage": "s", "desc": "ext shape", "kind": "run", "driver": "external",
+                      "seat": "wg", "reviewer": "r", "deps": ["goal"], "ro": [hostdir_gr]}
+        for req_ro, lbl_ro in (
+                ({"verb": "task.add", "row": rg_tsv_abs}, "task.add tsv abs ro"),
+                ({"verb": "plan.set", "plan": [*plan_gr1[:-1], {**rg_tsv_abs, "deps": ["senv"]}, plan_gr1[-1]]}, "plan.set tsv abs ro"),
+                ({"verb": "task.add", "row": rg_git_abs}, "task.add git abs ro"),
+                ({"verb": "task.add", "row": rg_ext_abs}, "task.add external abs ro"),
+                ({"verb": "plan.set", "plan": [rg_t1, {**rg_sgpu, "ro": [hostdir_gr]}, rg_senv, rg_plain, plan_gr1[-1]]}, "plan.set altered signed ro")):
+            ans_ro = _ask(Door(_op_attempt(rd_gr)), req_ro)
+            check(refused(ans_ro, "E_LINT")
+                  and "repo-relative only, no traversal, no -e . ./" in ans_ro["result"]
+                  and contract_mod.verify_plan_chain(prog_gr, rd_gr)[0] == 2,
+                  f"C3 {lbl_ro} refuses E_LINT in the lint's own words: {_brief(ans_ro)}")
+        # ctl why answers for E_GRANT and E_LINT with the door grant/ro rules and escalation fix
+        w_grant, w_lint = why_doc("E_GRANT"), why_doc("E_LINT")
+        check("contract.toml" in w_grant["rule"] and "gpu" in w_grant["bound"] and "env" in w_grant["bound"]
+              and "escalate.owner" in w_grant["fix"]
+              and "repo-relative ro" in w_lint["bound"] and "repo-relative ro" in w_lint["fix"],
+              f"C3 ctl why answers for E_GRANT and E_LINT door row refusals: {w_grant} / {w_lint}")
 
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
