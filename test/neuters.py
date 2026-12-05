@@ -5603,4 +5603,26 @@ NEUTERS = [
     ("CD-plan-chain-write", CD,
      '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
      '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")'),
+    ("CD-task-add-append", CD,
+     '    if verb == "task.add":\n'
+     '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)',
+     '    if False:\n'
+     '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)'),
+    ("CD-task-add-cap", CD,
+     '    if len(raw_rows) > 256:\n'
+     '        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")',
+     '    if False:\n'
+     '        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")'),
+    ("CD-task-add-green-dup", CD,
+     '            if rid in got_by_id:\n'
+     '                return f"green-reviewed row {rid!r} appears twice"',
+     '            if rid in got_by_id:\n'
+     '                continue'),
+    ("CD-plan-label", CD,
+     '        if "label" in r:\n'
+     '            return run_mod._op_refusal(\n'
+     '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")',
+     '        if False:\n'
+     '            return run_mod._op_refusal(\n'
+     '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")'),
 ]
