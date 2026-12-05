@@ -5469,4 +5469,14 @@ NEUTERS = [
     ("CT-egress-log-nofollow", CT,
      '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600)',
      '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)'),
+    # hygiene H2c item 6: the front door probes git on the engine's PATH, and a
+    # missing engine git is a Void naming the fix
+    ("CK-git-engine-path", "bin/check.py",
+     '    path, ver = probe_binary("git", path_env=ENGINE_PATH)',
+     '    path, ver = probe_binary("git")'),
+    ("CT-git-missing-void", CT,
+     '    return run_with_git(argv, vclass=Void, capture_output=True, text=True,\n'
+     '                        stdin=subprocess.DEVNULL, **kw)',
+     '    return subprocess.run(argv, capture_output=True, text=True,\n'
+     '                         stdin=subprocess.DEVNULL, **kw)'),
 ]
