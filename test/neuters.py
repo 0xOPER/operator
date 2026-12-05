@@ -2746,9 +2746,11 @@ NEUTERS = [
      '    return None\n'),
     ('EN-room-root-real', 'bin/environment.py',
      '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
-     '    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:\n',
+     '    for c in (os.path.normpath(host), os.path.realpath(host)):\n'
+     '        if c in mine:\n',
      '    mine = {os.path.normpath(r) for r in roots}\n'
-     '    if os.path.normpath(host) in mine:\n'),
+     '    for c in (os.path.normpath(host),):\n'
+     '        if c in mine:\n'),
     # the door's review, P3: one deadline for the whole read. The timeout is per recv, so a
     # connection that dribbled a byte at a time held the one serving slot for as long as it
     # liked; every recv now waits for what is left of the bound (arm F3n)
