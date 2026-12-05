@@ -5627,4 +5627,21 @@ NEUTERS = [
      '            if not (helper or on_subprocess or on_sh or on_rwg):\n',
      '            if on_rwg:\n                continue\n'
      '            if not (helper or on_subprocess or on_sh):\n'),
+    # scanner-2 item 1 (M2-F33 shape 1): module, class, async def, block-wrapped and nested scopes
+    ("SP-git-scope-module", SP,
+     '    mod_nodes = [sub for s in tree.body for sub in own_exprs(s)]\n',
+     '    mod_nodes = []\n'),
+    ("SP-git-scope-class", SP,
+     '            cls_nodes = [sub for s in node.body for sub in own_exprs(s)]\n',
+     '            cls_nodes = []\n'),
+    ("SP-git-scope-async", SP,
+     '        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):\n',
+     '        if isinstance(node, ast.FunctionDef):\n'),
+    ("SP-git-scope-block", SP,
+     '        for ch in ast.iter_child_nodes(node):\n'
+     '            visit(ch, top_def=top_def, top_method=False, in_fn=in_fn)\n',
+     '        pass\n'),
+    ("SP-git-scope-nested", SP,
+     '            (base_allowed, base_parent_only, base_launchers) if top else ((), (), ())\n',
+     '            (base_allowed, base_parent_only, base_launchers)\n'),
 ]

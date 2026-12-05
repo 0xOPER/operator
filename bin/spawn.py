@@ -3846,14 +3846,49 @@ def seam_stray(sources=None):
     return out
 
 
-def _module_functions(source):
-    fns = []
-    for top in ast.parse(source).body:
-        if isinstance(top, ast.FunctionDef):
-            fns.append(top)
-        elif isinstance(top, ast.ClassDef):
-            fns.extend(m for m in top.body if isinstance(m, ast.FunctionDef))
-    return fns
+def _module_functions(source, allowed=()):
+    allowed_set = set(allowed)
+    units = []
+
+    def own_exprs(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for field, val in ast.iter_fields(node):
+                if field == "body" or val is None:
+                    continue
+                for item in (val if isinstance(val, list) else (val,)):
+                    if isinstance(item, ast.AST):
+                        yield from own_exprs(item)
+            return
+        yield node
+        for ch in ast.iter_child_nodes(node):
+            yield from own_exprs(ch)
+
+    def collect(stmts, in_fn=False, in_cls=False):
+        for s in stmts:
+            visit(s, top_def=not in_fn and not in_cls, top_method=in_cls and not in_fn, in_fn=in_fn)
+
+    def visit(node, top_def, top_method, in_fn):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top = top_def or top_method
+            if top and node.name in allowed_set:
+                units.append((node, [sub for s in node.body for sub in ast.walk(s)], True))
+            else:
+                units.append((node, [sub for s in node.body for sub in own_exprs(s)], top))
+                collect(node.body, in_fn=True, in_cls=False)
+            return
+        if isinstance(node, ast.ClassDef):
+            cls_nodes = [sub for s in node.body for sub in own_exprs(s)]
+            units.append((ast.FunctionDef(name=f"<class {node.name}>"), cls_nodes, False))
+            collect(node.body, in_fn=in_fn, in_cls=top_def and not in_fn)
+            return
+        for ch in ast.iter_child_nodes(node):
+            visit(ch, top_def=top_def, top_method=False, in_fn=in_fn)
+
+    tree = ast.parse(source)
+    mod_nodes = [sub for s in tree.body for sub in own_exprs(s)]
+    units.append((ast.FunctionDef(name="<module>"), mod_nodes, False))
+    collect(tree.body, in_fn=False, in_cls=False)
+    return units
 
 
 def _os_exec_literal_git(call):
@@ -3888,9 +3923,13 @@ def _bypass_roads(nodes, os_calls=True):
     dynamic-import roads hide calls from the scan, and stay findings in a
     launcher too."""
     lines = []
-    attr_bases = {id(n.value) for r in nodes for n in ast.walk(r) if isinstance(n, ast.Attribute)}
+
+    def _walk(r):
+        return r if isinstance(r, list) else ast.walk(r)
+
+    attr_bases = {id(n.value) for r in nodes for n in _walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
-        for n in ast.walk(r):
+        for n in _walk(r):
             if isinstance(n, ast.Import):
                 if any(a.name in ("subprocess", "os") and a.asname for a in n.names):
                     lines.append(n.lineno)
@@ -3945,18 +3984,16 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
     the seal's own SEAL_SCRIPT, whose subcommands are SEAL_GIT_COMMANDS, a closed
     list held by arm G-git3."""
     out = []
-    tree = ast.parse(source)
-    loose = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.ClassDef))]
-    out += [("<module>", ln) for ln in _bypass_roads(loose)]
-    for cls in (s for s in tree.body if isinstance(s, ast.ClassDef)):
-        own = [n for n in cls.body if not isinstance(n, ast.FunctionDef)]
-        out += [(f"<class {cls.name}>", ln) for ln in _bypass_roads(own)]
-    for fn in _module_functions(source):
+    base_allowed, base_parent_only, base_launchers = set(allowed), parent_only, launchers
+    for fn, own_nodes, top in _module_functions(source, base_allowed):
+        allowed, parent_only, launchers = (
+            (base_allowed, base_parent_only, base_launchers) if top else ((), (), ())
+        )
         if fn.name not in allowed or fn.name in parent_only:
-            out += [(fn.name, ln) for ln in _bypass_roads([fn], os_calls=fn.name not in launchers)]
+            out += [(fn.name, ln) for ln in _bypass_roads([own_nodes], os_calls=fn.name not in launchers)]
         if fn.name in parent_only:
             out += [(fn.name, ln) for ln in _parent_rebindings(fn)]
-        for call in ast.walk(fn):
+        for call in own_nodes:
             if not isinstance(call, ast.Call):
                 continue
             head, args = call.func, call.args
@@ -5701,10 +5738,52 @@ def selftest():
                  "def _import_gate(attempt, parent):\n"
                  "    run_with_git(['git', '-C', attempt, 'status'], env=engine_env())\n",
                  {"_import_gate"}, ("_import_gate",)),
+                ("35_module_main_guard",
+                 "import subprocess\nif __name__ == '__main__':\n"
+                 "    subprocess.run(['git', '-C', '/tmp/attempt/repo', 'status'])\n"
+                 "    sh(['git', '-C', '/tmp/attempt/repo', 'status'])\n"
+                 "    egit('/tmp/attempt/repo', 'status')\n",
+                 set(), ()),
+                ("36_class_body_call",
+                 "import subprocess\nclass V:\n"
+                 "    out = subprocess.run(['git', '-C', '/tmp/attempt/repo', 'status'])\n",
+                 set(), ()),
+                ("37_async_def",
+                 "import subprocess\nasync def afn(attempt):\n"
+                 "    subprocess.run(['git', '-C', attempt, 'status'])\n",
+                 set(), ()),
+                ("38_block_nested_def",
+                 "import subprocess\nif True:\n"
+                 "    def gfn(attempt):\n"
+                 "        subprocess.run(['git', '-C', attempt, 'status'])\n",
+                 set(), ()),
             )
             for tag_25, src_25, alw_25, po_25 in f25_cases:
                 got_25 = git_calls_outside(src_25, alw_25, po_25)
                 check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(git_calls_outside(
+                "import subprocess\nif __name__ == '__main__':\n"
+                "    subprocess.run(['git', '-C', '/tmp/a', 'status'])\n"
+                "    sh(['git', '-C', '/tmp/a', 'status'])\n"
+                "    egit('/tmp/a', 'status')\n", set(), ())
+                == [("<module>", 3), ("<module>", 4), ("<module>", 5)]
+                and git_calls_outside(
+                    "import subprocess\nclass Outer:\n    class Inner:\n"
+                    "        x = subprocess.run(['git', 'status'])\n", set(), ())
+                == [("<class Inner>", 4)]
+                and git_calls_outside(
+                    "import subprocess\ndef unlisted(r):\n    def fine():\n"
+                    "        subprocess.run(['git', '-C', r, 'status'])\n",
+                    {"fine"}, ()) == [("fine", 4)]
+                and not git_calls_outside(
+                    "import subprocess\ndef fine(r):\n    def inner():\n"
+                    "        subprocess.run(['git', '-C', r, 'status'])\n",
+                    {"fine"}, ())
+                and git_calls_outside(
+                    "def _import_gate(attempt, parent):\n    def sneak():\n"
+                    "        egit(attempt, 'status')\n",
+                    {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 3)],
+                "G-git4 reads module, class, async and nested scopes and binds nested nodes to allowed owners alone")
             check(git_calls_outside(
                 "def fine(repo):\n"
                 "    wrap_git(['git', '-C', repo, 'status'])\n"
