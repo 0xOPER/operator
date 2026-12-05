@@ -5720,3 +5720,12 @@ NEUTERS += [
      '        return _op_refusal(\n'
      '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "', CDS),
 ]
+
+# Turn 2, the review's repair A1 (M4 C1b): a skipped task is closed for done and for
+# next's advice (charter section 7: "task.skip with a reason; the run finishes and
+# reports it"), and a deferred one is still owed. The arm is bin/ctl.py's C4b.
+NEUTERS += [
+    ("CD-skip-done", RN,
+     'CLOSED_FOR_DONE = ("passed", "skipped")',
+     'CLOSED_FOR_DONE = ("passed",)', CDS),
+]
