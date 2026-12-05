@@ -3822,17 +3822,16 @@ NEUTERS = [
     # on disk is verified with ruling.verify_one over the base it closed over, what does
     # not verify is dropped and named, and a ruling row is counted once
     ('RN-human-verify', RN,
-     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
-     '                pass'),
-    ('RN-digest-human', RN,
-     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
-     '            failed.append((fn, str(e)))\n'
-     '            continue',
-     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            pass'),
+    ('RN-digest-human', RN,
+     '    except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '        return str(e)',
+     '    except (ruling_mod.Refused, ruling_mod.Void):\n'
+     '        return None'),
     ('RN-human-shape', RN,
-     '            if "sig" not in doc or "closure_bytes" not in doc:',
-     '            if False:'),
+     '    if "sig" not in doc or "closure_bytes" not in doc:',
+     '    if False:'),
     ('CT-mix-human-once', CT,
      '                if signed is None or row["id"] in signed:\n                    counts["human"] += 1',
      '                if signed is None or row["id"] in signed:\n                    counts["human"] += 2',
