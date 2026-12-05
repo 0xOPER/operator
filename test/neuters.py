@@ -5705,11 +5705,11 @@ NEUTERS = [
     # scanner-2 item 3 (M2-F33 shape 2; M4, Q9_LIVE_SYS_EXEC_IC): the interpreter's
     # own roads, the option reader and the script's membership in the scanned set
     ("SP-git-py-code-option", SP,
-     '        return "option"        # c\'s and m\'s, or a letter that takes a value\n',
-     '        return "flag"          # mutated: a cluster carrying code reads as a flag\n'),
+     '        if "c" in letters or "m" in letters:\n',
+     '        if "c" in letters:\n'),
     ("SP-git-py-value-flag", SP,
-     '        return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else "flag"\n',
-     '        return "flag"\n'),
+     '        if any(ch in "WXQ" for ch in letters):\n',
+     '        if False:\n'),
     ("SP-git-py-script-read", SP,
      '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
      '        return under_root(node.value)\n',
@@ -5724,8 +5724,9 @@ NEUTERS = [
      '                continue\n'
      '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n'),
     ("SP-git-py-starred", SP,
-     '                if isinstance(body[script_at], ast.Starred) or \\\n'
-     '                        not _script_names_scanned(body[script_at], here):\n',
-     '                if isinstance(body[script_at], ast.Starred) and False or \\\n'
-     '                        not _script_names_scanned(body[script_at], here):\n'),
+     '                    if isinstance(el, ast.Starred):\n'
+     '                        script_at = i\n'
+     '                        break\n',
+     '                    if isinstance(el, ast.Starred):\n'
+     '                        continue\n'),
 ]

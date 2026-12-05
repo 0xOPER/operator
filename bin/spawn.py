@@ -4041,17 +4041,15 @@ def _py_option_code(el):
     v = el.value
     if v == "-":
         return "stdin"
-    if v == "-c" or v.startswith("-c"):
-        return "code"
-    if v == "-m" or v.startswith("-m"):
-        return "code"
     if v.startswith("--"):
         return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else "flag"
     if v.startswith("-") and len(v) > 1:
         letters = v[1:]
-        if all(c in PY_VALUELESS_LETTERS for c in letters):
-            return "flag"      # a valueless cluster before the script
-        return "option"        # c's and m's, or a letter that takes a value
+        if "c" in letters or "m" in letters:
+            return "code"      # -c/-m alone, attached (-c...), or in a cluster (-Ic, -BSc)
+        if any(ch in "WXQ" for ch in letters):
+            return "value"     # a cluster carrying a value-taking flag
+        return "flag"          # a valueless letter or cluster before the script
     return None
 
 
@@ -4313,8 +4311,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     if fn.name not in allowed and fn.name not in launchers:
                         out.append((fn.name, call.lineno))
                     continue
-                if isinstance(body[script_at], ast.Starred) or \
-                        not _script_names_scanned(body[script_at], here):
+                if not _script_names_scanned(body[script_at], here):
                     # an unreadable script is an unscanned one: a finding in every
                     # function but the suites', which start scratch helpers they wrote
                     # themselves (item 3 clause 4 of the ruling; item 10's exemption)
