@@ -3571,7 +3571,8 @@ def first_level():
         check(len(got9) == 5 and [r["verb"] for r in got9] == ["task.skip"] * 4 + ["task.defer"]
               and [r.get("code") for r in got9] == ["E_ARG", "E_MUST", "OK", None, "E_MUST"]
               and st9["tfree"] == "skipped",
-              f"FL9 one row per request, and the task_states show the skip: {[(r['verb'], r['code']) for r in got9]} {st9}")
+              f"FL9 one row per request, and the task_states show the skip: "
+              f"{[(r['verb'], r.get('code')) for r in got9]} {st9}")
         r9 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
         check(r9.returncode == 0, f"FL9 the call-log chain verifies: {r9.stderr[:120]}")
     finally:
