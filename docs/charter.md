@@ -189,12 +189,16 @@ Rules (`bin/environment.py`, built):
 - A kill has a cause only on a witness. A run that exits 137 by the door's
   own hand (its wall clock, the turn's end) is reported as such. Any other
   137 is a memory kill only when the daemon says so: its flag at the exit,
-  or its event stream read once after the exit (an `oom` action for that
-  container, waited for two seconds at most), because the daemon can publish
-  the exit before it sets the flag. With no witness the run is killed with
-  its cause unknown, and the front door's note says so (`--selftest`, arms
-  D3c, D3d; `--first-level`, arm L4b; rows `EN-oom-witness`, `EN-oom-unknown`,
-  `EN-oom-note`).
+  its event stream read once after the exit (an `oom` action for that
+  container, waited for ten seconds at most from the stream's first byte,
+  because the daemon can publish the exit before it sets the flag), or its
+  flag read once more immediately before the container goes. Those ten
+  seconds come out of an unwitnessed turn's own wall clock, never out of the
+  seat's `env_minutes` budget, which is charged the run's time and not the
+  witness's. With no witness the run is killed with its cause unknown, and
+  the front door's note says so (`--selftest`, arms D3c, D3d, D3f, D3g;
+  `--first-level`, arm L4b; rows `EN-oom-witness`, `EN-oom-unknown`,
+  `EN-oom-note`, `EN-oom-flag-unwitnessed`, `EN-oom-note-mem`).
 
 Rows gain `env = "<name>"`. A `run` row with an environment executes its check
 there, with the candidate export and the pinned oracle mounted.
