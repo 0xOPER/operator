@@ -84,7 +84,7 @@ ALL_VERBS = (
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
 NOT_BUILT = (
-    "task.add", "task.skip", "task.defer", "spawn", "reassign",
+    "task.skip", "task.defer", "spawn", "reassign",
     "rebudget", "env.run", "review.request", "evidence.attach", "escalate.owner",
 )
 
@@ -579,6 +579,11 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
         return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
     except (contract_mod.Finding, team_mod.Finding, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
+    added = f" {raw_rows[0]['id']}" if verb == "task.add" and isinstance(raw_rows[0].get("id"), str) else ""
+    if verb == "task.add":
+        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)
+    if len(raw_rows) > 256:
+        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")
     green_groups, protected = _green_protected(rd, cur)
     why_app = _append_only_why(cur, cur_raw, raw_rows, green_groups, protected)
     if why_app:
@@ -627,7 +632,7 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
         ver, chain_sha = _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes)
     except (contract_mod.Void, OSError) as e:
         return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
-    return f"{verb}: v{ver:04d} ({len(cand['rows'])} rows, chain {chain_sha[:12]})"
+    return f"{verb}{added}: v{ver:04d} ({len(cand['rows'])} rows, chain {chain_sha[:12]})"
 
 
 def _apply_plan_rows(rd, prog, verb, raw_rows):
@@ -653,6 +658,10 @@ def _ctl_plan_set(rd, run_name, act, prog):
     return _apply_plan_rows(rd, prog, "plan.set", act["plan"])
 
 
+def _ctl_task_add(rd, run_name, act, prog):
+    return _apply_plan_rows(rd, prog, "task.add", [act["row"]])
+
+
 VERBS = {
     "plan.set": Verb(
         "plan.set", {"plan": Arg("plan")},
@@ -661,6 +670,13 @@ VERBS = {
         never="drop, modify or reorder a check on a green-reviewed task, drop or author a must row, "
               "pick or swap a reviewer, or set an evidence label",
         call=_ctl_plan_set),
+    "task.add": Verb(
+        "task.add", {"row": Arg("row")},
+        bound="one row validated and linted in memory against the active plan (up to 256 rows total); "
+              "appended as a hash-chained version under <run>/plan/",
+        never="overwrite a green-reviewed row, author a must row, pick a disallowed or same-family reviewer, "
+              "or set an evidence label",
+        call=_ctl_task_add),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
