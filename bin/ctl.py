@@ -2634,8 +2634,8 @@ def selftest():
               and contract_mod.has_plan(rd_c5) is False,
               f"C5 spawn inside the ceiling readies the task and changes no row: {_brief(ans)}")
         ans = _ask(Door(_op_attempt(rd_c5)), {"verb": "spawn", "task": "t1"})
-        check(refused(ans, "E_ENGINE") and "escalated" in ans["result"],
-              f"C5 spawn of a task the ladder does not dispatch is refused by state: {_brief(ans)}")
+        check(refused(ans, "E_ENGINE") and "already passed" in ans["result"],
+              f"C5 spawn of a passed task is refused by state: {_brief(ans)}")
         # a reviewer named on either spawn or reassign is E_REVIEWER, by name
         for req in ({"verb": "spawn", "task": "tfree", "reviewer": "friendlier"},
                     {"verb": "reassign", "task": "tmove", "seat": "w2", "reviewer": "friendlier"}):
