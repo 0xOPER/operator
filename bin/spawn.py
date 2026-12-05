@@ -3961,7 +3961,7 @@ def seam_stray(sources=None):
         else:
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
                 src = f.read()
-        for fn, ln in git_calls_outside(src, allowed, parent_only, launchers):
+        for fn, ln in git_calls_outside(src, allowed, parent_only, launchers, here=rel):
             out.append((rel, fn, ln))
     return out
 
@@ -4009,6 +4009,102 @@ def _module_functions(source, allowed=()):
     units.append((ast.FunctionDef(name="<module>"), mod_nodes, False))
     collect(tree.body, in_fn=False, in_cls=False)
     return units
+
+
+# The interpreter flags that take no value in Python 3, skipped before the script
+# element; `-W`, `-X`, `-Q` and `--check-hash-based-pycs` take one and are findings:
+# the scan will not guess which element is their value (item 3 of the second scanner
+# order, the integrator's ruling of 2026-12-05).
+PY_VALUELESS = frozenset("I B S E s u O OO q v x P b d i R".split())
+PY_VALUE_TAKING = ("-W", "-X", "-Q", "--check-hash-based-pycs")
+
+
+def _is_sys_executable(head):
+    return (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
+            and head.value.id == "sys" and head.attr == "executable")
+
+
+def _py_option_code(el):
+    """Whether a pre-script element carries code to the interpreter: `-c`, `-m`, `-` or
+    a short-option cluster with `c` or `m` in it (`-Ic`, `-BSc`, `-c...` attached):
+    it runs code the scan cannot read. None for a valueless flag or a cluster of
+    valueless letters; a value-taking flag is its own kind."""
+    if not (isinstance(el, ast.Constant) and isinstance(el.value, str)):
+        return None
+    v = el.value
+    if v == "-" or v == "-c" or v.startswith("-c") or v == "-m" or v.startswith("-m"):
+        return "code"
+    if v.startswith("--"):
+        return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else None
+    if v.startswith("-") and len(v) > 1:
+        letters = v[1:]
+        if any(c in "cm" for c in letters.split("=", 1)[0]):
+            return "code"
+        if letters in PY_VALUELESS:
+            return None
+        if letters[0] == "W" or letters[0] == "X" or letters[0] == "Q":
+            return "value"
+    return None
+
+
+def _script_names_scanned(node, here=None):
+    """Whether a `[sys.executable, ...]` script element resolves to a file the scan
+    itself reads: a string constant naming a file of the tree (relative to its root);
+    `__file__` or `os.path.abspath(__file__)`; `os.path.join(X, <constant parts>)`
+    where X is ROOT, `os.path.dirname(os.path.abspath(__file__))` or
+    `os.path.dirname(__file__)`. The resolved path must be a module of the scanned set;
+    anything else is unreadable and a finding."""
+    def os_path_call(n, attr):
+        return (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and isinstance(n.func.value, ast.Attribute)
+                and isinstance(n.func.value.value, ast.Name)
+                and n.func.value.value.id == "os" and n.func.value.attr == "path"
+                and n.func.attr == attr and len(n.args) == 1 and not n.keywords
+                and isinstance(n.args[0], ast.Name) and n.args[0].id == "__file__")
+
+    def under_root(rel):
+        rel = os.path.normpath(rel).replace(os.sep, "/")
+        return rel.lstrip("./") in scanned_set()
+
+    def scanned_set():
+        return set(scanned_modules())
+
+    def dirname_of(n):
+        """The directory a base expression names, as a path relative to ROOT."""
+        if isinstance(n, ast.Name) and n.id == "ROOT":
+            return ""
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                and isinstance(n.func.value, ast.Attribute) \
+                and isinstance(n.func.value.value, ast.Name) \
+                and n.func.value.value.id == "os" and n.func.value.attr == "path" \
+                and n.func.attr == "dirname" and len(n.args) == 1 and not n.keywords:
+            inner = n.args[0]
+            if isinstance(inner, ast.Name) and inner.id == "__file__":
+                return os.path.dirname(here) if here else ""
+            if os_path_call(inner, "abspath") or os_path_call(inner, "realpath"):
+                return os.path.dirname(here) if here else ""
+        return None
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return under_root(node.value)
+    if isinstance(node, ast.Name) and node.id == "__file__":
+        return bool(here) and under_root(here)
+    if os_path_call(node, "abspath") or os_path_call(node, "realpath"):
+        return bool(here) and under_root(here)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and isinstance(node.func.value, ast.Attribute) \
+            and isinstance(node.func.value.value, ast.Name) \
+            and node.func.value.value.id == "os" and node.func.value.attr == "path" \
+            and node.func.attr == "join" and len(node.args) >= 2 and not node.keywords:
+        base, rest = node.args[0], node.args[1:]
+        if not all(isinstance(p, ast.Constant) and isinstance(p.value, str) for p in rest):
+            return False
+        base_dir = dirname_of(base)
+        if base_dir is None:
+            return False
+        parts = [p.value for p in rest]
+        return under_root(os.path.join(base_dir, *parts))
+    return False
 
 
 def _os_exec_literal_git(call):
@@ -4087,7 +4183,7 @@ def _bypass_roads(nodes, os_calls=True):
     return lines
 
 
-def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTIONS):
+def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTIONS, here=None):
     """Every call in `source` that runs git where it may not, as
     (function, line) pairs: a call in a function or method outside `allowed`, or
     -- in a function of `parent_only` -- one that doesn't run on the run's parent
@@ -4175,16 +4271,53 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     out.append((fn.name, call.lineno))
                 continue
             first = argv.elts[0]
-            # [sys.executable, script, ...] is skipped without scanning the
-            # target script file; needed by compose_brief and review.pack
-            # (compose-fence.py, itself in SEAM_MODULES), egress_start
-            # (egress-proxy.py), and the ruling.py / preflight re-executions.
-            # [sys.executable, "-c", ...] stays a finding (falls through below).
-            is_py = (isinstance(first, ast.Attribute) and isinstance(first.value, ast.Name)
-                     and first.value.id == "sys" and first.attr == "executable"
-                     and not any(isinstance(e, ast.Constant) and e.value == "-c"
-                                 for e in argv.elts[1:]))
-            if is_py:
+            # [sys.executable, script, ...] is skipped only when the script element
+            # resolves to a file the scan itself reads; options are read up to the
+            # script, and what follows the script is the script's own. -c/-m/- (code
+            # the scan cannot read) and a value-taking flag are findings in every
+            # function but the suites', which start throwaway code in rooms of their
+            # own (item 3 of the second scanner order, the ruling of 2026-12-05).
+            if _is_sys_executable(first):
+                body = argv.elts[1:]
+                if isinstance(body[0] if body else None, ast.Starred):
+                    if fn.name not in ("selftest", "first_level"):
+                        out.append((fn.name, call.lineno))
+                    continue
+                script_at = None
+                for i, el in enumerate(body):
+                    if isinstance(el, ast.Starred):
+                        script_at = i
+                        break
+                    kind = _py_option_code(el)
+                    if kind == "code":
+                        if fn.name not in ("selftest", "first_level"):
+                            out.append((fn.name, call.lineno))
+                        script_at = "found"
+                        break
+                    if kind == "value":
+                        if fn.name not in ("selftest", "first_level"):
+                            out.append((fn.name, call.lineno))
+                        script_at = "found"
+                        break
+                    if kind is None and not (isinstance(el, ast.Constant)
+                                             and isinstance(el.value, str)):
+                        script_at = i
+                        break
+                if script_at == "found":
+                    continue
+                if script_at is None:
+                    if fn.name not in allowed and fn.name not in launchers:
+                        out.append((fn.name, call.lineno))
+                    continue
+                if isinstance(body[script_at], ast.Starred) or \
+                        not _script_names_scanned(body[script_at], here):
+                    # an unreadable script is an unscanned one; the suites keep their
+                    # freedom where item 10 gives it to them (they start scratch
+                    # helpers they wrote themselves)
+                    if fn.name in ("selftest", "first_level"):
+                        continue
+                    if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+                        out.append((fn.name, call.lineno))
                 continue
             if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
                 if fn.name in parent_only and fn.name in allowed:

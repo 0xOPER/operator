@@ -5399,9 +5399,8 @@ NEUTERS = [
      '            if prog in INTERPRETERS:\n',
      '            if False:\n'),
     ("SP-git-ispy-c", SP,
-     '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
-     '                                 for e in argv.elts[1:]))',
-     '                     )'),
+     '        if any(c in "cm" for c in letters.split("=", 1)[0]):\n',
+     '        if False:\n'),
     # scanner-edges: _parent_rebindings import/from-import, nested def/lambda shadow, with/comp lineno
     ("SP-git-parent-import", SP,
      '        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n',
