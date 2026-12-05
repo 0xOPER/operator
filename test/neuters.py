@@ -5514,4 +5514,46 @@ NEUTERS = [
     ("SP-ro-fd-walk", SP,
      '            held = env_mod.read_root_refusal(p, fd)\n',
      '            held = None\n'),
+    # M2-F29: require_signed run_name/run_dir, _read_walk nested subpath,
+    # engine_roots symlinked files, relative paths and non-path broker vars,
+    # open_read_root O_CLOEXEC, jail_binds_for fd cleanup on error, and
+    # scrub_credential uppercase hex (arms F1e, V20k, R-roots, R-fd, E3)
+    ("EN-require-signed-run", EN,
+     '            ruling_mod.verify_one(prog, name, doc, run_name=rname)\n',
+     '            ruling_mod.verify_one(prog, name, doc)\n'),
+    ("EN-require-signed-rundir", EN,
+     '    rname = run_name if run_name is not None else (\n'
+     '        os.path.basename(os.path.normpath(run_dir)) if run_dir else None)\n',
+     '    rname = run_name\n'),
+    ("EN-read-walk-subpath", EN,
+     '                why, stop = _read_walk(sub, os.path.join(host, e.name), depth + 1, budget, links=links)\n',
+     '                why, stop = _read_walk(sub, host, depth + 1, budget, links=links)\n'),
+    ("TM-roots-symlink-file", TM,
+     '            out.append(os.path.dirname(os.path.realpath(af)))\n',
+     '            pass\n'),
+    ("TM-roots-relative-file", TM,
+     '            af = os.path.abspath(f)\n',
+     '            if not f.startswith("/"):\n                continue\n            af = f\n'),
+    ("TM-roots-relative-dir", TM,
+     '            ad = os.path.abspath(d)\n',
+     '            if not d.startswith("/"):\n                continue\n            ad = d\n'),
+    ("TM-roots-broker-nonpath", TM,
+     '             if k.startswith("OPERATOR_BROKER") and k not in non_path_broker\n'
+     '             and v and not v.startswith(("http://", "https://"))]\n',
+     '             if k.startswith("OPERATOR_BROKER") and v]\n'),
+    ("SP-open-cloexec", SP,
+     '            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)\n',
+     '            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n'),
+    ("SP-jail-binds-fd-cleanup", SP,
+     '    except Exception:\n        if not own:\n',
+     '    except Exception:\n        if False:\n'),
+    ("SP-jail-binds-fd-slice", SP,
+     '            del fds[start:]\n',
+     '            fds.clear()\n'),
+    ("SP-scrub-upper-hex", SP,
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode().upper()):',
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode()):'),
 ]
