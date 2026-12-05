@@ -3359,7 +3359,7 @@ def selftest():
                 os.environ[k] = v
         shutil.rmtree(base, ignore_errors=True)
 
-    print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
+    print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else f"selftest: FAIL ({bad[0]} bad)")
     return 0 if ok[0] and not bad[0] else 1
 
 
