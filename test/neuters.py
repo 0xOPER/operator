@@ -5726,10 +5726,8 @@ NEUTERS = [
      '                continue\n'
      '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n'),
     ("SP-git-py-starred", SP,
-     '                if isinstance(body[0] if body else None, ast.Starred):\n'
-     '                    if fn.name not in ("selftest", "first_level"):\n'
-     '                        out.append((fn.name, call.lineno))\n'
-     '                    continue\n',
-     '                if isinstance(body[0] if body else None, ast.Starred):\n'
-     '                    continue\n'),
+     '                if isinstance(body[script_at], ast.Starred) or \\\n'
+     '                        not _script_names_scanned(body[script_at], here):\n',
+     '                if isinstance(body[script_at], ast.Starred) and False or \\\n'
+     '                        not _script_names_scanned(body[script_at], here):\n'),
 ]
