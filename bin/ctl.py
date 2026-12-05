@@ -791,9 +791,8 @@ def _reassign(rd, prog, task, seat):
     seat_doc = seats.get(seat)
     if seat_doc is None:
         return run_mod._op_refusal("E_ARG", f"REFUSED reassign: seat {seat!r} isn't on the team")
-    if seat_doc.get("human") is True:
-        return run_mod._op_refusal(
-            "E_LINT", f"REFUSED reassign: seat {seat!r} is a human seat; work rows go to worker seats")
+    # a human seat is refused by the pipeline's own law (the door's grant guard: a new
+    # pair on a human seat is E_LINT), so no second check lives here
     ids = {t["id"] for t in trows}
     old_seats = {rid: (cur["by_id"].get(rid) or {}).get("seat") for rid in ids}
     raw_rows = [{**r, "seat": seat} if isinstance(r, dict) and r.get("id") in ids else r

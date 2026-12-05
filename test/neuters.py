@@ -5699,13 +5699,6 @@ NEUTERS += [
      '    ceiling, why = concurrency_ceiling(team_doc)\n'
      '    if ceiling is None:\n'
      '        ceiling = 1', CDS),
-    ("CD-reassign-human", CD,
-     '    if seat_doc.get("human") is True:\n'
-     '        return run_mod._op_refusal(\n'
-     '            "E_LINT", f"REFUSED reassign: seat {seat!r} is a human seat; work rows go to worker seats")',
-     '    if False:\n'
-     '        return run_mod._op_refusal(\n'
-     '            "E_LINT", f"REFUSED reassign: seat {seat!r} is a human seat; work rows go to worker seats")', CDS),
     ("CD-reassign-pair", CD,
      '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
      '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))', CDS),
