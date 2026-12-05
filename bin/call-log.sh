@@ -35,7 +35,19 @@ sha() { sha256sum | cut -d' ' -f1; }
 
 _last_sha() { tail -1 "$LOG" 2>/dev/null | awk -F'\t' '{print $NF}'; }
 
+# True when the log has bytes and its last one is not a newline. The byte is
+# read as a number, never through command substitution: `$(tail -c 1)` drops a
+# NUL byte, so a log ending in 0x00 would pass and the next row would be glued
+# onto the half row (hygiene H2c).
+_unterminated() { # LOG
+  local last
+  [ -s "$1" ] || return 1
+  last=$(tail -c 1 "$1" | od -An -tu1 | tr -d ' \n')
+  [ "$last" != 10 ]
+}
+
 cmd_record() { # label, then --key k=v pairs, then --, then argv
+  [ $# -ge 1 ] || { echo 'usage: call-log.sh record <label> [--key k=v]... -- <cmd...>' >&2; return 2; }
   local label="$1" keys="" k kv; shift
   while [ "${1:-}" = --key ]; do
     kv=$2; shift 2
@@ -54,7 +66,7 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   # Fast pre-check before running the command: an already-unterminated log refuses
   # with no side effect (M2-F29). The locked check below stays the authority, since
   # another writer can crash mid-row between the two (M3-F28).
-  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \
+  [ -s "$LOG" ] && _unterminated "$LOG" \
     && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }
   out=$(mktemp) || return 2; err=$(mktemp) || { rm -f -- "$out"; return 2; }
   # INT, TERM and HUP end the record through the EXIT trap below, so a killed record
@@ -69,7 +81,7 @@ cmd_record() { # label, then --key k=v pairs, then --, then argv
   # The read-append pair runs under one exclusive lock, so parallel records chain.
   exec 9>>"$LOG" || { echo "call-log: can't open $LOG, command rc=$rc" >&2; return 2; }
   if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
-  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
+  if [ -s "$LOG" ] && _unterminated "$LOG"; then
     echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command rc=$rc" >&2; exec 9>&-; return 2
   fi
   prev=$(tail -1 "$LOG" 2>/dev/null | awk -F'\t' '{print $NF}')
@@ -339,6 +351,20 @@ WAIT
   "$self" record pre-ok -- touch "$ldir/sent-ok" >/dev/null 2>&1; lrc=$?
   { [ "$lrc" = 0 ] && [ -e "$ldir/sent-ok" ]; } \
     || { echo "L1: sound log did not run command (rc=$lrc)"; rc=1; }
+  # L1b: a log whose last byte is NUL is unterminated too. Read through
+  # $(tail -c 1) the byte vanishes and the command would run (hygiene H2c).
+  "$self" record nul-seed -- /bin/true >/dev/null || rc=1
+  printf '\0' >> "$llog"
+  lerr=$("$self" record pre -- touch "$ldir/sent-nul" 2>&1 >/dev/null); lrc=$?
+  { [ "$lrc" = 2 ] && [ ! -e "$ldir/sent-nul" ] \
+      && printf '%s' "$lerr" | grep -q "no newline" \
+      && printf '%s' "$lerr" | grep -q "command not run"; } \
+    || { echo "L1b: NUL-ended log ran command or wrong message (rc=$lrc sent=$([ -e "$ldir/sent-nul" ] && echo 1 || echo 0) err=$lerr)"; rc=1; }
+  # L1c: record with no label answers its usage instead of dying on set -u
+  env -u CALL_LOG_FILE "$self" record >"$ldir/o4" 2>"$ldir/e4"; lrc=$?
+  { [ "$lrc" = 2 ] && grep -q "usage: call-log.sh record" "$ldir/e4"; } \
+    || { echo "L1c: record with no label (rc=$lrc err=$(cat "$ldir/e4" 2>/dev/null))"; rc=1; }
+  : > "$llog"
   # L2a: in-process cmd_record failing on flock returns 3 and closes fd 9
   (
     exec 7>>"$llog"
@@ -376,6 +402,25 @@ HALF
     exit 0
   ); lrc=$?
   [ "$lrc" = 0 ] || { echo "L2b: corrupt-log cmd_record left fd 9 open/locked or wrong rc (sub=$lrc err=$(cat "$ldir/e2" 2>/dev/null))"; rc=1; }
+  # L2d: in-process cmd_record failing on the locked NUL check returns 2 and writes
+  # no row: the recorded command leaves a half row ending in NUL after the pre-check
+  # passed, and the locked check must see it (hygiene H2c)
+  : > "$llog"
+  cat > "$ldir/halfnul.sh" <<'HALFNUL'
+#!/bin/sh
+printf 'half-row-with-no-newline' >> "$1"
+printf '\0' >> "$1"
+HALFNUL
+  (
+    cmd_record fd-corrupt-nul -- /bin/sh "$ldir/halfnul.sh" "$llog" >"$ldir/o5" 2>"$ldir/e5"; nrc=$?
+    [ "$nrc" = 2 ] || exit 41
+    grep -q "no newline" "$ldir/e5" || exit 42
+    grep -q "command rc=0" "$ldir/e5" || exit 43
+    [ "$(wc -c <"$llog")" = 25 ] || exit 44
+    { true >&9; } 2>/dev/null && exit 45
+    exit 0
+  ); lrc=$?
+  [ "$lrc" = 0 ] || { echo "L2d: NUL-ended log cmd_record wrong rc, wrote a row or left fd 9 (sub=$lrc size=$(wc -c <"$llog") err=$(cat "$ldir/e5" 2>/dev/null))"; rc=1; }
   # L2c: in-process cmd_record failing on the row write returns 2, names command rc,
   # closes fd 9 and releases the lock (hygiene H2b part B): reopen fd 9 read-only
   # under a real exclusive flock so printf >&9 hits a real write failure
@@ -395,7 +440,7 @@ HALF
   [ "$lrc" = 0 ] || { echo "L2c: writefail cmd_record left fd 9 open/locked or wrong rc (sub=$lrc err=$(cat "$ldir/e3" 2>/dev/null))"; rc=1; }
   unset CALL_LOG_FILE
   if [ "$rc" -eq 0 ]; then
-    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock, signals, fd9-close, unterm-precheck)"
+    echo "selftest: OK (record, exit code, ids, fabricated, chain break, edit, stale, keys, unterm, token, parallel, newline-under-lock, signals, fd9-close, unterm-precheck, unterm-nul)"
   else
     echo "selftest: FAIL (see above)" >&2
   fi
