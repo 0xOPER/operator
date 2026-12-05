@@ -39,6 +39,8 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+from jail import EngineGitMissing, run_with_git  # noqa: E402
 
 CLOSURE_SCHEMA = 1
 ENVELOPE_SCHEMA = 1
@@ -77,7 +79,8 @@ def git_env(commit=False):
 def sh(argv, **kw):
     if argv and os.path.basename(argv[0]) == "git" and "env" not in kw:
         kw["env"] = git_env()
-    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+    return run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, **kw)
 
 
 def signers_file():
@@ -579,9 +582,9 @@ def selftest():
     e = dict(os.environ)
     e["GIT_AUTHOR_NAME"] = e["GIT_COMMITTER_NAME"] = "t"
     e["GIT_AUTHOR_EMAIL"] = e["GIT_COMMITTER_EMAIL"] = "t@x"
-    subprocess.run(["git", "-C", core, "init", "-q"], capture_output=True, env=e)
-    subprocess.run(["git", "-C", core, "add", "-A"], capture_output=True, env=e)
-    subprocess.run(["git", "-C", core, "commit", "-qm", "core"], capture_output=True, env=e)
+    run_with_git(["git", "-C", core, "init", "-q"], capture_output=True, env=e)
+    run_with_git(["git", "-C", core, "add", "-A"], capture_output=True, env=e)
+    run_with_git(["git", "-C", core, "commit", "-qm", "core"], capture_output=True, env=e)
     env = {"OPERATOR_HOME": home, "RULING_CORE_GIT": core}
     prog = os.path.join(base, "prog")
     os.makedirs(prog)
@@ -1051,6 +1054,8 @@ def main(argv):
             cmd_show(prog, argv[3] if len(argv) > 3 else None)
     except Refused as e:
         die(str(e), 1)
+    except EngineGitMissing as e:
+        die(f"VOID, {e}", 2)
     except Void as e:
         die(f"VOID, {e}", 2)
     except json.JSONDecodeError as e:

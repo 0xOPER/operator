@@ -110,22 +110,28 @@ class Finding(Exception):
     pass
 
 
-def git_env(commit=False):
-    """The engine's own environment for host git (bin/lib/jail.py): no ambient
-    GIT_DIR, GIT_CONFIG_* or hooks reaches it. Every git call in this module
-    runs under it (docs/charter.md section 10)."""
+def _jail_mod():
     ldir = os.path.join(ROOT, "bin", "lib")
     if ldir not in sys.path:
         sys.path.insert(0, ldir)
     import jail as _jail
-    return _jail.engine_env(commit)
+    return _jail
+
+
+def git_env(commit=False):
+    """The engine's own environment for host git (bin/lib/jail.py): no ambient
+    GIT_DIR, GIT_CONFIG_* or hooks reaches it. Every git call in this module
+    runs under it (docs/charter.md section 10)."""
+    return _jail_mod().engine_env(commit)
 
 
 def sh(argv):
     kw = {}
     if argv and os.path.basename(argv[0]) == "git":
         kw["env"] = git_env()
-    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+    jm = _jail_mod()
+    return jm.run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, **kw)
 
 
 def engine_roots(include_cli=True):
@@ -1383,8 +1389,8 @@ human = true
     # (hygiene H2c): a planted GIT_DIR would otherwise point ls-tree and show at
     # a clean decoy and validate would miss filter=lfs in the real base
     def _git(repo, *args):
-        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                              env=git_env(commit=True))
+        return _jail_mod().run_with_git(["git", "-C", repo, *args], capture_output=True,
+                                        text=True, env=git_env(commit=True))
     _b = tempfile.mkdtemp(prefix="tm-base.")
     _lfs = os.path.join(_b, "lfs")
     _decoy = os.path.join(_b, "decoy")

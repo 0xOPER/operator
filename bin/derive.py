@@ -59,6 +59,8 @@ import tomllib
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+from jail import EngineGitMissing, run_with_git  # noqa: E402
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 
 PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "conftest.py")
@@ -98,11 +100,12 @@ def git_env(commit=False):
 
 def sh(argv, cwd=None):
     env = git_env() if argv and os.path.basename(argv[0]) == "git" else None
-    return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL, env=env)
+    return run_with_git(argv, vclass=Void, capture_output=True, text=True, cwd=cwd,
+                        stdin=subprocess.DEVNULL, env=env)
 
 
 def _git(repo, *args, binary=False):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
+    r = run_with_git(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL, env=git_env())
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])} refused in {repo}: "
                    f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -355,7 +358,7 @@ def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
     env = git_env(commit=True)
 
     def git(*args, stdin=None):
-        r = subprocess.run(["git", "-C", clone, *args], input=stdin, capture_output=True, env=env)
+        r = run_with_git(["git", "-C", clone, *args], input=stdin, capture_output=True, env=env)
         if r.returncode != 0:
             raise Void(f"git {' '.join(args[:2])} failed on the hollow twin: "
                        f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -367,7 +370,7 @@ def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
                    or (any(c in k for c in "*?[") and match_glob(text, k)) for k in keep or ())
 
     try:
-        r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--shared", repo, clone],
+        r = run_with_git(["git", "clone", "--quiet", "--no-checkout", "--shared", repo, clone],
                            capture_output=True, stdin=subprocess.DEVNULL, env=env)
         if r.returncode != 0:
             raise Void(f"the hollow twin's clone refused: {(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -535,7 +538,7 @@ def main(argv):
 
 def _commit_all(repo, msg, env):
     for a in (["add", "-A"], ["commit", "-qm", msg]):
-        subprocess.run(["git", "-C", repo, *a], capture_output=True, env=env, check=True)
+        run_with_git(["git", "-C", repo, *a], capture_output=True, env=env, check=True)
 
 
 def _git_env():
@@ -568,7 +571,7 @@ def selftest():
         def repo_of(files):
             r = os.path.join(base, f"r{len(os.listdir(base))}")
             os.makedirs(r)
-            subprocess.run(["git", "init", "-q", r], capture_output=True, check=True)
+            run_with_git(["git", "init", "-q", r], capture_output=True, check=True)
             for p, t in files.items():
                 write(r, p, t)
             _commit_all(r, "base", _git_env())
@@ -781,13 +784,13 @@ def selftest():
         clone_l, twin_l, hollowed_l = hollow_twin(r, head, ["tests"], contract_mod._match_repo_glob,
                                                   body=contract_mod.HOLLOW_LINE)
         try:
-            shown = subprocess.run(["git", "-C", clone, "ls-tree", "-r", twin],
+            shown = run_with_git(["git", "-C", clone, "ls-tree", "-r", twin],
                                    capture_output=True, text=True).stdout
-            shown_l = subprocess.run(["git", "-C", clone_l, "ls-tree", "-r", twin_l],
+            shown_l = run_with_git(["git", "-C", clone_l, "ls-tree", "-r", twin_l],
                                      capture_output=True, text=True).stdout
-            nothing = subprocess.run(["git", "-C", clone, "hash-object", "--stdin"], input=b"",
+            nothing = run_with_git(["git", "-C", clone, "hash-object", "--stdin"], input=b"",
                                      capture_output=True).stdout.decode().strip()
-            one_line = subprocess.run(["git", "-C", clone_l, "hash-object", "--stdin"],
+            one_line = run_with_git(["git", "-C", clone_l, "hash-object", "--stdin"],
                                       input=contract_mod.HOLLOW_LINE, capture_output=True).stdout.decode().strip()
             oids = {ln.split("\t")[1]: ln.split()[2] for ln in shown.splitlines()}
             oids_l = {ln.split("\t")[1]: ln.split()[2] for ln in shown_l.splitlines()}
@@ -921,18 +924,18 @@ def first_level():
             "tests/test_bad.py": "import unittest\n\n"
                                  "class T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('known red')\n"})
         # the world's base commit carries everything; a second commit adds the red test
-        subprocess.run(["git", "-C", parent, "rm", "-q", "tests/test_bad.py"], capture_output=True, check=True)
-        subprocess.run(["git", "-C", parent, "add", "-A"], capture_output=True, check=True)
+        run_with_git(["git", "-C", parent, "rm", "-q", "tests/test_bad.py"], capture_output=True, check=True)
+        run_with_git(["git", "-C", parent, "add", "-A"], capture_output=True, check=True)
         ge = {**os.environ, "GIT_AUTHOR_NAME": "d", "GIT_COMMITTER_NAME": "d",
               "GIT_AUTHOR_EMAIL": "d@x", "GIT_COMMITTER_EMAIL": "d@x"}
-        subprocess.run(["git", "-C", parent, "commit", "-qm", "green first"], capture_output=True, env=ge,
+        run_with_git(["git", "-C", parent, "commit", "-qm", "green first"], capture_output=True, env=ge,
                        check=True)
-        green_sha = subprocess.run(["git", "-C", parent, "rev-parse", "HEAD"], capture_output=True,
+        green_sha = run_with_git(["git", "-C", parent, "rev-parse", "HEAD"], capture_output=True,
                                    text=True).stdout.strip()
         with open(os.path.join(parent, "tests", "test_bad.py"), "w", encoding="utf-8") as f:
             f.write("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('known red')\n")
-        subprocess.run(["git", "-C", parent, "add", "-A"], capture_output=True, check=True)
-        subprocess.run(["git", "-C", parent, "commit", "-qm", "red second"], capture_output=True, env=ge,
+        run_with_git(["git", "-C", parent, "add", "-A"], capture_output=True, check=True)
+        run_with_git(["git", "-C", parent, "commit", "-qm", "red second"], capture_output=True, env=ge,
                        check=True)
         with open(os.path.join(prog, "contract.toml"), "w", encoding="utf-8") as f:
             f.write("schema = 2\n\n" + to_toml(rows_of(detect(*tree_of(parent)[1:]), "writer", "reviewer")))
@@ -940,7 +943,7 @@ def first_level():
             doc = contract_mod.load(prog)
             check(sorted(doc["by_id"]) == ["tests.unittest", "type.mypy"],
                   f"L0 the tree derives its unittest row and its configured type check: {sorted(doc['by_id'])}")
-            commits_before = subprocess.run(["git", "-C", parent, "rev-list", "--all", "--count"],
+            commits_before = run_with_git(["git", "-C", parent, "rev-list", "--all", "--count"],
                                             capture_output=True, text=True).stdout.strip()
 
             def twin_rooms():
@@ -978,7 +981,7 @@ def first_level():
             at_hollow = pin(prog_h, parent_h)
             check(at_hollow and at_hollow[0].get("known_red") is False and at_hollow[0].get("hollow_green") is True,
                   f"L4 a suite that asserts nothing stays green on a hollow twin, and the pin says so: {at_hollow}")
-            commits_after = subprocess.run(["git", "-C", parent, "rev-list", "--all", "--count"],
+            commits_after = run_with_git(["git", "-C", parent, "rev-list", "--all", "--count"],
                                            capture_output=True, text=True).stdout.strip()
             check(commits_after == commits_before and twin_rooms() == rooms_before,
                   f"L4b the twin lived in a scratch clone, since removed: the run parent holds "
@@ -1032,6 +1035,9 @@ if __name__ == "__main__":
     except Finding as e:
         print(f"derive: {e}", file=sys.stderr)
         sys.exit(1)
+    except EngineGitMissing as e:
+        print(f"derive: VOID, {e}", file=sys.stderr)
+        sys.exit(2)
     except Void as e:
         print(f"derive: VOID, {e}", file=sys.stderr)
         sys.exit(2)
