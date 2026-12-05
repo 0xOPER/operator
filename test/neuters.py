@@ -5677,7 +5677,7 @@ NEUTERS = [
     ("SP-seam-roster", SP,
      '            for e in it:\n                if e.is_file() and e.name.endswith(".py"):\n'
      '                    mods.append(f"{d}/{e.name}")\n',
-     '            for e in it:\n                if e.is_file() and e.name.endswith(".py") and e.name != "memory.py":\n'
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py") and e.name not in ("memory.py", "rules.py"):\n'
      '                    mods.append(f"{d}/{e.name}")\n'),
     ("SP-seam-every-module", SP,
      '    return [rel for rel in mods if rel not in seam and rel not in nogit]\n',
@@ -5691,7 +5691,7 @@ NEUTERS = [
      '        out += []\n'),
     ("SP-seam-nogit-scan", SP,
      '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, ((), (), ()))\n',
-     '        allowed, parent_only, launchers = ((), (), ()) if rel in SEAM_MODULES else ((0,), (), ())\n'),
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, (("pack",), (), ()))\n'),
     ("SP-seam-script-git", SP,
      '            if re.search(r"(^|[\\s;&|(])git(\\s|$)", ln):\n',
      '            if False:\n'),
