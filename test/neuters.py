@@ -5625,4 +5625,13 @@ NEUTERS = [
      '        if False:\n'
      '            return run_mod._op_refusal(\n'
      '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")'),
+    ("CD-door-gpu", CD,
+     '        if bool(row.get("gpu")) != want_gpu:',
+     '        if False:'),
+    ("CD-door-env", CD,
+     '        if row.get("env") != want_env:',
+     '        if False:'),
+    ("CD-door-abs-ro", CD,
+     '        if srow is None or row["ro"] != srow["ro"]:',
+     '        if False:'),
 ]
