@@ -358,9 +358,10 @@ adapter is given the same settings with a prefix, with `*` and with no key
 (`bin/spawn.py --selftest`, arm S-shell), and the one thing the key opens in
 the engine is the writable clone, asked where the worker jail is built
 (below, and section 5's delivery invariant). The `shell-allowed` cell's no-grant twin
-(`test/conformance.sh <adapter> shell-allowed`) measures the CLI's side, the
-same two commands on a seat with no key; it is new in this change and has
-not run in CI as this is written. The `declared` rule is built: `operator reach allow <dir>
+(`test/conformance.sh <adapter> shell-allowed`) runs the same two commands on
+a seat with no key, with `claude-code`'s CLI permissions bypassed like the
+granted twin's, so the jail is what it measures; CI ran it green on all three
+adapters on 2026-12-05. The `declared` rule is built: `operator reach allow <dir>
 --seat <seat> --host <host>`, and the operator seat's `net.allow` directive,
 open one host on 443 for a seat that already holds a network grant, for
 `declared_ttl` seconds while fewer than `declared_max` are live, never a
