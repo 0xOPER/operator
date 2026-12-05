@@ -3541,12 +3541,9 @@ def first_level():
                'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/b.py"\n'
                '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
                'reviewer = "r"\ndeps = ["tfree"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
-        prog9 = spawn_mod._program(home, "ctlfl9", team_body=TEAM, contract_body=ct9)
-        for role in ("op.md", "r.md"):
-            with open(os.path.join(prog9, "roles", role), "w", encoding="utf-8") as f:
-                f.write("You are a seat.\n")
-        with open(os.path.join(prog9, "charter.toml"), "w") as f:
-            f.write(CHARTER)
+        prog9 = _program(home, op_adapter="stubop", name="ctlfl9")
+        with open(os.path.join(prog9, "contract.toml"), "w", encoding="utf-8") as f:
+            f.write(ct9)
         rd9, _, _ = spawn_mod._world(home, "flhold", {"src/a.py": "v=1\n"})
         runs.append(rd9)
         _seed(rd9, prog9, "flhold")
