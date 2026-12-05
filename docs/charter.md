@@ -148,11 +148,15 @@ Rules (`bin/environment.py`, built):
   (`first-level: OK (26 checks, live container arms)`, and under the
   runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
   CI's first run with the switch has not happened as this is written.
-- A spec that mounts the host root, a container socket, a system directory, the
-  engine's own tree or state (an ancestor of either included, the law a seat's
-  `ro` paths keep), or anything outside its own list refuses at validate
-  (`bin/environment.py --selftest`, arms V3 to V7d; rows `EN-engine-tree`,
-  `EN-mount-default-state`, `TM-engine-ancestor`, `TM-engine-default-state`).
+- A spec that mounts the host root, a container socket, a system directory or
+  subtree, a path the door uses inside the environment, the engine's own tree,
+  state or program (an ancestor of any of them included, the law a seat's `ro`
+  and `read` paths keep), a credential or SSH directory, a home directory or
+  anything above one, anything inside another user's home, any path with a link
+  on it, or anything outside its own list refuses at validate (`bin/environment.py
+  --selftest`, arms V3 to V7e and V20o; rows `EN-engine-tree`,
+  `EN-mount-default-state`, `EN-mount-cred-home-link`, `TM-engine-ancestor`,
+  `TM-engine-default-state`).
   Each directory the engine's own rooms may live in (`/tmp` and the temp
   dir, `room_roots` in `bin/environment.py`) is the engine's own, whole, on
   any host: no spec mounts it and no seat reads it or binds it `ro`, because
@@ -397,11 +401,13 @@ worker's own prompts, where key-shaped strings are often honest fixtures.
 own path in the seat's jail. Signed, then granted: the charter lists the
 directories a program may read (`[reach].read`), a seat's `read` names one of
 them or a directory inside it, and `team validate` refuses anything else by
-name. Every path meets the environment's mount law and a stricter one: no
-link anywhere on the path; never `/`, a system path, a container socket, the
-engine's own tree, its state (so never a run directory) or the program, nor
-anything at or above them; never a credential or SSH directory; never a home
-directory or anything above one, and never inside another user's. The path
+name. Every path meets the environment's mount law — no link anywhere on the
+path; never `/`, a system path, a container socket, the engine's own tree, its
+state (so never a run directory) or the program, nor anything at or above them;
+never a credential or SSH directory; never a home directory or anything above
+one, and never inside another user's — and its root is walked so nothing
+holding a FIFO, a socket, a foreign mount or more entries than the walk's
+budget is bound. The path
 rides the attempt's metadata. The threat: a prompt-injected worker that can
 read a host directory and talk to the network can exfiltrate it. So beside a
 network grant a read grant needs the signed `rule-of-two` waiver on the arm
