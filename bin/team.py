@@ -23,6 +23,7 @@ usage: team.py validate <program-dir> [--waive <name>]...
 env: CONTRACT_REPO (for the base-tree checks; skipped with a note when unset)
 exit: 0 holds, 1 a finding, 2 usage or VOID
 """
+import json
 import os
 import re
 import subprocess
@@ -32,18 +33,19 @@ import tomllib
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin"))
 
 SCHEMA = 1
 TOP_KEYS = {"schema", "name", "contract", "autonomy", "max_parallel", "budget", "seat", "mcp"}
 SEAT_KEYS = {"role", "adapter", "human", "write", "read", "see", "network", "shell", "mcp",
-             "memory", "skills", "budget", "model", "repo_context", "gpu", "ro"}
+             "memory", "skills", "budget", "model", "repo_context", "gpu", "ro", "env"}
 GRANT_KEYS = {"write", "read", "network", "shell", "mcp", "model"}
 INERT_KEYS = ("memory", "skills", "mcp")
 AUTONOMY = ("attended", "unattended")
 # mounts the jail itself owns: a seat's ro paths never land on or under these
-JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib64",
-              "/sbin", "/tmp", "/run", "/var", "/w", "/work", "/engine", "/env",
-              "/prog", "/opt", "/root")
+JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib32",
+              "/lib64", "/sbin", "/boot", "/snap", "/tmp", "/run", "/var", "/w",
+              "/work", "/engine", "/env", "/prog", "/opt", "/root")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$")
 PATH_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/*-]*$")
@@ -108,12 +110,123 @@ class Finding(Exception):
     pass
 
 
+def _jail_mod():
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail
+
+
+def git_env(commit=False):
+    """The engine's own environment for host git (bin/lib/jail.py): no ambient
+    GIT_DIR, GIT_CONFIG_* or hooks reaches it. Every git call in this module
+    runs under it (docs/charter.md section 10)."""
+    return _jail_mod().engine_env(commit)
+
+
 def sh(argv):
-    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    kw = {}
+    if argv and os.path.basename(argv[0]) == "git":
+        kw["env"] = git_env()
+        jm = _jail_mod()
+        return jm.run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, **kw)
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
-def load(prog):
-    """Parses and checks team.toml against contract.toml. Finding = refused (rc 1)."""
+def engine_roots(include_cli=True):
+    """The engine's own tree and its state, resolved: what no seat's ro path and
+    no environment's mount (bin/environment.py) may touch, in either direction.
+    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset.
+
+    The directories of the engine's own files join them (M2-F6): the work
+    repository (CONTRACT_REPO: un-sparsed, with its .git), the directory of the
+    signers file, of the call log, the adapters' directory and the CLI
+    directory, and every OPERATOR_BROKER* socket's directory. Each is the
+    engine's by configuration, so a seat that read one would hold the engine's
+    own list of trust, its log, or the socket the seat talks to the broker
+    through. A variable that is unset adds nothing (its default already sits
+    under the engine's tree). crosses_engine walks this list in BOTH
+    directions, so an ancestor of any of them is refused too.
+
+    `include_cli=False` leaves OPERATOR_CLI_DIR itself out while keeping every
+    other engine root, for cli_prefix_refusal (bin/spawn.py, M2-F19): the CLI
+    prefix is checked as a host path the engine binds, not as a seat's read."""
+    default_oph = os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "operator")
+    home = os.environ.get("OPERATOR_HOME") or default_oph
+    out = [os.path.realpath(ROOT), os.path.realpath(home)]
+    if os.environ.get("CONTRACT_REPO"):
+        out.append(os.path.realpath(os.environ["CONTRACT_REPO"]))
+    files = (os.environ.get("OPERATOR_SIGNERS"),
+             os.environ.get("CALL_LOG_FILE"))
+    dirs = (os.environ.get("OPERATOR_ADAPTERS"),
+            os.environ.get("OPERATOR_CLI_DIR") if include_cli else None)
+    non_path_broker = ("OPERATOR_BROKER_CREDENTIAL", "OPERATOR_BROKER_ORIGIN",
+                       "OPERATOR_BROKER_SEAT_KEY")
+    socks = [v for k, v in os.environ.items()
+             if k.startswith("OPERATOR_BROKER") and k not in non_path_broker
+             and v and not v.startswith(("http://", "https://"))]
+    for f in (*files, *socks):
+        if f:
+            af = os.path.abspath(f)
+            out.append(os.path.realpath(os.path.dirname(af)))
+            out.append(os.path.dirname(os.path.realpath(af)))
+    for d in dirs:
+        if d:
+            ad = os.path.abspath(d)
+            out.append(os.path.realpath(ad))
+            out.append(ad)
+    return tuple(dict.fromkeys(out))
+
+
+def ro_refusal(v, prog=None, walk=False, homes=None):
+    """Why a seat's ro path is no data path this engine binds, or None when it is
+    (M2-F7, question 5): ro keeps its authority rule (team.toml alone; no
+    [reach].read entry) and meets read's host-safety fence at validate and where
+    the jail is built (bin/spawn.py's ro_binds): the engine's own rooms, then the
+    engine's tree, state and program in either direction on the literal and the
+    resolved path, then mount_refusal (one clean absolute path, system paths and
+    subtrees, container sockets, door-reserved subtrees, credential and SSH
+    directories, homes and home ancestors, another user's home, and any link on
+    the path), and when `walk=True` (validate) what the root holds."""
+    import environment as env_mod
+    why = env_mod.room_refusal(v)
+    if why:
+        return why
+    roots = env_mod.read_roots(prog)
+    for p in (os.path.normpath(v), os.path.realpath(v)):
+        if p == os.sep or crosses_engine(p, roots):
+            return (f"{v!r} touches the engine's own tree or state (or names an ancestor of "
+                    "it); bind a data path instead")
+    why = env_mod.mount_refusal(v, roots, homes)
+    if why:
+        return why
+    p = os.path.normpath(v)
+    if walk and os.path.isdir(p):
+        held = env_mod.read_root_refusal(p)
+        if held:
+            return f"{v!r} {held}"
+    return None
+
+
+def crosses_engine(real, roots=None):
+    """Whether a resolved path touches the engine's own tree or state in EITHER
+    direction: inside it, or an ANCESTOR of it (/home would cross the engine,
+    its state and every key on the machine). One law for ro paths and mounts."""
+    for mine in (engine_roots() if roots is None else roots):
+        if real == mine or real.startswith(mine + os.sep) or \
+                mine.startswith(real + os.sep):
+            return True
+    return False
+
+
+def load(prog, walk=False):
+    """Parses and checks team.toml against contract.toml. Finding = refused (rc 1).
+    Runtime callers pass `walk=False` (each root is walked once at the bind);
+    cmd_validate passes `walk=True`."""
     path = os.path.join(prog, "team.toml")
     if not os.path.isfile(path):
         raise Void(f"no team.toml in {prog}")
@@ -188,6 +301,13 @@ def load(prog):
                     raise Finding(f"seat {sname}: see {v!r} must be a repo-relative path glob")
         if "repo_context" in seat and seat["repo_context"] not in ("hide", "load"):
             raise Finding(f"seat {sname}: repo_context is hide or load")
+        if "env" in seat:
+            # the environments this seat may call through its jail's socket
+            # (bin/environment.py Door); each one is declared in the charter
+            ev = seat["env"]
+            if not isinstance(ev, list) or not all(isinstance(v, str) and NAME_RE.fullmatch(v) for v in ev):
+                raise Finding(f"seat {sname}: env must be a list of environment names, "
+                              "[a-z0-9][a-z0-9._-]{0,63}")
         if "gpu" in seat and not isinstance(seat["gpu"], bool):
             raise Finding(f"seat {sname}: gpu is true or absent")
         if "ro" in seat:
@@ -204,11 +324,6 @@ def load(prog):
                     not all(isinstance(v, str) and v for v in ros):
                 raise Finding(f"seat {sname}: ro must be a non-empty list of "
                               f"absolute paths")
-            eng = os.path.realpath(ROOT)
-            default_oph = os.path.join(
-                os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-                "operator")
-            oph = os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
             resolved = [os.path.realpath(v) for v in ros]
             if len(set(resolved)) != len(resolved):
                 raise Finding(f"seat {sname}: ro names the same path twice "
@@ -219,18 +334,46 @@ def load(prog):
                 if real == os.sep or os.path.normpath(v) == os.sep:
                     raise Finding(f"seat {sname}: ro {v!r} resolves to the host "
                                   f"root; name the data path itself")
+                # each directory the engine's own rooms may live in is the
+                # engine's, whole, whatever else it is on this host (the temp
+                # dir is a jail-owned mount too): asked first, so the reason
+                # given is the rooms (bin/environment.py, room_refusal)
+                import environment as env_mod
+                why = env_mod.room_refusal(v)
+                if why:
+                    raise Finding(f"seat {sname}: ro {why}")
                 for p in (v, real):
                     if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
                         raise Finding(f"seat {sname}: ro {v!r} sits on one of the jail's "
                                       f"own mounts; bind a data path instead")
+                # then the ro path law asked here and again where the jail is
+                # built (ro_refusal): engine tree/state either way, and no link
+                why = ro_refusal(v, prog, walk=walk)
+                if why:
+                    raise Finding(f"seat {sname}: ro {why}")
                 if not os.path.exists(v):
                     raise Finding(f"seat {sname}: ro {v!r} doesn't exist on this host")
-                for mine in (eng, oph):
-                    if real == mine or real.startswith(mine + os.sep) or \
-                            mine.startswith(real + os.sep):
-                        raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
-                                      f"tree or state (or names an ancestor of it); "
-                                      f"bind a data path instead")
+        if "read" in seat:
+            # host directories the seat may read, bound read-only at their own
+            # paths (docs/charter.md, the read class). The ro fence above is the
+            # author's grant; this one is signed twice: the charter lists the
+            # directories ([reach].read), the seat names one of them or one
+            # inside it, and every path meets the stricter path law
+            import environment as env_mod
+            import reach as reach_mod
+            reads = seat["read"]
+            if len(set(reads)) != len(reads):
+                raise Finding(f"seat {sname}: read names the same path twice; bind it once")
+            for v in reads:
+                why = env_mod.read_refusal(v, env_mod.read_roots(prog), walk=walk)
+                if why is None and not os.path.isdir(v):
+                    why = f"{v!r} isn't a directory on this host"
+                if why:
+                    raise Finding(f"seat {sname}: read path {why}")
+            try:
+                reach_mod.check_read(prog, reads)
+            except (reach_mod.Finding, env_mod.Finding) as e:
+                raise Finding(f"seat {sname}: {e}")
         if "memory" in seat:
             if not isinstance(seat["memory"], dict):
                 raise Finding(f"seat {sname}: memory must be a table of r/w scopes")
@@ -247,6 +390,13 @@ def load(prog):
                 if not os.path.isdir(os.path.join(prog, sk)):
                     raise Finding(f"seat {sname}: skill {sk!r} doesn't exist")
         check_budget(seat.get("budget", {}), f"seat {sname}")
+    # a seat's environments are declared ones: the charter the owner signs names them
+    declared = _charter_environments(prog)
+    for sname, seat in seats.items():
+        for n in seat.get("env") or []:
+            if n not in declared:
+                raise Finding(f"seat {sname}: env names {n!r}, which charter.toml doesn't "
+                              f"declare; declare [[environment.{n}]] (docs/charter.md), or drop it")
 
     cname = doc.get("contract", "contract.toml")
     if not PATH_OK.fullmatch(cname) or ".." in cname.split("/"):
@@ -281,9 +431,27 @@ def load(prog):
     return doc, seats, contract
 
 
+def _charter_environments(prog):
+    """The environments the program's charter signs; {} without one."""
+    if not os.path.isfile(os.path.join(prog, "charter.toml")):
+        return {}
+    import environment as env_mod
+    try:
+        return env_mod.specs(prog)
+    except env_mod.Finding as e:
+        raise Finding(str(e))
+
+
 def check_budget(b, where):
     if not isinstance(b, dict):
         raise Finding(f"{where} budget must be a table")
+    # the minutes a seat may spend inside its environments; the other budget
+    # keys are checked below, by their own law
+    if "env_minutes" in b and (not isinstance(b["env_minutes"], (int, float))
+                               or isinstance(b["env_minutes"], bool)
+                               or not (0 <= b["env_minutes"] < float("inf"))):
+        raise Finding(f"{where} budget env_minutes must be a non-negative number")
+    b = {k: v for k, v in b.items() if k != "env_minutes"}
     for k in b:
         if k not in ("usd", "minutes", "context"):
             raise Finding(f"{where} budget has unknown key {k!r}")
@@ -293,7 +461,7 @@ def check_budget(b, where):
 
 
 def check_grant(sname, kind, value):
-    shapes = {"write": "a repo path glob", "read": "a directory path", "network": "a host",
+    shapes = {"write": "a repo path glob", "read": "an absolute host directory path", "network": "a host",
               "shell": "a command prefix", "model": "a model id", "mcp": "a server or tool name"}
     if kind == "model":
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
@@ -306,10 +474,27 @@ def check_grant(sname, kind, value):
             if v != "*" and (not HOST_RE.fullmatch(v)
                              or (":" in v and not 0 < int(v.rsplit(":", 1)[1]) < 65536)):
                 raise Finding(f"seat {sname}: network {v!r} isn't a host or host:port (1-65535)")
-        elif kind in ("write", "read"):
+        elif kind == "write":
             if not GLOB_RE.fullmatch(v) or v.startswith("/") or v.endswith("/") \
                     or ".." in v.split("/"):
                 raise Finding(f"seat {sname}: {kind} {v!r} must be a repo-relative path glob")
+        elif kind == "shell":
+            # a command prefix is words, never shell syntax, for an adapter
+            # that can enforce it. It is not compiled to the CLI's permission
+            # rules: no shipped adapter keeps a per-command law (docs/authoring.md,
+            # the seat's shell). A trailing ` *` names the tool with any
+            # arguments, as the bare prefix already does
+            if v != "*" and not re.fullmatch(r"[A-Za-z0-9_./-][A-Za-z0-9_./ -]{0,63}( \*)?", v):
+                raise Finding(f"seat {sname}: shell {v!r} must be a command prefix "
+                              "(words, no shell syntax) or *")
+
+
+def _mounts_an_environment(prog, names):
+    """Whether any environment a seat names mounts a host path (the review's
+    open question 9): beside a network grant that is read-and-egress in one
+    seat, as a `read` grant beside `network` is."""
+    envs = _charter_environments(prog)
+    return any(envs.get(n, {}).get("mounts") for n in names or [])
 
 
 def load_contract(prog, name):
@@ -363,8 +548,28 @@ def manifest_classes(prog, adapter):
     return [c for c in tc if c in GRANT_KEYS]
 
 
+# what each grant that owes the rule-of-two waiver is called in its note
+RULE_OF_TWO_TERMS = {"read": "read grants", "ro": "ro grants",
+                     "env": "an environment with host mounts"}
+
+
+def rule_of_two_grants(seat, prog=None):
+    """The grants of this seat that owe the rule-of-two waiver beside a network
+    grant: a read grant, the older seat key ro, and -- with the program named,
+    whose charter declares the environments -- env for an environment that
+    mounts a host path (_mounts_an_environment). Either lets a worker read a
+    host path, and a worker that can read a host path and talk to the network can
+    exfiltrate it; where the jail is built the waiver is asked for each read
+    and ro grant (bin/spawn.py, rule_of_two). Empty for a seat that holds no
+    network grant."""
+    if prog is not None and seat.get("env") and seat.get("network") \
+            and _mounts_an_environment(prog, seat["env"]):
+        return rule_of_two_grants(seat) + ["env"]
+    return [g for g in ("read", "ro") if seat.get(g)] if seat.get("network") else []
+
+
 def cmd_validate(prog, waivers):
-    doc, seats, contract = load(prog)
+    doc, seats, contract = load(prog, walk=True)
     rows, stages = contract
     findings, waivables, notes = [], [], []
 
@@ -444,6 +649,14 @@ def cmd_validate(prog, waivers):
             for g in demands:
                 if g not in (classes or []):
                     findings.append(f"seat {sname}: {g} is outside adapter {seat['adapter']!r}'s tested range")
+        if seat.get("network"):
+            # the charter bounds every seat's reach (docs/charter.md): a host it
+            # doesn't cover refuses here, where the author is looking
+            import reach as reach_mod
+            try:
+                reach_mod.check_grant(prog, seat["network"])
+            except reach_mod.Finding as e:
+                findings.append(f"seat {sname}: {e}")
         for k in INERT_KEYS:
             if seat.get(k):
                 notes.append(f"inert: seat {sname}.{k} is shape-checked only this wave; it grants nothing until its chunk lands")
@@ -451,9 +664,12 @@ def cmd_validate(prog, waivers):
         if "usd" in b and "budget=advisory" not in waivables:
             waivables.append("budget=advisory")
             notes.append(f"needs-waiver budget=advisory: seat {sname} has a usd cap nothing enforces before R4's broker")
-        if seat.get("read") and seat.get("network"):
+        owes_two = rule_of_two_grants(seat, prog)
+        if owes_two:
             waivables.append("rule-of-two")
-            notes.append(f"needs-waiver rule-of-two: seat {sname} holds read grants and network effects together")
+            notes.append(f"needs-waiver rule-of-two: seat {sname} holds "
+                         f"{' and '.join(RULE_OF_TWO_TERMS[g] for g in owes_two)} "
+                         f"and network effects together")
         if seat.get("write"):
             reviewed = [r for r in rows if r.get("seat") == sname and r.get("reviewer")]
             unreviewed = [r for r in rows if r.get("seat") == sname and not r.get("reviewer")]
@@ -605,17 +821,15 @@ human = true
 
     # E enforceability: no manifest, no grants; a manifest opens only its
     # tested classes. C8 ships real manifests, so the no-manifest arms use an
-    # adapter nothing ships, and the claude-code arms now measure against the
-    # CORE's own manifest (P's tested range: write only).
+    # adapter nothing ships, and the claude-code arms measure against the
+    # CORE's own manifest: `mcp` is the class no shipped adapter claims
+    # (`network`, `shell` and `read` are claimed where their conformance cells are).
     grants = BASE.replace('adapter = "claude-code"\n[seat.rev]',
-                          'adapter = "claude-code"\nshell = ["git diff"]\n[seat.rev]', 1)
+                          'adapter = "claude-code"\nmcp = ["srv"]\n[seat.rev]', 1)
     d = prog(grants, roles=("worker.md", "reviewer.md"))
     r = run_(d)
     check(r.returncode == 1 and "tested range" in r.stderr,
           f"E the core manifest gates: {r.stderr}")
-    d = prog(grants, roles=("worker.md", "reviewer.md"))
-    r = run_(d, env=with_manifests("shell"))
-    check(r.returncode == 0, f"E manifest opens shell: {r.stdout}{r.stderr}")
     none = grants.replace('adapter = "claude-code"', 'adapter = "nothing-ships-this"', 1)
     d = prog(none, roles=("worker.md", "reviewer.md"))
     r = run_(d)
@@ -623,7 +837,7 @@ human = true
     net = BASE.replace('adapter = "claude-code"\n[seat.rev]',
                        'adapter = "claude-code"\nnetwork = ["pypi.org"]\n[seat.rev]', 1)
     d = prog(net, roles=("worker.md", "reviewer.md"))
-    r = run_(d, env=with_manifests("shell"))
+    r = run_(d, env=with_manifests("read"))
     check(r.returncode == 1 and "tested range" in r.stderr, f"E untested class: {r.stderr}")
     # the core's real manifest is present and opens exactly what P tested (including BYO model)
     byo = BASE.replace('adapter = "claude-code"\n[seat.rev]',
@@ -642,7 +856,7 @@ human = true
     d2 = prog(grants, roles=("worker.md", "reviewer.md"))
     os.makedirs(os.path.join(d2, "adapters"))
     with open(os.path.join(d2, "adapters", "claude-code.toml"), "w") as f:
-        f.write('tested_classes = ["shell", "write", "network"]\n')
+        f.write('tested_classes = ["shell", "write", "network", "read"]\n')
     r = run_(d2)
     check(r.returncode == 1 and "tested range" in r.stderr, f"E self-certification: {r.stderr}")
     # F waivables print as needs, never refuse at validate
@@ -664,11 +878,313 @@ human = true
     r = run_(d, env=with_manifests("write"))
     check(r.returncode == 1 and "context must be a non-negative number" in r.stderr,
           f"F1d a non-number context refuses: {r.stderr[:80]}")
-    ro2 = BASE.replace('adapter = "claude-code"\n[seat.rev]', 'adapter = "claude-code"\nread = ["docs"]\nnetwork = ["pypi.org"]\n[seat.rev]', 1)
-    d = prog(ro2, roles=("worker.md", "reviewer.md"))
-    os.makedirs(os.path.join(d, "docs"), exist_ok=True)
+    # R the read class (M2): host directories the charter lists in [reach].read,
+    # bound read-only at their own path. A grant is one of them or inside one,
+    # under the stricter path law; an adapter must have earned the class; and
+    # beside a network grant the seat owes the rule-of-two waiver. The arms
+    # validate in this process: the read law is load()'s, and no process is paid
+    import contextlib
+    import io
+    import shutil
+    ds = tempfile.mkdtemp(prefix="tm-ds.")               # a dataset on this host
+    ds_x = os.path.join(ds, "x")
+    os.makedirs(ds_x)
+    os.makedirs(os.path.join(ds, "x2"))
+    os.makedirs(os.path.join(ds, ".ssh"))
+    os.symlink(ds, os.path.join(ds, "link"))
+
+    def read_team(grant, extra="", adapter="claude-code"):
+        return BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                            f'adapter = "{adapter}"\nread = {grant}\n{extra}\n[seat.rev]', 1)
+
+    def chartered(d, reach):
+        """A charter whose [reach] is `reach` (None: no charter at all)."""
+        c = os.path.join(d, "charter.toml")
+        if reach is None:
+            os.path.exists(c) and os.unlink(c)
+        else:
+            with open(c, "w") as f:
+                f.write(f'schema = 1\nname = "st"\n[reach]\n{reach}')
+        return d
+
+    def inproc(d, env=None):
+        """cmd_validate in this process: (rc, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        keep = {k: os.environ.get(k) for k in (env or {})}
+        os.environ.update(env or {})
+        rc = 0
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                cmd_validate(d, [])
+        except SystemExit as e:
+            rc = e.code or 0
+        except (Finding, Void) as e:
+            rc = 1
+            err.write(f"team: {e}\n")
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return rc, out.getvalue(), err.getvalue()
+
+    earned = with_manifests("read")
+    d = chartered(prog(read_team(f'["{ds_x}"]'), roles=("worker.md", "reviewer.md")),
+                  f'read = ["{ds_x}"]\n')
+    rc, out, err = inproc(d, env=earned)
+    check(rc == 0 and "seats=3" in out and "rule-of-two" not in out,
+          f"R a listed directory validates on an adapter that earned the class: rc={rc} {out}{err}")
+    d = chartered(prog(read_team(f'["{ds_x}"]', adapter="stub"), roles=("worker.md", "reviewer.md")),
+                  f'read = ["{ds_x}"]\n')
+    rc, out, err = inproc(d)
+    check(rc == 1 and "read is outside adapter" in err and "tested range" in err,
+          f"R an adapter that never earned the class refuses it by name: rc={rc} {err[:200]}")
+    for reach, grant, why, label in [
+        (f'read = ["{ds_x}"]\n', f'["{ds}"]', "outside the charter's read directories",
+         "R the parent of a listed directory refuses"),
+        (f'read = ["{ds_x}"]\n', f'["{ds}/x2"]', "outside the charter's read directories",
+         "R a sibling sharing the prefix refuses"),
+        ("", f'["{ds_x}"]', "outside the charter's read directories",
+         "R a charter listing nothing refuses any read"),
+        (None, f'["{ds_x}"]', "outside the charter's read directories",
+         "R a program without a charter is closed to reads"),
+        (f'read = ["{ds}"]\n', f'["{ds}/link"]', "has a link on its path",
+         "R a link on the path refuses"),
+        (f'read = ["{ds}"]\n', f'["{ds}/.ssh"]', "credential or SSH directory",
+         "R a credential directory refuses"),
+        (f'read = ["{ds}"]\n', '["ds/x"]', "not an absolute host path", "R a relative read path refuses"),
+        (f'read = ["{ds}"]\n', f'["{ds}/x/../x"]', "one clean absolute path", "R `..` refuses"),
+        (f'read = ["{ds}"]\n', f'["{ds_x}", "{ds_x}"]', "names the same path twice", "R a duplicate refuses"),
+        (f'read = ["{ds}", "/no/such/dir"]\n', f'["{ds}/absent"]', "isn't a directory on this host",
+         "R a directory that isn't there refuses"),
+        (f'read = ["{ds}", "{ROOT}"]\n', f'["{ROOT}/bin"]', "engine's own tree",
+         "R the engine's own tree refuses"),
+    ]:
+        d = chartered(prog(read_team(grant), roles=("worker.md", "reviewer.md")), reach)
+        rc, out, err = inproc(d, env=earned)
+        check(rc == 1 and why in err, f"{label}: rc={rc} {err[:200]}")
+    d = chartered(prog(read_team(f'["{ds_x}"]', 'network = ["pypi.org"]'),
+                       roles=("worker.md", "reviewer.md")),
+                  f'profile = "dev"\nread = ["{ds_x}"]\n')
+    rc, out, err = inproc(d, env=with_manifests(*ALL))
+    check(rc == 0 and "needs-waiver rule-of-two" in out, f"R rule of two: {out}{err}")
+    # R-standing (M2 beside the review's open question 12): a charter past its
+    # not_after refuses the team at validate, naming the date, before its read
+    # list is honoured. load() reads the charter through environment.specs()
+    # for the seat's environments, and the date is a finding there
+    d = prog(read_team(f'["{ds_x}"]'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "st"\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
+                f'[reach]\nread = ["{ds_x}"]\n')
+    rc, out, err = inproc(d, env=earned)
+    check(rc == 1 and "not_after has passed: the charter stood until 2000-01-01T00:00:00Z" in err,
+          f"R-standing a charter past its not_after refuses at validate before its read list is "
+          f"honoured: rc={rc} {out}{err[:200]}")
+    # R-ro the older seat key ro beside a network grant owes the same waiver:
+    # the same worker could exfiltrate what it reads. The law is a function of
+    # the seat alone, so the room can hold it (the ro path law itself needs a
+    # host path the room cannot make; the validate-level leg is the host's,
+    # at F1c)
+    for seat, owes, label in [
+        ({"ro": ["/d"], "network": ["pypi.org"]}, ["ro"], "R-ro ro beside network owes the waiver"),
+        ({"read": ["/d"], "network": ["pypi.org"]}, ["read"], "R-ro read beside network still owes it"),
+        ({"ro": ["/d"], "read": ["/d"], "network": ["pypi.org"]}, ["read", "ro"],
+         "R-ro both beside network owe it, both named"),
+        ({"ro": ["/d"]}, [], "R-ro ro alone owes no waiver"),
+        ({"network": ["pypi.org"]}, [], "R-ro network alone owes no waiver"),
+    ]:
+        check(rule_of_two_grants(seat) == owes, f"{label}: {rule_of_two_grants(seat)}")
+    # R-roots the engine's own files by configuration are engine roots (M2-F6):
+    # each variable that names one moves that directory into the fence, so a
+    # read of the work repository or of the directory of the signers file, the
+    # call log, the adapters, the CLI tree or a broker socket is an engine read
+    _root_dirs = {k: os.path.join(tempfile.mkdtemp(prefix="tm-roots."), k) for k in
+                  ("CONTRACT_REPO", "OPERATOR_SIGNERS", "CALL_LOG_FILE", "OPERATOR_ADAPTERS",
+                   "OPERATOR_CLI_DIR", "OPERATOR_BROKER")}
+    for _d in _root_dirs.values():
+        os.makedirs(os.path.dirname(_d), exist_ok=True)
+        if os.environ.get(_d[0]) is None and _d.split("/")[-1] in ("CONTRACT_REPO",
+                                                                  "OPERATOR_ADAPTERS",
+                                                                  "OPERATOR_CLI_DIR"):
+            os.makedirs(_d, exist_ok=True)
+    _saved_roots = {k: os.environ.get(k) for k in _root_dirs}
+    try:
+        os.environ["CONTRACT_REPO"] = _root_dirs["CONTRACT_REPO"]
+        os.environ["OPERATOR_SIGNERS"] = os.path.join(_root_dirs["OPERATOR_SIGNERS"],
+                                                      "allowed_signers")
+        os.environ["CALL_LOG_FILE"] = os.path.join(_root_dirs["CALL_LOG_FILE"], "call-log.tsv")
+        os.environ["OPERATOR_ADAPTERS"] = _root_dirs["OPERATOR_ADAPTERS"]
+        os.environ["OPERATOR_CLI_DIR"] = _root_dirs["OPERATOR_CLI_DIR"]
+        os.environ["OPERATOR_BROKER"] = os.path.join(_root_dirs["OPERATOR_BROKER"], "b.sock")
+        for _k, _p in _root_dirs.items():
+            _dir = _p if _k in ("CONTRACT_REPO", "OPERATOR_ADAPTERS", "OPERATOR_CLI_DIR") \
+                else os.path.dirname(_p)
+            check(crosses_engine(os.path.realpath(_dir)),
+                  f"R-roots {_k}'s directory is an engine root: {_dir}")
+            check(crosses_engine(os.path.realpath(os.path.dirname(_dir))),
+                  f"R-roots and an ancestor of {_k}'s directory crosses it too")
+        # M2-F29: symlinked file/socket vars protect BOTH the link's parent and
+        # the target's parent; relative paths resolve against cwd instead of
+        # skipping; non-path OPERATOR_BROKER* values do not add cwd
+        _sym_base = tempfile.mkdtemp(prefix="tm-roots-sym.")
+        _cwd_prev = os.getcwd()
+        try:
+            _real_sig = os.path.join(_sym_base, "real-sig")
+            _link_sig = os.path.join(_sym_base, "link-sig")
+            _rel_cwd = os.path.join(_sym_base, "cwd")
+            os.makedirs(_real_sig, exist_ok=True)
+            os.makedirs(_link_sig, exist_ok=True)
+            os.makedirs(os.path.join(_rel_cwd, "rel-sig"), exist_ok=True)
+            os.makedirs(os.path.join(_rel_cwd, "rel-adpt"), exist_ok=True)
+            open(os.path.join(_real_sig, "allowed_signers"), "w").close()
+            os.symlink(os.path.join(_real_sig, "allowed_signers"),
+                       os.path.join(_link_sig, "allowed_signers"))
+            os.chdir(_rel_cwd)
+            os.environ["OPERATOR_SIGNERS"] = os.path.join(_link_sig, "allowed_signers")
+            check(crosses_engine(os.path.realpath(_real_sig))
+                  and crosses_engine(os.path.realpath(_link_sig)),
+                  "R-roots symlinked OPERATOR_SIGNERS protects both link parent and real parent")
+            os.environ["OPERATOR_SIGNERS"] = os.path.join("rel-sig", "allowed_signers")
+            os.environ["OPERATOR_ADAPTERS"] = "rel-adpt"
+            check(crosses_engine(os.path.realpath(os.path.join(_rel_cwd, "rel-sig")))
+                  and crosses_engine(os.path.realpath(os.path.join(_rel_cwd, "rel-adpt"))),
+                  "R-roots relative OPERATOR_SIGNERS and OPERATOR_ADAPTERS resolve into engine_roots")
+            os.environ.pop("OPERATOR_SIGNERS", None)
+            os.environ.pop("OPERATOR_ADAPTERS", None)
+            os.environ["OPERATOR_BROKER"] = "http://127.0.0.1:9"
+            os.environ["OPERATOR_BROKER_ORIGIN"] = "https://127.0.0.1:9"
+            os.environ["OPERATOR_BROKER_CREDENTIAL"] = "cred-secret"
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "seat-secret"
+            check(os.path.realpath(_rel_cwd) not in engine_roots(),
+                  f"R-roots non-path OPERATOR_BROKER* values do not add cwd: {engine_roots()}")
+        finally:
+            os.chdir(_cwd_prev)
+            for _bk in ("OPERATOR_BROKER_ORIGIN", "OPERATOR_BROKER_CREDENTIAL",
+                        "OPERATOR_BROKER_SEAT_KEY"):
+                os.environ.pop(_bk, None)
+            shutil.rmtree(_sym_base, ignore_errors=True)
+        for _k, _v in _saved_roots.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    finally:
+        for _k, _v in _saved_roots.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    # R-walk M2-F27: runtime load() asks the path law without walking, while
+    # cmd_validate passes walk=True and catches a FIFO inside a seat's read root
+    import environment as _env_w
+    ds_fifo = os.path.join(ds, "fifo")
+    os.makedirs(ds_fifo, exist_ok=True)
+    os.mkfifo(os.path.join(ds_fifo, "p"))
+    d_fw = chartered(prog(read_team(f'["{ds_fifo}"]'), roles=("worker.md", "reviewer.md")),
+                     f'read = ["{ds_fifo}"]\n')
+    _real_tm_rrr = _env_w.read_root_refusal
+    _tm_walks = []
+
+    def _spy_tm_rrr(h, fd=None, links=False):
+        _tm_walks.append(h)
+        return _real_tm_rrr(h, fd=fd, links=links)
+
+    _env_w.read_root_refusal = _spy_tm_rrr
+    try:
+        _tm_walks.clear()
+        _, _seats_fw, _ = load(d_fw)
+        check(_seats_fw["worker"]["read"] == [ds_fifo] and len(_tm_walks) == 0,
+              f"R-walk runtime team.load() does not walk read roots: walks={_tm_walks}")
+        _tm_walks.clear()
+        rc_fw, out_fw, err_fw = inproc(d_fw, env=earned)
+        check(rc_fw == 1 and "holds a FIFO" in err_fw and len(_tm_walks) == 1,
+              f"R-walk cmd_validate walks seat read roots once and catches FIFO: rc={rc_fw} walks={_tm_walks} {out_fw}{err_fw[:160]}")
+    finally:
+        _env_w.read_root_refusal = _real_tm_rrr
+    shutil.rmtree(ds, ignore_errors=True)
+    # F rule of two with an environment (the review's open question 9): a seat
+    # that holds env for an environment with any mounts, together with
+    # network, needs the signed waiver as read and network do. An environment
+    # without mounts doesn't ask, and neither does env alone
+    def env_team(extra):
+        return BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                            'adapter = "claude-code"\n' + extra + '[seat.rev]', 1)
+    ENV_CHARTER = ('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n\n[[environment.tests]]\n'
+                   'image = "sha256:' + "c" * 64 + '"\nruntime = "docker"\nuser = "1000:1000"\n{mounts}'
+                   '\n  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 300\n')
+    d = prog(env_team('env = ["tests"]\nnetwork = ["pypi.org"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]'))
     r = run_(d, env=with_manifests(*ALL))
-    check(r.returncode == 0 and "needs-waiver rule-of-two" in r.stdout, f"F rule of two: {r.stdout}")
+    check(r.returncode == 0 and "needs-waiver rule-of-two: seat worker holds an environment "
+          "with host mounts and network effects together" in r.stdout,
+          f"F rule of two, an environment with mounts and network: {r.stdout}")
+    d = prog(env_team('env = ["tests"]\nnetwork = ["pypi.org"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts=""))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "rule-of-two" not in r.stdout,
+          f"F an environment without mounts beside network asks for no waiver: {r.stdout}")
+    d = prog(env_team('env = ["tests"]\n'), roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]'))
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0 and "rule-of-two" not in r.stdout,
+          f"F an environment with mounts and no network asks for no waiver: {r.stdout}")
+    # F-env the merge of ruling 9 with M2's one function: with the program named
+    # (d still declares `tests` with a mount), env for an environment that mounts
+    # is asked beside read and ro, and the note is one line naming each grant
+    # that owes it; without the program the environments are not read
+    for seat, owes, label in [
+        ({"ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}, ["ro", "env"],
+         "F-env ro and an environment that mounts beside network owe it, both named"),
+        ({"read": ["/d"], "ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}, ["read", "ro", "env"],
+         "F-env read, ro and the environment beside network: all three named"),
+        ({"env": ["tests"], "network": ["pypi.org"]}, ["env"],
+         "F-env the environment alone beside network owes it"),
+        ({"env": ["tests"]}, [], "F-env the environment without network owes nothing"),
+    ]:
+        check(rule_of_two_grants(seat, d) == owes, f"{label}: {rule_of_two_grants(seat, d)}")
+    check(rule_of_two_grants({"ro": ["/d"], "env": ["tests"], "network": ["pypi.org"]}) == ["ro"],
+          "F-env without the program the environments are not read: the seat alone owes nothing for env")
+    ds_e = tempfile.mkdtemp(prefix="tm-env.")        # a listed directory on this host
+    try:
+        d = prog(read_team(f'["{ds_e}"]', 'network = ["pypi.org"]\nenv = ["tests"]\n'),
+                 roles=("worker.md", "reviewer.md"))
+        with open(os.path.join(d, "charter.toml"), "w") as f:
+            f.write(ENV_CHARTER.format(mounts='mounts = ["/data/models:ro"]').replace(
+                'profile = "dev"\n', f'profile = "dev"\nread = ["{ds_e}"]\n'))
+        rc, out, err = inproc(d, env=with_manifests(*ALL))
+        check(rc == 0 and out.count("needs-waiver rule-of-two") == 1
+              and "holds read grants and an environment with host mounts and network effects together" in out,
+              f"F-env read and an environment that mounts beside network: asked once, both named: "
+              f"rc={rc} {out}{err}")
+    finally:
+        shutil.rmtree(ds_e, ignore_errors=True)
+    # F-net the charter bounds a seat's reach: a host outside it refuses by name
+    for hosts, why in ((['outside.test'], "outside the charter's reach"), (["*"], "closed")):
+        netx = BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                            f'adapter = "claude-code"\nnetwork = {hosts}\n[seat.rev]', 1)
+        d = prog(netx, roles=("worker.md", "reviewer.md"))
+        r = run_(d, env=with_manifests(*ALL))
+        check(r.returncode == 1 and "seat worker: network" in r.stderr and why in r.stderr,
+              f"F-net a grant beyond the charter refuses ({hosts}): {r.stderr[:160]}")
+    netx = BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                        'adapter = "claude-code"\nnetwork = ["*"]\n[seat.rev]', 1)
+    d = prog(netx, roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write('schema = 1\nname = "st"\n[reach]\nprofile = "dev"\n')
+    r = run_(d, env=with_manifests(*ALL))
+    check(r.returncode == 0, f"F-net `*` under an open profile validates: {r.stdout}{r.stderr}")
+    # F-shell a shell grant is a command prefix or `*`: words, never shell syntax
+    for raw in ("echo; rm -rf /", "cat x | sh", "a`id`", "$(id)", "a > b"):
+        shx = BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                           f'adapter = "claude-code"\nshell = [{json.dumps(raw)}]\n[seat.rev]', 1)
+        d = prog(shx, roles=("worker.md", "reviewer.md"))
+        r = run_(d, env=with_manifests(*ALL))
+        check(r.returncode == 1 and "must be a command prefix" in r.stderr,
+              f"F-shell shell syntax in a prefix refuses ({raw!r}): {r.stderr[:120]}")
     # F1b `see` is shape-checked as visibility naming: good passes with NO
     # demand on the adapter's tested classes, a bad shape refuses
     ok_see = BASE.replace('adapter = "claude-code"\n[seat.rev]',
@@ -703,6 +1219,17 @@ human = true
         d = prog(ok_gpu, roles=("worker.md", "reviewer.md"))
         r = run_(d, env=with_manifests("write"))
         check(r.returncode == 0, f"F1c gpu+ro validate: rc={r.returncode} {r.stderr[:100]}")
+        # R-ro, validate level: ro beside network names the waiver, as read
+        # beside network does (the fix is the same signed waiver)
+        ro_two = BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                              f'adapter = "claude-code"\nro = ["{_ro_legal}"]\nnetwork = ["pypi.org"]\n'
+                              '[seat.rev]', 1)
+        d = prog(ro_two, roles=("worker.md", "reviewer.md"))
+        with open(os.path.join(d, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n')
+        r = run_(d, env=with_manifests(*ALL))
+        check(r.returncode == 0 and "needs-waiver rule-of-two: seat worker holds ro grants" in r.stdout,
+              f"R-ro validate names the waiver for ro beside network: rc={r.returncode} {r.stdout}{r.stderr[:160]}")
         import shutil as _sh1d
         _sh1d.rmtree(_ro_legal, ignore_errors=True)
     # the engine-tree refusal fires where the tree lives off the jail's own
@@ -716,6 +1243,9 @@ human = true
         (f'ro = ["{_ro_dir}", "{_ro_dir}"]', "names the same path twice"),
         ('ro = ["relative/models"]', "absolute host path"),
         ('ro = ["/usr/share/models"]', "jail's own mounts"),
+        ('ro = ["/boot/grub"]', "jail's own mounts"),
+        ('ro = ["/lib32/x"]', "jail's own mounts"),
+        ('ro = ["/snap/x"]', "jail's own mounts"),
         ('ro = ["/tmp/' 'models"]', "jail's own mounts"),
         ('ro = ["/no/such/dir"]', "doesn't exist"),
         (f'ro = ["{ROOT}"]', _rootwhy),
@@ -752,8 +1282,133 @@ human = true
             _sh1e.rmtree(_anc, ignore_errors=True)
     else:
         print("skipped: F1c crown leg (no legal writable dir on this host)")
+    # question 5: ro_refusal asks mount_refusal (system trees, door-reserved
+    # subtrees, credential/SSH dirs, homes and links) and, when walk=True
+    # (validate), what the root holds
+    _ro_fifo = os.path.join(_ro_dir, "fifo-sub")
+    os.makedirs(_ro_fifo, exist_ok=True)
+    os.mkfifo(os.path.join(_ro_fifo, "p"))
+    _ro_homes = [(os.getuid(), "/xhomes/me"), (os.getuid() + 1, "/xhomes/other")]
+    check("is a system path" in (ro_refusal("/etc/ssl") or "")
+          and "is a path the door uses" in (ro_refusal("/w/sub") or "")
+          and "credential or SSH directory" in (ro_refusal(os.path.join(_ro_dir, ".ssh")) or "")
+          and "inside another user's home" in (ro_refusal("/xhomes/other/ds", homes=_ro_homes) or "")
+          and "is a home directory" in (ro_refusal("/xhomes/me", homes=_ro_homes) or "")
+          and ro_refusal("/xhomes/me/ds", homes=_ro_homes) is None
+          and "touches the engine's own" in (ro_refusal(os.path.join(d, "roles"), prog=d) or "")
+          and ro_refusal(_ro_fifo, walk=False) is None
+          and "holds a FIFO" in (ro_refusal(_ro_fifo, walk=True) or ""),
+          "F1c ro_refusal enforces read's host-safety fence and walks at validate")
     import shutil as _sh1c
     _sh1c.rmtree(_ro_dir, ignore_errors=True)
+    # F1e the engine's ONE fence, shared with an environment's mounts
+    # (bin/environment.py, mount_refusal): a path inside the engine's tree or
+    # its state, or an ANCESTOR of either, crosses it; and the state is
+    # OPERATOR_HOME, or where bin/lib/paths puts it when unset. Called directly,
+    # so it needs no writable path outside the jail's own mounts
+    _oh, _xdg = os.environ.get("OPERATOR_HOME"), os.environ.get("XDG_STATE_HOME")
+    os.environ.pop("OPERATOR_HOME", None)
+    os.environ["XDG_STATE_HOME"] = os.path.join(engine_adapters, "xdg")
+    _dflt = os.path.join(engine_adapters, "xdg", "operator")
+    try:
+        check(crosses_engine(os.path.join(os.path.realpath(ROOT), "bin", "x"))
+              and crosses_engine(os.path.dirname(os.path.realpath(ROOT)))
+              and crosses_engine(_dflt) and crosses_engine(_dflt + os.sep + "signers")
+              and crosses_engine(os.path.dirname(_dflt)),
+              "F1e inside the engine's tree or state, or an ancestor of either, crosses it")
+        check(not crosses_engine(os.path.join(engine_adapters, "elsewhere")),
+              "F1e a path that holds no part of the engine crosses nothing")
+    finally:
+        if _oh is None:
+            os.environ.pop("OPERATOR_HOME", None)
+        else:
+            os.environ["OPERATOR_HOME"] = _oh
+        if _xdg is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = _xdg
+    # F1f the engine's own rooms (the door's review, question 4;
+    # bin/environment.py, room_refusal): a directory the doors' socket rooms
+    # may live in is the engine's own, whole, so no seat binds it ro or reads
+    # it, and a directory below it is the program's to name. The roots are
+    # rebound to a directory of the suite's own and the team validates in this
+    # process, so the arm fires wherever the tree lives (load asks the rooms
+    # before the jail-owned mounts: under the room, everything writable is a
+    # jail-owned path). The ro leg below the root needs a legal writable dir,
+    # as the green leg of F1c does
+    import environment as env_mod
+    _rr = tempfile.mkdtemp(prefix="tm-rooms.")
+    os.makedirs(os.path.join(_rr, "mine"))
+    _real_roots = env_mod.room_roots
+    _fix = "is the engine's own rooms, where its doors' sockets live: name a directory of yours below it"
+    env_mod.room_roots = lambda: (_rr,)
+    try:
+        d = prog(BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                              f'adapter = "claude-code"\nro = ["{_rr}"]\n[seat.rev]', 1),
+                 roles=("worker.md", "reviewer.md"))
+        rc, out, err = inproc(d, env=with_manifests("write"))
+        check(rc == 1 and f"seat worker: ro '{_rr}' {_fix}" in err,
+              f"F1f ro of a room root refuses, naming the fix: rc={rc} {err[:200]}")
+        d = chartered(prog(read_team(f'["{_rr}"]'), roles=("worker.md", "reviewer.md")),
+                      f'read = ["{_rr}"]\n')
+        rc, out, err = inproc(d, env=with_manifests("read"))   # the class is earned again: F1c rewrote the manifest
+        check(rc == 1 and "read path" in err and _fix in err,
+              f"F1f a read of a room root refuses, naming the fix: rc={rc} {err[:200]}")
+        # below it is the program's to name, in the charter's list as in the grant
+        d = chartered(prog(read_team(f'["{_rr}/mine"]'), roles=("worker.md", "reviewer.md")),
+                      f'read = ["{_rr}/mine"]\n')
+        rc, out, err = inproc(d, env=with_manifests("read"))
+        check(rc == 0 and "seats=3" in out,
+              f"F1f a read of a directory below a room root validates: rc={rc} {out}{err[:160]}")
+        if _legal:
+            _rrl = tempfile.mkdtemp(prefix="tm-rooms.", dir=_legal_home)
+            os.makedirs(os.path.join(_rrl, "mine"))
+            env_mod.room_roots = lambda: (_rrl,)
+            try:
+                d = prog(BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                                      f'adapter = "claude-code"\nro = ["{_rrl}/mine"]\n[seat.rev]', 1),
+                         roles=("worker.md", "reviewer.md"))
+                rc, out, err = inproc(d, env=with_manifests("write"))
+                check(rc == 0, f"F1f ro of a directory below a room root validates where the room "
+                               f"has a legal path: rc={rc} {err[:160]}")
+            finally:
+                shutil.rmtree(_rrl, ignore_errors=True)
+        else:
+            print("skipped: F1f ro leg below the root (no legal writable dir on this host)")
+    finally:
+        env_mod.room_roots = _real_roots
+        shutil.rmtree(_rr, ignore_errors=True)
+    # F1d a seat's environments: a list of names, each one declared in the
+    # charter the owner signs; env_minutes is what the seat may spend inside them
+    def env_team(extra, budget=""):
+        return BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                            f'adapter = "claude-code"\n{extra}\n{budget}\n[seat.rev]', 1)
+
+    st_charer = ('schema = 1\nname = "st"\n\n[[environment.tests]]\n'
+                 'image = "sha256:' + "b" * 64 + '"\nruntime = "docker"\nuser = "1000:1000"\n'
+                 '\n  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 300\n')
+    for badenv, why in [
+        ('env = "tests"', "must be a list of environment names"),
+        ('env = ["Tests"]', "must be a list of environment names"),
+        ('env = ["tests"]', "which charter.toml doesn't declare"),
+    ]:
+        d = prog(env_team(badenv), roles=("worker.md", "reviewer.md"))
+        r = run_(d, env=with_manifests("write"))
+        check(r.returncode == 1 and why in r.stderr,
+              f"F1d {why} refuses: rc={r.returncode} {r.stderr[:90]}")
+    d = prog(env_team('env = ["tests"]', "[seat.worker.budget]\nenv_minutes = -1"),
+             roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(st_charer)
+    r = run_(d, env=with_manifests("write"))
+    check(r.returncode == 1 and "env_minutes must be a non-negative number" in r.stderr,
+          f"F1d a negative env_minutes refuses: rc={r.returncode} {r.stderr[:90]}")
+    d = prog(env_team('env = ["tests"]', "[seat.worker.budget]\nenv_minutes = 5"),
+             roles=("worker.md", "reviewer.md"))
+    with open(os.path.join(d, "charter.toml"), "w") as f:
+        f.write(st_charer)
+    r = run_(d, env=with_manifests("write"))
+    check(r.returncode == 0, f"F1d a declared environment and its budget validate: rc={r.returncode} {r.stderr[:100]}")
     # F2 a mixed reviewed/unreviewed writing seat waives, never refuses
     mixed = (rows_doc() + '[[row]]\nid = "b"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
              'seat = "worker"\ncmd = "true"\n')
@@ -826,6 +1481,52 @@ human = true
     finally:
         open(os.path.join(d, "contract.toml"), "w").write(c_ok)
         open(os.path.join(d, "team.toml"), "w").write(base_t)
+
+    # F2 the base-tree checks run host git under the engine's own environment
+    # (hygiene H2c): a planted GIT_DIR would otherwise point ls-tree and show at
+    # a clean decoy and validate would miss filter=lfs in the real base
+    def _git(repo, *args):
+        return _jail_mod().run_with_git(["git", "-C", repo, *args], capture_output=True,
+                                        text=True, env=git_env(commit=True))
+    _b = tempfile.mkdtemp(prefix="tm-base.")
+    _lfs = os.path.join(_b, "lfs")
+    _decoy = os.path.join(_b, "decoy")
+    try:
+        for _r in (_lfs, _decoy):
+            os.makedirs(_r)
+            _git(_r, "init", "-q")
+        with open(os.path.join(_lfs, ".gitattributes"), "w") as f:
+            f.write("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+        for _r in (_lfs, _decoy):
+            with open(os.path.join(_r, "a.txt"), "w") as f:
+                f.write("x\n")
+            _git(_r, "add", "-A")
+            _git(_r, "commit", "-qm", "c")
+        d2 = prog(BASE, roles=("worker.md", "reviewer.md"))
+        _old_repo = os.environ.get("CONTRACT_REPO")
+        _old_dir = os.environ.get("GIT_DIR")
+        try:
+            os.environ["CONTRACT_REPO"] = _lfs
+            os.environ.pop("GIT_DIR", None)
+            r = run_(d2)
+            check(r.returncode == 1 and "filter=lfs" in r.stderr,
+                  f"F2 the base tree's filter=lfs refuses: rc={r.returncode} {r.stderr[:160]}")
+            os.environ["GIT_DIR"] = os.path.join(_decoy, ".git")
+            r = run_(d2)
+            check(r.returncode == 1 and "filter=lfs" in r.stderr,
+                  f"F2 a planted GIT_DIR does not hide the base tree's filter=lfs: "
+                  f"rc={r.returncode} {r.stderr[:160]}")
+        finally:
+            if _old_repo is None:
+                os.environ.pop("CONTRACT_REPO", None)
+            else:
+                os.environ["CONTRACT_REPO"] = _old_repo
+            if _old_dir is None:
+                os.environ.pop("GIT_DIR", None)
+            else:
+                os.environ["GIT_DIR"] = _old_dir
+    finally:
+        shutil.rmtree(_b, ignore_errors=True)
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1

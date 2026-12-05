@@ -1381,8 +1381,55 @@ def selftest():
               and r_g1_3.status == 429,
               f"I3 early client disconnect still logs usage/cost and enforces attempt cap: rows={rows_g1} r3={r_g1_3.status}")
         p_bmp2.terminate()
-        p_omp.terminate()
         p_bmp2.wait(timeout=10)
+        # I4 cumulative output-token pre-flight cap rejects call 2 before hitting upstream
+        # I5 cumulative USD pre-flight cap rejects call 2 before hitting upstream
+        for cap_flag, cap_val, att_id, label_i in (
+            ("--turn-output-cap", "40", "a_out", "I4 output-token pre-flight cap"),
+            ("--turn-usd-cap", "0.0001", "a_usd", "I5 USD pre-flight cap"),
+        ):
+            sock_c = os.path.join(T, f"b_{att_id}.sock")
+            log_c = os.path.join(T, f"b_{att_id}.jsonl")
+            p_bc = subprocess.Popen(
+                [sys.executable, broker, "serve", sock_c, "-", "-", log_c,
+                 cap_flag, cap_val,
+                 "--upstream", f"anthropic=http://127.0.0.1:{port_mp},env:TEST_ANTH_CRED"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=dict(os.environ, OPERATOR_BROKER_SEAT_KEY=sk, TEST_ANTH_CRED="anth-k"))
+            try:
+                p_bc.stdout.readline()
+                tok_c = (f"op-seat:writer:{att_id}:"
+                         f"{hmac.new(sk.encode(), f'writer:{att_id}'.encode(), hashlib.sha256).hexdigest()[:16]}")
+
+                class UnixCap(_hc.HTTPConnection):
+                    def __init__(self, _sp=sock_c):
+                        super().__init__("localhost")
+                        self._sp = _sp
+
+                    def connect(self):
+                        sk_s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+                        sk_s.connect(self._sp)
+                        self.sock = sk_s
+
+                st_c = []
+                for _ in range(2):
+                    cc = UnixCap()
+                    cc.request("POST", "/v1/messages", body=json.dumps({"model": "claude-sonnet-4-6"}),
+                               headers={"Content-Type": "application/json", "x-api-key": tok_c})
+                    rc_c = cc.getresponse()
+                    rc_c.read()
+                    st_c.append(rc_c.status)
+                    cc.close()
+                rows_after(log_c, 1)
+                rows_c = rows_of(log_c)
+                check(st_c[1] == 429 and len(rows_c) == 2
+                      and "usage" in rows_c[0] and "usage" not in rows_c[1]
+                      and rows_c[1].get("capped") is True,
+                      f"{label_i} rejects call 2 pre-flight: statuses={st_c} rows={rows_c}")
+            finally:
+                p_bc.terminate()
+                p_bc.wait(timeout=10)
+        p_omp.terminate()
         p_omp.wait(timeout=10)
         # J/K/L a raw origin answering with exact bytes: the broker meets a folded,
         # a control-bearing, a repeated and a short frame as a hostile origin sends it

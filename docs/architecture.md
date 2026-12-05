@@ -19,7 +19,7 @@ OPERATOR is a **verifiable AI control plane** for autonomous multi-agent executi
 │     • Worker seats  [seat.<w>]  — write-scoped clones, budget-aware briefs │
 │     • Reviewer seat [seat.<r>]  — independent adapter verdict over pack    │
 │     • Operator seat [seat.op]   — autonomous escalation triage (bounded    │
-│                                   effect: 5 whitelisted verbs, no repo     │
+│                                   effect: 6 whitelisted verbs, no repo     │
 │                                   writes, attempts never sealed/promoted)  │
 └─────────────────────────────────────┬──────────────────────────────────────┘
                                       │ sealed bundles, reports, directives
@@ -55,7 +55,7 @@ Humans do not babysit the execution loop. Instead, the owner defines the program
 
 1. **Worker turns (`[seat.<w>]`)**: Each attempt gets a fresh 1-commit rootless git checkout (zero commit history, hidden instruction blobs absent unless `repo_context = "load"`), an engine-composed brief with BATS budget awareness and per-turn random `<uf-xxxxxx>` fences, and an adapter jail (`bin/spawn.py`).
 2. **Independent reviewer (`[seat.<r>]`)**: After machine checks pass, the reviewer receives a read-only checkout of `candidate/<task>` plus a nonce-fenced pack containing the engine-trusted task specification (`contract.toml` row descriptions outside untrusted spans), candidate diff (`-M90%` rename-aware, verified lockfiles summarised above `PACK_CAP`), untrusted worker self-report, operator-supplied evidence, and contract receipts (`bin/review.py`). Adapter verdicts must prove `doc.seat == reviewer`, `am.seat == doc.seat`, `am.review_turn is True`, `am.candidate == cand_sha`, and `supervisor.rc == 0`.
-3. **Autonomous operator (`[seat.op]`)**: In `--autonomy unattended` runs, live escalations (`contract_red`, `needs_input`, `conflict`, `episode`, `gate_refused`, `review_red`) are dispatched to `[seat.op]` outside the tick lock. `[seat.op]` receives a `compose-fence`-protected brief and can emit only whitelisted JSON directives (`retry`, `reply`, `resolve`, `cancel`, `stop`); `review_red` escalations are protected against both `resolve` and autonomous `retry` (and `"red"` reviewer notes are withheld from worker retry briefs).
+3. **Autonomous operator (`[seat.op]`)**: In `--autonomy unattended` runs, live escalations (`contract_red`, `needs_input`, `conflict`, `episode`, `gate_refused`, `review_red`) are dispatched to `[seat.op]` outside the tick lock. `[seat.op]` receives a `compose-fence`-protected brief and can emit only whitelisted JSON directives, at most 8 per turn from six verbs (`retry`, `reply`, `resolve`, `cancel`, `stop`, `net.allow`), or ask the same six through the manager's door (`operator ctl`, a socket in its jail served by the engine: one request at a time, each answered in JSON and one row of the call log; `docs/authoring.md`, "The manager's door"); `review_red` escalations are protected against both `resolve` and autonomous `retry` (and `"red"` reviewer notes are withheld from worker retry briefs).
 
 ### 3. Deterministic Judiciary — Enforcement & Capability Guards
 
@@ -117,4 +117,5 @@ Every guarantee above is bounded by the explicit threat model in `LIMITATIONS`:
 | `test/sealed-probe-check.sh` & `test/forge/sealed.py` | All 5 sealed probes: PID-1 environment cleanliness, hostile bind cleanup, oracle-pin void checks, and process isolation. |
 | `scripts/ast-mutants.py` | Deterministic AST mutation generation and strict kill-rate scoring across all 11 TCB control-plane modules listed in `CLAIMS.md`. |
 | `test/conformance.sh`, `test/canary-walk.sh`, `test/topology-drill.sh`, `test/fence-placement.sh` | Adapter confinement cells, login-canary isolation, network-topology egress refusal, and hook placement proofs. |
+| `test/planted-hook-walk.sh` | The engine never runs git inside an attempt after the worker starts, in three legs: the real delivery chain (seal, gate, collect, candidate) on a planted `.git`; the engine's own verb on the turned attempt (`spawn.py adapter`, a re-drive); and the writable clone, where the worker's own turn plants from inside the jail and the chain runs again. Hooks and config commands never fire on the host, `.git` is never delivered, and a control shows the plants are live; `--sabotage` shows the walk can fail, once per leg. |
 | `scripts/release-lint.py` & `test/ratchet.sh` | Tier-A export hygiene (no host paths, secrets, internal names), `keep-list` sync, and static analysis ratchets. |

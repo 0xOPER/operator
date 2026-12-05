@@ -240,6 +240,17 @@ def selftest(tiers):
         check(cli("--root", str(root / "none")).returncode == 2, "CLI missing --root is rc 2")
         check(len(tiers[0][1]) == TIER_A_MIN, "tier A count is its pin")
         with tempfile.TemporaryDirectory() as e:
+            # main() itself must refuse a short tier-A rule file (rc 2), not just the constant check above
+            short_repo = pathlib.Path(e, "short_repo")
+            (short_repo / "scripts").mkdir(parents=True)
+            (short_repo / "test" / "lint").mkdir(parents=True)
+            shutil.copy2(me, short_repo / "scripts" / "release-lint.py")
+            ta_lines = (me.parent.parent / TIER_A).read_text(encoding="utf-8").splitlines()
+            (short_repo / TIER_A).write_text("\n".join(ta_lines[:TIER_A_MIN - 1]) + "\n", encoding="utf-8")
+            r_short_a = subprocess.run(
+                [sys.executable, "-I", str(short_repo / "scripts" / "release-lint.py"), "--root", str(root)],
+                capture_output=True, text=True)
+            check(r_short_a.returncode == 2, f"CLI short tier A is rc 2: rc={r_short_a.returncode}")
             tb = pathlib.Path(e, "b.tsv")
             tb.write_text("".join(f"r{i}\tplantb{i}\t{str(i)[::-1]}btnalp\n" for i in range(TIER_B_MIN)))
             (root / "other.txt").write_text("plantb0\n")
@@ -296,7 +307,7 @@ def selftest(tiers):
             bad.chmod(0o644)
             bad.unlink()
         # A rule file that is missing, empty, short or broken is VOID.
-        for label, text in (("empty", ""), ("short", "a\tx\tx\n"), ("broken", "a\t(\tx\nb\tx\tx\nc\tx\tx\n"), ("columns", "a\tx\nb\tx\tx\n"), ("empty column", "a\t\tx\nb\tx\tx\nc\tx\tx\n"), ("sample mismatch", "a\tx\tq\nb\tx\tx\nc\tx\tx\n")):
+        for label, text in (("empty", ""), ("short", "a\tx\tx\n"), ("broken", "a\t(\tx\nb\tx\tx\nc\tx\tx\n"), ("columns", "a\tx\nb\tx\tx\n"), ("extra column", "a\tx\tx\textra\nb\tx\tx\n"), ("empty column", "a\t\tx\nb\tx\tx\nc\tx\tx\n"), ("sample mismatch", "a\tx\tq\nb\tx\tx\nc\tx\tx\n")):
             p = pathlib.Path(d, "rules.tsv")
             p.write_text(text)
             try:

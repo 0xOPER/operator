@@ -23,20 +23,24 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+from jail import EngineGitMissing, run_with_git  # noqa: E402
 
 JSON_SCHEMA = 1
 GIT_MIN = (2, 38)
 GIT_FSCK_FULL = (2, 48)          # below this, bundles can't be forced to fsck
 PY_MIN = (3, 11)                 # tomllib
+ENGINE_PATH = "/usr/bin:/bin"    # jail.engine_env's only PATH (hygiene H2c)
 
 
 class Void(Exception):
     pass
 
 
-def probe_binary(name):
-    """(path, first version line) or (None, None) when absent."""
-    path = shutil.which(name)
+def probe_binary(name, path_env=None):
+    """(path, first version line) or (None, None) when absent. path_env names
+    the PATH to search; the engine's own by default for git (check's git row)."""
+    path = shutil.which(name, path=path_env) if path_env else shutil.which(name)
     if not path:
         return None, None
     try:
@@ -72,15 +76,17 @@ def run_checks():
             f"{path} --version never answered; a binary that hangs instead of "
             "answering is a broken install -- remove or fix it, then retry")
 
-    path, ver = probe_binary("git")
+    path, ver = probe_binary("git", path_env=ENGINE_PATH)
     if ver == "hung":
         hung_row("git", path)
         checks.append({"check": "git-bundle-fsck", "ok": True, "found": "hung",
                        "need": "-", "fix": "unavailable while the probe hangs"})
         return checks
     t = version_tuple(ver)
+    git_fix = ("put git in /usr/bin or /bin: the engine runs host git under its own PATH "
+               "(/usr/bin:/bin) only, so a git elsewhere on yours is not found")
     add("git", path and ge(t, GIT_MIN), ver or "absent", f">= {GIT_MIN[0]}.{GIT_MIN[1]}",
-        "install git >= 2.38 (apt install git)")
+        git_fix if path is None else "install git >= 2.38 (apt install git)")
     if t and t < GIT_FSCK_FULL:
         checks.append({"check": "git-bundle-fsck", "ok": True, "found": ver,
                        "need": f">= {GIT_FSCK_FULL[0]}.{GIT_FSCK_FULL[1]} for full bundle fsck",
@@ -141,7 +147,7 @@ def run_checks():
     git_root = os.environ.get("OPERATOR_GIT_ROOT") or ROOT
     if os.path.exists(os.path.join(git_root, ".git")) and shutil.which("git"):
         try:
-            rh = subprocess.run(["git", "-C", git_root, "config", "--get", "core.hooksPath"],
+            rh = run_with_git(["git", "-C", git_root, "config", "--get", "core.hooksPath"],
                                 capture_output=True, text=True, timeout=10,
                                 stdin=subprocess.DEVNULL)
             hp = rh.stdout.strip().rstrip("/")
@@ -205,6 +211,7 @@ def selftest():
             bad[0] += 1
             print(f"FAIL {label}", file=sys.stderr)
 
+    global ENGINE_PATH
     base = tempfile.mkdtemp(prefix="chk.")
     home = os.path.join(base, "home")
     os.makedirs(os.path.join(home, "signers"))
@@ -246,11 +253,20 @@ def selftest():
         doc2 = json.loads(r.stdout)
         check(r.returncode == 1 and not doc2["ok"], "C missing binaries refuse")
         byname = {c["check"]: c for c in doc2["checks"]}
-        check(byname["git"]["found"] == "absent" and "apt install git" in byname["git"]["fix"],
-              f"C git names its fix: {byname['git']}")
         check(byname["bubblewrap"]["found"] == "absent" and
               "sandbox=unavailable" in byname["bubblewrap"]["fix"],
               "C bwrap names what its absence means")
+        # the git row reads the engine's own PATH (hygiene H2c): empty it in-process
+        old_engine_path_c = ENGINE_PATH
+        try:
+            ENGINE_PATH = os.path.join(base, "no-engine-git")
+            os.makedirs(ENGINE_PATH, exist_ok=True)
+            byname_c = {c["check"]: c for c in run_checks()}
+        finally:
+            ENGINE_PATH = old_engine_path_c
+        check(byname_c["git"]["found"] == "absent"
+              and "put git in /usr/bin or /bin" in byname_c["git"]["fix"],
+              f"C a git off the engine PATH names its fix: {byname_c['git']}")
 
         # D the screen and the json agree
         r = subprocess.run([sys.executable, os.path.abspath(__file__)],
@@ -264,10 +280,12 @@ def selftest():
         with open(fake, "w") as f:
             f.write("#!/bin/sh\n[ \"$1\" = --version ] && echo 'git version 2.40.0'\nexit 0\n")
         os.chmod(fake, 0o755)
-        env = {**os.environ, "PATH": oldbin + os.pathsep + os.environ["PATH"]}
-        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--json"],
-                           capture_output=True, text=True, env=env, timeout=60)
-        note = [c for c in json.loads(r.stdout)["checks"] if c["check"] == "git-bundle-fsck"]
+        old_engine_path_f = ENGINE_PATH
+        try:
+            ENGINE_PATH = oldbin
+            note = [c for c in run_checks() if c["check"] == "git-bundle-fsck"]
+        finally:
+            ENGINE_PATH = old_engine_path_f
         check(note and "bundle_fsck=off" in note[0]["fix"], f"F the fsck note: {note}")
 
         # H a probe that hangs is a named miss, not a traceback
@@ -277,12 +295,13 @@ def selftest():
         with open(fake, "w") as f:
             f.write("#!/bin/sh\nsleep 60\n")
         os.chmod(fake, 0o755)
-        env = {**os.environ, "PATH": hungbin + os.pathsep + os.environ["PATH"]}
-        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--json"],
-                           capture_output=True, text=True, env=env, timeout=60)
-        doc5 = json.loads(r.stdout)
-        byname5 = {c["check"]: c for c in doc5["checks"]}
-        check(r.returncode == 1 and byname5["git"]["ok"] is False
+        old_engine_path_h = ENGINE_PATH
+        try:
+            ENGINE_PATH = hungbin
+            byname5 = {c["check"]: c for c in run_checks()}
+        finally:
+            ENGINE_PATH = old_engine_path_h
+        check(byname5["git"]["ok"] is False
               and byname5["git"]["found"] == "hung"
               and "never answered" in byname5["git"]["fix"],
               f"H the hung probe names itself and its fix: {byname5['git']}")
@@ -295,10 +314,12 @@ def selftest():
             with open(fake, "w") as f:
                 f.write(f"#!/bin/sh\n[ \"$1\" = --version ] && echo '{ver}'\nexit 0\n")
             os.chmod(fake, 0o755)
-        env = {**os.environ, "PATH": oldbin + os.pathsep + os.environ["PATH"]}
-        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--json"],
-                           capture_output=True, text=True, env=env, timeout=60)
-        byname4 = {c["check"]: c for c in json.loads(r.stdout)["checks"]}
+        old_engine_path_g = ENGINE_PATH
+        try:
+            ENGINE_PATH = oldbin
+            byname4 = {c["check"]: c for c in run_checks()}
+        finally:
+            ENGINE_PATH = old_engine_path_g
         check(byname4["git"]["ok"] is False and ">= 2.38" in byname4["git"]["need"],
               f"G an old git fails the floor: {byname4['git']}")
         check(byname4["bubblewrap"]["ok"] is True, "G bwrap has no version floor yet")
@@ -316,10 +337,21 @@ def selftest():
             f.write(f'owner@fixture namespaces="operator-ruling" {open(k + ".pub").read().strip()}\n')
         os.chmod(sf, 0o600)
 
+        # J (hygiene H2c item 6) the engine's git helper turns a missing git into
+        # the one sentence, never a FileNotFoundError traceback
+        engine_only = os.path.join(base, "enginebin")
+        os.makedirs(engine_only)
+        try:
+            run_with_git(["git", "--version"], env={"PATH": engine_only})
+            check(False, "J the engine's git helper refuses a missing git")
+        except EngineGitMissing as e:
+            check("put git in /usr/bin or /bin" in str(e),
+                  f"J the engine's git helper names the fix: {e}")
+
         # I git-hooks reports uninstalled with scripts/setup-hooks.sh fix, then active once installed
         hrepo = os.path.join(base, "hookrepo")
         os.makedirs(os.path.join(hrepo, ".githooks"))
-        subprocess.run(["git", "-C", hrepo, "init", "-q"], capture_output=True, stdin=subprocess.DEVNULL)
+        run_with_git(["git", "-C", hrepo, "init", "-q"], capture_output=True, stdin=subprocess.DEVNULL)
         for hname in ("pre-commit", "commit-msg", "pre-push"):
             hp_f = os.path.join(hrepo, ".githooks", hname)
             with open(hp_f, "w") as f:
@@ -332,7 +364,7 @@ def selftest():
         gh_un = {c["check"]: c for c in json.loads(r_un.stdout)["checks"]}["git-hooks"]
         check(gh_un["ok"] is False and "scripts/setup-hooks.sh" in gh_un["fix"],
               f"I uninstalled hooks name setup-hooks.sh: {gh_un}")
-        subprocess.run(["git", "-C", hrepo, "config", "core.hooksPath", ".githooks"],
+        run_with_git(["git", "-C", hrepo, "config", "core.hooksPath", ".githooks"],
                        capture_output=True, stdin=subprocess.DEVNULL)
         r_in = subprocess.run([sys.executable, os.path.abspath(__file__), "--json"],
                               capture_output=True, text=True, env=env_h, timeout=60,

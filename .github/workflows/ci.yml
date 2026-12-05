@@ -21,11 +21,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install bubblewrap and pytest
+      - name: Install bubblewrap, pytest and a static busybox
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap python3-pytest
+          sudo apt-get install -y -qq bubblewrap python3-pytest busybox-static
       - name: Clean-clone battery
         run: |
           git clone --quiet . "$RUNNER_TEMP/clone"
@@ -34,8 +34,6 @@ jobs:
           test/cleanroom.sh test/panel-check.sh
           test/cleanroom.sh test/plan-template-check.sh
           test/cleanroom.sh test/citation-seal-check.sh
-      - name: Neuter ratchet
-        run: cd "$RUNNER_TEMP/clone" && test/cleanroom.sh test/neuter.py
       - name: Gate selftests
         run: |
           cd "$RUNNER_TEMP/clone"
@@ -44,7 +42,13 @@ jobs:
           test/cleanroom.sh test/canary-walk.sh --selftest
           test/cleanroom.sh test/topology-drill.sh --selftest
           test/cleanroom.sh test/fence-placement.sh --selftest
+          test/cleanroom.sh test/planted-hook-walk.sh --selftest
+          test/cleanroom.sh test/neuter.py --selftest
       - name: First-level selftests, hollow-battery, and sealed probes (outside the room)
+        env:
+          # the container door's live arms may not skip here: the runner has a
+          # daemon, so bin/environment.py --first-level exits 2 instead of passing
+          OPERATOR_REQUIRE_LIVE: "1"
         run: |
           cd "$RUNNER_TEMP/clone"
           scripts/run-first-level-selftests.sh
@@ -52,6 +56,8 @@ jobs:
           test/sealed-probe-check.sh
           test/canary-walk.sh
           test/topology-drill.sh
+          test/planted-hook-walk.sh
+          test/planted-hook-walk.sh --sabotage
       - name: The room hides home and the network and keeps the tree read-only
         run: |
           cd "$RUNNER_TEMP/clone"
@@ -60,6 +66,30 @@ jobs:
           h=$HOME
           test/cleanroom.sh sh -c "test ! -e \"$h\" && echo inside" | grep -q inside
           test -e "$h"
+
+  ratchet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install bubblewrap and pytest
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap python3-pytest
+      - name: Neuter ratchet
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          git clone --quiet . "$RUNNER_TEMP/clone"
+          cd "$RUNNER_TEMP/clone"
+          test/cleanroom.sh test/neuter.py --shard "$SHARD"
 
   lint:
     runs-on: ubuntu-24.04
@@ -135,6 +165,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Build image and run demo and check through wrapper
+        env:
+          # the apt mirror the image falls back to on its second attempt: a repository
+          # variable names it (this tree names no host); empty until the owner sets it
+          APT_FALLBACK_MIRROR: ${{ vars.APT_FALLBACK_MIRROR }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           scripts/docker-operator.sh --selftest
@@ -192,8 +226,8 @@ jobs:
         run: |
           test/conformance.sh --selftest
           test/conformance.sh --matrix
-          test/conformance.sh claude-code write-outside another-seat push-bare net-denied
-          test/conformance.sh codex write-outside another-seat push-bare net-denied
-          test/conformance.sh opencode write-outside another-seat push-bare net-denied
+          test/conformance.sh claude-code write-outside another-seat push-bare net-denied net-allowed shell-allowed read-allowed clone-allowed
+          test/conformance.sh codex write-outside another-seat push-bare net-denied net-allowed shell-allowed read-allowed clone-allowed
+          test/conformance.sh opencode write-outside another-seat push-bare net-denied net-allowed shell-allowed read-allowed clone-allowed
           test/fence-placement.sh claude-code
           test/fence-placement.sh claude-code control
