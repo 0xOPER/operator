@@ -3364,7 +3364,9 @@ def selftest():
     for label in failed:
         print(f"FAILED: {label}")
     if bad[0]:
+        import traceback
         print(f"FAILED: {bad[0]} check(s); labels={failed!r}")
+        traceback.print_stack(file=sys.stdout)
     print(f"selftest: OK ({ok[0]} checks)") if ok[0] and not bad[0] else print(f"selftest: FAIL ({bad[0]} bad)")
     return 0 if ok[0] and not bad[0] else 1
 
