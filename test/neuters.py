@@ -5718,12 +5718,13 @@ NEUTERS = [
      '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
      '        return True\n'),
     ("SP-git-py-unreadable", SP,
-     '                    if fn.name in ("selftest", "first_level"):\n'
-     '                        continue\n'
-     '                    if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n',
-     '                    if fn.name in ("selftest", "first_level"):\n'
-     '                        continue\n'
-     '                    if False:\n'),
+     '                    if fn.name not in ("selftest", "first_level"):\n'
+     '                        out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n',
+     '                    pass\n'
+     '                continue\n'
+     '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n'),
     ("SP-git-py-starred", SP,
      '                if isinstance(body[0] if body else None, ast.Starred):\n'
      '                    if fn.name not in ("selftest", "first_level"):\n'
