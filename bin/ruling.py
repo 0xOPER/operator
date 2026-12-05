@@ -27,6 +27,7 @@ env: OPERATOR_SIGNERS, OPERATOR_HOME, CONTRACT_REPO, CONTRACT_TIP, CONTRACT_PIN
 exit: 0 closed or verified, 1 refused, 2 usage or VOID
 """
 import base64
+import calendar
 import hashlib
 import json
 import os
@@ -38,6 +39,8 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
+from jail import run_with_git  # noqa: E402
 
 CLOSURE_SCHEMA = 1
 ENVELOPE_SCHEMA = 1
@@ -65,7 +68,20 @@ def die(msg, code):
     sys.exit(code)
 
 
+def git_env(commit=False):
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail.engine_env(commit)
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git":
+        if "env" not in kw:
+            kw["env"] = git_env()
+        return run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, **kw)
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
@@ -122,10 +138,10 @@ def tree_sha(path):
 
 def core_state():
     tree = os.environ.get("RULING_CORE_GIT") or ROOT
-    r = sh(["git", "-C", tree, "rev-parse", "HEAD"])
+    r = sh(["git", "-C", tree, "rev-parse", "HEAD"], env=git_env())
     if r.returncode != 0:
         raise Void(f"the core at {tree} isn't a git tree")
-    dirty = bool(sh(["git", "-C", tree, "status", "--porcelain"]).stdout.strip())
+    dirty = bool(sh(["git", "-C", tree, "status", "--porcelain"], env=git_env()).stdout.strip())
     return r.stdout.strip(), dirty
 
 
@@ -153,7 +169,7 @@ def closure_of(prog):
     if repo:
         if not os.path.isdir(os.path.join(repo, ".git")):
             raise Void("CONTRACT_REPO must be a git tree")
-        r = sh(["git", "-C", repo, "rev-parse", base])
+        r = sh(["git", "-C", repo, "rev-parse", base], env=git_env())
         if r.returncode != 0:
             raise Void(f"the ruled base {base} doesn't resolve in the work repo")
         base_sha = r.stdout.strip()
@@ -312,7 +328,27 @@ def signers_history():
     return out
 
 
-def verify_one(prog, name, doc):
+# The window's start carries a grace, its end does not. The stamps are whole
+# seconds and the machine's clock steps back about a second at a time: a ruling
+# signed in the window's first second can carry the second before it, and reads
+# as signed before the window opened. A step-back only makes a stamp earlier,
+# never later, so the grace reaches before the start and never past the end: a
+# ruling signed after the key retired still does not verify with it.
+RETIRED_KEY_GRACE = 2
+
+
+def in_retired_window(when, d0, d1):
+    """Whether a stamp falls in a retired key's window, within RETIRED_KEY_GRACE
+    at its start. One law, asked by ruling.verify_one and review.verify_record."""
+    import datetime as _dt
+    return d0 - _dt.timedelta(seconds=RETIRED_KEY_GRACE) <= when <= d1
+
+
+def verify_one(prog, name, doc, run_name=None):
+    """Verify one ruling: the program's closure and the signature, and then the ruling's
+    own limits, which are law wherever a ruling verifies, not only where spawn asks at a
+    run's start (the M3 review's N10): its `not_after`, by the comparison spawn makes, and
+    the run it was signed for, wherever the verifier knows the run (`run_name`)."""
     sf = signers_file()
     if not os.path.isfile(sf):
         raise Void(f"no signers file at {sf}")
@@ -336,6 +372,16 @@ def verify_one(prog, name, doc):
             or serialise(env.get("closure")) != doc["closure_bytes"].encode()
             or env.get("closure_sha") != hashlib.sha256(doc["closure_bytes"].encode()).hexdigest()):
         raise Refused(f"{name}: ruling envelope metadata does not match its signed bytes")
+    if doc.get("not_after"):
+        try:
+            ends = calendar.timegm(time.strptime(doc["not_after"], "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            raise Refused(f"{name}: the ruling's not_after {doc['not_after']!r} doesn't parse; re-sign it")
+        if time.time() > ends:
+            raise Refused(f"{name}: the ruling passed its not-after {doc['not_after']}; re-sign it")
+    if run_name is not None and doc.get("run") and doc["run"] != run_name:
+        raise Refused(f"{name}: the ruling binds run {doc['run']!r}, not {run_name!r}; "
+                      "a new ruling arms this run")
     with tempfile.TemporaryDirectory(prefix="ruling.") as t:
         s = os.path.join(t, "envelope.sig")
         try:
@@ -361,8 +407,14 @@ def verify_one(prog, name, doc):
         except ValueError:
             when = None
         signer_fp = doc.get("signer", "")
+        window = None      # the signer's retired window, whether or not the stamp is in it
+        in_window = False
         for fp, d0, d1, pub in signers_history():
-            if fp == signer_fp and when and d0 <= when <= d1:
+            if fp != signer_fp:
+                continue
+            window = (d0, d1)
+            if when and in_retired_window(when, d0, d1):
+                in_window = True
                 # the key is gone from allowed_signers; verify against the ONE
                 # retired key by materialising a one-key signers file
                 hs = os.path.join(t, "history-signers")
@@ -384,6 +436,18 @@ def verify_one(prog, name, doc):
                 ok = True
                 break
         if not ok:
+            if window is not None and when is not None:
+                span = (f"{window[0].strftime('%Y-%m-%dT%H:%M:%SZ')} to "
+                        f"{window[1].strftime('%Y-%m-%dT%H:%M:%SZ')}, "
+                        f"{RETIRED_KEY_GRACE} s of grace at the start")
+                if in_window:
+                    raise Refused(
+                        f"{name}: the signature does not verify with the retired key "
+                        f"{signer_fp} for the window history.tsv records ({span})")
+                # a window it has, but not over this stamp: name the window and the grace
+                raise Refused(
+                    f"{name}: the signature doesn't verify, or its signer was rotated out "
+                    f"of the window history.tsv records ({span}); the ruling's signed_at is outside it")
             raise Refused(f"{name}: the signature doesn't verify, or its signer was rotated out")
     return doc
 
@@ -607,6 +671,53 @@ def selftest():
     with open(rm_path, "w") as f:
         json.dump(orig_m, f, indent=1, sort_keys=True)
     check(verb("verify", prog, rm_path, env=env).returncode == 0, "C2 intact envelope verifies")
+    # N10 (the M3 review's) a ruling's own limits are law wherever it verifies, not only
+    # where spawn asks at a run's start: its not-after (a scripted clock; nothing waits on
+    # one) and the run it was signed for. The ruling above is bound to run r1 and stands
+    # until 2099-01-01
+    _had = {k_: os.environ.get(k_) for k_ in env}
+    os.environ.update(env)
+    _doc_m, _now = json.load(open(rm_path)), time.time
+    _name_m = os.path.basename(rm_path)
+
+    def _verified(*args, **kw):
+        try:
+            verify_one(prog, *args, **kw)
+            return None
+        except Refused as ex:
+            return str(ex)
+    try:
+        _late = calendar.timegm(time.strptime("2100-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))
+        time.time = lambda: _late
+        _why_late = _verified(_name_m, _doc_m)
+    finally:
+        time.time = _now
+    check(_why_late is not None and "passed its not-after 2099-01-01T00:00:00Z" in _why_late
+          and "re-sign" in _why_late,
+          f"N10 an arm ruling past its not-after refuses, naming the date and the fix: {_why_late}")
+    _why_run = _verified(_name_m, _doc_m, run_name="r2")
+    check(_verified(_name_m, _doc_m) is None and _verified(_name_m, _doc_m, run_name="r1") is None
+          and _why_run is not None and "binds run 'r1', not 'r2'" in _why_run,
+          f"N10 a ruling verifies before its not-after and under the run it was signed for, "
+          f"and refuses under another run's name: {_why_run}")
+    rs_row = verb("sign", prog, "--kind", "row", "--row", "a", "--key", k1,
+                  "--not-after", "2099-12-31T00:00:00Z", env=env)
+    check(rs_row.returncode == 0, f"N10 a row ruling with a not-after signs: {rs_row.stderr}")
+    _doc_r, _name_r = json.load(open(rs_row.stdout.strip())), os.path.basename(rs_row.stdout.strip())
+    try:
+        time.time = lambda: _late
+        _why_row = _verified(_name_r, _doc_r)
+    finally:
+        time.time = _now
+    check(_verified(_name_r, _doc_r) is None
+          and _why_row is not None and "passed its not-after 2099-12-31T00:00:00Z" in _why_row,
+          f"N10 a row ruling verifies before its not-after and refuses after it: {_why_row}")
+    os.unlink(rs_row.stdout.strip())      # the later arms list this program's rulings
+    for k_, v_ in _had.items():
+        if v_ is None:
+            os.environ.pop(k_, None)
+        else:
+            os.environ[k_] = v_
     # C3 tree_sha length-prefixes entries so ["ab","c"] vs ["a","bc"] never collide
     t_a, t_b = os.path.join(base, "ta"), os.path.join(base, "tb")
     os.makedirs(t_a)
@@ -757,7 +868,7 @@ def selftest():
     retired = os.path.join(home, "signers", "retired")
     os.makedirs(retired, exist_ok=True)
     _shutil.copy(k1 + ".pub", os.path.join(retired, fp1.replace("/", "_") + ".pub"))
-    now = _dt.datetime.utcnow()
+    now = _dt.datetime.now(_dt.timezone.utc)
     with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
         f.write(f"{fp1}\t2020-01-01T00:00:00Z\t"
                 f"{(now + _dt.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')}\n")
@@ -767,6 +878,71 @@ def selftest():
         f.write(f"{fp1}\t2020-01-01T00:00:00Z\t2020-01-02T00:00:00Z\n")
     rr3 = verb("verify", prog, env=env)
     check(rr3.returncode == 1, "H an expired window refuses")
+    # H3 (the M3 verification's F30) the window's START carries RETIRED_KEY_GRACE
+    # and its END does not: a stamp one second before the start verifies, one two
+    # seconds past the end does not, and the refusal names the window and the grace.
+    # The stamps are built from the ruling's own signed_at, so no arm waits on a clock
+    signed_at = json.load(open(rh.stdout.strip()))["signed_at"]
+
+    def _at(seconds):
+        return (_dt.datetime.strptime(signed_at, "%Y-%m-%dT%H:%M:%SZ")
+                + _dt.timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _window(t0, t1, label):
+        with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
+            f.write(f"{fp1}\t{t0}\t{t1}\n")
+        return verb("verify", prog, env=env)
+
+    r_g_start = _window(_at(1), _at(3600), "start+1")
+    check(r_g_start.returncode == 0,
+          f"H3 a stamp 1 s before the window's start verifies: rc={r_g_start.returncode} "
+          f"{r_g_start.stderr[:120]}")
+    r_g_end = _window(_at(-3600), _at(-2), "end-2")
+    check(r_g_end.returncode == 1 and "2 s of grace" in r_g_end.stderr
+          and _at(-3600) in r_g_end.stderr and _at(-2) in r_g_end.stderr,
+          f"H3 a stamp 2 s past the window's end refuses, naming the window and the "
+          f"grace: rc={r_g_end.returncode} {r_g_end.stderr[:160]}")
+    r_g_in = _window(_at(0), _at(3600), "inside")
+    check(r_g_in.returncode == 0, f"H3 a stamp inside the window verifies as before: "
+          f"{r_g_in.stderr[:80]}")
+    # the grace is exactly RETIRED_KEY_GRACE: the stamp at the grace's edge verifies,
+    # one second past it does not
+    r_g_edge = _window(_at(RETIRED_KEY_GRACE), _at(3600), "grace-edge")
+    check(r_g_edge.returncode == 0,
+          f"H3 a stamp at the grace's edge verifies: {r_g_edge.stderr[:100]}")
+    r_g_past = _window(_at(RETIRED_KEY_GRACE + 1), _at(3600), "past-grace")
+    check(r_g_past.returncode == 1,
+          f"H3 a stamp one second past the grace refuses: {r_g_past.stderr[:100]}")
+    # H4 (M2-F28): a ruling stamped INSIDE a retired window whose signature fails
+    # refuses by naming the signature and the retired key (and still names the
+    # window), never claiming signed_at is outside the window; the outside-window
+    # refusal keeps its sentence
+    check("signed_at is outside it" in r_g_end.stderr,
+          f"H4 outside-window refusal keeps its sentence: {r_g_end.stderr[:160]}")
+    rh_path = rh.stdout.strip()
+    rh_orig = open(rh_path, encoding="utf-8").read()
+    try:
+        bad_doc = json.loads(rh_orig)
+        sig_lines = base64.b64decode(bad_doc["sig"]).splitlines()
+        sig_body = bytearray(sig_lines[2])
+        sig_body[0] = ord("A") if sig_body[0] != ord("A") else ord("B")
+        sig_lines[2] = bytes(sig_body)
+        bad_doc["sig"] = base64.b64encode(b"\n".join(sig_lines) + b"\n").decode("ascii")
+        with open(rh_path, "w", encoding="utf-8") as f:
+            json.dump(bad_doc, f)
+        r_bad_in = _window(_at(-60), _at(3600), "badsig-inside")
+        check(r_bad_in.returncode == 1
+              and "does not verify with the retired key" in r_bad_in.stderr
+              and fp1 in r_bad_in.stderr
+              and _at(-60) in r_bad_in.stderr and _at(3600) in r_bad_in.stderr
+              and "signed_at is outside it" not in r_bad_in.stderr,
+              f"H4 bad signature inside retired window names signature and retired key, "
+              f"not outside-window: rc={r_bad_in.returncode} {r_bad_in.stderr[:200]}")
+    finally:
+        with open(rh_path, "w", encoding="utf-8") as f:
+            f.write(rh_orig)
+    with open(os.path.join(home, "signers", "history.tsv"), "w") as f:
+        f.write(f"{fp1}\t2020-01-01T00:00:00Z\t2020-01-02T00:00:00Z\n")
 
     # G VOID shapes
     empty = tempfile.mkdtemp(prefix="rt.")
@@ -787,6 +963,34 @@ def selftest():
         nw_stage = newest(prog, "stage")
         check(nw_arm is not None and nw_arm[1].get("kind") == "arm" and nw_stage is None,
               f"H2 newest() returns verified arm and None for absent stage: {nw_arm is not None}/{nw_stage}")
+        # I (M2-F13) core_state and closure_of scrub ambient GIT_DIR and GIT_CONFIG_*
+        mark_i = os.path.join(base, "ruling-cfg-fired")
+        gkeys_i = ("CONTRACT_REPO", "CONTRACT_TIP", "GIT_DIR", "GIT_WORK_TREE",
+                   "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        old_gi = {k: os.environ.get(k) for k in gkeys_i}
+        try:
+            os.environ["CONTRACT_REPO"] = core
+            os.environ["CONTRACT_TIP"] = "HEAD"
+            os.environ["GIT_DIR"] = empty
+            os.environ["GIT_WORK_TREE"] = empty
+            os.environ["GIT_INDEX_FILE"] = os.path.join(empty, "idx")
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+            os.environ["GIT_CONFIG_VALUE_0"] = f"sh -c 'touch {mark_i}'"
+            try:
+                csha_i, cdirty_i = core_state()
+                cl_i = closure_of(prog)
+                check(len(csha_i) == 40 and not cdirty_i and cl_i.get("base") == csha_i
+                      and not os.path.exists(mark_i),
+                      f"I ruling git calls ignore ambient GIT_DIR and GIT_CONFIG_*: {cl_i}")
+            except (Void, Refused) as e:
+                check(False, f"I ambient GIT_DIR reached ruling git: {e}")
+        finally:
+            for k, v in old_gi.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         for ek, ev in old_env_h.items():
             if ev is None:

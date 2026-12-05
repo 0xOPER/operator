@@ -30,16 +30,79 @@ r2 = subprocess.run([sys.executable, "-I",
                     capture_output=True, text=True)
 assert r2.returncode == 0, f"sealed body refused: {r2.stderr}"
 print("citation-seal: OK (unsealed red, sealed green)")
+# a body sealed for ONE URL does not verify a citation of another: the PAIR is
+# what seals, never the body alone (the second review's M3-F20 -- a .url beside
+# the body is not a manifest entry)
+open(os.path.join(src, "sources.manifest"), "w").write(
+    f"{h}\thttps://other.example.com/y\n")
+r2b = subprocess.run([sys.executable, "-I",
+                      os.path.join(os.environ["ROOT"],
+                                   "profiles/templates/research/checks/citations.py"),
+                      os.path.join(T, "report.md"), src],
+                     capture_output=True, text=True)
+assert r2b.returncode == 1 and "no saved source" in r2b.stderr, \
+    "a body sealed for another URL verified: " + r2b.stdout + r2b.stderr
+print("citation-cross-url: OK (a body does not verify a URL it is not sealed for)")
+open(os.path.join(src, "sources.manifest"), "w").write(f"{h}\thttps://planted.example.com/x\n")
+# a report with nothing to verify is red: an emptied one would otherwise be green
+open(os.path.join(T, "report.md"), "w").write("T\n\n1. https://planted.example.com/x\n")
+r3 = subprocess.run([sys.executable, "-I",
+                     os.path.join(os.environ["ROOT"],
+                                  "profiles/templates/research/checks/citations.py"),
+                     os.path.join(T, "report.md"), src],
+                    capture_output=True, text=True)
+assert r3.returncode == 1 and "no quote to verify" in r3.stderr, \
+    "a quote-less report verified: " + r3.stdout + r3.stderr
+print("citation-nothing: OK (a report with no quote is red)")
+# a URL in prose is not a citation target: [1] must come from the numbered closing list
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\nSee https://planted.example.com/x in prose.\n\n> planted words [1]\n")
+r4 = subprocess.run([sys.executable, "-I",
+                     os.path.join(os.environ["ROOT"],
+                                  "profiles/templates/research/checks/citations.py"),
+                     os.path.join(T, "report.md"), src],
+                    capture_output=True, text=True)
+assert r4.returncode == 1, \
+    "a prose decoy URL satisfied [1]: " + r4.stdout + r4.stderr
+print("citation-prose-decoy: OK (a URL in prose is not a citation target)")
+# an unfetched URL refuses with rc 1 (never silently skipped)
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\n> planted words [1]\n\n1. https://unfetched.example.com/u\n")
+r5 = subprocess.run([sys.executable, "-I",
+                     os.path.join(os.environ["ROOT"],
+                                  "profiles/templates/research/checks/citations.py"),
+                     os.path.join(T, "report.md"), src],
+                    capture_output=True, text=True)
+assert r5.returncode == 1, \
+    "an unfetched URL verified: " + r5.stdout + r5.stderr
+print("citation-unfetched: OK (an unfetched URL refuses)")
 PY
 # an unparseable quote line (trailing text the regex can't hold) reds
 T2=$(mktemp -d)
 python3 -I - "$T2" <<'PY2' || { rm -rf "$T2"; exit 1; }
 import hashlib, os, subprocess, sys
 T = sys.argv[1]
-body = b"<html>real words</html>"
-h = hashlib.sha256(body).hexdigest()[:16]
 src = os.path.join(T, "sources")
 os.makedirs(src)
+# an unparseable quote line beside a valid quote line (whose stripped words appear in the body)
+# must refuse with rc 1 on its own, not only via "no quote to verify" or verbatim mismatch
+body2 = b"<html>real words trailing</html>"
+h2 = hashlib.sha256(body2).hexdigest()[:16]
+open(os.path.join(src, h2 + ".body"), "wb").write(body2)
+with open(os.path.join(src, "sources.manifest"), "w") as f:
+    f.write(h2 + "\thttps://real.example.com/s\n")
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\n> real words [1]\n\n> real words [1]trailing\n\n1. https://real.example.com/s\n")
+r_unp = subprocess.run([sys.executable, "-I",
+                        os.path.join(os.environ["ROOT"],
+                                     "profiles/templates/research/checks/citations.py"),
+                        os.path.join(T, "report.md"), src],
+                       capture_output=True, text=True)
+assert r_unp.returncode == 1, \
+    "unparseable quote beside valid quote verified: " + r_unp.stdout + r_unp.stderr
+print("citation-unparseable-refuse: OK (unparseable quote beside valid quote refuses)")
+body = b"<html>real words</html>"
+h = hashlib.sha256(body).hexdigest()[:16]
 open(os.path.join(src, h + ".body"), "wb").write(body)
 with open(os.path.join(src, "sources.manifest"), "w") as f:
     f.write(h + "\thttps://real.example.com/s\n")
@@ -55,6 +118,29 @@ assert r.returncode == 1 and "unparseable" in r.stderr, \
 print("citation-trailing: OK (unparseable quote reds)")
 PY2
 rm -rf "$T2"
+
+# the fetcher reads its own manifest the way it writes it: a foreign manifest
+# (the columns swapped, or a line that is not <body-hash>\t<url>) refuses rather
+# than guessing (the second review's M3-F20)
+T4=$(mktemp -d)
+python3 -I - "$T4" <<'PY4' || { rm -rf "$T4"; exit 1; }
+import os, subprocess, sys
+T = sys.argv[1]
+os.makedirs(os.path.join(T, "sources"))
+open(os.path.join(T, "report.md"), "w").write(
+    "T\n\n> real words [1]\n\n1. https://real.example.com/s\n")
+mp = os.path.join(T, "sources", "sources.manifest")
+open(mp, "w").write("https://real.example.com/s\t0123456789abcdef\n")   # columns swapped
+r = subprocess.run([sys.executable, "-I",
+                    os.path.join(os.environ["ROOT"],
+                                 "profiles/templates/research/checks/fetch_sources.py"),
+                    os.path.join(T, "report.md"), os.path.join(T, "sources")],
+                   capture_output=True, text=True)
+assert r.returncode == 1 and "is not the fetcher's" in r.stderr, \
+    "a hand-swapped manifest was accepted: " + r.stdout + r.stderr
+print("citation-manifest: OK (a manifest that is not the fetcher's refuses)")
+PY4
+rm -rf "$T4"
 
 # SSRF guard: fetch_sources refuses literal loopback/CGNAT, non-http(s), and 30x redirects to loopback
 T3=$(mktemp -d)
@@ -82,3 +168,4 @@ except OSError:
 print("citation-ssrf: OK (loopback, CGNAT, non-http, and 302 redirect refused)")
 PY3
 rm -rf "$T3"
+python3 -I "$ROOT/profiles/templates/research/checks/fetch_sources.py" --selftest || exit 1

@@ -84,7 +84,9 @@ Stay in the repository root and pass `myteam` positionally to every verb (`init`
 - `contract.toml`: rows naming `cmd` checks. **A check that cannot fail is a
   lie**; `bin/operator.sh contract lint` refuses trivial commands, `|| true` / `true ||`
   short-circuits, dummy `test -f` stats on unsealed paths, and unanchored
-  `control` twins. Rows with the same seat, stage and deps form one task.
+  `control` twins, and when a row runs the engine runs it once more against two
+  hollow twins of the candidate and labels `reviewed-only` a green that stays
+  green on either. Rows with the same seat, stage and deps form one task.
 
 ```bash
 bin/operator.sh team validate myteam
@@ -123,7 +125,7 @@ bin/operator.sh run start myteam --run r1 --autonomy attended --from /path/to/wo
 bin/operator.sh run tick myteam --run r1     # dispatch, collect, review, settle
 
 # With real CLIs (single-origin or multi-provider; real keys stay host-side in broker.py):
-OPERATOR_CLI_DIR=/usr/local \
+OPERATOR_CLI_DIR=/path/to/cli-prefix \
 OPERATOR_ANTHROPIC_ORIGIN=https://api.example.com \
 OPERATOR_ANTHROPIC_CREDENTIAL="$YOUR_ANTHROPIC_KEY" \
 OPERATOR_OPENAI_ORIGIN=https://api.example.com \

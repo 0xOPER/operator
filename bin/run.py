@@ -23,7 +23,9 @@ usage: run.py start   <program-dir> [--run R] [--autonomy attended|unattended]
        run.py resume  <run> [--json]
        run.py cancel  <run> <attempt> [--json]       release a dead worker's slot
        run.py tail    <attempt-dir> [-n LINES]       control characters stripped
-       run.py report  <program-dir> --run R [--json] the claims view, uncontained excluded
+       run.py report  <program-dir> --run R [--json] the claims view, uncontained excluded;
+                     the digest: the evidence mix of the done tasks and of each task,
+                     and the known red of the derived baseline
        run.py --selftest
        run.py --first-level
 env: OPERATOR_HOME (runs live under it), OPERATOR_ADAPTERS, SPAWN_BIN (test seam)
@@ -31,6 +33,7 @@ exit: 0 done, 1 refused, 2 usage or VOID, 3 the run's lock is held
 """
 import contextlib
 import fcntl
+import io
 import math
 import json
 import os
@@ -55,6 +58,11 @@ AUTONOMY = ("attended", "unattended")
 RUN_STATES = ("running", "paused", "stopped", "done", "done-uncontained")
 ATTEMPT_STATES = ("reserved", "refused", "started", "exited", "timed-out", "cancelled", "unknown")
 LINE_DEFAULT = 10
+# A human ruling's stamp is whole seconds and the clock steps back about one at a
+# time: an UNBOUND ruling reads as this run's within this grace before the start.
+# Two seconds, the same value ruling.RETIRED_KEY_GRACE gives a key's window; its
+# own name because it is about a rule's stamp, not a key's rotation (M3-F31).
+HUMAN_STAMP_GRACE = 2
 SCRUB_SAFE = re.compile(r"[^\t\n -~\u00a0-\uffff]")
 # what SCRUB_SAFE lets through still hides direction and joinery tricks:
 # bidi overrides, zero-width, line/paragraph separators, variation selectors
@@ -372,7 +380,8 @@ def task_states(prog, rd):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
     task rule), each with the state the ledger and the parent's refs compute."""
     doc, seats, contract = spawn_mod.load_team(prog)
-    rows = contract[0]
+    import contract as _ct_plan
+    rows = _ct_plan.load(prog, run_dir=rd)["rows"] if _ct_plan.has_plan(rd) else contract[0]
     tasks = {}
     for row in rows:
         key = (row.get("seat"), row.get("stage"), tuple(row.get("deps") or []))
@@ -424,7 +433,7 @@ def task_states(prog, rd):
                     try:
                         import review as review_mod
                         who = review_mod.reviewer_of(
-                            spawn_mod.meta_load(adir).get("prog"), tid)
+                            spawn_mod.meta_load(adir).get("prog"), tid, rd=rd)
                     except Exception:
                         who = None
                     st = "reviewing"
@@ -567,10 +576,68 @@ def cmd_start(prog, run_name, autonomy, source=None):
     os.replace(tmp, os.path.join(rd, "run.json"))
     log_event(rd, "start", run=run_name, autonomy=autonomy,
               seats=sorted(seats), program=os.path.abspath(prog))
+    # the derived baseline (docs/charter.md section 8): rows `derive` would find in
+    # the tree, each run once at the base commit, so the digest can say which were
+    # red before the work began, for the digest to name: a known red is still a red
+    # at the gate, which reads results and never the baseline
+    baseline = _known_red(prog, os.path.join(rd, "parent"), base_commit, contract[0])
+    if baseline is not None:
+        _save_run(rd, {**load_run(rd), **baseline})
+        if baseline.get("known_red"):
+            log_event(rd, "baseline", known_red=baseline["known_red"])
     print(f"started {run_name} autonomy={autonomy} seats={len(seats)}")
+    if baseline is not None and baseline.get("known_red"):
+        print(f"baseline: {' '.join(baseline['known_red'])} already red at the base "
+              "(the known-red baseline: still a red at the gate until it is fixed, or the "
+              "owner takes the row out of the contract)")
+    if baseline is not None:
+        # said where it was found, in the digest's words (the M3 review's N11)
+        for ln_u in _unmeasured_lines(baseline):
+            print(ln_u)
 
 
-OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop")
+def _unmeasured_lines(baseline):
+    """The sentences for a baseline that could not be measured, row by row and as a
+    whole: the digest prints them indented (it holds the baseline) and start prints
+    them as it measures it (the M3 review's N11: start used to say nothing)."""
+    out = [f"baseline not measured: {rid_u} ({why_u})"
+           for rid_u, why_u in sorted((baseline.get("known_red_unmeasured") or {}).items())]
+    if baseline.get("known_red_error"):
+        out.append(f"the baseline could not be measured: {baseline['known_red_error']}")
+    return out
+
+
+def _known_red(prog, parent, base_commit, rows):
+    """The derived baseline at the base commit: the contract's rows that `derive`
+    finds in the tree, each run through the check jail by derive.pin on the tree and
+    on its hollow twin (which files nothing). Returns what run.json holds for it --
+    the known red, and the pin's record of each row's hollow twin (derived_hollow) --
+    or None when there is no such row or the host has no jail: then nothing runs and
+    nothing is paid."""
+    import derive as _dv_mod
+    if not ({r["id"] for r in rows} & _dv_mod.DERIVED_IDS) or shutil.which("bwrap") is None:
+        return None
+    try:
+        out = _dv_mod.pin(prog, parent, at=base_commit)
+    except (_dv_mod.Void, OSError) as e:
+        # the record is held as empty, never absent: every derived row reads as a twin
+        # that did not run (the M3 review's F5)
+        return {"known_red_error": str(e)[:200], "derived_hollow": {}}
+    doc = {"known_red": [r["id"] for r in out if r.get("known_red")]}
+    quiet = {r["id"]: r.get("why") for r in out if r.get("known_red") is None}
+    if quiet:
+        doc["known_red_unmeasured"] = quiet
+    # the pin's record of each row's hollow twin, as the pin wrote it: the evidence
+    # label reads hollow_green (contract.pin_twin). Held whole, empty when no twin
+    # ran: a row the record does not speak for is unknown, and the lines say so
+    doc["derived_hollow"] = {r["id"]: {k: r[k] for k in ("hollow_rc", "hollow_green", "hollow_why") if k in r}
+                             for r in out if isinstance(r, dict) and isinstance(r.get("id"), str)
+                             and "hollow_green" in r}
+    return doc
+
+
+OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop", "net.allow")
+HOST_OK = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")   # a net.allow host: bare, lower case
 UNRESOLVABLE_ESC_KINDS = ("halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red")
 RESOLVABLE_ESC_KINDS = ("episode", "needs_input", "conflict", "contract_red")
 MAX_TASK_RETRIES = 3
@@ -658,12 +725,60 @@ def _fence_op_slice(text, cap):
     return _RESIDUAL_TAG_RE.sub("<ESC-untrusted-ESC>", _rv.fence(clipped))
 
 
-def _operator_brief(run_name, states, escs, verdict_notes):
+def _refused_egress(rd):
+    """The hosts the charter's proxy refused, per seat, newest attempt first:
+    [(seat, host, times)]. The rows are the proxy's own, under each attempt.
+    A worker that could not reach a host shows here, so the operator answers
+    with net.allow or a reply on evidence, not on a guess. A host is printed
+    only in the shape a name has; anything else is not a host. Attempts are
+    ordered as the ledger orders them, by physical append position (M3-F33's
+    law; a clock step-back once gave a retry the attempt before it)."""
+    rows = []
+    root = os.path.join(rd, "attempts")
+    if not os.path.isdir(root):
+        return rows
+    order = {}
+    try:
+        for k, row in enumerate(read_ledger(rd)):
+            order.setdefault(row[0], k)
+    except Void:
+        order = {}
+    for name in os.listdir(root):
+        adir = os.path.join(root, name)
+        log, meta_p = os.path.join(adir, "egress", "egress.log"), os.path.join(adir, "attempt.json")
+        if name.startswith(".") or os.path.islink(adir) or not os.path.isfile(log) \
+                or not os.path.isfile(meta_p):
+            continue
+        try:
+            with open(meta_p, encoding="utf-8") as f:
+                seat = json.load(f).get("seat")
+            with open(log, encoding="ascii", errors="replace") as f:
+                text = f.read(65536)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(seat, str) or not spawn_mod.ID_RE.fullmatch(seat):
+            continue
+        counts = {}
+        for ln in text.splitlines():
+            parts = ln.split(" ")
+            if len(parts) >= 3 and parts[1] == "refused":
+                host = parts[2].rsplit(":", 1)[0]
+                if re.fullmatch(r"[A-Za-z0-9._-]{1,253}", host):
+                    counts[host] = counts.get(host, 0) + 1
+        if counts:
+            # ledger-latest first; an attempt no ledger row names sorts last of all
+            rows.append(((1, order.get(name, 0), name) if name in order else (0, 0, name),
+                         seat, counts))
+    rows.sort(reverse=True)
+    return [(seat, host, n) for _, seat, counts in rows for host, n in sorted(counts.items())][:16]
+
+def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None):
     """The operator seat's brief: the whole run on one screen, the legal
     verbs, and the law -- a whitelisted directive, never prose the engine
     would have to trust. Every dynamic/worker-influenced span (task detail,
-    escalation bodies, reviewer notes) crosses compose-fence with a per-turn
-    random delimiter."""
+    escalation bodies, reviewer notes, refused hosts) crosses compose-fence
+    with a per-turn random delimiter."""
+    import ctl as ctl_mod
     import review as _rv
     lines = [
         spawn_mod.DATA_CLAUSE,
@@ -679,7 +794,8 @@ def _operator_brief(run_name, states, escs, verdict_notes):
         '              {"verb": "reply", "task": "<task-id>", "note": "<one line to the worker>"},',
         '              {"verb": "resolve", "file": "<escalation filename>"},',
         '              {"verb": "cancel", "attempt": "<attempt-id>"},',
-        '              {"verb": "stop", "reason": "<one line>"}]}',
+        '              {"verb": "stop", "reason": "<one line>"},',
+        '              {"verb": "net.allow", "seat": "<seat>", "host": "<host>"}]}',
         "",
         "THE LAW: only these verbs; only this run; retry answers an escalated "
         "task with a fresh attempt (subject to the engine's per-task retry "
@@ -687,7 +803,11 @@ def _operator_brief(run_name, states, escs, verdict_notes):
         "FOLDED (a bug already repaired, a duplicate) -- never resolve a live "
         "ask or a protected terminal/security/ruling escalation; reply queues "
         "advisory guidance for a task's next attempt; cancel kills a named "
-        "attempt; stop halts the run and terminates live jails. If the "
+        "attempt; stop halts the run and terminates live jails; "
+        "net.allow opens one host on 443 for a seat that already holds a network "
+        "grant, for the charter's declared lifetime and inside its declared "
+        "number, never a denied host, each one logged -- it rides the seat's "
+        "next turn, so retry the task in the same directive. If the "
         "escalation asks for something OUTSIDE every seat's reach (a "
         "container run, an owner signature), resolve nothing and reply to "
         "the task naming exactly what must happen and who must do it. Few "
@@ -699,6 +819,15 @@ def _operator_brief(run_name, states, escs, verdict_notes):
         "retry it in the same directive so the mail delivers. A task at "
         "'ready ... awaiting <human> sign' is a ruling row: it waits for a "
         "signature, replies do nothing to it, resolve nothing.",
+        "",
+        "THE DOOR: `operator ctl <verb> key=value ...` is on your PATH and acts "
+        "NOW, inside this turn. Every call answers in JSON: what ran, or a "
+        "refusal with its code and its fix (`operator ctl why <code>` explains "
+        "any code; `operator ctl help` lists the verbs and what each takes). "
+        "The same verbs, the same law, as the report above: "
+        f"{'; '.join(ctl_mod.VERBS[v].usage() for v in ctl_mod.VERBS)}. "
+        "A `stop` ends this turn with the run. A turn that acted through the "
+        "door may leave the report empty or write no report.",
         "",
         "## task states",
     ]
@@ -726,6 +855,26 @@ def _operator_brief(run_name, states, escs, verdict_notes):
         for i, note in enumerate(verdict_notes[:32]):
             lines.append(f'<span-untrusted source="verdict:{i}">'
                          f"{_fence_op_slice(note, 400)}</span-untrusted>")
+    if refused:
+        lines.append("## egress refused by the charter (seat: host, times; newest attempt first)")
+        lines.append("A refused host is why a worker could not fetch. net.allow opens one "
+                     "for a seat that holds a network grant, inside the charter's declared "
+                     "rule; one the rule does not cover is the owner's, so reply with that.")
+        for i, (seat, host, n) in enumerate(refused[:16]):
+            lines.append(f'<span-untrusted source="egress:{i}">'
+                         f"{_fence_op_slice(seat + ': ' + host + f' x{n}', 300)}</span-untrusted>")
+    import reach as reach_mod
+    try:
+        declared = reach_mod.declared_of(prog) if prog else []
+    except (reach_mod.env_mod.Finding, reach_mod.env_mod.Void, OSError):
+        declared = []
+    broken = reach_mod.log_break()
+    if declared or broken:
+        lines.append("## egress declared hosts (net.allow)")
+        for d in declared[:16]:
+            lines.append(f"- {d['seat']}: {d['host']} until {d['until']}")
+        if broken:
+            lines.append(reach_mod.break_notice(broken))
     raw = "\n".join(lines) + "\n"
     if len(raw) > spawn_mod.BRIEF_CAP:
         raise Refused(f"operator brief exceeds {spawn_mod.BRIEF_CAP}-byte cap")
@@ -854,6 +1003,42 @@ def _auto_resolve_on_promote(rd, task):
             pass
 
 
+class OpRefusal(str):
+    """An operator verb's refusal: the engine's words as one string, which the
+    report transport prints as it always did, that also names its code -- the
+    manager's door answers with it (bin/ctl.py CODES, `operator ctl why`)."""
+
+    def __new__(cls, text, code):
+        ref = super().__new__(cls, text)
+        ref.code = code
+        return ref
+
+
+def _op_refusal(code, text):
+    return OpRefusal(text, code)
+
+
+def _operator_net_allow(prog, act):
+    """net.allow, the declared rule's verb (bin/reach.py): one host for a seat
+    that holds a network grant, inside the charter's number and lifetime. The
+    rule refuses here exactly as at its own door."""
+    import reach as reach_mod
+    seat, host = act.get("seat"), act.get("host")
+    if not isinstance(seat, str) or not spawn_mod.ID_RE.fullmatch(seat):
+        return f"REFUSED net.allow: invalid seat id {seat!r}"
+    if not isinstance(host, str) or not HOST_OK.fullmatch(host):
+        return f"REFUSED net.allow: invalid host {host!r}"
+    try:
+        e = reach_mod.allow(prog, seat, host, by="op")
+    except reach_mod.Refused as e:
+        return _op_refusal("E_REACH", f"REFUSED net.allow: {e}")
+    except reach_mod.Locked as e:
+        return _op_refusal("E_UNLOGGED", f"REFUSED net.allow: {e}")
+    except (reach_mod.Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED net.allow: VOID {e}")
+    return f"net.allow {e['host']} for {e['seat']}: ok until {e['until']}"
+
+
 def _execute_operator_action(rd, run_name, act, prog):
     """One whitelisted verb through the engine's own paths -- never a shell,
     never a verb the law doesn't name. Deterministic capability guards bound
@@ -866,9 +1051,11 @@ def _execute_operator_action(rd, run_name, act, prog):
         if verb == "retry":
             task = act.get("task")
             if not isinstance(task, str) or not spawn_mod.ID_RE.fullmatch(task):
-                return f"REFUSED retry: invalid task id {task!r}"
+                return _op_refusal("E_ARG", f"REFUSED retry: invalid task id {task!r}")
             if _has_active_review_red(rd, task):
-                return f"REFUSED retry {task}: protected review_red escalation requires human review"
+                return _op_refusal(
+                    "E_PROTECTED",
+                    f"REFUSED retry {task}: protected review_red escalation requires human review")
             # Enforce deterministic per-task retry ceiling for autonomous op retries
             max_r = MAX_TASK_RETRIES
             try:
@@ -890,13 +1077,15 @@ def _execute_operator_action(rd, run_name, act, prog):
                         f"task {task} reached retry ceiling ({prior_retries}/{max_r})",
                         f"human review required; inspect attempts/.retired/ for {task}")
                     _page(rd, f"run {run_name}: task {task} hit retry ceiling ({prior_retries}/{max_r})")
-                return f"REFUSED retry {task}: retry ceiling {prior_retries}/{max_r} reached"
+                return _op_refusal(
+                    "E_RETRY_CAP",
+                    f"REFUSED retry {task}: retry ceiling {prior_retries}/{max_r} reached")
             cmd_retry(run_name, task, False, source="op")
             return f"retry {task}: ok"
         if verb == "reply":
             task = act.get("task")
             if not isinstance(task, str) or not spawn_mod.ID_RE.fullmatch(task):
-                return f"REFUSED reply: invalid task id {task!r}"
+                return _op_refusal("E_ARG", f"REFUSED reply: invalid task id {task!r}")
             note = str(act.get("note", ""))[:2000]
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as f:
                 f.write(note + "\n")
@@ -906,45 +1095,49 @@ def _execute_operator_action(rd, run_name, act, prog):
             finally:
                 os.unlink(tmp)
             return f"reply {task}: queued"
+        if verb == "net.allow":
+            return _operator_net_allow(prog, act)
         if verb == "resolve":
             raw_file = act.get("file")
             if not isinstance(raw_file, str) or "/" in raw_file or "\\" in raw_file \
                     or raw_file in ("", ".", "..") or not raw_file.endswith(".md"):
-                return f"REFUSED no escalation {raw_file!r}"
+                return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {raw_file!r}")
             esc_dir = os.path.join(rd, "escalations")
             if not os.path.isdir(esc_dir) or raw_file not in os.listdir(esc_dir):
-                return f"REFUSED no escalation {raw_file!r}"
+                return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {raw_file!r}")
             name = raw_file
             src_f = os.path.join(esc_dir, name)
             dst = os.path.join(esc_dir, "resolved", name)
             if os.path.islink(src_f):
-                return f"REFUSED no escalation {name!r}"
+                return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {name!r}")
             fd = -1
             try:
                 fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 st_f = os.fstat(fd)
                 if not stat.S_ISREG(st_f.st_mode):
-                    return f"REFUSED no escalation {name!r}"
+                    return _op_refusal("E_NO_ESCALATION", f"REFUSED no escalation {name!r}")
                 body = os.read(fd, 2048).decode("utf-8", "replace")
             except OSError:
-                return f"REFUSED resolve {name}: escalation unreadable"
+                return _op_refusal("E_UNREADABLE", f"REFUSED resolve {name}: escalation unreadable")
             finally:
                 if fd >= 0:
                     os.close(fd)
             ekind = _escalation_kind(name, body)
             if ekind in UNRESOLVABLE_ESC_KINDS:
-                return (f"REFUSED resolve {name}: protected escalation kind "
-                        f"{ekind!r} cannot be resolved by op")
+                return _op_refusal("E_PROTECTED",
+                                   f"REFUSED resolve {name}: protected escalation kind "
+                    f"{ekind!r} cannot be resolved by op")
             if ekind not in RESOLVABLE_ESC_KINDS:
-                return (f"REFUSED resolve {name}: unrecognized escalation kind "
-                        f"{ekind!r}; fail-closed")
+                return _op_refusal("E_KIND",
+                                   f"REFUSED resolve {name}: unrecognized escalation kind "
+                    f"{ekind!r}; fail-closed")
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.replace(src_f, dst)
             return f"resolve {name}: archived"
         if verb == "cancel":
             att = act.get("attempt")
             if not isinstance(att, str) or not spawn_mod.ID_RE.fullmatch(att):
-                return f"REFUSED cancel: invalid attempt id {att!r}"
+                return _op_refusal("E_ARG", f"REFUSED cancel: invalid attempt id {att!r}")
             cmd_cancel(run_name, att, False)
             return f"cancel {att}: done"
         if verb == "stop":
@@ -958,13 +1151,38 @@ def _execute_operator_action(rd, run_name, act, prog):
                 f.write(reason + "\n")
             return "stop: live jails stopped and sentinel placed"
     except (Refused, Void, OSError, ValueError, KeyError, TypeError) as e:
-        return f"REFUSED {verb}: {str(e)[:160]}"
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: {str(e)[:160]}")
     except SystemExit as e:
         # the CLI verbs refuse through die() (sys.exit): a refusal is an
         # ANSWER, never a death -- the remaining actions still run (fired:
         # retry-on-ready killed whole operates before this)
-        return f"REFUSED {verb}: rc={e.code}"
-    return f"REFUSED {verb} fell through"
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: rc={e.code}")
+    return _op_refusal("E_ENGINE", f"REFUSED {verb} fell through")
+
+
+def _ctl_turn(adir):
+    """What the manager's door served in one operator turn, from the tally its
+    close wrote (bin/ctl.py Door.close): (a verb ran through it, one of them
+    was stop). (False, False) for a turn that opened no door: such a turn is
+    judged as it always was."""
+    try:
+        with open(os.path.join(adir, "ctld", "tally.json"), encoding="utf-8") as f:
+            tally = json.load(f)
+    except (OSError, ValueError):
+        return False, False
+    if not isinstance(tally, dict):
+        return False, False
+    verbs = tally.get("verbs") if isinstance(tally.get("verbs"), dict) else {}
+    ran = isinstance(tally.get("ran"), int) and tally["ran"] > 0
+    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0
+
+
+def _turn_failed(rc, ctl_stop):
+    """Whether an operator turn's own exit is a failure. A stop through the
+    manager's door ends the jail that asked, so that turn's exit -- killed, or
+    whatever the launcher makes of a killed child -- is the stop's doing, not
+    a failure: no episode, no backoff."""
+    return rc != 0 and not ctl_stop
 
 
 def cmd_operate(run_name, timeout_s=None, as_json=False):
@@ -978,9 +1196,10 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     prog = _prog_of(rd)
     if not prog:
         raise Refused(f"no run at {rd}")
+    import ctl as ctl_mod
     doc, seats, _ = spawn_mod.load_team(prog)
-    op = seats.get("op")
-    if op is None or op.get("human") is True or not op.get("adapter"):
+    op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
+    if op_seat is None:
         raise Refused("no op seat on this team; the human owner holds the "
                       "escalations (add [seat.op] with an adapter)")
     states = task_states(prog, rd)
@@ -1011,17 +1230,17 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         seq += 1
         aid = f"{base_aid}-{seq}"
     with_lock(rd, lambda: spawn_mod._reserve_locked(
-        prog, run_name, "op", "operate", aid=aid,
+        prog, run_name, op_seat, "operate", aid=aid,
         hint_cap=JUDGMENT_TURN_CAP_USD))
     adir = None
     try:
-        adir = spawn_mod.build_attempt(rd, "op", [], "integration/R", aid,
+        adir = spawn_mod.build_attempt(rd, op_seat, [], "integration/R", aid,
                                        "operate", prog, list(seats))
         os.makedirs(os.path.join(adir, "compiled"), exist_ok=True)
         with open(os.path.join(adir, "compiled", "brief.md"), "w",
                   encoding="utf-8") as f:
-            f.write(_operator_brief(run_name, states, escs, verdict_notes))
-        log_event(rd, "dispatch", attempt=aid, task="operate", seat="op")
+            f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd), prog=prog))
+        log_event(rd, "dispatch", attempt=aid, task="operate", seat=op_seat)
         state = spawn_mod.cmd_adapter(adir, timeout_s or TURN_TIMEOUT)
     except BaseException:
         # Only release to $0.0000 when no supervisor record landed (died before
@@ -1035,7 +1254,12 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     # spend is never erased to $0.0000 and max_parallel is freed immediately.
     with_lock(rd, lambda: settle(rd, prog))
     rc = state if isinstance(state, int) else (state or {}).get("rc")
-    if rc != 0:
+    # what the manager's door served this turn (bin/ctl.py). A turn that acted
+    # through it is judged on that too: its stop ends the jail that asked, so
+    # the turn's own exit is no failure, and the report file is the other
+    # transport, not a duty. A turn that opened no door reads as it always did.
+    ctl_ran, ctl_stop = _ctl_turn(adir)
+    if _turn_failed(rc, ctl_stop):
         _record_op_backoff(rd, failed=True)
         escalate_file(rd, "episode",
                       f"the operator turn exited {rc}",
@@ -1051,12 +1275,15 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
             except (ValueError, RecursionError):
                 rep = None
     if not isinstance(rep, dict) or not isinstance(rep.get("actions"), list):
-        _record_op_backoff(rd, failed=True)
-        escalate_file(rd, "episode",
-                      f"the operator turn {aid} left no valid actions list",
-                      f"inspect {aid}; the next operate backs off exponentially")
-        raise Refused("the operator's report carries no actions list; the "
-                      "report channel's shape is the contract")
+        if ctl_ran:
+            rep = {"actions": []}
+        else:
+            _record_op_backoff(rd, failed=True)
+            escalate_file(rd, "episode",
+                          f"the operator turn {aid} left no valid actions list",
+                          f"inspect {aid}; the next operate backs off exponentially")
+            raise Refused("the operator's report carries no actions list; the "
+                          "report channel's shape is the contract")
     out = []
     if len(rep["actions"]) > 8:
         log_event(rd, "operate", attempt=aid, verb="-",
@@ -1072,7 +1299,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
                   detail=res[:200])
         if act.get("verb") == "stop" and not res.startswith("REFUSED"):
             break
-    productive = any(not r.startswith("REFUSED") for r in out)
+    productive = any(not r.startswith("REFUSED") for r in out) or ctl_ran
     if productive:
         _record_op_backoff(rd, failed=False)
     else:
@@ -1514,6 +1741,9 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
 
 
 def _tick(prog, run_name, rd, run):
+    # what an engine of this program that died mid-run left in the daemon goes first (review F6)
+    import environment as env_mod
+    env_mod.reap(prog)
     if run.get("state") == "done":
         return {"settled": 0, "tasks": task_states(prog, rd), "dispatched": [],
                 "state": "done"}
@@ -1812,9 +2042,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
             pin_sha = rdoc_now.get("base_commit") or spawn_mod.egit(
                 parent, "rev-parse", f"{cand_sha}^1").strip()
             arm_h = rdoc_now.get("arm_hash") or "-"
-            ok_c, receipts_c, summary_c = contract_mod.evaluate_task_machine_rows(
-                prog, parent, cand_sha, pin_sha, arm_h, task,
-                call_log_path=os.path.join(rd, "call-log.tsv"))
+            ok_c, receipts_c, summary_c = _gate(prog, parent, cand_sha, pin_sha, arm_h, task,
+                                                rd, rdoc_now)
             with open(os.path.join(adir, "contract.json"), "w",
                       encoding="utf-8") as f:
                 json.dump({"ok": ok_c, "candidate": cand_sha, "pin": pin_sha,
@@ -1832,7 +2061,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 continue
             # the reviewer: an adapter seat verdicts in its own turn; a human
             # seat's verdict waits (the promote gate refuses until it comes)
-            who = review_mod.reviewer_of(prog, task)
+            who = review_mod.reviewer_of(prog, task, rd=rd)
             if who and (seats.get(who) or {}).get("human") is True:
                 settle(rd, prog)
                 pack_p = review_mod.pack(adir)
@@ -2016,10 +2245,147 @@ def cmd_status(run_name, as_json):
         print(f"  work lands by: {doc['fetch']}")
 
 
+def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
+    """The contract's machine rows on a candidate, with the run's record of the derived
+    rows' hollow twins (run.json's derived_hollow, held at start): a receipt then carries
+    the pin's verdict beside the label its result earned (docs/charter.md section 8).
+    The signed closure is verified first, once per gate, as run.py start verifies it:
+    a program that no longer closes as armed gates nothing (the M3 review's F3)."""
+    import contract as contract_mod
+    closure = contract_mod.closure_why(prog, rd)
+    if closure:
+        return False, [{"id": task, "kind": "closure", "rc": 1, "call_id": "-",
+                        "tail": f"the signed closure does not verify: {closure}"[:400]}], \
+            "closure=red(the program no longer closes as its arm ruling signed it)"
+    return contract_mod.evaluate_task_machine_rows(
+        prog, parent, cand_sha, pin_sha, arm_h, task,
+        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),
+        run_dir=rd)
+
+
+def _receipts_of(rd, t):
+    """The engine's receipts for a task's latest attempt (its contract.json), and why
+    there are none: (receipts, why). The why is what a passed task's line says when
+    it should hold receipts and does not (the review's F3: the mix used to fall back
+    to the rows' shape, and a task whose receipts were gone read sealed)."""
+    aid = latest_attempt(rd, t["seat"], t["task"])
+    if not aid:
+        return [], "no attempt of the task left a directory"
+    cpath = os.path.join(rd, "attempts", aid, "contract.json")
+    if os.path.islink(cpath):
+        return [], f"attempts/{aid}/contract.json is a link"
+    if not os.path.isfile(cpath):
+        return [], f"attempts/{aid} holds no contract.json"
+    try:
+        cdoc = json.load(open(cpath, encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], f"attempts/{aid}/contract.json does not read as JSON"
+    if isinstance(cdoc, dict) and isinstance(cdoc.get("receipts"), list):
+        if not all(isinstance(r, dict) for r in cdoc["receipts"]):
+            # a receipt that is not a record is not a task without receipts: the digest
+            # cannot be built from it, and says so (the M3 review's N12); next reads it as
+            # receipts missing, and counts nothing for the task
+            return [], f"attempts/{aid}/contract.json holds receipts that are not records"
+        return cdoc["receipts"], ""
+    return [], f"attempts/{aid}/contract.json holds no list of receipts"
+
+
+def _task_mix(ct, t, receipts=(), passed=False, signed=None, missing=""):
+    """One task's evidence mix, computed by the engine (contract.task_mix) from the
+    rows, the receipts their results filed, and whether the task has passed (then only
+    what was earned counts)."""
+    import contract as _ct_mod
+    return _ct_mod.task_mix(_ct_mod.task_rows_for(ct, t["task"]), receipts,
+                            passed=passed, signed=signed, missing=missing)
+
+
+def _mix_line(mix):
+    """A mix for a task's line: the counts that are not zero, and the one sentence a
+    task closing on reviewed-only evidence only must carry."""
+    import contract as _ct_mod
+    line = _ct_mod.format_mix(mix)
+    if mix.get("reviewed_only_only"):
+        line += "; closes on reviewed-only evidence only"
+    return line
+
+
+def _ruling_unverified(prog, name, doc, run_name=None, rd=None):
+    """Why a ruling record does not verify, or None when it does: ruling.verify_one
+    under the base the ruling closed over. One law, asked by _signed_rows and by
+    _compute_autonomy_metrics, so a ruling counts as a person's act only where the
+    engine can verify it (hygiene H2c: the metrics counted an unsigned file bound
+    to the run while the digest dropped it)."""
+    import ruling as ruling_mod
+    import environment as env_mod
+    if not isinstance(doc, dict):
+        return "doesn't read as a ruling: not a record"
+    if "sig" not in doc or "closure_bytes" not in doc:
+        return "no signature over a closure: not a ruling record"
+    try:
+        with env_mod.ruled_base(doc, run_name, rd):
+            ruling_mod.verify_one(prog, name, doc, run_name=run_name)
+    except (ruling_mod.Refused, ruling_mod.Void) as e:
+        return str(e)
+    except (KeyError, TypeError, ValueError) as e:
+        return f"doesn't read as a ruling: {e}"[:200]
+    return None
+
+
+def _signed_rows(prog, run_name=None, rd=None):
+    """The contract rows a person has signed, each by a `row` ruling that verifies:
+    ruling.verify_one, the program's closure and the signature, the verification
+    spawn.verify gives the arm ruling at start, over the base the ruling closed over
+    (environment.ruled_base, which takes it from the run when the environment holds
+    neither value). What does not verify is dropped and named: (row ids, [(ruling,
+    why)]). The digest used to count any file that said `kind: row` (the review's
+    F4: an unsigned file counted as a signed ruling)."""
+    verified, failed = set(), []
+    rdir = os.path.join(prog, "rulings")
+    if not os.path.isdir(rdir):
+        return verified, failed
+    for fn in sorted(os.listdir(rdir)):
+        fp = os.path.join(rdir, fn)
+        if not fn.endswith(".json"):
+            continue
+        if os.path.islink(fp):
+            failed.append((fn, "is a link, not a ruling"))
+            continue
+        try:
+            doc = json.load(open(fp, encoding="utf-8"))
+            if not isinstance(doc, dict) or doc.get("kind") != "row":
+                continue
+        except (OSError, ValueError) as e:
+            failed.append((fn, f"doesn't read as a ruling: {e}"[:200]))
+            continue
+        why = _ruling_unverified(prog, fn, doc, run_name, rd)
+        if why is not None:
+            failed.append((fn, why))
+            continue
+        if isinstance(doc.get("row"), str):
+            verified.add(doc["row"])
+    return verified, failed
+
+
 def cmd_next(prog, run_name, as_json):
+    import contract as _ct_mod
     rd = run_dir_of(run_name or _run_of_program(prog))
     load_run(rd)
     tasks = task_states(prog, rd)
+    # the pin's record of the derived rows' hollow twins rides the contract, so a
+    # line that shows the evidence carries what the twin did (or that it did not run)
+    ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(load_run(rd)))
+    if _ct_mod.has_plan(rd):
+        ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(load_run(rd)))
+    signed = None
+    for t in tasks:
+        # each task's line reports the evidence it closes on: by its receipts when
+        # it ran, by its rows' shape until then; a ruling row of a task that passed
+        # counts as human only when its ruling verifies (read once, when first needed)
+        receipts, why = _receipts_of(rd, t)
+        passed = t["state"] == "passed"
+        if passed and signed is None and any(r["kind"] == "ruling" for r in _ct_mod.task_rows_for(ct, t["task"])):
+            signed, _unverified = _signed_rows(prog, run_name, rd)
+        t["evidence"] = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
     if all(t["state"] == "passed" for t in tasks) and tasks:
         action, reason = "done", "every task passed"
     elif any(t["state"] == "escalated" for t in tasks):
@@ -2038,7 +2404,8 @@ def cmd_next(prog, run_name, as_json):
         print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
     else:
         for t in tasks:
-            print(f"{t['state']:9} {t['task']} seat={t['seat']} {t['detail']}")
+            print(f"{t['state']:9} {t['task']} seat={t['seat']} {t['detail']}"
+                  f" -- evidence: {_mix_line(t['evidence'])}")
         print(f"next: {action} ({reason})")
 
 
@@ -2485,7 +2852,15 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
         1 for e in events
         if e.get("kind") in ("reply", "retry", "ruling") and e.get("source") == "human"
     )
-    # Count post-start human row/stage rulings on disk when not already logged as events
+    # Count post-start human row/stage rulings on disk when not already logged as
+    # events. A ruling is this run's by its BINDING first: one whose envelope names
+    # this run is this run's whatever its stamp says, and one bound to another run
+    # is not, whatever its stamp says. Only an unbound ruling is placed by its
+    # stamp, and then within HUMAN_STAMP_GRACE before the start (M3-F31: a ruling
+    # signed in the start's second carried a stamp the clock had stepped back from
+    # and was not counted, so the report undercounted human interventions).
+    run_name = run.get("run") or os.path.basename(os.path.normpath(rd))
+    dropped = []
     ruling_dir = os.path.join(prog, "rulings")
     if started > 0 and os.path.isdir(ruling_dir) and not any(e.get("kind") == "ruling" for e in events):
         import calendar as _cal
@@ -2495,12 +2870,27 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
             try:
                 rdoc_f = json.load(open(os.path.join(ruling_dir, fn), encoding="utf-8"))
                 env_obj = json.loads(rdoc_f.get("envelope_bytes") or "{}")
-                if env_obj.get("kind") in ("row", "stage") and env_obj.get("signed_at"):
+                if env_obj.get("kind") not in ("row", "stage"):
+                    continue
+                bound = env_obj.get("run")
+                if bound is not None and bound != run_name:
+                    continue
+                if bound is None:
+                    if not env_obj.get("signed_at"):
+                        continue
                     ts_signed = _cal.timegm(time.strptime(env_obj["signed_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                    if ts_signed >= int(started):
-                        human_ev += 1
-            except Exception:
-                continue
+                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:
+                        continue
+                # the same verification _signed_rows applies: an unsigned, forged
+                # or expired ruling is no human intervention (hygiene H2c). What it
+                # drops is named once, after the count, and never counted.
+                why = _ruling_unverified(prog, fn, rdoc_f, run_name, rd)
+                if why is not None:
+                    dropped.append((fn, why))
+                    continue
+                human_ev += 1
+            except Exception as e:
+                dropped.append((fn, f"doesn't read as a ruling: {e}"[:200]))
 
     op_turns = sum(1 for r in rows if r[1] == "op")
     op_usd = round(sum(float(r[3]) for r in rows if r[1] == "op" and r[4] == "settled"), 4)
@@ -2530,6 +2920,7 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
         "dag_depth_total": dag_depth_total,
         "dag_depth_passed": dag_depth_passed,
         "human_interventions": human_ev,
+        "rulings_unverified": [{"ruling": name, "why": why} for name, why in dropped],
         "op_turns": op_turns,
         "op_usd": op_usd,
         "op_retries": op_retries,
@@ -2544,6 +2935,9 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
 
 
 def cmd_report(prog, run_name, as_json):
+    """The run's digest. Returns the exit code: 0, or 1 when the digest counts
+    nothing under a label (the program no longer closes as armed) or cannot be
+    built (the contract no longer loads: named, never "none yet")."""
     rd = run_dir_of(run_name)
     run = load_run(rd)
     rows = read_ledger(rd)
@@ -2562,18 +2956,75 @@ def cmd_report(prog, run_name, as_json):
             import team as _tm_mod
             import review as _rv_mod
             _, seats, _ = spawn_mod.load_team(prog)
-            ct = _ct_mod.load(prog)
+            # with the pin's record of the derived rows' hollow twins (see cmd_next)
+            ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
+            if _ct_mod.has_plan(rd):
+                ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
+            # the evidence mix (docs/charter.md section 8): the label each row's
+            # result earned when it ran, read from the engine's own receipts, and
+            # each task's mix; a row not run yet keeps its shape's label
+            labels, task_mixes = {}, {}
+            # a human row counts when its ruling verifies: every `row` ruling on disk
+            # is verified here, once per report, and what does not verify is dropped
+            closure = _ct_mod.closure_why(prog, rd)
+            signed, unverified = _signed_rows(prog, run_name, rd)
+            for t in ts:
+                # what the results earned, read from the engine's own receipts; a task
+                # that passed counts by its receipts alone (contract.task_mix)
+                receipts, why = _receipts_of(rd, t)
+                if why.endswith("holds receipts that are not records"):
+                    raise ValueError(why)
+                by = {r.get("id"): r for r in receipts if isinstance(r, dict)}
+                trows = _ct_mod.task_rows_for(ct, t["task"])
+                for crow in trows:
+                    if isinstance(by.get(crow["id"]), dict):
+                        labels[crow["id"]] = _ct_mod.result_evidence(
+                            crow, by[crow["id"]].get("rc", 1), by[crow["id"]])
+                task_mixes[t["task"]] = _ct_mod.task_mix(trows, receipts, passed=t["state"] == "passed",
+                                                         signed=signed if t["state"] == "passed" else None,
+                                                         missing=why)
+            done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
+            for t in ts:
+                if t["state"] == "passed":
+                    for k in _ct_mod.LABEL_ORDER:
+                        done_mix[k] += task_mixes[t["task"]][k]
+            done_mix["environment_receipts"] = sum(
+                task_mixes[t["task"]]["environment_receipts"] for t in ts if t["state"] == "passed")
+            # the human count is the ruling rows of the passed tasks whose ruling
+            # verifies, each once (contract.task_mix): there is no second count
+            # the claims line reads what the results earned, row by row: a row that ran
+            # wears the label its receipt earned (never its shape), and a row that did
+            # not run counts nowhere but under the pin's verdict, below
+            sealed_ran = sum(1 for lab in labels.values() if lab == "sealed")
+            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)
+            # a derived row the pin's hollow twin made reviewed-only is one before it runs
+            reviewed_only = sorted(set(reviewed_only) | {
+                crow["id"] for crow in ct["rows"] if "pin_twin" in crow
+                and crow["id"] not in labels
+                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})
+            if closure:
+                # a program that no longer closes as its arm ruling signed it: its rows
+                # are not the signed ones, so nothing is counted under a label
+                doc["closure"] = closure
+                labels, sealed_ran, reviewed_only = {}, 0, []
+                task_mixes = {t: {**{k: 0 for k in _ct_mod.LABEL_ORDER}, "environment_receipts": 0,
+                                  "reviewed_only_only": False, "not_counted": closure}
+                              for t in task_mixes}
+                done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
+                done_mix["environment_receipts"] = 0
+                done_mix["not_counted"] = closure
+            known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
                          "expect_base_fail": 0, "control": 0}
-            eff_ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0}
+            eff_ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0, _ct_mod.REVIEWED_ONLY: 0}
             cross_family_reviews = 0
             same_family_reviews = 0
             for crow in ct["rows"]:
                 ev = _ct_mod.label_of(crow)
                 ev_counts[ev] = ev_counts.get(ev, 0) + 1
-                eff_ev = _ct_mod.effective_label_of(ct, crow["id"])
+                eff_ev = _ct_mod.effective_label_of(ct, crow["id"], labels)
                 eff_ev_counts[eff_ev] = eff_ev_counts.get(eff_ev, 0) + 1
                 if crow.get("expect_base_fail"):
                     ev_counts["expect_base_fail"] += 1
@@ -2599,18 +3050,78 @@ def cmd_report(prog, run_name, as_json):
             doc["reviews"] = {"verdicts": verdicts,
                               "cross_family_rows": cross_family_reviews,
                               "same_family_rows": same_family_reviews}
+            doc["done"] = done_mix
+            doc["task_evidence"] = task_mixes
+            doc["reviewed_only_rows"] = reviewed_only
+            if unverified:
+                doc["rulings_unverified"] = [{"ruling": name, "why": why} for name, why in unverified]
+            doc["known_red"] = known_red
+            if run.get("known_red_unmeasured"):
+                doc["known_red_unmeasured"] = run["known_red_unmeasured"]
+            if run.get("known_red_error"):
+                doc["known_red_error"] = run["known_red_error"]
             doc["autonomy_metrics"] = _compute_autonomy_metrics(prog, rd, run, rows, ct, ts)
+            unlogged_verbs = [
+                {"attempt": e.get("attempt"), "verb": e.get("verb"), "void": e.get("void")}
+                for e in read_events(rd)
+                if e.get("kind") == "ctl" and e.get("ok") is True and e.get("logged") is False]
+            if unlogged_verbs:
+                doc["unlogged_verbs"] = unlogged_verbs
             doc["claims"] = (
-                f"tasks_done={n_done}/{len(ts)} sealed_rows={ev_counts['sealed']} "
+                f"tasks_done={n_done}/{len(ts)} sealed_rows={sealed_ran} "
                 f"differential_rows={ev_counts['expect_base_fail']} "
-                f"usd={usd_total:.4f} context_tokens={int(ctx_total)}")
-        except Exception:
-            doc["claims"] = "none yet; claims ride the contract's rows on the candidate"
+                f"usd={usd_total:.4f} context_tokens={int(ctx_total)} "
+                f"reviewed_only_rows={len(reviewed_only)} "
+                f"env_receipts={sum(m['environment_receipts'] for m in task_mixes.values())} "
+                f"known_red={len(known_red)}"
+                + (f" unmeasured={len(run['known_red_unmeasured'])}" if run.get("known_red_unmeasured") else "")
+                + (f"; a verb ran unlogged ({len(unlogged_verbs)}: "
+                   f"{' '.join(str(u.get('verb') or '-') for u in unlogged_verbs)})"
+                   if unlogged_verbs else "")
+                + (f"; not counted: {closure}" if closure else ""))
+        except (_ct_mod.Finding, _ct_mod.Void) as e:
+            # a refused contract is not "none yet" (the M3 review's F6): the digest
+            # cannot be built, the refusal is named, and the verb exits 1
+            doc["claims"] = f"the contract no longer loads: {e}"
+            doc["contract"] = "refused"
+        except Exception as e:   # noqa: BLE001
+            # the digest fails closed (the M3 review's N12): what cannot be built is refused
+            # by name, in the text and in the JSON, and the verb exits 1. Nothing here is
+            # "none yet": a run's digest is built from its team, its contract and its
+            # receipts, and each is either read or named (a program with no contract is
+            # the refusal above; a run that does not exist is refused before the try)
+            doc["claims"] = f"the digest could not be built: {type(e).__name__}: {str(e)[:200]}"
+            doc["digest"] = "refused"
     if as_json:
         print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
     else:
+        import contract as _ct_mod
         print(f"run {run_name}: {run.get('state')}")
         print(f"  {doc['claims']}")
+        if "done" in doc:
+            # the digest: what the passed tasks close on, each task's mix, the known red
+            print(f"  done: {_ct_mod.format_mix(doc['done'])}")
+            for t in doc["tasks"]["states"]:
+                print(f"  {t['state']:9} {t['task']} -- evidence: "
+                      f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
+            for ru in doc.get("rulings_unverified") or []:
+                print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
+            for uv in doc.get("unlogged_verbs") or []:
+                print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"
+                      + (f" ({uv['void']})" if uv.get("void") else ""))
+            if doc.get("closure"):
+                print(f"  not counted: {doc['closure']}")
+            if doc["known_red"]:
+                print("  known red at the base (the derived baseline; each is still a red at "
+                      "the gate: fix it, or the owner takes the row out of the contract): "
+                      f"{' '.join(doc['known_red'])}")
+            if doc.get("reviewed_only_rows"):
+                # what the JSON names under reviewed_only_rows, named (the M3 review's N11)
+                print(f"  reviewed-only rows: {' '.join(doc['reviewed_only_rows'])}")
+            for ln_u in _unmeasured_lines(doc):
+                print("  " + ln_u)
+    return 1 if (doc.get("closure") or doc.get("contract") == "refused"
+                 or doc.get("digest") == "refused") else 0
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -2717,7 +3228,7 @@ def main(argv):
         elif verb == "report":
             if len(argv) < 3:
                 die("report needs the program dir", "run.py report <program-dir> --run R", 2)
-            cmd_report(argv[2], flag(argv, "--run") or _run_of_program(argv[2]), "--json" in argv)
+            return cmd_report(argv[2], flag(argv, "--run") or _run_of_program(argv[2]), "--json" in argv)
         else:
             die(USAGE, "", 2)
     except Refused as e:
@@ -2785,7 +3296,8 @@ def selftest():
         cmd_start(prog, "r1", "attended")
         rd = run_dir_of("r1")
         check(os.path.isfile(os.path.join(rd, "run.json")) and
-              os.path.isdir(os.path.join(rd, "parent")), "A the run starts")
+              os.path.isdir(os.path.join(rd, "parent")) and "known_red" not in load_run(rd),
+              "A the run starts, and measures no baseline for a program with no derived row")
         ev = read_events(rd)
         check(ev and ev[0]["kind"] == "start" and ev[0]["schema"] == 1 and
               ev[0]["domain"] is None and ev[0]["generation"] is None and
@@ -2984,6 +3496,61 @@ def selftest():
         # would mint real rows inside fixtures. The L arm re-opens real
         # manifests and drives the whole ladder through the tick door.
         os.environ["OPERATOR_ADAPTERS"] = empty_adapters
+        # D_reap the tick's first act (review F6): what an engine of this program
+        # that died mid-run left in the daemon is removed, one row in the call log,
+        # and a container of another program is left alone. The program declares an
+        # environment and the runtime is the shipped fixture, which isolates nothing.
+        # A fabricated run drives _tick under the no-manifests pin, without a start
+        import environment as env_rp
+        old_rp = {k: os.environ.get(k) for k in ("OPERATOR_CONTAINER_CLI", "FAKE_CONTAINER_DIR")}
+        prog_rp = spawn_mod._program(home, "p-reap")
+        with open(os.path.join(prog_rp, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "c" * 64
+                    + f'"\nruntime = "docker"\nuser = "{os.getuid()}:{os.getgid()}"\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 300\n')
+        rec_rp, rd_rp = os.path.join(base, "records-reap"), os.path.join(home, "runs", "rreap")
+        os.makedirs(rec_rp)
+        fake_rp = os.path.join(ROOT, "test", "lib", "fake-container.py")
+        os.environ.update({"OPERATOR_CONTAINER_CLI": fake_rp, "FAKE_CONTAINER_DIR": rec_rp})
+        env_rp.selftest_mode()      # this suite uses the fixture runtime, and says so
+        own, other = "op-env-reap-own", "op-env-reap-other"
+
+        def alive_rp(cname):
+            try:
+                with open(os.path.join(rec_rp, cname + ".pid")) as f:
+                    return env_rp.running(int(f.read()))
+            except OSError:
+                return False   # no record left: the run was removed
+        try:
+            was = subprocess.Popen(["/bin/sh", "-c", "exec sleep 0.5"])
+            launch = f"{env_rp.boot_id()}:{was.pid}:{env_rp._proc_start(was.pid)}"
+            was.wait()               # the engine that launched both runs is gone
+            for cname, owner in ((own, env_rp.program_id(prog_rp)), (other, "0" * 16)):
+                subprocess.run([fake_rp, "run", "-d", "--name", cname, "--label", "operator.env=tests",
+                                "--label", f"operator.program={owner}",
+                                "--label", f"operator.launcher={launch}", "--",
+                                "sha256:" + "c" * 64, "/bin/sh", "-c", "sleep 300"], capture_output=True)
+            check(alive_rp(own) and alive_rp(other), "D_reap two dead engines' runs are alive before the tick")
+            os.makedirs(rd_rp, exist_ok=True)
+            out_rp = _tick(prog_rp, "rreap", rd_rp, {"state": "running"})
+            rp_log = os.path.join(home, "call-log.tsv")
+            with open(rp_log, encoding="utf-8") if os.path.exists(rp_log) else contextlib.nullcontext("") as f:
+                rp_rows = [dict(kv.split("=", 1) for kv in ln.split("\t")[3].split(","))
+                           for ln in f.read().splitlines() if ln.split("\t")[2:3] == ["env-reap:tests"]]
+            check(out_rp["dispatched"] is None and not alive_rp(own) and alive_rp(other)
+                  and [r.get("container") for r in rp_rows] == [own] and rp_rows[0].get("run") == "-",
+                  f"D_reap the tick's first act removes what a dead engine of this program left, and "
+                  f"nothing of another program's: {rp_rows}")
+        finally:
+            for cname in (own, other):
+                subprocess.run([fake_rp, "rm", "-f", cname], capture_output=True)
+            for key, val in old_rp.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+            shutil.rmtree(rd_rp, ignore_errors=True)
+            shutil.rmtree(rec_rp, ignore_errors=True)
 
         # D2 the episode counter: three consecutive non-clean ticks
         # notify ONCE, status turns red, a clean tick re-arms, and the pager
@@ -3588,6 +4155,146 @@ def selftest():
               and "<uf-" in b_op and "<span-untrusted" not in b_op
               and "task-detail:t" in b_op and "ESC-untrusted-ESC" in b_op,
               "OP the brief carries the states, the escalation, nonce fences, and the law")
+        check('"verb": "net.allow"' in b_op and "net.allow" in b_op.split("DELIVERY FACTS")[0],
+              "OP the brief offers net.allow and states its bounds")
+        # OP the brief names the door (M4): how to call it, where a refusal explains
+        # itself, and every verb's shape, rendered from the table the door validates with
+        import ctl as _ctl_mod
+        check("`operator ctl <verb> key=value ...` is on your PATH and acts NOW" in b_op
+              and "operator ctl why <code>" in b_op
+              and all(_ctl_mod.VERBS[v].usage() in b_op for v in _ctl_mod.VERBS),
+              "OP the brief names the door and every verb's shape from the table")
+        # OP a turn the door stopped is no failure, whatever its own exit; any other
+        # exit is (the turn itself is bin/ctl.py --first-level's, FL3 to FL5)
+        check(not _turn_failed(1, True) and not _turn_failed(None, True) and not _turn_failed(0, True)
+              and _turn_failed(1, False) and _turn_failed(None, False) and not _turn_failed(0, False),
+              "OP a turn the door stopped is no failure, whatever its own exit; any other exit is")
+        check(_ctl_turn(base) == (False, False)
+              and _ctl_turn(os.path.join(base, "no-such-dir")) == (False, False),
+              "OP a turn that opened no door reads as it always did")
+        # OP1b net.allow is the declared rule's verb: the charter bounds it
+        # here exactly as at the door, and a refusal names the fix
+        import reach as _reach_mod
+        _opd_prog = os.path.join(_opd, "prog")
+        os.makedirs(os.path.join(_opd_prog, "roles"), exist_ok=True)
+        for _name, _body in (
+                ("contract.toml", 'schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "d"\nkind = "run"\n'
+                                  'seat = "w"\nreviewer = "r"\ncmd = "true"\n'),
+                ("team.toml", 'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                              'adapter = "stub"\nnetwork = ["api.example.org"]\n'),
+                ("roles/w.md", "You are the worker seat.\n"),
+                ("charter.toml", 'schema = 1\nname = "st"\n[reach]\nprofile = "dev"\ndeclared_max = 1\n'
+                                 'declared_ttl = 600\ndeny = ["bad.example.org"]\n')):
+            with open(os.path.join(_opd_prog, _name), "w") as f:
+                f.write(_body)
+        _old_cl = os.environ.get("CALL_LOG_FILE")
+        os.environ["CALL_LOG_FILE"] = os.path.join(_opd, "call-log.tsv")
+        try:
+            r_na = _execute_operator_action(
+                _opd, "rx", {"verb": "net.allow", "seat": "w", "host": "docs.example.net"}, _opd_prog)
+            check(r_na.startswith("net.allow docs.example.net for w: ok until ")
+                  and _reach_mod.declared_of(_opd_prog)[0]["by"] == "op",
+                  f"OP1b net.allow declares a host for the seat: {r_na}")
+            for act_na, needle_na in (
+                    ({"verb": "net.allow", "seat": "w", "host": "more.example.net"}, "declared_max is 1"),
+                    ({"verb": "net.allow", "seat": "w", "host": "bad.example.org"}, "deny list"),
+                    ({"verb": "net.allow", "seat": "nope", "host": "more.example.net"}, "holds no network grant"),
+                    ({"verb": "net.allow", "seat": "../w", "host": "more.example.net"}, "invalid seat id"),
+                    ({"verb": "net.allow", "seat": "w", "host": "a/b"}, "invalid host"),
+                    ({"verb": "net.allow", "seat": "w", "host": "Docs.Example.net"}, "invalid host")):
+                r_na = _execute_operator_action(_opd, "rx", act_na, _opd_prog)
+                check(r_na.startswith("REFUSED net.allow") and needle_na in r_na,
+                      f"OP1b {act_na['host']} for {act_na['seat']}: {r_na}")
+        finally:
+            if _old_cl is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = _old_cl
+        # OP1c the brief names the hosts the charter's proxy refused, per
+        # seat, fenced: the operator answers net.allow on evidence
+        _eg = os.path.join(_opd, "attempts", "a1")
+        os.makedirs(os.path.join(_eg, "egress"), exist_ok=True)
+        with open(os.path.join(_eg, "attempt.json"), "w") as f:
+            f.write('{"seat": "w"}')
+        with open(os.path.join(_eg, "egress", "egress.log"), "w") as f:
+            f.write("2026-11-27T03:00:00Z refused docs.example.net:443 sent=0 recv=0 secs=0.0 not on the list\n"
+                    "2026-11-27T03:00:01Z refused docs.example.net:443 sent=0 recv=0 secs=0.0 not on the list\n"
+                    "2026-11-27T03:00:02Z refused <bad host>:443 sent=0 recv=0 secs=0.0 not on the list\n"
+                    "2026-11-27T03:00:03Z allowed pypi.org:443 sent=10 recv=20 secs=0.1\n")
+        _eg2 = os.path.join(_opd, "attempts", "a2")
+        os.makedirs(os.path.join(_eg2, "egress"), exist_ok=True)
+        with open(os.path.join(_eg2, "attempt.json"), "w") as f:
+            f.write('{"seat": "../x"}')
+        with open(os.path.join(_eg2, "egress", "egress.log"), "w") as f:
+            f.write("2026-11-27T03:00:04Z refused other.example.net:443 sent=0 recv=0 secs=0.0 x\n")
+        check(_refused_egress(_opd) == [("w", "docs.example.net", 2)],
+              f"OP1c the refused hosts of each seat, never an allowed row or a bad seat: {_refused_egress(_opd)}")
+        # OP1c2 (hygiene H2c item 8, M3-F33's law): the order is the ledger's,
+        # not a directory mtime's and not a name's. The ledger is appended in a
+        # fixed order of its own, and every directory's mtime is set by hand,
+        # one second apart and ascending with its name, as a quiet filesystem
+        # would leave them: so the three orders differ whatever the host's
+        # clock does (left to the filesystem on 2026-12-05, CI's runner agreed
+        # with the ledger and the row survived its leg 2)
+        _seq = (0, 13, 8, 3, 16, 11, 6, 1, 14, 9, 4, 17, 12, 7, 2, 15, 10, 5)
+        _ord_rd = os.path.join(_opd, "ord")
+        os.makedirs(_ord_rd)
+        _t_ord = int(time.time()) - 7200
+        for _k in range(18):
+            _ad = os.path.join(_ord_rd, "attempts", f"a-{_k:03d}")
+            os.makedirs(os.path.join(_ad, "egress"))
+            with open(os.path.join(_ad, "attempt.json"), "w") as f:
+                f.write('{"seat": "w"}')
+            with open(os.path.join(_ad, "egress", "egress.log"), "w") as f:
+                f.write(f"2026-11-27T03:00:00Z refused h{_k:03d}.example:443 sent=0 recv=0 secs=0.0 x\n")
+            os.utime(_ad, (_t_ord + _k, _t_ord + _k))
+        for _k in _seq:
+            with open(os.path.join(_ord_rd, "ledger.tsv"), "a") as f:
+                f.write(f"a-{_k:03d}\tw\tt\t0.0100\tsettled\t2026-11-27T03:00:00Z\n")
+        _want_ord = [("w", f"h{_k:03d}.example", 1) for _k in reversed(_seq[2:])]
+        check(_refused_egress(_ord_rd) == _want_ord,
+              "OP1c2 the refused hosts are the ledger's last sixteen in its order, never an mtime's or a name's: "
+              f"{_refused_egress(_ord_rd)}")
+        b_eg = _operator_brief("rx", [], [], [], _refused_egress(_opd))
+        check("docs.example.net x2" in b_eg and "## egress refused" in b_eg
+              and "pypi.org" not in b_eg and "other.example.net" not in b_eg and "<bad host>" not in b_eg,
+              "OP1c the brief lists a refused host with its count, fenced, and nothing else")
+        check("## egress refused" not in _operator_brief("rx", [], [], []),
+              "OP1c a run with no refused host has no egress section")
+        # OP1c (M2-F36) the operator brief lists live declared hosts and carries
+        # the same broken-log sentence as reach.policy() when the call log breaks
+        _f36_cl = os.path.join(_opd, "call-log.tsv")
+        _old_cl_f36 = os.environ.get("CALL_LOG_FILE")
+        os.environ["CALL_LOG_FILE"] = _f36_cl
+        try:
+            b_decl = _operator_brief("rx", [], [], [], prog=_opd_prog)
+            check("## egress declared hosts (net.allow)" in b_decl
+                  and "- w: docs.example.net until " in b_decl
+                  and "call log is broken" not in b_decl,
+                  f"OP1c brief lists live declared hosts on a sound log: {b_decl[-200:]!r}")
+            with open(_f36_cl, "a", encoding="utf-8") as f:
+                f.write("2026-12-02T18:00:00Z\tcBROKEN\tnet-allow\thost=bad.example,seat=w"
+                        "\t-\t-\t-\t0\tBADPREV\tBADSHA\n")
+            import io as _io
+            _f36_buf = _io.StringIO()
+            with contextlib.redirect_stderr(_f36_buf):
+                b_brk = _operator_brief("rx", [], [], [], prog=_opd_prog)
+                pol_brk = _reach_mod.policy(_opd_prog, ["pypi.org"], seat="w")
+            _f36_sentence = _reach_mod.break_notice("row 2 hash mismatch")
+            check("## egress declared hosts (net.allow)" in b_brk
+                  and "- w: docs.example.net until " in b_brk
+                  and _f36_sentence in b_brk
+                  and pol_brk[-1] == f"# {_f36_sentence}",
+                  f"OP1c brief carries the same broken-log sentence as policy(): {b_brk[-240:]!r}")
+            r_brk = _execute_operator_action(
+                _opd, "rx", {"verb": "net.allow", "seat": "w", "host": "after.example.net"}, _opd_prog)
+            check(getattr(r_brk, "code", None) == "E_VOID" and _f36_sentence in r_brk,
+                  f"OP1c net.allow refuses on a broken call log as E_VOID naming the fix: {r_brk!r}")
+        finally:
+            if _old_cl_f36 is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = _old_cl_f36
         # OP2 CaMeL/Progent capability guards on [seat.op] verbs:
         # protected escalation kinds cannot be resolved, symlinks refused,
         # retries cap at MAX_TASK_RETRIES, op replies carry advisory tag,
@@ -3793,6 +4500,463 @@ def selftest():
               and rep_doc.get("autonomy_metrics", {}).get("dag_depth_total") == 2
               and rep_doc.get("autonomy_metrics", {}).get("dag_depth_passed") == 0,
               f"OP4 cmd_report structured summary + autonomy_metrics: {rep_doc}")
+        # OP4c the digest reports the evidence mix (docs/charter.md section 8): a run
+        # with one of each reports each count, a task closing on reviewed-only
+        # evidence only says so in its line, and the known red is in the digest.
+        # A human row counts when its ruling verifies, and once (the review's F4): the
+        # human task here has passed, and its ruling is signed with the fixture key
+        # (ruling.sign --kind row). An unsigned file that says `kind: row` counts
+        # nothing and is named, beside a signed ruling or alone; so does a signed
+        # ruling over a program that has since moved; with no ruling at all the row
+        # is named. (The arm used to count that unsigned file, on a task that never
+        # passed, twice: it pinned the breaking of this law.)
+        import io as _io
+        mix_body = ('schema = 2\n'
+                    '[[row]]\nid = "suite"\nstage = "s"\ndesc = "sealed"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ncmd = "pytest -q"\noracle = ["tests"]\n'
+                    '[[row]]\nid = "lint"\nstage = "s"\ndesc = "an environment"\nkind = "run"\n'
+                    'seat = "w"\nreviewer = "r"\ncmd = "make lint"\noracle = ["Makefile"]\nenv = "tests"\n'
+                    '[[row]]\nid = "docs"\nstage = "s"\ndesc = "reviewed-only"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ndeps = ["suite"]\ncmd = "grep -q x a.md"\n'
+                    '[[row]]\nid = "sign"\nstage = "t"\ndesc = "a person signs"\nkind = "ruling"\n'
+                    'seat = "owner"\nreviewer = "r"\ndeps = ["docs"]\n')
+        mix_team = ('schema = 1\nname = "t"\nmax_parallel = 1\n'
+                    '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                    '[seat.w.budget]\nusd = 12.0\n[seat.owner]\nhuman = true\n')
+        prog_mix = spawn_mod._program(home, "pmix", team_body=mix_team, contract_body=mix_body)
+        with open(os.path.join(prog_mix, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "mix"\n\n[[environment.tests]]\n'
+                    'image = "registry.example.org/example/tests@sha256:' + "ab" * 32 + '"\n'
+                    'runtime = "docker"\nnetwork = "none"\nuser = "1000:1000"\n'
+                    'writable = ["/scratch:256m"]\n\n  [environment.tests.limits]\n  memory = "4g"\n'
+                    '  cpus = 2\n  pids = 256\n  wall = 600\n')
+        rd_mix = run_dir_of("mixr")
+        os.makedirs(os.path.join(rd_mix, "attempts"), exist_ok=True)
+        _save_run(rd_mix, {"state": "done", "autonomy": "attended", "program": prog_mix,
+                           "run": "mixr", "started_at": time.time(), "known_red": ["tests.pytest"]})
+        with open(os.path.join(rd_mix, "ledger.tsv"), "w") as f:
+            f.write("mix-001\tw\tsuite\t1.0000\tsettled\t2026-01-01T00:00:00Z\n"
+                    "mix-002\tw\tdocs\t1.0000\tsettled\t2026-01-01T00:01:00Z\n"
+                    "mix-003\towner\tsign\t1.0000\tsettled\t2026-01-01T00:02:00Z\n")
+
+        def mix_attempt(aid, receipts):
+            adir = os.path.join(rd_mix, "attempts", aid)
+            os.makedirs(adir)
+            with open(os.path.join(adir, "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.1}, f)
+            with open(os.path.join(adir, "collected.json"), "w") as f:
+                json.dump([{"file": "report.json", "body": json.dumps({"summary": "ok"})}], f)
+            with open(os.path.join(adir, "contract.json"), "w") as f:
+                json.dump({"ok": True, "receipts": receipts}, f)
+            with open(os.path.join(adir, "promoted"), "w") as f:
+                f.write("ok\n")
+
+        mix_attempt("mix-001", [
+            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
+             "env": "tests"}])
+        mix_attempt("mix-002", [
+            {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
+        # the digest verifies the signed closure as run.py start does (the review's F3):
+        # this program is armed with the fixture key, as a started run's is
+        import ruling as _rm4
+        _rm4.sign(prog_mix, "arm", None, k)
+        # the human task passed: its attempt has no contract.json, a ruling row runs nothing
+        sign_dir = os.path.join(rd_mix, "attempts", "mix-003")
+        os.makedirs(sign_dir)
+        with open(os.path.join(sign_dir, "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1}, f)
+        open(os.path.join(sign_dir, "promoted"), "w").close()
+        os.makedirs(os.path.join(prog_mix, "rulings"), exist_ok=True)   # the arm ruling made it
+        with open(os.path.join(prog_mix, "rulings", "sign-001.json"), "w") as f:
+            json.dump({"kind": "row", "row": "sign", "signer": "owner",
+                       "signed_at": "2026-01-01T00:02:00Z"}, f)
+
+        def mix_report(as_json):
+            buf_r, rc_r = _io.StringIO(), []
+            with contextlib.redirect_stdout(buf_r):
+                rc_r.append(cmd_report(prog_mix, "mixr", as_json))
+            if as_json:
+                return json.loads(buf_r.getvalue())
+            return buf_r.getvalue() + f"[rc={rc_r[0]}]"
+
+        # with the unsigned file alone the row is not human evidence: nothing is counted
+        # for it, and the digest names the file and why
+        rep_unsigned = mix_report(True)
+        out_unsigned = mix_report(False)
+        check(rep_unsigned.get("done", {}).get("human") == 0
+              and rep_unsigned.get("task_evidence", {}).get("sign", {}).get("human", 1) == 0
+              and rep_unsigned.get("task_evidence", {}).get("sign", {}).get("unsigned") == ["sign"]
+              and [ru["ruling"] for ru in rep_unsigned.get("rulings_unverified") or []] == ["sign-001.json"]
+              and "no signature over a closure" in rep_unsigned["rulings_unverified"][0]["why"]
+              and "ruling not verified: sign-001.json: " in out_unsigned
+              and "passed    sign -- evidence: no rows; ruling not verified: sign" in out_unsigned,
+              f"OP4c an unsigned file is no human evidence: {rep_unsigned.get('done')} "
+              f"{rep_unsigned.get('rulings_unverified')} {out_unsigned[-300:]}")
+        # signed with the fixture key (ruling.py sign --kind row): it verifies, and counts once
+        _rm4.sign(prog_mix, "row", "sign", k)
+        rep_mix = mix_report(True)
+        check(rep_mix.get("done") == {"reviewed-only": 1, "sealed": 2, "author-reachable": 0,
+                                      "human": 1, "environment_receipts": 1}
+              and rep_mix.get("reviewed_only_rows") == ["docs"]
+              and rep_mix.get("known_red") == ["tests.pytest"]
+              and "reviewed_only_rows=1 env_receipts=1 known_red=1" in rep_mix["claims"]
+              and rep_mix["task_evidence"]["docs"]["reviewed_only_only"] is True
+              and rep_mix["task_evidence"]["suite"]["reviewed_only_only"] is False
+              and rep_mix["effective_evidence"].get("reviewed-only") == 2,
+              f"OP4c the digest counts one of each: {rep_mix.get('done')} {rep_mix.get('task_evidence')}")
+        out_mix = mix_report(False)
+        nxt = _io.StringIO()
+        with contextlib.redirect_stdout(nxt):
+            cmd_next(prog_mix, "mixr", False)
+        out_nxt = nxt.getvalue()
+        check("done: 1 reviewed-only, 2 sealed, 1 human, 1 environment receipt" in out_mix
+              and "docs -- evidence: 1 reviewed-only; closes on reviewed-only evidence only" in out_mix
+              and "known red at the base" in out_mix and "tests.pytest" in out_mix
+              and "suite -- evidence: 2 sealed, 1 environment receipt" in out_mix
+              and "sign -- evidence: 1 human" in out_mix
+              and "passed    docs seat=w attempt mix-002 promoted -- evidence: "
+              "1 reviewed-only; closes on reviewed-only evidence only" in out_nxt
+              and "promoted -- evidence: 2 sealed, 1 environment receipt" in out_nxt
+              and "passed    sign seat=owner attempt mix-003 promoted -- evidence: 1 human" in out_nxt,
+              f"OP4c the digest and each task's line carry the mix: {out_mix} {out_nxt}")
+        # OP4n (the M3 review's N11) the digest names what the JSON names: the reviewed-only
+        # rows by id, and at start the two sentences for a baseline that could not be
+        # measured (a scripted baseline: one reviewed-only row, one unmeasured one)
+        check("  reviewed-only rows: docs" in out_mix,
+              f"OP4n the digest names its reviewed-only rows: {out_mix[-300:]!r}")
+        # ... and start says them as it measures: a real start, the baseline scripted (one
+        # row the pin could not speak for)
+        real_kr11 = globals()["_known_red"]
+        globals()["_known_red"] = lambda *_a, **_k: {
+            "known_red": [], "known_red_unmeasured": {"tests.pytest": "ro path 'x' doesn't exist"},
+            "derived_hollow": {}}
+        buf_say = _io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_say):
+                cmd_start(prog, "unm1", "attended")
+        finally:
+            globals()["_known_red"] = real_kr11
+        check("baseline not measured: tests.pytest (ro path 'x' doesn't exist)" in buf_say.getvalue()
+              and "baseline not measured" in buf_say.getvalue().split("started")[1],
+              f"OP4n start says what it could not measure, in the digest's words: {buf_say.getvalue()!r}")
+        # a signed ruling over a program that has since moved does not verify: dropped and
+        # named with the reason (the copy keeps this program whole for the arms below)
+        prog_moved = os.path.join(base, "pmix-moved")
+        shutil.copytree(prog_mix, prog_moved)
+        with open(os.path.join(prog_moved, "charter.toml"), "a") as f:
+            f.write("\n# moved after the ruling was signed\n")
+        os.makedirs(run_dir_of("mixmoved"))
+        _save_run(run_dir_of("mixmoved"), {"state": "done", "autonomy": "attended", "program": prog_moved,
+                                           "run": "mixmoved", "started_at": time.time(),
+                                           "known_red": ["tests.pytest"]})
+        shutil.copyfile(os.path.join(rd_mix, "ledger.tsv"), os.path.join(run_dir_of("mixmoved"), "ledger.tsv"))
+        shutil.copytree(os.path.join(rd_mix, "attempts"), os.path.join(run_dir_of("mixmoved"), "attempts"))
+        buf_m, rc_m = _io.StringIO(), []
+        with contextlib.redirect_stdout(buf_m):
+            rc_m.append(cmd_report(prog_moved, "mixmoved", True))
+        rep_moved = json.loads(buf_m.getvalue())
+        buf_mt = _io.StringIO()
+        with contextlib.redirect_stdout(buf_mt):
+            rc_mt = cmd_report(prog_moved, "mixmoved", False)
+        check(rep_moved.get("done", {}).get("human") == 0
+              and any("no longer closes as it did when signed" in ru["why"] and ru["ruling"].endswith("row.sign.json")
+                      for ru in rep_moved.get("rulings_unverified") or []),
+              f"OP4c a ruling over a program that moved does not count: "
+              f"{rep_moved.get('done')} {rep_moved.get('rulings_unverified')}")
+        # OP4f (the review's F3) the signed closure, verified as start verifies it: a program
+        # that moved after its arm ruling counts nothing anywhere, the digest says why and
+        # exits 1; the gate of an attempt refuses before a row runs; so does the promote gate
+        check(rc_m == [1] and rc_mt == 1
+              and (rep_moved.get("closure") or "").startswith("the program no longer closes as its arm ruling")
+              and rep_moved.get("done") == {"reviewed-only": 0, "sealed": 0, "author-reachable": 0,
+                                            "human": 0, "environment_receipts": 0,
+                                            "not_counted": rep_moved.get("closure")}
+              and all(m.get("not_counted") for m in rep_moved.get("task_evidence", {}).values())
+              and "sealed_rows=0" in rep_moved["claims"]
+              and "; not counted: the program no longer closes" in rep_moved["claims"]
+              and "  done: not counted (the program no longer closes as its arm ruling" in buf_mt.getvalue()
+              and "passed    sign -- evidence: not counted (" in buf_mt.getvalue(),
+              f"OP4f a program that moved after its arm ruling counts nothing, and the digest says so: "
+              f"{rep_moved.get('done')} {rep_moved['claims']} | {buf_mt.getvalue()[-300:]!r}")
+        g_moved = _gate(prog_moved, os.path.join(home, "no-parent"), "d" * 40, "b" * 40, "-", "sign",
+                        run_dir_of("mixmoved"), {"program": prog_moved, "run": "mixmoved"})
+        check(g_moved[0] is False and g_moved[1][0].get("kind") == "closure" and g_moved[1][0].get("rc") == 1
+              and "the signed closure does not verify: the program no longer closes" in g_moved[1][0].get("tail", "")
+              and g_moved[2].startswith("closure=red"),
+              f"OP4g the gate of an attempt refuses a program that no longer closes as armed: {g_moved}")
+        # ... and a program nobody armed (no arm ruling at all) is the same case, by name
+        prog_unarmed = spawn_mod._program(home, "punarmed", team_body=mix_team, contract_body=mix_body)
+        shutil.copyfile(os.path.join(prog_mix, "charter.toml"), os.path.join(prog_unarmed, "charter.toml"))
+        os.makedirs(run_dir_of("unarmed"))
+        _save_run(run_dir_of("unarmed"), {"state": "done", "autonomy": "attended", "program": prog_unarmed,
+                                           "run": "unarmed", "started_at": time.time()})
+        buf_u = _io.StringIO()
+        with contextlib.redirect_stdout(buf_u):
+            rc_u = cmd_report(prog_unarmed, "unarmed", True)
+        rep_u = json.loads(buf_u.getvalue())
+        check(rc_u == 1 and (rep_u.get("closure") or "").startswith("no arm ruling exists")
+              and "tasks_done=0/3 sealed_rows=0" in rep_u["claims"] and rep_u.get("done", {}).get("sealed") == 0,
+              f"OP4h a program with no arm ruling counts nothing and says so: {rep_u.get('closure')} "
+              f"{rep_u.get('claims')}")
+        g_unarmed = _gate(prog_unarmed, os.path.join(home, "no-parent"), "d" * 40, "b" * 40, "-", "suite",
+                          run_dir_of("unarmed"), {"program": prog_unarmed, "run": "unarmed"})
+        check(g_unarmed[0] is False and "no arm ruling exists" in g_unarmed[1][0].get("tail", ""),
+              f"OP4i the gate of an attempt refuses a program nobody armed: {g_unarmed}")
+        # OP4l (the M3 review's N10) a ruling is law for the run it was signed for: a row
+        # ruling signed --run mixr verifies under mixr; one signed for another run is dropped
+        # and named, and the digest says which file and why
+        _rm4.sign(prog_mix, "row", "sign", k, run="mixr")
+        bound_other = os.path.basename(_rm4.sign(prog_mix, "row", "sign", k, run="otherr"))
+        rep_bind = mix_report(True)
+        out_bind = mix_report(False)
+        unv_bind = {ru["ruling"]: ru["why"] for ru in rep_bind.get("rulings_unverified") or []}
+        check(rep_bind.get("done", {}).get("human") == 1
+              and set(unv_bind) == {bound_other, "sign-001.json"}
+              and "binds run 'otherr', not 'mixr'" in unv_bind.get(bound_other, "")
+              and f"ruling not verified: {bound_other}: " in out_bind
+              and "sign -- evidence: 1 human" in out_bind,
+              f"OP4l a row ruling signed for another run is dropped and named, one signed for this "
+              f"run counts: {rep_bind.get('rulings_unverified')} {out_bind[-300:]}")
+        # OP4p (the M3 review's N12) the digest fails closed: any other failure while it is
+        # built is refused by name, in the text and in the JSON, and the verb exits 1. A
+        # team file broken after the pass; receipts that are not records
+        team_whole = open(os.path.join(prog_mix, "team.toml"), encoding="utf-8").read()
+        with open(os.path.join(prog_mix, "team.toml"), "w") as f:
+            f.write("this is not a team file = [\n")
+        rep_team = mix_report(True)
+        out_team = mix_report(False)
+        with open(os.path.join(prog_mix, "team.toml"), "w") as f:
+            f.write(team_whole)
+        rec_path = os.path.join(rd_mix, "attempts", "mix-001", "contract.json")
+        rec_whole = open(rec_path, encoding="utf-8").read()
+        with open(rec_path, "w") as f:
+            json.dump({"ok": True, "receipts": ["hollow", 42]}, f)
+        rep_bad = mix_report(True)
+        out_bad = mix_report(False)
+        with open(rec_path, "w") as f:
+            f.write(rec_whole)
+        for label, rep_x, out_x, needle in (("team", rep_team, out_team, "Refused: team.toml doesn't parse"),
+                                            ("receipts", rep_bad, out_bad,
+                                             "attempts/mix-001/contract.json holds receipts that are not records")):
+            check(rep_x.get("digest") == "refused" and "done" not in rep_x
+                  and str(rep_x.get("claims", "")).startswith("the digest could not be built: ")
+                  and needle in rep_x.get("claims", "")
+                  and "  the digest could not be built: " in out_x and "done:" not in out_x
+                  and out_x.endswith("[rc=1]"),
+                  f"OP4p a {label} file the digest cannot read is refused by name, rc 1: "
+                  f"{rep_x.get('claims')} | {out_x[-200:]!r}")
+        check(mix_report(True).get("digest") is None and "done:" in mix_report(False),
+              "OP4p with both files whole again the digest builds")
+
+        # a finished run of `body` (the mix program's team and charter) whose tasks passed
+        # with the given attempts: [(attempt id, task, receipts or None)], and no
+        # contract.json where the receipts are None
+        def digest_run(name, body, attempts, run_extra=None):
+            p = spawn_mod._program(home, "pd" + name, team_body=mix_team, contract_body=body)
+            shutil.copyfile(os.path.join(prog_mix, "charter.toml"), os.path.join(p, "charter.toml"))
+            _rm4.sign(p, "arm", None, k)      # armed, as a started run's program is
+            rdig = run_dir_of("dg" + name)
+            os.makedirs(os.path.join(rdig, "attempts"), exist_ok=True)
+            _save_run(rdig, {"state": "done", "autonomy": "attended", "program": p,
+                             "run": "dg" + name, "started_at": time.time(), **(run_extra or {})})
+            with open(os.path.join(rdig, "ledger.tsv"), "w") as f:
+                for i, (aid, task, _recs) in enumerate(attempts):
+                    f.write(f"{aid}\tw\t{task}\t1.0000\tsettled\t2026-01-01T00:{i:02d}:00Z\n")
+            for aid, _task, recs in attempts:
+                adir = os.path.join(rdig, "attempts", aid)
+                os.makedirs(adir)
+                with open(os.path.join(adir, "supervisor.json"), "w") as f:
+                    json.dump({"rc": 0, "cost": 0.1}, f)
+                with open(os.path.join(adir, "collected.json"), "w") as f:
+                    json.dump([{"file": "report.json", "body": json.dumps({"summary": "ok"})}], f)
+                if recs is not None:
+                    with open(os.path.join(adir, "contract.json"), "w") as f:
+                        json.dump({"ok": True, "receipts": recs}, f)
+                open(os.path.join(adir, "promoted"), "w").close()
+            return p, rdig
+
+        def digest_of(p, name, as_json):
+            buf_d = _io.StringIO()
+            with contextlib.redirect_stdout(buf_d):
+                cmd_report(p, "dg" + name, as_json)
+            return json.loads(buf_d.getvalue()) if as_json else buf_d.getvalue()
+
+        ADDED = ('[[row]]\nid = "added-later"\nstage = "s"\ndesc = "added after the pass"\nkind = "run"\n'
+                 'seat = "w"\nreviewer = "r"\ncmd = "true"\noracle = ["README.md"]\n')
+        WEAK = [{"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}]
+        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
+                   "env": "tests"}]
+        # OP4d (the review's F3) the digest reads what the results earned, never the contract
+        # as it stands: a passed task whose receipts are gone counts nothing and its line
+        # says why; a row added after the pass is named and never counted by its shape;
+        # the claims line's counts are the earned ones
+        p_gone, _ = digest_run("gone", mix_body + ADDED, [("dg-gone-001", "suite", None),
+                                                          ("dg-gone-002", "docs", WEAK)])
+        rep_gone = digest_of(p_gone, "gone", True)
+        te_gone = rep_gone.get("task_evidence") or {}
+        check(rep_gone.get("done") == {"reviewed-only": 1, "sealed": 0, "author-reachable": 0,
+                                      "human": 0, "environment_receipts": 0}
+              and te_gone.get("suite", {}).get("receipts_missing") == "attempts/dg-gone-001 holds no contract.json"
+              and te_gone.get("suite", {}).get("sealed") == 0
+              and te_gone.get("docs", {}).get("reviewed_only_only") is True
+              and rep_gone.get("reviewed_only_rows") == ["docs"]
+              and "sealed_rows=0" in rep_gone["claims"] and "reviewed_only_rows=1" in rep_gone["claims"]
+              and "passed    suite -- evidence: receipts missing (attempts/dg-gone-001 holds no contract.json)"
+              in digest_of(p_gone, "gone", False),
+              f"OP4d a passed task with no readable receipts counts nothing and says so: "
+              f"{rep_gone.get('done')} {te_gone} {rep_gone.get('claims')}")
+        p_add, _ = digest_run("add", mix_body + ADDED, [("dg-add-001", "suite", SEALED),
+                                                        ("dg-add-002", "docs", WEAK)])
+        rep_add = digest_of(p_add, "add", True)
+        te_add = rep_add.get("task_evidence") or {}
+        out_add = digest_of(p_add, "add", False)
+        # OP4j (the M3 review's F5) a baseline that was not measured is named, row by row,
+        # and a baseline that could not be measured is named with its error: neither reads
+        # as known_red=0 and nothing more
+        p_unm, _ = digest_run("unm", mix_body, [("dg-unm-001", "suite", SEALED)], run_extra={
+            "known_red_unmeasured": {"tests.pytest": "ro path 'x' doesn't exist"},
+            "known_red_error": "git rev-parse refused in /x"})
+        out_unm = digest_of(p_unm, "unm", False)
+        rep_unm = digest_of(p_unm, "unm", True)
+        check("  baseline not measured: tests.pytest (ro path 'x' doesn't exist)" in out_unm
+              and "  the baseline could not be measured: git rev-parse refused in /x" in out_unm
+              and " unmeasured=1" in rep_unm["claims"] and rep_unm.get("known_red_error"),
+              f"OP4j the digest names the rows whose baseline was not measured and the error: "
+              f"{out_unm[-300:]!r} {rep_unm.get('claims')}")
+        # OP4k (the M3 review's F6) a contract that no longer loads is named, and the
+        # digest exits 1: a forged label appended after the pass used to read
+        # "none yet; claims ride the contract's rows on the candidate", rc 0
+        with open(os.path.join(p_add, "contract.toml"), "a") as f:
+            f.write('\n[[row]]\nid = "forged"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                    'reviewer = "r"\ncmd = "true"\noracle = ["README.md"]\nevidence = "reviewed-only"\n')
+        buf_ref, rc_ref = _io.StringIO(), []
+        with contextlib.redirect_stdout(buf_ref):
+            rc_ref.append(cmd_report(p_add, "dgadd", False))
+        out_ref = buf_ref.getvalue()
+        rep_ref = digest_of(p_add, "add", True)
+        check(rc_ref == [1] and "  the contract no longer loads: row forged: evidence must be one of "
+              in out_ref and "none yet" not in out_ref
+              and rep_ref.get("contract") == "refused" and rep_ref["claims"].startswith("the contract no longer loads: ")
+              and "done" not in rep_ref and "evidence" not in rep_ref,
+              f"OP4k a contract that no longer loads is named, never none yet: {out_ref[-200:]!r} {rep_ref.get('claims')}")
+        check(rep_add.get("done", {}).get("sealed") == 2 and te_add.get("suite", {}).get("sealed") == 2
+              and te_add.get("suite", {}).get("no_receipt") == ["added-later"]
+              and "sealed_rows=2" in rep_add["claims"]
+              and "passed    suite -- evidence: 2 sealed, 1 environment receipt; no receipt: added-later" in out_add,
+              f"OP4e a row of a passed task with no receipt is named, never counted by its shape: "
+              f"{rep_add.get('done')} {te_add.get('suite')} {out_add[-300:]}")
+        # OP4q (the M3 verification's F31) a human row/stage ruling is this run's by
+        # its BINDING first and by its stamp only when unbound: one bound to this run
+        # counts whatever its stamp says (a clock stepped back stamps the start's
+        # second one early), one bound to another run counts never, whatever its
+        # stamp; only an unbound ruling is placed by its stamp, and within
+        # HUMAN_STAMP_GRACE before the start. Scripted stamps: no arm waits on a clock.
+        # Every ruling here is signed (hygiene H2c): the metrics count a ruling only
+        # where ruling.verify_one verifies it, the law _signed_rows applies.
+        import datetime as _dt_am
+        import base64 as _b64_am
+        import hashlib as _hl_am
+        import ruling as _rl_am
+        _sec = None
+
+        def _human_count(rulings, forged=()):
+            """human_interventions for a run started at a scripted second, with the
+            given [(kind, run binding, signed_at, name)] signed on disk and the given
+            synthetic records written unsigned. Each record is signed the way
+            ruling.sign signs, with the scripted stamp inside the signed envelope:
+            no arm waits on a clock and none edits a signed byte."""
+            p_am = spawn_mod._program(home, "pam", team_body=mix_team, contract_body=mix_body)
+            rd_am = run_dir_of("amr")
+            shutil.rmtree(rd_am, ignore_errors=True)
+            os.makedirs(os.path.join(rd_am, "attempts"), exist_ok=True)
+            _save_run(rd_am, {"state": "done", "autonomy": "attended", "program": p_am,
+                              "run": "amr", "started_at": _sec})
+            shutil.rmtree(os.path.join(p_am, "rulings"), ignore_errors=True)
+            os.makedirs(os.path.join(p_am, "rulings"), exist_ok=True)
+            for kind, bound, stamp, fn in rulings:
+                closure = _rl_am.closure_of(p_am)
+                payload = _rl_am.serialise(closure)
+                env_a = {"schema": _rl_am.ENVELOPE_SCHEMA, "kind": kind, "row": "sign",
+                         "run": bound, "not_after": None, "signed_at": stamp, "waivers": [],
+                         "closure_sha": _hl_am.sha256(payload).hexdigest(), "closure": closure}
+                env_bytes = _rl_am.serialise(env_a)
+                with tempfile.TemporaryDirectory(prefix="ruling.") as t:
+                    ep = os.path.join(t, "envelope")
+                    with open(ep, "wb") as f:
+                        f.write(env_bytes)
+                    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", k,
+                                    "-n", _rl_am.NAMESPACE, ep], capture_output=True)
+                    sig = _b64_am.b64encode(open(ep + ".sig", "rb").read()).decode()
+                doc = {"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                       "signer": "owner", "envelope_bytes": env_bytes.decode(),
+                       "closure_bytes": payload.decode(), "sig": sig}
+                with open(os.path.join(p_am, "rulings", fn), "w") as f:
+                    json.dump(doc, f)
+            for fn, doc in forged:
+                with open(os.path.join(p_am, "rulings", fn), "w") as f:
+                    json.dump(doc, f)
+            return _compute_autonomy_metrics(
+                p_am, rd_am, load_run(rd_am), [], {"rows": []}, [])["human_interventions"]
+
+        _start = _dt_am.datetime(2026, 12, 1, 12, 0, 0, tzinfo=_dt_am.timezone.utc)
+        _sec = _start.timestamp()
+
+        def _ts(delta):
+            return (_start + _dt_am.timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _forged(kind, bound, stamp):
+            env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
+                     "not_after": None, "signed_at": stamp, "waivers": [],
+                     "closure_sha": "x", "closure": {}}
+            return {"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                    "signer": "owner", "envelope_bytes": json.dumps(env_a)}
+
+        _n_bound = _human_count([("row", "amr", _ts(-1), "00001-row.json")])
+        check(_n_bound == 1,
+              "OP4q a human ruling bound to this run, stamped one second before its "
+              f"start, counts: {_n_bound}")
+        _n_other = _human_count([("stage", "otherrun", _ts(3600), "00001-stage.json")])
+        check(_n_other == 0,
+              "OP4q a human ruling bound to another run, stamped an hour after this "
+              f"run's start, counts never: {_n_other}")
+        _n_past = _human_count([("row", None, _ts(-HUMAN_STAMP_GRACE - 1), "00001-row.json")])
+        check(_n_past == 0,
+              "OP4q an unbound human ruling stamped past the grace before the start "
+              f"counts never: {_n_past}")
+        _n_edge = _human_count([("row", None, _ts(-HUMAN_STAMP_GRACE), "00001-row.json")])
+        _n_after = _human_count([("row", None, _ts(0), "00001-row.json")])
+        check(_n_edge == 1 and _n_after == 1,
+              "OP4q an unbound human ruling inside the grace, or after the start, "
+              f"counts: {_n_edge} {_n_after}")
+        _n_forged = _human_count(
+            [], forged=[("00099-row.json", _forged("row", "amr", _ts(-1)))])
+        check(_n_forged == 0,
+              f"OP4q a forged ruling bound to this run is no human intervention: {_n_forged}")
+        # OP4r (M2-F38) a busy call log (reach.Locked) answers E_UNLOGGED naming
+        # the lock instead of escaping _operator_net_allow as generic E_VOID
+        _orig_allow = _reach_mod.allow
+
+        def _locked_allow(*a, **kw):
+            raise _reach_mod.Locked("the call log is locked")
+
+        _reach_mod.allow = _locked_allow
+        try:
+            try:
+                _r_lck = _execute_operator_action(
+                    _opd, "rx", {"verb": "net.allow", "seat": "w", "host": "busy.example.net"}, _opd_prog)
+            except Exception as _e_lck:
+                _r_lck = f"ESCAPED {type(_e_lck).__name__}: {_e_lck}"
+            check(getattr(_r_lck, "code", None) == "E_UNLOGGED" and "locked" in str(_r_lck),
+                  f"OP4r busy call log answers E_UNLOGGED naming the lock: "
+                  f"{getattr(_r_lck, 'code', None)!r} {_r_lck!r}")
+        finally:
+            _reach_mod.allow = _orig_allow
         # OP4b _auto_resolve_on_promote archives matching resolvable escalations (leaving protected ones)
         # and cmd_loop does not trip circuit breaker on notified=True when no unresolvable escalation exists
         ar_rd = os.path.join(home, "runs", "ar-test")
@@ -3860,6 +5024,54 @@ def selftest():
         check(f2_rc == 0 and len(f2_ev) == 1 and "exhausted" in str(f2_ev[0].get("detail", "")),
               f"OP6 exhausted op budget logs operate-skip and keeps loop alive: rc={f2_rc} ev={f2_ev}")
         shutil.rmtree(_opd, ignore_errors=True)
+        # OP7a M3-F28: _gate writes runfiles under <rd>/checks and leaves <prog>/runs absent;
+        # OP7b M3-F33: compose_brief after two retries picks the ledger's latest retired
+        # attempt even when attempt.json mtimes are reversed
+        import ruling as _rl7
+        p7 = spawn_mod._program(
+            home, "p-op7",
+            contract_body=(
+                'schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "tsv check"\n'
+                'kind = "tsv"\nseat = "w"\nreviewer = "r"\nfile = "out.tsv"\ncolumns = 2\nrows_min = 1\n'
+            ),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(p7, "arm", None, k)
+            cmd_start(p7, "op-7", "attended")
+        rd7 = run_dir_of("op-7")
+        par7 = os.path.join(rd7, "parent")
+        with open(os.path.join(par7, "out.tsv"), "w", encoding="utf-8") as f:
+            f.write("a\tb\n1\t2\n")
+        subprocess.run(["git", "-C", par7, "add", "-A"], capture_output=True, env=ce)
+        subprocess.run(["git", "-C", par7, "commit", "-qm", "tsv"], capture_output=True, env=ce)
+        sha7 = spawn_mod.egit(par7, "rev-parse", "HEAD").strip()
+        rdoc7 = load_run(rd7)
+        ok7, recs7, _ = _gate(p7, par7, sha7, rdoc7["base_commit"], rdoc7["arm_hash"], "r1", rd7, rdoc7)
+        chks7 = os.listdir(os.path.join(rd7, "checks")) if os.path.isdir(os.path.join(rd7, "checks")) else []
+        check(ok7 and len(recs7) == 1 and len(chks7) == 1
+              and not os.path.exists(os.path.join(p7, "runs")),
+              f"OP7a _gate writes runfiles under <rd>/checks and not <prog>/runs: {chks7}")
+        for aid7, tail7 in (("op7-a1", "FIRST-RETIRED-TAIL"), ("op7-a2", "SECOND-RETIRED-TAIL")):
+            a7 = spawn_mod.build_attempt(rd7, "w", ["src/**"], "integration/R", aid7, "r1", p7, ["w", "r"])
+            with open(os.path.join(a7, "contract.json"), "w", encoding="utf-8") as f:
+                json.dump({"ok": False, "summary": "r1=red(rc=1)",
+                           "receipts": [{"id": "r1", "rc": 1, "tail": tail7}]}, f)
+            with open(os.path.join(a7, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(a7, "collected.json"), "w", encoding="utf-8") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": False, "summary": "stuck"})}], f)
+            with open(os.path.join(rd7, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"{aid7}\tw\tr1\t0.0100\tsettled\t2026-11-26T00:00:00Z\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_retry("op-7", "r1", False)
+        t7 = time.time()
+        os.utime(os.path.join(rd7, "attempts", ".retired", "op7-a1", "attempt.json"), (t7 + 3600, t7 + 3600))
+        os.utime(os.path.join(rd7, "attempts", ".retired", "op7-a2", "attempt.json"), (t7 - 3600, t7 - 3600))
+        a7_next = spawn_mod.build_attempt(rd7, "w", ["src/**"], "integration/R", "op7-a3", "r1", p7, ["w", "r"])
+        b7 = open(spawn_mod.compose_brief(a7_next), encoding="utf-8").read()
+        check("SECOND-RETIRED-TAIL" in b7 and "FIRST-RETIRED-TAIL" not in b7,
+              "OP7b compose_brief after cmd_retry picks ledger-latest retired attempt over reversed mtimes")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
@@ -4047,6 +5259,140 @@ def first_level():
         check(out_l2["dispatched"] == [] and
               all(t["state"] == "passed" for t in out_l2["tasks"]),
               f"FL2 the passed task drives nothing more: {out_l2['tasks']}")
+        # FL2b the derived baseline at start (docs/charter.md section 8): the rows
+        # `derive` finds in the tree run once at the base commit through the check
+        # jail. A suite already red there is the known-red baseline, held in run.json
+        # and carried by the digest; a green one is reported green; nothing is filed
+        import io as _io
+        kr_body = ('schema = 2\n[[row]]\nid = "tests.unittest"\nstage = "s"\ndesc = "derived"\n'
+                   'kind = "run"\nseat = "w"\nreviewer = "r"\n'
+                   'cmd = "python3 -m unittest discover -s tests -p \'test_*.py\'"\noracle = ["tests"]\n')
+        for kr_run, kr_test in (("rkr", "self.fail('red before the work')"), ("rkrg", "self.assertTrue(True)")):
+            kr_src = os.path.join(base, kr_run + "-src")
+            os.makedirs(os.path.join(kr_src, "tests"))
+            with open(os.path.join(kr_src, "tests", "test_a.py"), "w") as f:
+                f.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                        f"    def test_base(self):\n        {kr_test}\n")
+            # the work repo is a git tree: a signed program's start verifies its
+            # closure against it
+            for a in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "base")):
+                subprocess.run(["git", "-C", kr_src, *a], capture_output=True, check=True,
+                               env=spawn_mod.engine_env(commit=True))
+            # a program closes over its work repo's base commit, so it is signed
+            # with that repo named, as a real start names it
+            prog_kr = spawn_mod._program(home, "p" + kr_run, team_body=team_l, contract_body=kr_body)
+            for role in ("w", "r"):
+                with open(os.path.join(prog_kr, "roles", f"{role}.md"), "w") as f:
+                    f.write(f"You are the {role} seat.\n")
+            r_kr = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                                   "sign", prog_kr, "--kind", "arm", "--key", k],
+                                  capture_output=True, text=True,
+                                  env=dict(os.environ, CONTRACT_REPO=kr_src))
+            check(r_kr.returncode == 0, f"FL2b the derived program signs: {r_kr.stderr[:100]}")
+            buf_kr = _io.StringIO()
+            with contextlib.redirect_stdout(buf_kr):
+                cmd_start(prog_kr, kr_run, "attended", source=kr_src)
+            run_kr = load_run(run_dir_of(kr_run))
+            buf_rep = _io.StringIO()
+            with contextlib.redirect_stdout(buf_rep):
+                cmd_report(prog_kr, kr_run, True)
+            rep_kr = _json.loads(buf_rep.getvalue())
+            want = ["tests.unittest"] if kr_run == "rkr" else []
+            check(run_kr.get("known_red") == want and rep_kr.get("known_red") == want
+                  and ("already red at the base" in buf_kr.getvalue()) == (kr_run == "rkr"),
+                  f"FL2b start measures the derived baseline and the digest carries it: "
+                  f"{run_kr.get('known_red')} {rep_kr.get('known_red')} {buf_kr.getvalue()[-90:]!r}")
+            # FL2b2 the pin's record of each row's hollow twin rides run.json, and the
+            # label reads it (bin/contract.py, pin_twin): the suite that asserts nothing
+            # stayed green on its twin, so it is reviewed-only before it ever runs, and
+            # next and the digest say so; the red one's twin went red, and it keeps its
+            # own label
+            weak_kr = kr_run == "rkrg"
+            buf_txt, buf_nxt = _io.StringIO(), _io.StringIO()
+            with contextlib.redirect_stdout(buf_txt):
+                cmd_report(prog_kr, kr_run, False)
+            with contextlib.redirect_stdout(buf_nxt):
+                cmd_next(prog_kr, kr_run, False)
+            te_kr = (rep_kr.get("task_evidence") or {}).get("tests.unittest") or {}
+            # next's line carries the seat and the detail between the task and its evidence
+            line_kr = "-- evidence: 1 reviewed-only; closes on reviewed-only evidence only"
+            check(run_kr.get("derived_hollow") == {"tests.unittest": {"hollow_rc": 0 if weak_kr else 1,
+                                                                     "hollow_green": weak_kr}}
+                  and te_kr.get("reviewed-only") == (1 if weak_kr else 0)
+                  and te_kr.get("sealed") == (0 if weak_kr else 1)
+                  and rep_kr.get("reviewed_only_rows") == (["tests.unittest"] if weak_kr else [])
+                  and ((line_kr in buf_txt.getvalue()) is weak_kr)
+                  and ((line_kr in buf_nxt.getvalue()) is weak_kr)
+                  and "the hollow twin did not run" not in buf_txt.getvalue(),
+                  f"FL2b2 the pin's record of the hollow twin rides the run and the label reads "
+                  f"it: {run_kr.get('derived_hollow')} {te_kr} {buf_nxt.getvalue()[-160:]!r}")
+        # FL2b3 the record is the pin's, field for field, and only for a row the twin
+        # ran for: a row the pin could not speak for is absent, and reads as unknown.
+        # A pin no twin ran for at all is still held, empty: its silence is a record
+        import derive as _dv_kr
+        real_pin_kr = _dv_kr.pin
+        _dv_kr.pin = lambda *_a, **_k: [
+            {"id": "tests.unittest", "rc": 0, "known_red": False, "hollow_rc": 0, "hollow_green": True},
+            {"id": "make.lint", "rc": 0, "known_red": False, "hollow_rc": None, "hollow_green": None,
+             "hollow_why": "the twin's clone refused"},
+            {"id": "make.check", "rc": None, "known_red": None, "why": "the jail is not here"}]
+        try:
+            doc_kr = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40,
+                                [{"id": "tests.unittest"}, {"id": "make.lint"}, {"id": "make.check"}])
+        finally:
+            _dv_kr.pin = real_pin_kr
+        check(doc_kr is not None and doc_kr.get("derived_hollow") == {
+                  "tests.unittest": {"hollow_rc": 0, "hollow_green": True},
+                  "make.lint": {"hollow_rc": None, "hollow_green": None,
+                                "hollow_why": "the twin's clone refused"}}
+              and doc_kr.get("known_red") == [] and doc_kr.get("known_red_unmeasured") == {
+                  "make.check": "the jail is not here"}
+              and "make.check" not in doc_kr["derived_hollow"],
+              f"FL2b3 the run holds the pin's record field for field, and no record for a row "
+              f"the pin could not speak for: {doc_kr}")
+        _dv_kr.pin = lambda *_a, **_k: [{"id": "make.check", "rc": None, "known_red": None, "why": "void"}]
+        try:
+            doc_kr0 = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40, [{"id": "make.check"}])
+        finally:
+            _dv_kr.pin = real_pin_kr
+        check(doc_kr0 is not None and doc_kr0.get("derived_hollow") == {},
+              f"FL2b3b a pin no twin ran for is held as an empty record, never as none: {doc_kr0}")
+
+        def _pin_void(*_a, **_k):
+            raise _dv_kr.Void("git refused in /x")
+        _dv_kr.pin = _pin_void
+        try:
+            doc_kr1 = _known_red(prog_kr, os.path.join(base, "no-parent"), "c" * 40,
+                                 [{"id": "tests.unittest"}])
+        finally:
+            _dv_kr.pin = real_pin_kr
+        check(doc_kr1 == {"known_red_error": "git refused in /x", "derived_hollow": {}},
+              f"FL2b3c a pin that could not run at all is held as an error and as an empty "
+              f"record, never as an absent one: {doc_kr1}")
+        # FL2b4 the gate hands the run's record to the contract's rows (the gate is
+        # scripted: no candidate is built here); a run without a record holds an empty
+        # one: absent is never clean (the M3 review's F5)
+        import contract as _ct_kr
+        real_gate_kr = _ct_kr.evaluate_task_machine_rows
+        seen_kr = []
+        _ct_kr.evaluate_task_machine_rows = (lambda *_a, **_k: (seen_kr.append(dict(_k)) or (True, [], "")))
+        rd_kr = run_dir_of(kr_run)   # the run's own dir: its closure verifies over its base
+        try:
+            for run_kr_g in ({"derived_hollow": {"tests.unittest": {"hollow_green": True}}},
+                             {"state": "running"}):
+                _gate(prog_kr, os.path.join(base, "no-parent"), "c" * 40, "b" * 40, "-",
+                      "tests.unittest", rd_kr, run_kr_g)
+        finally:
+            _ct_kr.evaluate_task_machine_rows = real_gate_kr
+        check([k.get("hollow") for k in seen_kr]
+              == [{"tests.unittest": {"hollow_green": True}}, {}]
+              and all(k.get("call_log_path") == os.path.join(rd_kr, "call-log.tsv") for k in seen_kr),
+              f"FL2b4 the gate hands the contract the run's record, an empty one for a run "
+              f"that holds none: {seen_kr}")
+        kr_log = os.path.join(home, "call-log.tsv")
+        with open(kr_log, encoding="utf-8") if os.path.isfile(kr_log) else open(os.devnull) as f:
+            check("check:tests.unittest" not in f.read(),
+                  "FL2b the baseline files no check result")
         # FL3 the report law, both sides of it: a turn that leaves NO report
         # escalates and stops (nothing promotes), and a RED reviewer verdict
         # escalates the task with the verdict's own words (no eternal park)

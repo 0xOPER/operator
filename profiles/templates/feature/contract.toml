@@ -1,4 +1,7 @@
-# One row per task: the check command decides green, never the report.
+# One row per task: the check command decides green, never the report. Both rows
+# here can fail on work that is wrong, and the engine checks that it is so: a green
+# row runs once more against a hollow twin of the candidate (same paths, emptied
+# bodies) and is labelled reviewed-only if it stays green.
 schema = 2
 
 [[row]]
@@ -15,10 +18,10 @@ test_paths = ["tests"]
 [[row]]
 id = "docs"
 stage = "build"
-desc = "document the feature under docs/"
+desc = "document the feature under docs/: a title, a section with prose, no placeholder"
 kind = "run"
 seat = "reviewer"
 reviewer = "writer"
 deps = ["impl"]
-cmd = "grep -q '^# ..*' docs/feature.md"
+cmd = "python3 -I \"$PROG/checks/docs_check.py\" docs/feature.md"
 expect_base_fail = true
