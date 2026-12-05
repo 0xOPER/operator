@@ -5455,4 +5455,11 @@ NEUTERS = [
     ("RN-human-verifies", RN,
      '                if why is not None:',
      '                if False:'),
+    # hygiene H2c item 4: team.py and wire.py run host git under the engine's environment
+    ("TM-git-env-scrub", TM,
+     '    import jail as _jail\n    return _jail.engine_env(commit)\n\n\ndef sh(argv):',
+     '    import jail as _jail\n    return dict(os.environ)\n\n\ndef sh(argv):'),
+    ("WR-git-env-scrub", WR,
+     '    env = _jail.engine_env(commit=True)\n    if key:',
+     '    env = dict(os.environ)\n    if key:'),
 ]
