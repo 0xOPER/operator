@@ -79,8 +79,8 @@ def reviewer_of(prog, task, rd=None):
     """The contract row's reviewer seat, or None for an unreviewed row."""
     if not prog:
         return None
-    if rd and os.path.lexists(os.path.join(rd, "plan")):
-        import contract as _ct_mod
+    import contract as _ct_mod
+    if _ct_mod.has_plan(rd):
         rows = _ct_mod.load(prog, run_dir=rd)["rows"]
     else:
         _, _, contract = spawn_mod.load_team(prog)
@@ -827,10 +827,8 @@ def dispatch(run_name, task, timeout_s, locked=False):
         import team as _team_mod
         arm_hit = _rul_mod.newest(prog, "arm")
         if arm_hit is not None:
-            rows_d = contract[0]
-            if os.path.lexists(os.path.join(rd, "plan")):
-                import contract as _ct_disp
-                rows_d = _ct_disp.load(prog, run_dir=rd)["rows"]
+            import contract as _ct_disp
+            rows_d = _ct_disp.load(prog, run_dir=rd)["rows"] if _ct_disp.has_plan(rd) else contract[0]
             row_doc = next((r for r in rows_d if r.get("id") == task), None)
             author = (row_doc or {}).get("seat")
             fam_a = _team_mod.model_family(seats.get(author))

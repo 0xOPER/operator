@@ -380,10 +380,8 @@ def task_states(prog, rd):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
     task rule), each with the state the ledger and the parent's refs compute."""
     doc, seats, contract = spawn_mod.load_team(prog)
-    rows = contract[0]
-    if rd and os.path.lexists(os.path.join(rd, "plan")):
-        import contract as _ct_plan
-        rows = _ct_plan.load(prog, run_dir=rd)["rows"]
+    import contract as _ct_plan
+    rows = _ct_plan.load(prog, run_dir=rd)["rows"] if _ct_plan.has_plan(rd) else contract[0]
     tasks = {}
     for row in rows:
         key = (row.get("seat"), row.get("stage"), tuple(row.get("deps") or []))
@@ -2350,7 +2348,7 @@ def cmd_next(prog, run_name, as_json):
     # the pin's record of the derived rows' hollow twins rides the contract, so a
     # line that shows the evidence carries what the twin did (or that it did not run)
     ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(load_run(rd)))
-    if os.path.lexists(os.path.join(rd, "plan")):
+    if _ct_mod.has_plan(rd):
         ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(load_run(rd)))
     signed = None
     for t in tasks:
@@ -2924,7 +2922,7 @@ def cmd_report(prog, run_name, as_json):
             _, seats, _ = spawn_mod.load_team(prog)
             # with the pin's record of the derived rows' hollow twins (see cmd_next)
             ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
-            if os.path.lexists(os.path.join(rd, "plan")):
+            if _ct_mod.has_plan(rd):
                 ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")

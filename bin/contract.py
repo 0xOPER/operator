@@ -616,27 +616,41 @@ def verify_plan_chain(prog, run_dir):
     return len(lines), last_chain_sha, active
 
 
-def load(prog, hollow=None, run_dir=None, contract_path=None):
+def has_plan(run_dir):
+    """True when `run_dir` carries a run-scoped plan directory (`<run>/plan`)."""
+    return bool(run_dir) and os.path.lexists(os.path.join(run_dir, "plan"))
+
+
+def load(prog, hollow=None, run_dir=None):
     """Parse and whole-table-validate. Returns the contract dict. Finding = a refused
     table (rc 1); Void = the shape of the world is wrong (rc 2). `hollow` is the pin's
     record of the derived rows' hollow twins (run.json's derived_hollow, empty when no
     twin ran): when a caller brings it, each derived row holds its verdict
     (_hold_pin_twin)."""
-    if contract_path is not None:
-        path = contract_path
-    elif run_dir is not None and os.path.lexists(os.path.join(run_dir, "plan")):
-        _, _, path = verify_plan_chain(prog, run_dir)
-    else:
-        path = os.path.join(prog, "contract.toml")
+    path = verify_plan_chain(prog, run_dir)[2] if has_plan(run_dir) else os.path.join(prog, "contract.toml")
     if not os.path.isfile(path):
         raise Void(f"no contract.toml in {prog}")
     try:
         with open(path, "rb") as f:
-            doc = tomllib.load(f)
-    except tomllib.TOMLDecodeError as e:
+            raw = f.read()
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise Finding(f"contract.toml doesn't parse: {e}")
     except OSError as e:
         raise Void(f"contract.toml can't be read: {e}")
+    return _validate_loaded(prog, doc, hashlib.sha256(raw).hexdigest()[:16], hollow)
+
+
+def load_candidate(prog, toml_bytes):
+    """Validate engine-rendered candidate TOML bytes in memory against `prog` before any plan lands."""
+    try:
+        doc = tomllib.loads(toml_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Finding(f"contract.toml doesn't parse: {e}")
+    return _validate_loaded(prog, doc, hashlib.sha256(toml_bytes).hexdigest()[:16], None)
+
+
+def _validate_loaded(prog, doc, prog_key, hollow):
     if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:
         raise Finding(f"schema must be the integer {SCHEMA}, not {doc.get('schema')!r}")
     for k in doc:
@@ -1008,8 +1022,6 @@ def load(prog, hollow=None, run_dir=None, contract_path=None):
                 f"rows {prev[0]} and {row['id']} share ({row['seat']}, {row['stage']}, deps) "
                 "and form one task, so they must name the same reviewer")
         tgroups.setdefault(gk, (row["id"], row.get("reviewer")))
-    with open(path, "rb") as f:
-        prog_key = hashlib.sha256(f.read()).hexdigest()[:16]
     if hollow is not None:
         _hold_pin_twin(by_id, hollow)
     return {"setup": setup, "rows": [by_id[r["id"]] for r in rows], "by_id": by_id, "prog_key": prog_key}

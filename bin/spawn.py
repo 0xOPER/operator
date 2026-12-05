@@ -764,10 +764,8 @@ def compose_brief(attempt):
             with open(rp, encoding="utf-8") as f:
                 parts.append(f"# persona: {meta['seat']}\n\n{f.read()}")
         rd_p = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
-        rows_p = contract[0]
-        if os.path.lexists(os.path.join(rd_p, "plan")):
-            import contract as _ct_plan
-            rows_p = _ct_plan.load(meta["prog"], run_dir=rd_p)["rows"]
+        import contract as _ct_plan
+        rows_p = _ct_plan.load(meta["prog"], run_dir=rd_p)["rows"] if _ct_plan.has_plan(rd_p) else contract[0]
         row = next((r for r in rows_p if r.get("id") == (meta.get("task"))), None)
         if row:
             parts.append(f"# row {row.get('id')}\n\ndesc: {row.get('desc', '')}")

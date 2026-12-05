@@ -926,7 +926,8 @@ def _fixture_run(prog, name, review_red=False, retries=0, dead=False, live=False
             "id": "rev-1", "seat": "r", "grants": [], "ref": "candidate/t1", "task": "t1",
             "prog": prog, "seats": ["r"], "review_turn": True, "candidate": cand_sha}
         docs[os.path.join("attempts", "rev-1", "supervisor.json")] = {"rc": 0, "cost": 0.01}
-        docs[os.path.join("attempts", "rev-1", "out", "report.json")] = {"verdict": "green", "note": "ok"}
+        docs[os.path.join("attempts", "rev-1", "collected.json")] = [
+            {"file": "report.json", "body": json.dumps({"verdict": "green", "reason": "ok"})}]
         docs[os.path.join("reviews", "t1-001.json")] = {
             "attempt": "rev-1", "candidate": cand_sha, "provenance": "adapter",
             "run": name, "seat": "r", "task": "t1", "verdict": "green"}
