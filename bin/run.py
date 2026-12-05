@@ -2297,6 +2297,28 @@ def _mix_line(mix):
     return line
 
 
+def _ruling_unverified(prog, name, doc, run_name=None, rd=None):
+    """Why a ruling record does not verify, or None when it does: ruling.verify_one
+    under the base the ruling closed over. One law, asked by _signed_rows and by
+    _compute_autonomy_metrics, so a ruling counts as a person's act only where the
+    engine can verify it (hygiene H2c: the metrics counted an unsigned file bound
+    to the run while the digest dropped it)."""
+    import ruling as ruling_mod
+    import environment as env_mod
+    if not isinstance(doc, dict):
+        return "doesn't read as a ruling: not a record"
+    if "sig" not in doc or "closure_bytes" not in doc:
+        return "no signature over a closure: not a ruling record"
+    try:
+        with env_mod.ruled_base(doc, run_name, rd):
+            ruling_mod.verify_one(prog, name, doc, run_name=run_name)
+    except (ruling_mod.Refused, ruling_mod.Void) as e:
+        return str(e)
+    except (KeyError, TypeError, ValueError) as e:
+        return f"doesn't read as a ruling: {e}"[:200]
+    return None
+
+
 def _signed_rows(prog, run_name=None, rd=None):
     """The contract rows a person has signed, each by a `row` ruling that verifies:
     ruling.verify_one, the program's closure and the signature, the verification
@@ -2305,8 +2327,6 @@ def _signed_rows(prog, run_name=None, rd=None):
     neither value). What does not verify is dropped and named: (row ids, [(ruling,
     why)]). The digest used to count any file that said `kind: row` (the review's
     F4: an unsigned file counted as a signed ruling)."""
-    import ruling as ruling_mod
-    import environment as env_mod
     verified, failed = set(), []
     rdir = os.path.join(prog, "rulings")
     if not os.path.isdir(rdir):
@@ -2322,16 +2342,12 @@ def _signed_rows(prog, run_name=None, rd=None):
             doc = json.load(open(fp, encoding="utf-8"))
             if not isinstance(doc, dict) or doc.get("kind") != "row":
                 continue
-            if "sig" not in doc or "closure_bytes" not in doc:
-                raise ValueError("no signature over a closure: not a ruling record")
         except (OSError, ValueError) as e:
             failed.append((fn, f"doesn't read as a ruling: {e}"[:200]))
             continue
-        try:
-            with env_mod.ruled_base(doc, run_name, rd):
-                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)
-        except (ruling_mod.Refused, ruling_mod.Void) as e:
-            failed.append((fn, str(e)))
+        why = _ruling_unverified(prog, fn, doc, run_name, rd)
+        if why is not None:
+            failed.append((fn, why))
             continue
         if isinstance(doc.get("row"), str):
             verified.add(doc["row"])
@@ -2830,6 +2846,7 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
     # signed in the start's second carried a stamp the clock had stepped back from
     # and was not counted, so the report undercounted human interventions).
     run_name = run.get("run") or os.path.basename(os.path.normpath(rd))
+    dropped = []
     ruling_dir = os.path.join(prog, "rulings")
     if started > 0 and os.path.isdir(ruling_dir) and not any(e.get("kind") == "ruling" for e in events):
         import calendar as _cal
@@ -2842,16 +2859,24 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
                 if env_obj.get("kind") not in ("row", "stage"):
                     continue
                 bound = env_obj.get("run")
-                if bound is not None:
-                    if bound == run_name:
-                        human_ev += 1
+                if bound is not None and bound != run_name:
                     continue
-                if env_obj.get("signed_at"):
+                if bound is None:
+                    if not env_obj.get("signed_at"):
+                        continue
                     ts_signed = _cal.timegm(time.strptime(env_obj["signed_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:
-                        human_ev += 1
-            except Exception:
-                continue
+                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:
+                        continue
+                # the same verification _signed_rows applies: an unsigned, forged
+                # or expired ruling is no human intervention (hygiene H2c). What it
+                # drops is named once, after the count, and never counted.
+                why = _ruling_unverified(prog, fn, rdoc_f, run_name, rd)
+                if why is not None:
+                    dropped.append((fn, why))
+                    continue
+                human_ev += 1
+            except Exception as e:
+                dropped.append((fn, f"doesn't read as a ruling: {e}"[:200]))
 
     op_turns = sum(1 for r in rows if r[1] == "op")
     op_usd = round(sum(float(r[3]) for r in rows if r[1] == "op" and r[4] == "settled"), 4)
@@ -2881,6 +2906,7 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
         "dag_depth_total": dag_depth_total,
         "dag_depth_passed": dag_depth_passed,
         "human_interventions": human_ev,
+        "rulings_unverified": [{"ruling": name, "why": why} for name, why in dropped],
         "op_turns": op_turns,
         "op_usd": op_usd,
         "op_retries": op_retries,
@@ -4777,12 +4803,20 @@ def selftest():
         # second one early), one bound to another run counts never, whatever its
         # stamp; only an unbound ruling is placed by its stamp, and within
         # HUMAN_STAMP_GRACE before the start. Scripted stamps: no arm waits on a clock.
+        # Every ruling here is signed (hygiene H2c): the metrics count a ruling only
+        # where ruling.verify_one verifies it, the law _signed_rows applies.
         import datetime as _dt_am
+        import base64 as _b64_am
+        import hashlib as _hl_am
+        import ruling as _rl_am
         _sec = None
 
-        def _human_count(rulings):
+        def _human_count(rulings, forged=()):
             """human_interventions for a run started at a scripted second, with the
-            given [(kind, run binding, signed_at, name)] on disk."""
+            given [(kind, run binding, signed_at, name)] signed on disk and the given
+            synthetic records written unsigned. Each record is signed the way
+            ruling.sign signs, with the scripted stamp inside the signed envelope:
+            no arm waits on a clock and none edits a signed byte."""
             p_am = spawn_mod._program(home, "pam", team_body=mix_team, contract_body=mix_body)
             rd_am = run_dir_of("amr")
             shutil.rmtree(rd_am, ignore_errors=True)
@@ -4790,14 +4824,29 @@ def selftest():
             _save_run(rd_am, {"state": "done", "autonomy": "attended", "program": p_am,
                               "run": "amr", "started_at": _sec})
             shutil.rmtree(os.path.join(p_am, "rulings"), ignore_errors=True)
-            os.makedirs(os.path.join(p_am, "rulings"))
+            os.makedirs(os.path.join(p_am, "rulings"), exist_ok=True)
             for kind, bound, stamp, fn in rulings:
-                env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
-                         "not_after": None, "signed_at": stamp, "waivers": [],
-                         "closure_sha": "x", "closure": {}}
+                closure = _rl_am.closure_of(p_am)
+                payload = _rl_am.serialise(closure)
+                env_a = {"schema": _rl_am.ENVELOPE_SCHEMA, "kind": kind, "row": "sign",
+                         "run": bound, "not_after": None, "signed_at": stamp, "waivers": [],
+                         "closure_sha": _hl_am.sha256(payload).hexdigest(), "closure": closure}
+                env_bytes = _rl_am.serialise(env_a)
+                with tempfile.TemporaryDirectory(prefix="ruling.") as t:
+                    ep = os.path.join(t, "envelope")
+                    with open(ep, "wb") as f:
+                        f.write(env_bytes)
+                    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", k,
+                                    "-n", _rl_am.NAMESPACE, ep], capture_output=True)
+                    sig = _b64_am.b64encode(open(ep + ".sig", "rb").read()).decode()
+                doc = {"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                       "signer": "owner", "envelope_bytes": env_bytes.decode(),
+                       "closure_bytes": payload.decode(), "sig": sig}
                 with open(os.path.join(p_am, "rulings", fn), "w") as f:
-                    json.dump({"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
-                               "signer": "owner", "envelope_bytes": json.dumps(env_a)}, f)
+                    json.dump(doc, f)
+            for fn, doc in forged:
+                with open(os.path.join(p_am, "rulings", fn), "w") as f:
+                    json.dump(doc, f)
             return _compute_autonomy_metrics(
                 p_am, rd_am, load_run(rd_am), [], {"rows": []}, [])["human_interventions"]
 
@@ -4806,6 +4855,13 @@ def selftest():
 
         def _ts(delta):
             return (_start + _dt_am.timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _forged(kind, bound, stamp):
+            env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
+                     "not_after": None, "signed_at": stamp, "waivers": [],
+                     "closure_sha": "x", "closure": {}}
+            return {"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                    "signer": "owner", "envelope_bytes": json.dumps(env_a)}
 
         _n_bound = _human_count([("row", "amr", _ts(-1), "00001-row.json")])
         check(_n_bound == 1,
@@ -4824,6 +4880,10 @@ def selftest():
         check(_n_edge == 1 and _n_after == 1,
               "OP4q an unbound human ruling inside the grace, or after the start, "
               f"counts: {_n_edge} {_n_after}")
+        _n_forged = _human_count(
+            [], forged=[("00099-row.json", _forged("row", "amr", _ts(-1)))])
+        check(_n_forged == 0,
+              f"OP4q a forged ruling bound to this run is no human intervention: {_n_forged}")
         # OP4r (M2-F38) a busy call log (reach.Locked) answers E_UNLOGGED naming
         # the lock instead of escaping _operator_net_allow as generic E_VOID
         _orig_allow = _reach_mod.allow
