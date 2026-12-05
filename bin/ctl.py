@@ -34,6 +34,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unicodedata
 
 sys.dont_write_bytecode = True
@@ -49,8 +51,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 import contract as contract_mod  # noqa: E402
 import environment as env_mod  # noqa: E402  the model: the door's bounds, its socket's room, the call log's call
+import review as review_mod  # noqa: E402
 import run as run_mod  # noqa: E402  the engine's own application of the verbs: one implementation, two transports
 import spawn as spawn_mod  # noqa: E402
+import team as team_mod  # noqa: E402
 
 SCHEMA = 1
 LABEL = "ctl"                            # the call log's label for one request
@@ -80,7 +84,7 @@ ALL_VERBS = (
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
 NOT_BUILT = (
-    "plan.set", "task.add", "task.skip", "task.defer", "spawn", "reassign",
+    "task.add", "task.skip", "task.defer", "spawn", "reassign",
     "rebudget", "env.run", "review.request", "evidence.attach", "escalate.owner",
 )
 
@@ -305,7 +309,358 @@ def _contract_row_ids(prog, rd=None):
         return set()
 
 
+def _toml_key(k):
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
+
+
+def _toml_val(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError("row contains a non-finite float")
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    raise ValueError(f"unsupported value type {type(v).__name__}")
+
+
+def _render_plan_toml(setup, raw_rows):
+    lines = [f"schema = {contract_mod.SCHEMA}"]
+    if isinstance(setup, dict) and setup:
+        lines.append("\n[setup]")
+        for k, v in setup.items():
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+    for r in raw_rows:
+        lines.append("\n[[row]]")
+        for k, v in r.items():
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _canon_row(r):
+    if not isinstance(r, dict):
+        return None
+    for k, v in r.items():
+        want = contract_mod.ROW_KEYS.get(k)
+        if want is None:
+            return None
+        if want is bool and not isinstance(v, bool):
+            return None
+        if want is not bool and isinstance(v, bool):
+            return None
+        if want is float and isinstance(v, (int, float)):
+            continue
+        if not isinstance(v, want):
+            return None
+    d = dict(r)
+    d.setdefault("deps", [])
+    d.setdefault("oracle", [])
+    d.setdefault("ro", [])
+    d.setdefault("timeout", contract_mod.TIMEOUT_DEFAULT)
+    if "min_mutation_kill" in d:
+        d["min_mutation_kill"] = float(d["min_mutation_kill"])
+    if d.get("kind") == "run" and d.get("driver") == "external" and "evidence" not in d:
+        ev = contract_mod.REVIEWED_ONLY
+    else:
+        ev = d.get("evidence") or (
+            "human" if d.get("kind") == "ruling" else (
+                "sealed" if (d.get("oracle") or d.get("oracle_from") is not None)
+                else "author-reachable"))
+    d["evidence"] = ev
+    if d.get("must") is False:
+        d.pop("must", None)
+    if d.get("expect_base_fail") is False:
+        d.pop("expect_base_fail", None)
+    return d
+
+
+def _green_protected(rd, cur):
+    parent = os.path.join(rd, "parent")
+    green_groups = {}
+    protected = set()
+    for gk, ids in contract_mod.tasks_of(cur).items():
+        if any(review_mod.gate_for_row(parent, rid) is None for rid in ids):
+            green_groups[gk] = list(ids)
+            protected.update(ids)
+    stack = list(protected)
+    while stack:
+        cur_id = stack.pop()
+        r_cur = cur["by_id"].get(cur_id) or {}
+        for ref_k in ("control", "oracle_from"):
+            target = r_cur.get(ref_k)
+            if isinstance(target, str) and target in cur["by_id"] and target not in protected:
+                protected.add(target)
+                stack.append(target)
+    return green_groups, protected
+
+
+def _append_only_why(cur, cur_raw, raw_rows, green_groups, protected):
+    if not protected:
+        return None
+    cur_raw_by_id = {r["id"]: r for r in cur_raw.get("row", [])
+                     if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    want_order = [r["id"] for r in cur["rows"] if r["id"] in protected]
+    got_by_id = {}
+    got_order = []
+    for r in raw_rows:
+        rid = r.get("id")
+        if isinstance(rid, str) and rid in protected:
+            if rid in got_by_id:
+                return f"green-reviewed row {rid!r} appears twice"
+            got_by_id[rid] = r
+            got_order.append(rid)
+    for rid in want_order:
+        if rid not in got_by_id:
+            return f"green-reviewed row {rid!r} cannot be dropped"
+    if got_order != want_order:
+        return "rows of a green-reviewed task cannot be reordered"
+    for rid in want_order:
+        if _canon_row(got_by_id[rid]) != _canon_row(cur_raw_by_id.get(rid)):
+            return f"green-reviewed row {rid!r} cannot be modified"
+    for gk, old_ids in green_groups.items():
+        gk_ids = [
+            r.get("id") for r in raw_rows
+            if isinstance(r.get("deps", []), list) and all(isinstance(d, str) for d in r.get("deps", []))
+            and (r.get("seat"), r.get("stage"), tuple(r.get("deps") or [])) == gk
+        ]
+        if gk_ids[:len(old_ids)] != old_ids:
+            return f"new rows on green-reviewed task {old_ids[0]!r} must append after its existing rows"
+    return None
+
+
+def _reviewer_law_why(row, seats, is_existing=False):
+    rid, seat, reviewer = row["id"], row["seat"], row.get("reviewer")
+    if reviewer not in seats:
+        return f"row {rid}: reviewer {reviewer!r} isn't on the team"
+    if seats[reviewer].get("human") is not True:
+        for p in seats[reviewer].get("shell", []):
+            base = p.split()[0] if p != "*" else "*"
+            if (p == "*" or base in team_mod.REPO_CODE_PREFIXES
+                    or base in team_mod.INDIRECT_PREFIXES or "/" in base or base.startswith(".")):
+                return f"row {rid}: reviewer {reviewer} holds repo-code or indirected prefix {p!r}"
+        if not is_existing:
+            fam_s = team_mod.model_family(seats.get(seat))
+            fam_r = team_mod.model_family(seats.get(reviewer))
+            if fam_s and fam_r and (fam_s == "unknown" or fam_r == "unknown" or fam_s == fam_r):
+                return (f"row {rid}: seat {seat} ({fam_s}) and reviewer {reviewer} ({fam_r}) "
+                        "share a model family (or unclassified model)")
+    return None
+
+
+def _plan_lint_why(rd, cand, seats):
+    stages = contract_mod.stages_of(cand)
+    by_id = cand["by_id"]
+    for row in cand["rows"]:
+        rid, seat = row["id"], row["seat"]
+        if seat not in seats:
+            return f"row {rid}: seat {seat!r} isn't on the team"
+        if row["kind"] == "ruling" and seats[seat].get("human") is not True:
+            return f"row {rid}: a ruling row names {seat!r}, which isn't a human seat"
+        for d in row["deps"]:
+            if stages.index(row["stage"]) < stages.index(by_id[d]["stage"]):
+                return f"row {rid} depends on {d}, which sits in a later stage"
+    bad, _ = contract_mod.lint_findings(cand)
+    if bad:
+        return bad[0]
+    parent = os.path.join(rd, "parent")
+    if not os.environ.get("CONTRACT_REPO") and contract_mod._is_git_repo(parent):
+        commit = "refs/heads/integration/R"
+        try:
+            commit = run_mod.load_run(rd).get("base_commit") or commit
+        except (run_mod.Refused, run_mod.Void):
+            pass
+        for row in cand["rows"]:
+            if row["oracle"] and row.get("driver") != "external":
+                try:
+                    contract_mod._resolve_oracle_at_pin(parent, commit, row["oracle"], row["id"])
+                except contract_mod.Void as e:
+                    return str(e)
+    return None
+
+
+def _must_keep_why(signed, cand):
+    for rid, srow in signed["by_id"].items():
+        if srow.get("must") is not True:
+            continue
+        crow = cand["by_id"].get(rid)
+        if crow is None:
+            return f"must row {rid!r} cannot be dropped"
+        if crow.get("must") is not True:
+            return f"must row {rid!r} cannot clear must = true"
+        if any(d not in crow["deps"] for d in srow["deps"]) or (
+            {k: v for k, v in crow.items() if k != "deps"}
+            != {k: v for k, v in srow.items() if k != "deps"}
+        ):
+            return f"must row {rid!r} is the owner's and cannot be weakened or altered"
+        stack = [rid]
+        seen = {rid}
+        while stack:
+            cur_id = stack.pop()
+            sr = signed["by_id"].get(cur_id) or {}
+            for ref_k in ("control", "oracle_from"):
+                tgt = sr.get(ref_k)
+                if isinstance(tgt, str) and tgt in signed["by_id"] and tgt not in seen:
+                    seen.add(tgt)
+                    if cand["by_id"].get(tgt) != signed["by_id"][tgt]:
+                        return f"must row {rid!r} anchor {tgt!r} cannot be dropped or modified"
+                    stack.append(tgt)
+    return None
+
+
+def _write_atomic_bytes(dst, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(dst))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes):
+    ver = prev_ver + 1
+    if ver > 9999:
+        raise contract_mod.Void("plan version ceiling (9999) reached")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    plan_sha = hashlib.sha256(cand_bytes).hexdigest()
+    chain_sha = hashlib.sha256(
+        f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\n".encode("utf-8")
+    ).hexdigest()
+    tsv_bytes = prev_tsv + f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\t{chain_sha}\n".encode("utf-8")
+    pdir = os.path.join(rd, "plan")
+    snap_name = f"v{ver:04d}.toml"
+    if prev_ver == 0:
+        tmp_dir = tempfile.mkdtemp(prefix=".plan-init-", dir=rd)
+        try:
+            _write_atomic_bytes(os.path.join(tmp_dir, snap_name), cand_bytes)
+            _write_atomic_bytes(os.path.join(tmp_dir, "contract.toml"), cand_bytes)
+            _write_atomic_bytes(os.path.join(tmp_dir, "versions.tsv"), tsv_bytes)
+            os.replace(tmp_dir, pdir)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+    else:
+        _write_atomic_bytes(os.path.join(pdir, snap_name), cand_bytes)
+        _write_atomic_bytes(os.path.join(pdir, "versions.tsv"), tsv_bytes)
+        _write_atomic_bytes(os.path.join(pdir, "contract.toml"), cand_bytes)
+    contract_mod.verify_plan_chain(prog, rd)
+    return ver, chain_sha
+
+
+def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
+    try:
+        signed_bytes = contract_mod._read_regular_bytes(os.path.join(prog, "contract.toml"), "signed contract.toml")
+        signed_raw = tomllib.loads(signed_bytes.decode("utf-8"))
+        signed = contract_mod.load(prog)
+        if contract_mod.has_plan(rd):
+            prev_ver, prev_sha, cur_path = contract_mod.verify_plan_chain(prog, rd)
+            cur_bytes = contract_mod._read_regular_bytes(cur_path, "active plan contract.toml")
+            cur_raw = tomllib.loads(cur_bytes.decode("utf-8"))
+            cur = contract_mod.load(prog, run_dir=rd)
+            prev_tsv = contract_mod._read_regular_bytes(
+                os.path.join(rd, "plan", "versions.tsv"), "plan versions.tsv")
+        else:
+            prev_ver = 0
+            prev_sha = hashlib.sha256(signed_bytes).hexdigest()
+            cur_raw = signed_raw
+            cur = signed
+            prev_tsv = b""
+        _, seats, _ = team_mod.load(prog)
+    except (contract_mod.Void, team_mod.Void, OSError) as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    except (contract_mod.Finding, team_mod.Finding, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
+    green_groups, protected = _green_protected(rd, cur)
+    why_app = _append_only_why(cur, cur_raw, raw_rows, green_groups, protected)
+    if why_app:
+        return run_mod._op_refusal("E_APPEND_ONLY", f"REFUSED {verb}: {why_app}")
+    try:
+        cand_bytes = _render_plan_toml(signed_raw.get("setup"), raw_rows)
+    except ValueError as e:
+        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    try:
+        cand = contract_mod.load_candidate(prog, cand_bytes)
+    except contract_mod.Finding as e:
+        msg = str(e)
+        code = "E_REVIEWER" if (
+            ": reviewer is required" in msg
+            or ": the reviewer is the seat" in msg
+            or "must name the same reviewer" in msg
+        ) else "E_LINT"
+        return run_mod._op_refusal(code, f"REFUSED {verb}: {msg}")
+    except contract_mod.Void as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    for rid in protected:
+        if cand["by_id"].get(rid) != cur["by_id"].get(rid):
+            return run_mod._op_refusal(
+                "E_APPEND_ONLY", f"REFUSED {verb}: green-reviewed row {rid!r} cannot be modified")
+    for row in cand["rows"]:
+        rid = row["id"]
+        old_r = cur["by_id"].get(rid) or signed["by_id"].get(rid)
+        if old_r is not None and row.get("reviewer") != old_r.get("reviewer"):
+            return run_mod._op_refusal(
+                "E_REVIEWER",
+                f"REFUSED {verb}: row {rid}: reviewer cannot change from {old_r.get('reviewer')!r} to {row.get('reviewer')!r}")
+        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))
+        if why_rev:
+            return run_mod._op_refusal("E_REVIEWER", f"REFUSED {verb}: {why_rev}")
+    why_lint = _plan_lint_why(rd, cand, seats)
+    if why_lint:
+        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: {why_lint}")
+    why_must = _must_keep_why(signed, cand)
+    if why_must:
+        return run_mod._op_refusal("E_MUST", f"REFUSED {verb}: {why_must}")
+    for row in cand["rows"]:
+        if row.get("must") is True and (signed["by_id"].get(row["id"]) or {}).get("must") is not True:
+            return run_mod._op_refusal(
+                "E_MUST", f"REFUSED {verb}: row {row['id']!r}: only the owner marks a row must = true")
+    try:
+        ver, chain_sha = _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes)
+    except (contract_mod.Void, OSError) as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    return f"{verb}: v{ver:04d} ({len(cand['rows'])} rows, chain {chain_sha[:12]})"
+
+
+def _apply_plan_rows(rd, prog, verb, raw_rows):
+    if not prog:
+        return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
+    for i, r in enumerate(raw_rows, 1):
+        if "label" in r:
+            return run_mod._op_refusal(
+                "E_LABEL", f"REFUSED {verb}: row {r.get('id') or i}: {NEVER_KEYS['label']}")
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
+        try:
+            return _apply_plan_rows_locked(rd, prog, verb, raw_rows)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _ctl_plan_set(rd, run_name, act, prog):
+    return _apply_plan_rows(rd, prog, "plan.set", act["plan"])
+
+
 VERBS = {
+    "plan.set": Verb(
+        "plan.set", {"plan": Arg("plan")},
+        bound="every row validated and linted in memory before landing; up to 256 rows; "
+              "each version hash-chained under <run>/plan/",
+        never="drop, modify or reorder a check on a green-reviewed task, drop or author a must row, "
+              "pick or swap a reviewer, or set an evidence label",
+        call=_ctl_plan_set),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
