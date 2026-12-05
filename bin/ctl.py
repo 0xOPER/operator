@@ -3530,6 +3530,50 @@ def first_level():
               f"FL8 chained task.add v0001 verifies and drives task_states and reply: ver={ver8}")
         r8 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
         check(r8.returncode == 0, f"FL8 the call-log chain verifies: {r8.stderr[:120]}")
+
+        # FL9 task.skip and task.defer through the operator's real bwrap jail: a reason is
+        # required at the door, a must task refuses E_MUST, and a skip holds the task with
+        # its reason while the run's own digest carries the row
+        ct9 = ('schema = 2\n'
+               '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+               'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+               '[[row]]\nid = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w"\n'
+               'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/b.py"\n'
+               '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
+               'reviewer = "r"\ndeps = ["tfree"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
+        prog9 = spawn_mod._program(home, "ctlfl9", team_body=TEAM, contract_body=ct9)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog9, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog9, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd9, _, _ = spawn_mod._world(home, "flhold", {"src/a.py": "v=1\n"})
+        runs.append(rd9)
+        _seed(rd9, prog9, "flhold")
+        stubop(TURN % (
+            'out["noreason"] = ctl("task.skip", "task=tfree")\n'
+            'out["must"] = ctl("task.skip", "task=goal", "reason=done enough")\n'
+            'out["skip"] = ctl("task.skip", "task=tfree", "reason=not needed after all")\n'
+            'out["defer"] = ctl("task.defer", "task=goal", "reason=wait")'
+        ))
+        n0_9 = len(reach_mod.logged(LABEL))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc9 = run_mod.cmd_operate("flhold", 90)
+        op_aid9 = [r for r in run_mod.read_ledger(rd9) if r[1] == OP_SEAT][-1][0]
+        doc9 = out_json(os.path.join(rd9, "attempts", op_aid9), "door.json")
+        holds9 = run_mod.skip_rows(rd9)
+        check(rc9 == 0 and doc9["noreason"]["_rc"] == 1 and doc9["noreason"]["code"] == "E_ARG"
+              and doc9["must"]["_rc"] == 1 and doc9["must"]["code"] == "E_MUST"
+              and doc9["skip"]["_rc"] == 0 and doc9["skip"]["code"] == "OK"
+              and doc9["defer"]["_rc"] == 1 and doc9["defer"]["code"] == "E_MUST"
+              and len(holds9) == 1 and holds9[0]["task"] == "tfree"
+              and holds9[0]["state"] == "skipped" and holds9[0]["reason"] == "not needed after all",
+              f"FL9 the holds through the jail: one skip lands, a must task refuses and no reason is E_ARG: {doc9}")
+        check(len(reach_mod.logged(LABEL)[n0_9:]) == 4
+              and {t["task"]: t["state"] for t in run_mod.task_states(prog9, rd9)}["tfree"] == "skipped",
+              "FL9 one row per request, and the task_states show the skip")
+        r9 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+        check(r9.returncode == 0, f"FL9 the call-log chain verifies: {r9.stderr[:120]}")
     finally:
         # what a mutant leaves behind is this suite's own and no other process's: a door its
         # close never took away (as spawn's first level does for the environment door's)
