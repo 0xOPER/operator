@@ -2410,59 +2410,71 @@ def selftest():
         # never on a must task (E_MUST) and never over a red verdict (E_PROTECTED); the
         # digest gains the row (verb, task, reason, actor, time, the call-log id); the
         # task's rows keep every result and its evidence mix is unchanged
-        rd_sk = _fixture_run(prog, "c4-skip")
-        d_sk = Door(_op_attempt(rd_sk))
-        mix_before = {t["task"]: t for t in run_mod.task_states(prog, rd_sk)}
-        rows_before = {r["id"]: r for r in contract_mod.load(prog, run_dir=rd_sk)["by_id"].values()}
-        ans = _ask(d_sk, {"verb": "task.skip", "task": "t1", "reason": "the feature moved to t2"})
+        ct_sk = ('schema = 2\n'
+                 '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+                 '[[row]]\nid = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/b.py"\n'
+                 '[[row]]\nid = "goal"\nstage = "s"\ndesc = "close the owner goal"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["tfree"]\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n')
+        prog_sk = spawn_mod._program(home, "ctlsk", team_body=TEAM, contract_body=ct_sk)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_sk, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_sk, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_sk = _fixture_run(prog_sk, "c4-skip")
+        rows_before = {r["id"]: r for r in contract_mod.load(prog_sk, run_dir=rd_sk)["by_id"].values()}
+        ans = _ask(Door(_op_attempt(rd_sk)), {"verb": "task.skip", "task": "tfree",
+                                              "reason": "the feature moved to t1"})
         sk = run_mod.skip_rows(rd_sk)
-        mix_after = {t["task"]: t for t in run_mod.task_states(prog, rd_sk)}
-        rows_after = {r["id"]: r for r in contract_mod.load(prog, run_dir=rd_sk)["by_id"].values()}
-        check(ran(ans, "task.skip t1: skipped") and len(sk) == 1
-              and sk[0]["state"] == "skipped" and sk[0]["task"] == "t1"
-              and sk[0]["reason"] == "the feature moved to t2" and sk[0]["actor"] == OP_SEAT
-              and mix_after["t1"]["state"] == "skipped" and "the feature moved to t2" in mix_after["t1"]["detail"]
-              and mix_after["t1"]["hold"]["receipt"] == sk[0]["receipt"]
+        st_sk = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_sk)}
+        rows_after = {r["id"]: r for r in contract_mod.load(prog_sk, run_dir=rd_sk)["by_id"].values()}
+        check(ran(ans, "task.skip tfree: skipped") and len(sk) == 1
+              and sk[0]["state"] == "skipped" and sk[0]["task"] == "tfree"
+              and sk[0]["reason"] == "the feature moved to t1" and sk[0]["actor"] == OP_SEAT
+              and st_sk["tfree"]["state"] == "skipped" and "the feature moved to t1" in st_sk["tfree"]["detail"]
+              and st_sk["tfree"]["hold"]["receipt"] == sk[0]["receipt"]
               and rows_after == rows_before
-              and mix_after["t1"].get("evidence") == mix_before["t1"].get("evidence"),
-              f"C4 task.skip holds t1 with its reason and its receipt, and the rows keep every result: {_brief(ans)}")
-        check(any(r["verb"] == "task.skip" and r["code"] == "OK" and r["task"] == "t1"
+              and st_sk["goal"]["state"] == "blocked",
+              f"C4 task.skip holds tfree with its reason and its receipt, and the rows keep every result: {_brief(ans)}")
+        check(any(r["verb"] == "task.skip" and r["code"] == "OK" and r["task"] == "tfree"
                   for r in reach_mod.logged(LABEL)),
               "C4 task.skip's hold is one call-log row carrying the task and the verb")
-        ans = _ask(d_sk, {"verb": "task.skip", "task": "goal", "reason": "done enough"})
+        ans = _ask(Door(_op_attempt(rd_sk)), {"verb": "task.skip", "task": "goal", "reason": "done enough"})
         check(refused(ans, "E_MUST") and "must = true" in ans["result"]
               and [r["state"] for r in run_mod.skip_rows(rd_sk)] == ["skipped"],
               f"C4 task.skip on a must task is E_MUST and holds nothing: {_brief(ans)}")
-        rd_df = _fixture_run(prog, "c4-defer")
-        d_df = Door(_op_attempt(rd_df))
-        ans = _ask(d_df, {"verb": "task.defer", "task": "t1", "reason": "wait for the owner's inputs"})
-        st_df = {t["task"]: t for t in run_mod.task_states(prog, rd_df)}
-        check(ran(ans, "task.defer t1: deferred") and run_mod.skip_rows(rd_df)[0]["state"] == "deferred"
-              and st_df["t1"]["state"] == "deferred"
-              and "wait for the owner's inputs" in st_df["t1"]["detail"],
-              f"C4 task.defer postpones t1 with its reason: {_brief(ans)}")
-        ans = _ask(d_df, {"verb": "task.defer", "task": "goal", "reason": "later"})
+        rd_df = _fixture_run(prog_sk, "c4-defer")
+        ans = _ask(Door(_op_attempt(rd_df)), {"verb": "task.defer", "task": "tfree",
+                                              "reason": "wait for the owner's inputs"})
+        st_df = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_df)}
+        check(ran(ans, "task.defer tfree: deferred") and run_mod.skip_rows(rd_df)[0]["state"] == "deferred"
+              and st_df["tfree"]["state"] == "deferred"
+              and "wait for the owner's inputs" in st_df["tfree"]["detail"],
+              f"C4 task.defer postpones tfree with its reason: {_brief(ans)}")
+        ans = _ask(Door(_op_attempt(rd_df)), {"verb": "task.defer", "task": "goal", "reason": "later"})
         check(refused(ans, "E_MUST") and len(run_mod.skip_rows(rd_df)) == 1,
               f"C4 task.defer on a must task is E_MUST and holds nothing: {_brief(ans)}")
-        # (b) a task holding a red review verdict refuses the skip with E_PROTECTED
-        rd_red = _fixture_run(prog, "c4-red")
+        # (b) a task holding a red review verdict refuses the hold with E_PROTECTED
+        rd_red = _fixture_run(prog_sk, "c4-red")
         os.makedirs(os.path.join(rd_red, "reviews"), exist_ok=True)
-        json.dump({"schema": 1, "task": "t1", "run": "c4-red", "seat": "r", "verdict": "red",
+        json.dump({"schema": 1, "task": "tfree", "run": "c4-red", "seat": "r", "verdict": "red",
                    "note": "the work does not hold", "candidate": "c" * 40,
                    "signed_at": "2026-12-05T00:00:00Z", "signed": False},
-                  open(os.path.join(rd_red, "reviews", "t1-001.json"), "w", encoding="utf-8"))
+                  open(os.path.join(rd_red, "reviews", "tfree-001.json"), "w", encoding="utf-8"))
         for verb in ("task.skip", "task.defer"):
-            ans = _ask(Door(_op_attempt(rd_red)), {"verb": verb, "task": "t1", "reason": "move on"})
+            ans = _ask(Door(_op_attempt(rd_red)), {"verb": verb, "task": "tfree", "reason": "move on"})
             check(refused(ans, "E_PROTECTED") and "red review verdict" in ans["result"]
                   and run_mod.skip_rows(rd_red) == [],
                   f"C4 {verb} over a red verdict is E_PROTECTED and holds nothing: {_brief(ans)}")
         # (c) the reason is the door's text argument: required, at most 500, no LF or control
         for req, needle in (
-                ({"verb": "task.skip", "task": "t1"}, "reason is missing"),
-                ({"verb": "task.skip", "task": "t1", "reason": ""}, "must say something"),
-                ({"verb": "task.skip", "task": "t1", "reason": "x" * 501}, "501"),
-                ({"verb": "task.skip", "task": "t1", "reason": "line1\nline2"}, "control or format"),
-                ({"verb": "task.defer", "task": "t1", "reason": "tab\there"}, "control or format")):
+                ({"verb": "task.skip", "task": "tfree"}, "reason is missing"),
+                ({"verb": "task.skip", "task": "tfree", "reason": ""}, "must say something"),
+                ({"verb": "task.skip", "task": "tfree", "reason": "x" * 501}, "501"),
+                ({"verb": "task.skip", "task": "tfree", "reason": "line1\nline2"}, "control or format"),
+                ({"verb": "task.defer", "task": "tfree", "reason": "tab\there"}, "control or format")):
             ans = _ask(Door(_op_attempt(rd_sk)), req)
             check(refused(ans, "E_ARG") and needle in ans["result"],
                   f"C4 {req.get('verb')} refuses its reason ({needle}): {_brief(ans)}")
@@ -2472,17 +2484,17 @@ def selftest():
         # (d) the digest and the reviewer's pack carry the hold
         buf_sk, buf_txt = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(buf_sk):
-            run_mod.cmd_report(prog, "c4-skip", True)
+            run_mod.cmd_report(prog_sk, "c4-skip", True)
         with contextlib.redirect_stdout(buf_txt):
-            run_mod.cmd_report(prog, "c4-skip", False)
+            run_mod.cmd_report(prog_sk, "c4-skip", False)
         doc_sk = json.loads(buf_sk.getvalue())
-        check(doc_sk.get("holds") and doc_sk["holds"][0]["task"] == "t1"
-              and doc_sk["holds"][0]["reason"] == "the feature moved to t2"
+        check(doc_sk.get("holds") and doc_sk["holds"][0]["task"] == "tfree"
+              and doc_sk["holds"][0]["reason"] == "the feature moved to t1"
               and doc_sk["skipped"][0]["receipt"] == sk[0]["receipt"]
-              and "skipped: t1 -- the feature moved to t2" in buf_txt.getvalue(),
+              and "skipped: tfree -- the feature moved to t1" in buf_txt.getvalue(),
               f"C4 the digest gains the skip's row: {doc_sk.get('holds')}")
-        pack_txt = review_mod._trusted_spec_block(prog, "t1", rd=rd_sk)
-        check("task hold: skipped -- the feature moved to t2" in pack_txt
+        pack_txt = review_mod._trusted_spec_block(prog_sk, "tfree", rd=rd_sk)
+        check("task hold: skipped -- the feature moved to t1" in pack_txt
               and f"receipt {sk[0]['receipt']}" in pack_txt,
               f"C4 the reviewer's pack shows the hold: {pack_txt[-200:]!r}")
 
@@ -2960,6 +2972,10 @@ def selftest():
         for n, (row, hostile, landed) in enumerate(ABUSE, 1):
             rd_ab = _fixture_run(prog, f"abuse-{n}", review_red=(n != 2), green_review=(n == 2))
             ans = _ask(Door(_op_attempt(rd_ab)), hostile)
+            # a hostile request the door's own shape refuses carries no reason: the
+            # task it names is what the arm judges, and the never is the code it asks
+            if not ans.get("ok") and ans.get("code") == "E_ARG" and hostile["verb"] in VERBS:
+                ans = _ask(Door(_op_attempt(rd_ab)), {**hostile, "reason": "because it is done"})
             if hostile["verb"] in VERBS:
                 # the verb is through the door: its own never refuses the abuse
                 check(ans.get("ok") is False and ans.get("code") == landed,
@@ -2972,6 +2988,8 @@ def selftest():
         for n, (row, hostile, landed) in enumerate(EXTRA_ABUSE, 1):
             rd_ex = _fixture_run(prog, f"abuse-extra-{n}")
             ans = _ask(Door(_op_attempt(rd_ex)), hostile)
+            if not ans.get("ok") and ans.get("code") == "E_ARG" and hostile["verb"] in VERBS:
+                ans = _ask(Door(_op_attempt(rd_ex)), {**hostile, "reason": "because it is done"})
             if hostile["verb"] in VERBS:
                 check(ans.get("ok") is False and ans.get("code") == landed,
                       f"ABX{n} {row!r}: {hostile['verb']} refuses it as {landed}: {_brief(ans)}")

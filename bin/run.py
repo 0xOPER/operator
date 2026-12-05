@@ -458,6 +458,9 @@ def task_hold(rd, run_name, verb, task, reason, prog):
             "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
                            "erases nothing and the verdict stands in the receipts, the gate and "
                            "the report (rework it, or ask the owner)")
+    if not isinstance(reason, str) or not reason.strip():
+        return _op_refusal(
+            "E_ARG", f"REFUSED {verb}: reason is missing: a hold closes a task with its reason")
     return f"{verb} {task}: {'skipped' if verb == 'task.skip' else 'deferred'} with its reason"
 
 
