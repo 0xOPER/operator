@@ -589,7 +589,10 @@ def allow(prog, seat, host, by="cli"):
 
 def _store(prog, entries, entry):
     """The declarations file and its log row land together or not at all.
-    Returns the row's call id."""
+    Returns the row's call id. A recorded command that exits non-zero wrote a
+    row with that rc, which declared_of never counts, so the store is put back
+    and the declaration is refused, naming the command's exit code (hygiene
+    H2c: allow() answered a live declaration the log refused to honour)."""
     path = os.path.join(prog, DECLARED_FILE)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     before = open(path, encoding="utf-8").read() if os.path.exists(path) else None
@@ -598,6 +601,14 @@ def _store(prog, entries, entry):
         f.write(json.dumps(entries, indent=1, sort_keys=True) + "\n")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+    def rollback():
+        if before is None:
+            os.unlink(path)
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(before)
+
     argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", "net-allow",
             "--key", f"host={entry['host']}", "--key", f"seat={entry['seat']}",
             "--key", f"until={entry['until'].replace(':', '')}", "--key", f"at={entry['at'].replace(':', '')}",
@@ -605,13 +616,12 @@ def _store(prog, entries, entry):
             "--", "cat", path]
     r = env_mod.sh(argv)
     call_id = r.stdout.strip()
-    if call_id:
+    if call_id and r.returncode == 0:
         return call_id
-    if before is None:
-        os.unlink(path)
-    else:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(before)
+    rollback()
+    if call_id:
+        raise Void(f"the recorded command for the declaration exited {r.returncode}, so its row "
+                   "grants nothing: nothing was declared")
     if r.returncode == 3:
         raise Locked("the call log is locked")
     raise Void(f"the call log refused the declaration's row, so nothing was declared: "
@@ -1495,10 +1505,10 @@ def selftest():
                   and len(buf_at.getvalue().splitlines()) == 1 and "malformed at" in buf_at.getvalue(),
                   f"F37 malformed at is dropped and named once while absent at keeps row_ts fallback: "
                   f"live={[d['host'] for d in live_at]} err={buf_at.getvalue()!r}")
-            # K call-log record discriminator (hygiene H2b part B): stdout's call id
-            # comes first in _store(); rc 3 is Locked and any other non-id exit is
-            # Void only when no id came. A recorded command exiting 3 writes its row
-            # and returns its id instead of rolling back and raising Locked
+            # K call-log record discriminator (hygiene H2b part B, extended by H2c):
+            # rc 3 is Locked and any other non-id exit is Void when no id came; a
+            # recorded command that exits non-zero wrote a row declared_of never
+            # counts, so _store puts the store back and raises Void naming its rc
             klog = os.path.join(vdir, "k-rec.tsv")
             orig_rc_sh = env_mod.sh
             t_k = time.time()
@@ -1508,6 +1518,7 @@ def selftest():
                         "by": "op", "at": stamp(t_k)}
             try:
                 os.environ["CALL_LOG_FILE"] = klog
+                store_before_k = open(store_path, encoding="utf-8").read()
 
                 def _rc_sh_cmd_rc3(argv, **kw):
                     cut = argv.index("--")
@@ -1516,16 +1527,15 @@ def selftest():
                 env_mod.sh = _rc_sh_cmd_rc3
                 try:
                     cid_k = _store(prog, [entry_k], entry_k)
-                except (Locked, Void) as e:
-                    cid_k = ""
-                    check(False, f"K _store raised on recorded command rc=3: {e!r}")
+                    check(False, f"K _store returned on a recorded command rc=3: {cid_k!r}")
+                except Void as e:
+                    check("exited 3" in str(e), f"K a recorded command rc=3 is Void naming its rc: {e}")
+                except Locked as e:
+                    check(False, f"K _store raised Locked on a recorded command rc=3: {e!r}")
                 env_mod.sh = orig_rc_sh
                 k_rows = open(klog, encoding="utf-8").read().splitlines() if os.path.exists(klog) else []
-                check(bool(cid_k) and len(k_rows) == 1 and cid_k in k_rows[0]
-                      and os.path.exists(store_path)
-                      and json.load(open(store_path, encoding="utf-8")) == [entry_k],
-                      f"K _store keeps the id when the recorded command exits 3: {cid_k!r} rows={len(k_rows)}")
-                store_before_k = open(store_path, encoding="utf-8").read()
+                check(len(k_rows) == 1 and open(store_path, encoding="utf-8").read() == store_before_k,
+                      f"K _store rolls the store back when its row's command exits 3: rows={len(k_rows)}")
                 env_mod.sh = lambda argv, **kw: subprocess.CompletedProcess(
                     argv, 3, "", "call-log: the log is locked after 30 s, command rc=0\n")
                 try:
