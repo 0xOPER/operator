@@ -5681,3 +5681,49 @@ NEUTERS += [
      '        if t["state"] in ("passed", "skipped", "deferred"):',
      '        if t["state"] == "passed":', CDS),
 ]
+
+# Turn 2, part 2: spawn, reassign and rebudget (M4 C1b, rulings 8 and 9). The arms are
+# bin/ctl.py's selftest C5 and C6, which drive these guards through the door.
+NEUTERS += [
+    ("CD-spawn-ceiling", RN,
+     '    if len(open_now) >= ceiling:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "', CDS),
+    ("CD-spawn-noceiling", RN,
+     '    ceiling, why = concurrency_ceiling(team_doc)\n'
+     '    if ceiling is None:\n'
+     '        return _op_refusal("E_CEILING", f"REFUSED {verb}: {why}")',
+     '    ceiling, why = concurrency_ceiling(team_doc)\n'
+     '    if ceiling is None:\n'
+     '        ceiling = 1', CDS),
+    ("CD-reassign-human", CD,
+     '    if seat_doc.get("human") is True:\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_LINT", f"REFUSED reassign: seat {seat!r} is a human seat; work rows go to worker seats")',
+     '    if False:\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_LINT", f"REFUSED reassign: seat {seat!r} is a human seat; work rows go to worker seats")', CDS),
+    ("CD-reassign-pair", CD,
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))', CDS),
+    ("CD-reassign-noseat", CD,
+     '    if all(old_seats.get(rid) == seat for rid in ids):\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")',
+     '    if False:\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")', CDS),
+    ("CD-rebudget-raise", RN,
+     '    if usd > ceiling:',
+     '    if False:', CDS),
+    ("CD-rebudget-noceiling", RN,
+     '    if ceiling is None:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "', CDS),
+]
