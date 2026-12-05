@@ -3218,6 +3218,27 @@ def _rmtree_writable(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _egress_log_path(prog, commit):
+    """A unique setup egress log under <prog>/runs, created with O_EXCL and
+    O_NOFOLLOW and closed at once (hygiene H2c: a fixed name let a link left
+    in place be followed by the proxy's own append)."""
+    d = os.path.join(prog, "runs")
+    os.makedirs(d, exist_ok=True)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    for _ in range(16):
+        p = os.path.join(d, f"setup.{commit[:12]}.{os.urandom(6).hex()}.egress.log")
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise Void(f"could not create the setup egress log in {d!r}: {e}")
+        os.close(fd)
+        return p
+    raise Void(f"could not allocate a unique setup egress log in {d!r}")
+
+
 def cmd_setup(prog, pins=None):
     contract = load(prog)
     setup = contract["setup"]
@@ -3293,8 +3314,10 @@ def cmd_setup(prog, pins=None):
         if net_hosts:
             sockdir = os.path.join(tmp, "socks")
             policy = os.path.join(tmp, "policy")
-            eglog = os.path.join(prog, "runs", f"setup.{commit[:12]}.egress.log")
-            os.makedirs(os.path.dirname(eglog), exist_ok=True)
+            # the log is created unique and without following a link, the way a
+            # run file is (write_runfile's law, hygiene H2c): one O_EXCL create,
+            # closed at once, then the proxy appends to the regular file it named
+            eglog = _egress_log_path(prog, commit)
             until_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                      time.gmtime(time.time() + max(timeout + 120, 900)))
             pol_lines = ["setup"]
@@ -3617,19 +3640,34 @@ def tip_and_arm():
     return commit, arm
 
 
+def _advance_lock_fd(prog):
+    """The advance lock's descriptor, opened O_CREAT | O_WRONLY | O_NOFOLLOW |
+    O_CLOEXEC under <prog>/runs (hygiene H2c): a link in its place is refused by
+    name instead of being followed and its target truncated, and no child
+    inherits the descriptor. The caller closes it on every path."""
+    d = os.path.join(prog, "runs")
+    os.makedirs(d, exist_ok=True)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        return os.open(os.path.join(d, ".advance.lock"),
+                       os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)
+    except OSError as e:
+        raise Void(f"the advance lock {os.path.join(d, '.advance.lock')!r} can't be opened "
+                   f"without following a link: {e.strerror}")
+
+
 def with_lock(prog, fn):
     import fcntl
-    os.makedirs(os.path.join(prog, "runs"), exist_ok=True)
-    lf = os.path.join(prog, "runs", ".advance.lock")
-    f = open(lf, "w")
+    fd = _advance_lock_fd(prog)
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        die("another advance holds this program's lock", 3)
-    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("another advance holds this program's lock", 3)
         fn()
     finally:
-        fcntl.flock(f, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def selftest():
@@ -4719,6 +4757,47 @@ deps = ["tests.frozen"]
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+        # K15 (hygiene H2c) with_lock refuses a link in .advance.lock's place and
+        # closes its descriptor; the setup egress log is created unique and no link
+        p15 = os.path.join(tmp12, "prog-lock")
+        victim15 = os.path.join(tmp12, "victim-lock")
+        os.makedirs(p15)
+        with open(victim15, "w", encoding="utf-8") as f:
+            f.write("UNTOUCHED\n")
+        os.makedirs(os.path.join(p15, "runs"))
+        os.symlink(victim15, os.path.join(p15, "runs", ".advance.lock"))
+        ran15 = []
+        try:
+            with_lock(p15, lambda: ran15.append(True))
+            check(False, "K15a a linked advance lock runs nothing")
+        except Void as e:
+            check("without following a link" in str(e) and ran15 == []
+                  and open(victim15, encoding="utf-8").read() == "UNTOUCHED\n",
+                  f"K15a a linked advance lock is refused and its target untouched: "
+                  f"{e} ran={ran15} victim={open(victim15, encoding='utf-8').read()!r}")
+        finally:
+            try:
+                os.unlink(os.path.join(p15, "runs", ".advance.lock"))
+            except OSError:
+                pass
+        p15b = os.path.join(tmp12, "prog-lock2")
+        os.makedirs(p15b)
+        fds_before = set(os.listdir("/proc/self/fd"))
+        with_lock(p15b, lambda: None)
+        fds_after = set(os.listdir("/proc/self/fd"))
+        check(os.path.isfile(os.path.join(p15b, "runs", ".advance.lock"))
+              and fds_after - fds_before == set(),
+              f"K15b with_lock closes its descriptor on the normal path: {fds_after - fds_before}")
+        p15c = os.path.join(tmp12, "prog-eglog")
+        victim15c = os.path.join(tmp12, "victim-eglog")
+        os.makedirs(os.path.join(p15c, "runs"))
+        with open(victim15c, "w", encoding="utf-8") as f:
+            f.write("UNTOUCHED\n")
+        first15 = _egress_log_path(p15c, "a" * 40)
+        second15 = _egress_log_path(p15c, "a" * 40)
+        check(first15 != second15 and first15.startswith(os.path.join(p15c, "runs", "setup." + "a" * 12 + "."))
+              and os.path.getsize(first15) == 0,
+              f"K15c two setup egress logs of one commit are distinct, empty files: {first15} {second15}")
     finally:
         os.urandom = orig_urandom12
         globals()["DISK_FLOOR"] = orig_dfloor12
