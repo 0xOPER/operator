@@ -1740,6 +1740,139 @@ def selftest():
             check(refused(ans, "E_REACH") and needle in ans["result"] and len(reach_mod.declared_of(prog)) == 1,
                   f"C net.allow refused by the declared rule ({needle}): {_brief(ans)}")
 
+        # C2 plan.set: candidate TOML validated and linted in memory ([setup] carried
+        # verbatim), hash-chained versions under <run>/plan/, append-only on green-reviewed
+        # tasks, and E_MUST / E_REVIEWER / E_LABEL / E_LINT twin refusals
+        team_ps = (
+            'schema = 1\nname = "tps"\nmax_parallel = 1\n'
+            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+            '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            '[seat.r2]\nrole = "roles/r.md"\nadapter = "stub"\n'
+            '[seat.w_oa]\nrole = "roles/w.md"\nadapter = "codex"\nwrite = ["src/**"]\n'
+            '[seat.r_oa]\nrole = "roles/r.md"\nadapter = "codex"\n'
+            '[seat.r_unk]\nrole = "roles/r.md"\nadapter = "codex"\nmodel = "custom-v1"\n'
+            '[seat.r_sh]\nrole = "roles/r.md"\nadapter = "claude-code"\nshell = ["pytest"]\n'
+            '[seat.r_cl]\nrole = "roles/r.md"\nadapter = "claude-code"\n'
+            f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+        )
+        ct_ps = ('schema = 2\n[setup]\ntimeout = 120\ninputs = ["src/a.py"]\n\n'
+                 + CONTRACT.split("\n", 1)[1])
+        prog_ps = spawn_mod._program(home, "ctlps", team_body=team_ps, contract_body=ct_ps)
+        with open(os.path.join(prog_ps, "roles", "op.md"), "w", encoding="utf-8") as f:
+            f.write("You are the operator seat.\n")
+        with open(os.path.join(prog_ps, "roles", "r.md"), "w", encoding="utf-8") as f:
+            f.write("You are the reviewer seat.\n")
+        r_ctl = {"id": "c2ctl", "stage": "s", "desc": "anchor check", "kind": "run",
+                 "seat": "w_oa", "reviewer": "r_cl", "cmd": "python3 -m py_compile src/b.py",
+                 "expect_base_fail": True}
+        r_t1 = {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+                "seat": "w", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py", "must": True}
+        r_t2 = {"id": "t2", "stage": "s", "desc": "second subtask", "kind": "run",
+                "seat": "w", "reviewer": "r", "deps": ["t1"],
+                "cmd": "python3 -m py_compile src/b.py", "control": "c2ctl"}
+        r_t3 = {"id": "t3", "stage": "s", "desc": "third subtask", "kind": "run",
+                "seat": "w", "reviewer": "r", "deps": ["t2"],
+                "cmd": "python3 -m py_compile src/c.py"}
+        r_goal = {"id": "goal", "stage": "s", "desc": "close the owner goal", "kind": "run",
+                  "seat": "w", "reviewer": "r", "deps": ["t1"],
+                  "cmd": "python3 -m py_compile src/a.py", "must": True}
+        rd_ps = _fixture_run(prog_ps, "c2-plan")
+        v0_ps = hashlib.sha256(open(os.path.join(prog_ps, "contract.toml"), "rb").read()).hexdigest()
+        plan_v1 = [r_ctl, r_t1, r_t2, {**r_goal, "deps": ["t1", "t2"]}]
+        ans_v1 = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v1})
+        ver1, ch1, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        check(ran(ans_v1, "plan.set: v0001") and ver1 == 1
+              and contract_mod.load(prog_ps, run_dir=rd_ps)["setup"] == {"timeout": 120, "inputs": ["src/a.py"]}
+              and {t["task"] for t in run_mod.task_states(prog_ps, rd_ps)} == {"c2ctl", "t1", "t2", "goal"}
+              and ran(_ask(Door(_op_attempt(rd_ps)), {"verb": "reply", "task": "t2", "note": "on v1"}), "queued"),
+              f"C2 plan.set v0001 lands chained plan with [setup] preserved: {_brief(ans_v1)}")
+        plan_v2 = [r_ctl, r_t1, r_t2, r_t3, {**r_goal, "deps": ["t1", "t2", "t3"]}]
+        ans_v2 = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v2})
+        ver2, ch2, _ = contract_mod.verify_plan_chain(prog_ps, rd_ps)
+        vlines = open(os.path.join(rd_ps, "plan", "versions.tsv"), encoding="utf-8").read().splitlines()
+        check(ran(ans_v2, "plan.set: v0002") and ver2 == 2 and len(vlines) == 2
+              and vlines[0].split("\t")[3] == v0_ps and vlines[0].split("\t")[5] == ch1
+              and vlines[1].split("\t")[3] == ch1 and vlines[1].split("\t")[5] == ch2
+              and os.path.isfile(os.path.join(rd_ps, "plan", "v0001.toml"))
+              and os.path.isfile(os.path.join(rd_ps, "plan", "v0002.toml")),
+              f"C2 plan.set v0002 hash-chains over v0001: {_brief(ans_v2)}")
+        # E_LABEL when a row sets label
+        ans_lbl = _ask(Door(_op_attempt(rd_ps)),
+                       {"verb": "plan.set", "plan": [*plan_v2[:-1], {**r_t3, "id": "tlbl", "label": "sealed"}, plan_v2[-1]]})
+        check(refused(ans_lbl, "E_LABEL") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 2,
+              f"C2 plan.set refuses row label as E_LABEL: {_brief(ans_lbl)}")
+        # E_REVIEWER: swapping existing row's reviewer, missing/self/unknown/shell/same-family reviewer
+        check(refused(_ask(Door(_op_attempt(rd_ps)),
+                           {"verb": "plan.set",
+                            "plan": [r_ctl, r_t1, r_t2, {**r_t3, "reviewer": "r2"}, plan_v2[-1]]}), "E_REVIEWER"),
+              "C2 plan.set refuses changing an existing row's reviewer as E_REVIEWER")
+        for bad_r, why_lbl in (
+                ({k: v for k, v in r_t3.items() if k != "reviewer"} | {"id": "tr0"}, "missing reviewer"),
+                ({**r_t3, "id": "tr1", "reviewer": "w"}, "self reviewer"),
+                ({**r_t3, "id": "tr2", "reviewer": "ghost"}, "unknown reviewer"),
+                ({**r_t3, "id": "tr3", "seat": "w_oa", "reviewer": "r_sh"}, "repo-code shell reviewer"),
+                ({**r_t3, "id": "tr4", "seat": "w_oa", "reviewer": "r_oa"}, "same-family reviewer"),
+                ({**r_t3, "id": "tr5", "seat": "w_oa", "reviewer": "r_unk"}, "unclassified-family reviewer")):
+            ans_rv = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": [*plan_v2[:-1], bad_r, plan_v2[-1]]})
+            check(refused(ans_rv, "E_REVIEWER"), f"C2 plan.set refuses {why_lbl} as E_REVIEWER: {_brief(ans_rv)}")
+        r_t4 = {**r_t3, "id": "t4", "seat": "w_oa", "reviewer": "r_cl", "deps": ["t3"]}
+        plan_v3 = [r_ctl, r_t1, r_t2, r_t3, r_t4, {**r_goal, "deps": ["t1", "t2", "t3", "t4"]}]
+        check(ran(_ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v3}), "plan.set: v0003"),
+              "C2 plan.set accepts cross-family reviewer on new row")
+        # E_LINT: trivial cmd, scaffold desc, unknown seat, later-stage dep, bad kind
+        for bad_l, why_lbl in (
+                ([*plan_v3[:-1], {**r_t3, "id": "tl1", "cmd": "true"}, plan_v3[-1]], "trivial cmd"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl2", "desc": "TODO"}, plan_v3[-1]], "scaffold desc"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl3", "seat": "ghost"}, plan_v3[-1]], "unknown seat"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl4", "stage": "s2", "deps": []},
+                  {**r_t3, "id": "tl5", "stage": "s", "deps": ["tl4"]}, plan_v3[-1]], "later-stage dep"),
+                ([*plan_v3[:-1], {**r_t3, "id": "tl6", "kind": "bogus"}, plan_v3[-1]], "unknown kind")):
+            ans_lt = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": bad_l})
+            check(refused(ans_lt, "E_LINT") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 3,
+                  f"C2 plan.set refuses {why_lbl} in memory as E_LINT before landing: {_brief(ans_lt)}")
+        # E_MUST: dropping, unmarking, or weakening signed must row, or marking a non-must row must
+        rd_ms = _fixture_run(prog_ps, "c2-must")
+        for bad_m, why_lbl in (
+                ([r_t1], "dropped must row"),
+                ([r_t1, {**r_goal, "must": False}], "unmarked must row"),
+                ([r_t1, {**r_goal, "cmd": "python3 -m py_compile src/other.py"}], "weakened must cmd"),
+                ([r_t1, {**r_goal, "deps": []}], "dropped must dep"),
+                ([r_t1, {**r_t3, "deps": ["t1"], "must": True}, r_goal], "new must row")):
+            ans_ms = _ask(Door(_op_attempt(rd_ms)), {"verb": "plan.set", "plan": bad_m})
+            check(refused(ans_ms, "E_MUST") and not contract_mod.has_plan(rd_ms),
+                  f"C2 plan.set refuses {why_lbl} as E_MUST: {_brief(ans_ms)}")
+        # E_APPEND_ONLY on a non-must task (t2) that holds a provenanced green review
+        cand_t2 = "b" * 40
+        rev_t2 = os.path.join(rd_ps, "attempts", "rev-t2")
+        os.makedirs(rev_t2, exist_ok=True)
+        json.dump({"id": "rev-t2", "seat": "r", "grants": [], "ref": "candidate/t2", "task": "t2",
+                   "prog": prog_ps, "seats": ["r"], "review_turn": True, "candidate": cand_t2},
+                  open(os.path.join(rev_t2, "attempt.json"), "w", encoding="utf-8"))
+        json.dump({"rc": 0, "cost": 0.01}, open(os.path.join(rev_t2, "supervisor.json"), "w", encoding="utf-8"))
+        json.dump([{"file": "report.json", "body": json.dumps({"verdict": "green", "reason": "ok"})}],
+                  open(os.path.join(rev_t2, "collected.json"), "w", encoding="utf-8"))
+        os.makedirs(os.path.join(rd_ps, "reviews"), exist_ok=True)
+        json.dump({"attempt": "rev-t2", "candidate": cand_t2, "provenance": "adapter",
+                   "run": "c2-plan", "seat": "r", "task": "t2", "verdict": "green"},
+                  open(os.path.join(rd_ps, "reviews", "t2-001.json"), "w", encoding="utf-8"))
+        check(review_mod.gate_for_row(os.path.join(rd_ps, "parent"), "t2") is None,
+              "C2 t2 holds a verified green review")
+        r_t2_pre = {**r_t2, "id": "t2pre", "control": "c2ctl"}
+        for bad_ap, why_lbl in (
+                ([r_ctl, r_t1, {**r_t3, "deps": ["t1"]}, r_t4, {**r_goal, "deps": ["t1", "t3", "t4"]}], "dropped green task"),
+                ([r_ctl, r_t1, {**r_t2, "cmd": "python3 -m py_compile src/mod.py"}, r_t3, r_t4, plan_v3[-1]], "modified green row"),
+                ([{**r_ctl, "cmd": "python3 -m py_compile src/mod.py"}, r_t1, r_t2, r_t3, r_t4, plan_v3[-1]], "modified control row"),
+                ([r_t1, r_t2, r_ctl, r_t3, r_t4, plan_v3[-1]], "reordered green/control rows"),
+                ([r_ctl, r_t1, r_t2_pre, r_t2, r_t3, r_t4, plan_v3[-1]], "prepended row in green task")):
+            ans_ap = _ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": bad_ap})
+            check(refused(ans_ap, "E_APPEND_ONLY") and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 3,
+                  f"C2 plan.set refuses {why_lbl} as E_APPEND_ONLY: {_brief(ans_ap)}")
+        r_t2_post = {**r_t2, "id": "t2post", "cmd": "python3 -m py_compile src/d.py"}
+        plan_v4 = [r_ctl, r_t1, r_t2, r_t2_post, r_t3, r_t4, plan_v3[-1]]
+        check(ran(_ask(Door(_op_attempt(rd_ps)), {"verb": "plan.set", "plan": plan_v4}), "plan.set: v0004")
+              and contract_mod.verify_plan_chain(prog_ps, rd_ps)[0] == 4,
+              "C2 plan.set allows appending a check row after existing rows of a green-reviewed task")
+
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
         d = Door(_op_attempt(rd))
@@ -2689,6 +2822,45 @@ def first_level():
         check(out_json(os.path.join(rd5, "attempts", op_aid5), "door.json")["sock"] is True
               and not [e for e in run_mod.read_events(rd5) if e["kind"] == EVENT_KIND],
               "FL5 the door was up in that turn, and nothing was asked of it")
+
+        # FL7 plan.set through the operator's real bwrap jail: refused lint leaves no
+        # plan directory; allowed plan lands hash-chained v0001 and reaches task_states
+        rd7, _, _ = spawn_mod._world(home, "flplan", {"src/a.py": "v=1\n"})
+        runs.append(rd7)
+        _seed(rd7, prog, "flplan")
+        p7_bad = {"plan": [{"id": "t1", "cmd": "true"}]}
+        p7_ok = {"plan": [
+            {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+             "seat": "w", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py", "must": True},
+            {"id": "t2", "stage": "s", "desc": "follow-up check", "kind": "run",
+             "seat": "w", "reviewer": "r", "deps": ["t1"], "cmd": "python3 -m py_compile src/a.py"},
+            {"id": "goal", "stage": "s", "desc": "close the owner goal", "kind": "run",
+             "seat": "w", "reviewer": "r", "deps": ["t1", "t2"], "cmd": "python3 -m py_compile src/a.py",
+             "must": True},
+        ]}
+        stubop(TURN % (
+            f"open('/tmp/pbad.json', 'w').write({json.dumps(json.dumps(p7_bad))})\n"
+            f"open('/tmp/pok.json', 'w').write({json.dumps(json.dumps(p7_ok))})\n"
+            'out["bad"] = ctl("plan.set", "--json", "/tmp/pbad.json")\n'
+            'out["ok"] = ctl("plan.set", "--json", "/tmp/pok.json")\n'
+            'out["rep"] = ctl("reply", "task=t2", "note=planned from jail")'
+        ))
+        n0_7 = len(reach_mod.logged(LABEL))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc7 = run_mod.cmd_operate("flplan", 90)
+        op_aid7 = [r for r in run_mod.read_ledger(rd7) if r[1] == OP_SEAT][-1][0]
+        doc7 = out_json(os.path.join(rd7, "attempts", op_aid7), "door.json")
+        check(rc7 == 0 and doc7["bad"]["_rc"] == 1 and doc7["bad"]["code"] == "E_LINT"
+              and doc7["ok"]["_rc"] == 0 and doc7["ok"]["code"] == "OK"
+              and doc7["rep"]["_rc"] == 0 and doc7["rep"]["code"] == "OK",
+              f"FL7 plan.set in jail refuses invalid plan as E_LINT and lands valid v0001: {doc7}")
+        ver7, _, _ = contract_mod.verify_plan_chain(prog, rd7)
+        check(ver7 == 1 and {t["task"] for t in run_mod.task_states(prog, rd7)} == {"t1", "t2", "goal"}
+              and os.path.isfile(os.path.join(rd7, "pending-notes", "t2.md"))
+              and len(reach_mod.logged(LABEL)[n0_7:]) == 3,
+              f"FL7 chained plan v0001 verifies and drives task_states and reply: ver={ver7}")
+        r7 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+        check(r7.returncode == 0, f"FL7 the call-log chain verifies: {r7.stderr[:120]}")
     finally:
         # what a mutant leaves behind is this suite's own and no other process's: a door its
         # close never took away (as spawn's first level does for the environment door's)
