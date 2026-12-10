@@ -5454,6 +5454,15 @@ NEUTERS = [
      '            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \\\n'
      '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "ctypes":\n',
      '            elif False:\n'),
+    # scanner-2 item 7 (M2-F33 shape 5): the shell reads `\git` and `g"i"t` as the
+    # word git; each undo is its own row so each row's arm case is the one written
+    # for it (the arm also holds that a quoted non-command word stays no command)
+    ("SP-git-shell-backslash-word", SP,
+     '    cmd = re.sub(r"\\\\([A-Za-z0-9_])", r"\\1", cmd)\n',
+     '    cmd = cmd\n'),
+    ("SP-git-shell-midword-quote", SP,
+     '    cmd = re.sub(r"(?<=[A-Za-z0-9_])[\\"\'](?=[A-Za-z0-9_])", "", cmd)\n',
+     '    cmd = cmd\n'),
     # the literal half of mount_refusal (beside EN-mount-resolved): a link
     # whose own path is refused and whose target is allowed (arm V20h)
     ("EN-mount-literal", EN,

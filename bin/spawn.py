@@ -3655,7 +3655,11 @@ SHELL_WRAPPERS = ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "tasks
 
 def _shell_runs_git(cmd):
     """Whether a shell command string names git as a command word, even behind
-    VAR=val prefixes, shell keywords, builtins or wrapper utilities (M2-F25)."""
+    VAR=val prefixes, shell keywords, builtins or wrapper utilities (M2-F25), a
+    backslash before a word character (`\\git`) or a quote inside a word (`g"i"t`),
+    which the shell reads as one word before it splits them (M2-F33 shape 5)."""
+    cmd = re.sub(r"\\([A-Za-z0-9_])", r"\1", cmd)
+    cmd = re.sub(r"(?<=[A-Za-z0-9_])[\"'](?=[A-Za-z0-9_])", "", cmd)
     for chunk in re.split(r"[;&|()`\n{}]+", cmd):
         toks = [w.strip("\"'") for w in chunk.split() if w.strip("\"'")]
         while toks:
@@ -6461,7 +6465,19 @@ def selftest():
                 "chroot /r git status",
                 "env -S 'git status'",
                 "env -C /w/repo git status",
-            )), "G-git4 _shell_runs_git catches keywords, new wrappers and env flags")
+                # scanner-2 item 7 (M2-F33 shape 5): the shell reads a backslash
+                # before a word character and a quote inside a word as one word,
+                # then splits; the scan must undo them the same way, and must not
+                # turn a quoted non-command word into a command (the two disagree
+                # by construction)
+                "\\git -C /w/repo status",
+                "g\"i\"t -C /w/repo status",
+                "g'i't status",
+                "\\g\\i\\t status",
+            )) and not _shell_runs_git("echo 'git'")
+                and not _shell_runs_git("echo \\git"),
+                "G-git4 _shell_runs_git catches keywords, new wrappers, env flags "
+                "and quote-spliced words")
             check(all(git_calls_outside(
                 f"import subprocess\ndef f(repo):\n    subprocess.run({argv!r})\n", set(), ())
                 for argv in (
