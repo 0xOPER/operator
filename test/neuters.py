@@ -5598,7 +5598,7 @@ NEUTERS = [
      '        if old_r is not None and row.get("reviewer") != old_r.get("reviewer"):',
      '        if False:'),
     ("CD-plan-reviewer-law", CD,
-     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))',
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
      '        why_rev = None'),
     ("CD-plan-chain-write", CD,
      '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
