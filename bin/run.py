@@ -573,6 +573,75 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
     return f"{verb} {seat}: {usd} of {ceiling} usd allocated (inside the signed ceiling)"
 
 
+CLAIM_FILE = "evidence-claims.jsonl"    # <run>/evidence-claims.jsonl: manager-attached claims,
+                                        # always unverified, carrying the manager seat's name
+
+
+def claim_rows(rd, task=None):
+    """The manager's attached evidence claims on the run, oldest first, each a dict
+    (task, note, by, verified=False, label='unverified', ts, receipt). A file or
+    line that does not read as an unverified claim is Void, never dropped."""
+    p = os.path.join(rd, CLAIM_FILE)
+    if os.path.islink(p):
+        raise Void(f"{CLAIM_FILE} is a link; inspect {p} by hand")
+    if not os.path.isfile(p):
+        return []
+    out = []
+    with open(p, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            try:
+                d = json.loads(line)
+            except ValueError as e:
+                raise Void(f"{CLAIM_FILE} line {n} is not JSON ({e}); inspect {p} by hand")
+            if (not isinstance(d, dict)
+                    or not all(isinstance(d.get(k), str) and d[k]
+                               for k in ("task", "note", "by", "ts", "receipt"))
+                    or d.get("verified") is not False
+                    or d.get("label") != "unverified"):
+                raise Void(f"{CLAIM_FILE} line {n} is not an unverified claim row; inspect {p} by hand")
+            if task is None or d["task"] == task:
+                out.append({"task": d["task"], "note": d["note"], "by": d["by"],
+                            "verified": False, "label": "unverified",
+                            "ts": d["ts"], "receipt": d["receipt"]})
+    return out
+
+
+def note_claim(rd, task, note, receipt, actor="op"):
+    """Writes one manager-attached claim after the call log accepted its row,
+    carrying the manager's name (by), verified=False and label='unverified'."""
+    p = os.path.join(rd, CLAIM_FILE)
+    if os.path.islink(p):
+        raise Void(f"{CLAIM_FILE} is a link; inspect {p} by hand")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rec = {"task": task, "note": note[:2000], "by": actor,
+           "verified": False, "label": "unverified",
+           "ts": ts, "receipt": receipt or "-"}
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=True, sort_keys=True) + "\n")
+    log_event(rd, "evidence-claim", task=task, by=actor, verified=False,
+              label="unverified", receipt=receipt or "-")
+    return rec
+
+
+def evidence_claim(rd, run_name, verb, task, note, prog):
+    """`evidence.attach` (ruling 3): validate an operator-supplied evidence claim on
+    one contract task. The claim is stored unverified with the manager's name on it;
+    it alters no contract row, satisfies no check or verdict, and earns no label."""
+    if verb != "evidence.attach":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+    except (contract_mod.Finding, contract_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
+    if not contract_mod.task_rows_for(ct, task):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    if not isinstance(note, str) or not note.strip():
+        return _op_refusal("E_ARG", f"REFUSED {verb}: note is missing: attach the claim text")
+    return f"{verb} {task}: unverified claim ready"
+
+
 # --- task states (computed, never stored) ----------------------------------------------
 
 
@@ -2244,11 +2313,15 @@ def _drive(prog, run_name, rd, tasks, adapters):
             arm_h = rdoc_now.get("arm_hash") or "-"
             ok_c, receipts_c, summary_c = _gate(prog, parent, cand_sha, pin_sha, arm_h, task,
                                                 rd, rdoc_now)
+            cdoc_out = {"ok": ok_c, "candidate": cand_sha, "pin": pin_sha,
+                        "arm": arm_h, "receipts": receipts_c,
+                        "summary": summary_c}
+            c_claims = claim_rows(rd, task)
+            if c_claims:
+                cdoc_out["unverified_claims"] = c_claims
             with open(os.path.join(adir, "contract.json"), "w",
                       encoding="utf-8") as f:
-                json.dump({"ok": ok_c, "candidate": cand_sha, "pin": pin_sha,
-                           "arm": arm_h, "receipts": receipts_c,
-                           "summary": summary_c}, f, ensure_ascii=True, indent=1)
+                json.dump(cdoc_out, f, ensure_ascii=True, indent=1)
             log_event(rd, "contract", attempt=aid, task=task, ok=ok_c,
                       summary=summary_c[:200])
             if not ok_c:
@@ -2506,6 +2579,10 @@ def _mix_line(mix):
     line = _ct_mod.format_mix(mix)
     if mix.get("reviewed_only_only"):
         line += "; closes on reviewed-only evidence only"
+    if mix.get("unverified_claims"):
+        n_cl = mix["unverified_claims"]
+        who_cl = ", ".join(mix.get("claims_by") or ("op",))
+        line += f"; {n_cl} unverified claim" + ("" if n_cl == 1 else "s") + f" by {who_cl}"
     return line
 
 
@@ -2561,6 +2638,7 @@ def cmd_next(prog, run_name, as_json):
     if _ct_mod.has_plan(rd):
         ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(load_run(rd)))
     signed = None
+    all_claims = claim_rows(rd)
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
         # it ran, by its rows' shape until then; a ruling row of a task that passed
@@ -2570,6 +2648,11 @@ def cmd_next(prog, run_name, as_json):
         if passed and signed is None and any(r["kind"] == "ruling" for r in _ct_mod.task_rows_for(ct, t["task"])):
             signed, _unverified = _signed_rows(prog, run_name, rd)
         t["evidence"] = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
+        t_claims = [c for c in all_claims if c["task"] == t["task"]]
+        if t_claims:
+            t["evidence"]["unverified_claims"] = len(t_claims)
+            t["evidence"]["claims_by"] = sorted({c["by"] for c in t_claims})
+            t["unverified_claims"] = t_claims
     if closed_for_done(tasks):
         n_skipped = sum(1 for t in tasks if t["state"] == "skipped")
         action, reason = "done", ("every task passed" if not n_skipped else
@@ -3151,6 +3234,7 @@ def cmd_report(prog, run_name, as_json):
             # is verified here, once per report, and what does not verify is dropped
             closure = _ct_mod.closure_why(prog, rd)
             signed, unverified = _signed_rows(prog, run_name, rd)
+            attached_claims = claim_rows(rd)
             for t in ts:
                 # what the results earned, read from the engine's own receipts; a task
                 # that passed counts by its receipts alone (contract.task_mix)
@@ -3196,6 +3280,11 @@ def cmd_report(prog, run_name, as_json):
                 done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
                 done_mix["environment_receipts"] = 0
                 done_mix["not_counted"] = closure
+            for t in ts:
+                t_cl = [c for c in attached_claims if c["task"] == t["task"]]
+                if t_cl:
+                    task_mixes[t["task"]]["unverified_claims"] = len(t_cl)
+                    task_mixes[t["task"]]["claims_by"] = sorted({c["by"] for c in t_cl})
             known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
                          "expect_base_fail": 0, "control": 0}
@@ -3249,6 +3338,8 @@ def cmd_report(prog, run_name, as_json):
                 doc["holds"] = holds
                 doc["skipped"] = [h for h in holds if h["state"] == "skipped"]
                 doc["deferred"] = [h for h in holds if h["state"] == "deferred"]
+            if attached_claims:
+                doc["evidence_claims"] = attached_claims
             unlogged_verbs = [
                 {"attempt": e.get("attempt"), "verb": e.get("verb"), "void": e.get("void")}
                 for e in read_events(rd)
@@ -3268,6 +3359,9 @@ def cmd_report(prog, run_name, as_json):
                    if unlogged_verbs else "")
                 + (f"; skipped {len(doc.get('skipped') or [])} with a reason (the run closes on them)"
                    if doc.get("skipped") else "")
+                + (f"; unverified_claims={len(attached_claims)} "
+                   f"(by {', '.join(sorted({c['by'] for c in attached_claims}))})"
+                   if attached_claims else "")
                 + (f"; not counted: {closure}" if closure else ""))
         except (_ct_mod.Finding, _ct_mod.Void) as e:
             # a refused contract is not "none yet" (the M3 review's F6): the digest
@@ -3299,6 +3393,10 @@ def cmd_report(prog, run_name, as_json):
             for hv in doc.get("holds") or []:
                 print(f"  {hv['state']}: {hv['task']} -- {hv['reason']} "
                       f"({hv['actor']}, {hv['ts']}, receipt {hv['receipt']})")
+            for cv in doc.get("evidence_claims") or []:
+                flat_n = " / ".join(ln.strip() for ln in cv["note"].splitlines() if ln.strip())
+                print(f"  claim (unverified, by {cv['by']}): {cv['task']} -- {flat_n[:200]} "
+                      f"({cv['ts']}, receipt {cv['receipt']})")
             for uv in doc.get("unlogged_verbs") or []:
                 print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"
                       + (f" ({uv['void']})" if uv.get("void") else ""))

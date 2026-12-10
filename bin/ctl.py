@@ -84,7 +84,7 @@ ALL_VERBS = (
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
 NOT_BUILT = (
-    "env.run", "review.request", "evidence.attach", "escalate.owner",
+    "env.run", "review.request", "escalate.owner",
 )
 
 # The plan's abuse table, "New surfaces the manager creates" (section 3), as arms:
@@ -859,6 +859,47 @@ def _log_hold(rd, run_name, verb, task, reason):
         os.unlink(ansfile)
 
 
+def _ctl_evidence_attach(rd, run_name, act, prog):
+    """`evidence.attach` (ruling 3): store an operator-supplied evidence claim with the
+    manager's name on it, always unverified, altering no label (contract.py label_of)."""
+    res = run_mod.evidence_claim(rd, run_name, "evidence.attach", act["task"], act["note"], prog)
+    if not (isinstance(res, str) and res.startswith("evidence.attach ")):
+        return res
+    receipt = _log_claim(rd, run_name, act["task"], act["note"])
+    if receipt is None:
+        return run_mod._op_refusal(
+            "E_UNLOGGED", "REFUSED evidence.attach: the call log refused the row; the claim is not attached")
+    try:
+        run_mod.note_claim(rd, act["task"], act["note"], receipt, actor=OP_SEAT)
+    except (run_mod.Void, OSError) as e:
+        return run_mod._op_refusal("E_VOID", f"REFUSED evidence.attach: VOID {run_mod.CLAIM_FILE} can't be written ({e})")
+    return f"evidence.attach {act['task']}: unverified claim recorded (by {OP_SEAT}, receipt {receipt})"
+
+
+def _log_claim(rd, run_name, task, note):
+    """The claim's own call-log row (label ctl, task and unverified status as keys), or
+    None when the log refused it."""
+    keys = [("run", run_name), ("seat", OP_SEAT), ("task", _key(task)),
+            ("verb", "evidence.attach"), ("label", "unverified")]
+    fd, ansfile = tempfile.mkstemp(prefix="ctlclaim.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(json.dumps({"verb": "evidence.attach", "task": task, "by": OP_SEAT,
+                                "verified": False, "label": "unverified", "note": note},
+                               sort_keys=True).encode("utf-8"))
+        argv = [os.path.join(ROOT, "bin", "call-log.sh"), "record", LABEL]
+        for k, v in keys:
+            argv += ["--key", f"{k}={v}"]
+        argv += ["--", "cat", ansfile]
+        try:
+            r = env_mod.sh(argv)
+        except OSError:
+            return None
+        return r.stdout.strip() or None
+    finally:
+        os.unlink(ansfile)
+
+
 VERBS = {
     "plan.set": Verb(
         "plan.set", {"plan": Arg("plan")},
@@ -911,6 +952,14 @@ VERBS = {
         never="raise a ceiling: a raise refuses with E_CEILING naming the ceiling, and a ceiling "
               "that does not exist is named, never invented",
         call=_ctl_rebudget),
+    "evidence.attach": Verb(
+        "evidence.attach", {"task": Arg("id"), "note": Arg("text", 2000, nonempty=True, multiline=True)},
+        bound="one task of the run's contract and a claim note of at most 2000 characters; stored under "
+              "the manager seat's name as unverified and shown as unverified in the receipts, the pack and "
+              "the report, altering no label (contract.py label_of)",
+        never="label or upgrade evidence, forge sealed, or satisfy a machine check or review gate: a request "
+              "that names label is E_LABEL, and a claim counts under no label in the evidence mix",
+        call=_ctl_evidence_attach),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
@@ -979,6 +1028,7 @@ CODES = {
                 "the engine derives labels from receipts",
                 "door rows carry no oracle, oracle_from, evidence or kind = 'ruling' (reading author-reachable, "
                 "measured by twins); evidence.attach stores an unverified claim; no verb sets or upgrades a label",
+                "omit label on evidence.attach (claims are stored unverified under the manager's seat name), "
                 "omit label, evidence, oracle and oracle_from on new rows (keep signed rows' values unchanged), "
                 "and ask human questions via operator ctl escalate.owner rather than kind = 'ruling'"),
     "E_CEILING": ("every allocation, dispatch and row timeout stays inside the signed ceilings",
@@ -2866,6 +2916,126 @@ def selftest():
         check(refused(ans, "E_CEILING") and "no max_parallel" in ans["result"]
               and "does not exist yet" in ans["result"],
               f"C6 spawn with no max_parallel names the ceiling it lacks: {_brief(ans)}")
+
+        # C7 evidence.attach (ruling 3): stored with the manager's name on it and shown as
+        # unverified everywhere evidence is shown (the receipts, the reviewer's pack, the
+        # report); no verb labels it (E_LABEL) and M3's label law (contract.py label_of) is
+        # untouched -- the two runs disagree by construction on evidence.attach alone
+        def _seed_c7(run_n):
+            rd_7, _, _ = spawn_mod._world(home, run_n, {"src/a.py": "v=1\n"})
+            _fixture_run(prog, run_n)
+            adir_7 = spawn_mod.build_attempt(rd_7, "w", ["src/**"], "integration/R",
+                                             "w-c7", "t1", prog, ["w", "r", OP_SEAT])
+            with open(os.path.join(adir_7, "repo", "src", "a.py"), "w", encoding="utf-8") as f:
+                f.write("v=2\n")
+            spawn_mod._seal_room(adir_7)
+            spawn_mod.import_gate(adir_7)
+            spawn_mod.candidate(adir_7, "t1")
+            with open(os.path.join(adir_7, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(adir_7, "contract.json"), "w", encoding="utf-8") as f:
+                json.dump({"ok": True, "receipts": [
+                    {"id": "t1", "kind": "run", "evidence": "author-reachable", "rc": 0, "call_id": "c-c7"}
+                ]}, f)
+            with open(os.path.join(rd_7, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write("w-c7\tw\tt1\t0.0100\tsettled\t2026-12-10T00:00:00Z\n")
+            return rd_7, adir_7
+
+        rd_c7, adir_c7 = _seed_c7("c7-claim")
+        rd_c7p, adir_c7p = _seed_c7("c7-plain")
+        ans_c7 = _ask(Door(_op_attempt(rd_c7)),
+                      {"verb": "evidence.attach", "task": "t1", "note": "soak numbers\n\tp99=12ms"})
+        cl_c7 = run_mod.claim_rows(rd_c7)
+        check(ran(ans_c7, f"evidence.attach t1: unverified claim recorded (by {OP_SEAT}, receipt ")
+              and len(cl_c7) == 1 and cl_c7[0]["task"] == "t1" and cl_c7[0]["by"] == OP_SEAT
+              and cl_c7[0]["verified"] is False and cl_c7[0]["label"] == "unverified"
+              and cl_c7[0]["note"] == "soak numbers\n\tp99=12ms"
+              and cl_c7[0]["receipt"] in ans_c7["result"]
+              and run_mod.claim_rows(rd_c7p) == []
+              and any(r["verb"] == "evidence.attach" and r.get("label") == "unverified"
+                      and r["run"] == "c7-claim" for r in rows()),
+              f"C7 evidence.attach stores unverified claim with manager's name and receipt: {_brief(ans_c7)} {cl_c7}")
+        # refusal twins: label key is E_LABEL; unknown task, missing/blank/overlong/control note are E_ARG
+        for bad_c7, code_c7, ndl_c7 in (
+                ({"verb": "evidence.attach", "task": "t1", "note": "sealed!", "label": "sealed"},
+                 "E_LABEL", "no verb sets one"),
+                ({"verb": "evidence.attach", "task": "nosuch", "note": "ok"}, "E_ARG", "no row of the contract"),
+                ({"verb": "evidence.attach", "task": "t1"}, "E_ARG", "note is missing"),
+                ({"verb": "evidence.attach", "task": "t1", "note": "   "}, "E_ARG", "must say something"),
+                ({"verb": "evidence.attach", "task": "t1", "note": "x" * 2001}, "E_ARG", "2001"),
+                ({"verb": "evidence.attach", "task": "t1", "note": "bad\x1b"}, "E_ARG", "control or format")):
+            ans_b7 = _ask(Door(_op_attempt(rd_c7)), bad_c7)
+            check(refused(ans_b7, code_c7) and ndl_c7 in ans_b7["result"]
+                  and len(run_mod.claim_rows(rd_c7)) == 1,
+                  f"C7 evidence.attach refuses {ndl_c7} as {code_c7} without writing a claim: {_brief(ans_b7)}")
+        # compare whole answers across report, next (receipts) and reviewer's pack between c7-claim and c7-plain
+        rep_c7_j, rep_c7_t = io.StringIO(), io.StringIO()
+        rep_c7p_j, rep_c7p_t = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(rep_c7_j):
+            run_mod.cmd_report(prog, "c7-claim", True)
+        with contextlib.redirect_stdout(rep_c7_t):
+            run_mod.cmd_report(prog, "c7-claim", False)
+        with contextlib.redirect_stdout(rep_c7p_j):
+            run_mod.cmd_report(prog, "c7-plain", True)
+        with contextlib.redirect_stdout(rep_c7p_t):
+            run_mod.cmd_report(prog, "c7-plain", False)
+        doc_c7, doc_c7p = json.loads(rep_c7_j.getvalue()), json.loads(rep_c7p_j.getvalue())
+        check(doc_c7["evidence"] == doc_c7p["evidence"]
+              and doc_c7["effective_evidence"] == doc_c7p["effective_evidence"]
+              and doc_c7["done"] == doc_c7p["done"]
+              and doc_c7["evidence"]["sealed"] == 0 and doc_c7["effective_evidence"]["sealed"] == 0
+              and doc_c7["done"]["sealed"] == 0
+              and doc_c7.get("evidence_claims") == cl_c7 and "evidence_claims" not in doc_c7p
+              and doc_c7["task_evidence"]["t1"] == {
+                  **doc_c7p["task_evidence"]["t1"], "unverified_claims": 1, "claims_by": [OP_SEAT]}
+              and doc_c7["task_evidence"]["goal"] == doc_c7p["task_evidence"]["goal"]
+              and f"unverified_claims=1 (by {OP_SEAT})" in doc_c7["claims"]
+              and "unverified_claims" not in doc_c7p["claims"]
+              and f"1 unverified claim by {OP_SEAT}" in rep_c7_t.getvalue()
+              and f"claim (unverified, by {OP_SEAT}): t1 -- soak numbers / p99=12ms" in rep_c7_t.getvalue()
+              and "unverified claim" not in rep_c7p_t.getvalue(),
+              f"C7 report shows manager claim as unverified and leaves label counts untouched: {doc_c7}")
+        nxt_c7_j, nxt_c7_t, nxt_c7p_j = io.StringIO(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(nxt_c7_j):
+            run_mod.cmd_next(prog, "c7-claim", True)
+        with contextlib.redirect_stdout(nxt_c7_t):
+            run_mod.cmd_next(prog, "c7-claim", False)
+        with contextlib.redirect_stdout(nxt_c7p_j):
+            run_mod.cmd_next(prog, "c7-plain", True)
+        ndoc_c7, ndoc_c7p = json.loads(nxt_c7_j.getvalue()), json.loads(nxt_c7p_j.getvalue())
+        nt_c7 = {t["task"]: t for t in ndoc_c7["tasks"]}
+        nt_c7p = {t["task"]: t for t in ndoc_c7p["tasks"]}
+        check(nt_c7["t1"]["evidence"] == {
+                  **nt_c7p["t1"]["evidence"], "unverified_claims": 1, "claims_by": [OP_SEAT]}
+              and nt_c7["t1"].get("unverified_claims") == cl_c7
+              and "unverified_claims" not in nt_c7p["t1"]
+              and f"1 unverified claim by {OP_SEAT}" in nxt_c7_t.getvalue(),
+              f"C7 cmd_next receipts line shows unverified claim by {OP_SEAT} without changing earned labels: {nt_c7['t1']}")
+        pack_c7 = open(review_mod.pack(adir_c7), encoding="utf-8").read()
+        pack_c7p = open(review_mod.pack(adir_c7p), encoding="utf-8").read()
+        check(f"- manager claims: 1 unverified (by {OP_SEAT}; claim only, never a check receipt or sealed label)" in pack_c7
+              and "## manager-attached claims (unverified; claim only, never a verified receipt or sealed label)" in pack_c7
+              and f"unverified claim by {OP_SEAT}" in pack_c7 and "verified=false, label=unverified" in pack_c7
+              and "soak numbers" in pack_c7
+              and f"- claim [unverified, by={OP_SEAT}]: unverified call={cl_c7[0]['receipt']}" in pack_c7
+              and "manager-attached claims" not in pack_c7p and "- claim [unverified" not in pack_c7p,
+              f"C7 reviewer pack and contract receipts show manager claim as unverified: {pack_c7[-300:]!r}")
+        # a forged verified=true or sealed claim record fails closed across claim_rows, report and pack
+        rd_c7_bad, adir_c7_bad = _seed_c7("c7-bad")
+        with open(os.path.join(rd_c7_bad, run_mod.CLAIM_FILE), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"task": "t1", "note": "forged", "by": OP_SEAT,
+                                "verified": True, "label": "sealed",
+                                "ts": "2026-12-10T00:00:00Z", "receipt": "c1"}) + "\n")
+        rep_bad_j = io.StringIO()
+        with contextlib.redirect_stdout(rep_bad_j):
+            rc_bad7 = run_mod.cmd_report(prog, "c7-bad", True)
+        pack_bad_ok = False
+        try:
+            review_mod.pack(adir_c7_bad)
+        except review_mod.Refused:
+            pack_bad_ok = True
+        check(rc_bad7 == 1 and json.loads(rep_bad_j.getvalue()).get("digest") == "refused" and pack_bad_ok,
+              f"C7 a claim record that pretends verified=true or label=sealed fails closed: rc={rc_bad7}")
 
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
