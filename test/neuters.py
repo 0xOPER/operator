@@ -5763,3 +5763,26 @@ NEUTERS += [
      '            attached_claims = claim_rows(rd)',
      '            attached_claims = []', CDS),
 ]
+
+# Turn 3, verb 2: review.request (M4 C1b): reviewer seat, shell-prefix and cross-family
+# review law, contract-first green machine gate, and red-verdict re-sampling protection.
+NEUTERS += [
+    ("CD-review-noseat", RN,
+     '    if rseat is None:\n'
+     '        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn\'t on the team")',
+     '    if False:\n'
+     '        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn\'t on the team")', CDS),
+    ("CD-review-shell", RN,
+     '            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES\n'
+     '                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):',
+     '            if False:', CDS),
+    ("CD-review-family", RN,
+     '            if "same-family-review" not in waivers:',
+     '            if False:', CDS),
+    ("CD-review-contract-red", RN,
+     '                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
+     '                if False:', CDS),
+    ("CD-review-red", RN,
+     '            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):',
+     '            if False:', CDS),
+]
