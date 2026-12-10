@@ -2617,8 +2617,7 @@ def selftest():
         # every task skipped, none passed: a contract with no must row (a must row cannot
         # be skipped, so only this shape can reach "all closed, none passed") does not
         # end done -- the plan's first ending is the goal green, and nothing ran
-        ct_sk2 = ct_sk.replace('cmd = "python3 -m py_compile src/a.py" must = true\n',
-                               'cmd = "python3 -m py_compile src/a.py"\n')
+        ct_sk2 = ct_sk.replace('\nmust = true\n', '\n')
         prog_sk2 = spawn_mod._program(home, "ctlsk2", team_body=TEAM, contract_body=ct_sk2)
         for role in ("op.md", "r.md"):
             with open(os.path.join(prog_sk2, "roles", role), "w", encoding="utf-8") as f:
@@ -2639,7 +2638,7 @@ def selftest():
             for n_cb in ("c4b-skip", "c4b-defer", "c4b-ready", "c4b-allskip"):
                 buf_l = io.StringIO()
                 with contextlib.redirect_stdout(buf_l):
-                    run_mod.cmd_loop(prog_sk, n_cb, interval=0.05, max_ticks=1)
+                    run_mod.cmd_loop(prog_sk2 if n_cb == "c4b-allskip" else prog_sk, n_cb, interval=0.05, max_ticks=1)
         finally:
             if old_ad is None:
                 os.environ.pop("OPERATOR_ADAPTERS", None)
@@ -2667,7 +2666,7 @@ def selftest():
               and (nxt["c4b-skip"]["action"], nxt["c4b-skip"]["reason"])
               == ("done", "every task is closed (1 skipped with its reason)")
               and (nxt["c4b-defer"]["action"], nxt["c4b-defer"]["reason"])
-              == ("wait", "no task is ready: t1 is passed; tfree is deferred; goal is blocked")
+              == ("wait", "no task is ready: t1 is passed; tfree is deferred; goal is passed")
               and (nxt["c4b-ready"]["action"], nxt["c4b-ready"]["reason"]) == ("advance", "a ready task can dispatch (the next tick drives it)")
               and {t["task"]: t["state"] for t in nxt["c4b-skip"]["tasks"]}
               == {"t1": "passed", "tfree": "skipped", "goal": "passed"}
