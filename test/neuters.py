@@ -1574,7 +1574,7 @@ NEUTERS = [
      '        if False:\n'
      '            streak = int(r.get("op_fail_streak") or 0) + 1'),
     ("RN-done-state", RN,
-     '    if tasks_after and all(t["state"] == "passed" for t in tasks_after):',
+     '    if tasks_after and closed_for_done(tasks_after):',
      '    if False:', "bin/run.py --first-level"),
     ("SP-bats-budget", SP,
      '        if b_items:\n'
