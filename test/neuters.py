@@ -5738,3 +5738,28 @@ NEUTERS += [
      '        pair_new = old_r is not None and row["seat"] != old_r["seat"]',
      '        pair_new = True', CDS),
 ]
+
+# Turn 3, verb 1: evidence.attach (M4 C1b, ruling 3): stored under the manager's name,
+# always unverified, and shown as unverified across receipts (cmd_next), pack, and report.
+NEUTERS += [
+    ("CD-claim-task", RN,
+     '    if not contract_mod.task_rows_for(ct, task):\n'
+     '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
+     '    if not isinstance(note, str)',
+     '    if False:\n'
+     '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
+     '    if not isinstance(note, str)', CDS),
+    ("CD-claim-unverified", RN,
+     '                    or d.get("verified") is not False\n'
+     '                    or d.get("label") != "unverified"):',
+     '                    or False):', CDS),
+    ("CD-claim-next", RN,
+     '    all_claims = claim_rows(rd)',
+     '    all_claims = []', CDS),
+    ("CD-claim-pack", RV,
+     '        claims_pk = _run_cl.claim_rows(rd, task)',
+     '        claims_pk = []', CDS),
+    ("CD-claim-report", RN,
+     '            attached_claims = claim_rows(rd)',
+     '            attached_claims = []', CDS),
+]
