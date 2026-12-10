@@ -38,6 +38,7 @@ import math
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -766,6 +768,191 @@ def request_review(rd, run_name, verb, task, prog):
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
+_UF_TAG_RE = re.compile(r"</?\s*uf-[0-9a-f]*", re.I)
+
+
+def _sanitize_owner_text(text):
+    """Strip control/format characters (keeping LF and TAB) and neutralise any
+    untrusted or uf-* fence tags inside manager-authored text before fencing."""
+    cleaned = "".join(
+        ch for ch in str(text)
+        if ch in ("\n", "\t") or (ord(ch) >= 32 and unicodedata.category(ch) not in ("Cc", "Cf"))
+    )
+    cleaned = spawn_mod.MARKER_RE.sub("<ESC-untrusted-ESC>", cleaned)
+    cleaned = _RESIDUAL_TAG_RE.sub("<ESC-untrusted-ESC>", cleaned)
+    return _UF_TAG_RE.sub("<ESC-untrusted-ESC>", cleaned)
+
+
+def _pick_owner_delim(text):
+    """A random uf-<6hex> delimiter provably absent from `text`."""
+    for _ in range(64):
+        d = f"uf-{secrets.token_hex(3)}"
+        if d not in text:
+            return d
+    raise Void("escalate.owner: no free fence delimiter in 64 draws")
+
+
+def _clean_ev_one_line(text, cap=240):
+    one = str(text).replace("\n", " ").replace("\t", " ")[:cap]
+    return _sanitize_owner_text(one).strip()
+
+
+def _owner_evidence_lines(prog, run_name, rd, ct):
+    """The engine's own ground-truth evidence block for an owner escalation:
+    computed from run.json, ledger.tsv, task_states, contract receipts, verified
+    human rulings, reviews/, skips.tsv and evidence-claims.jsonl -- never from
+    the manager's prose."""
+    import review as review_mod
+    try:
+        rstate = load_run(rd).get("state", "?")
+    except (Refused, Void):
+        rstate = "?"
+    lrows = read_ledger(rd)
+    usd_settled = sum(float(r[3]) for r in lrows if r[4] == "settled")
+    lines = [
+        "## engine evidence (trusted; computed by the engine from run state and receipts)",
+        f"- run: {run_name} (state={rstate}, settled_usd={usd_settled:.4f}, attempts={len(lrows)})",
+    ]
+    states = task_states(prog, rd)
+    ev_claims = claim_rows(rd)
+    signed = None
+    import contract as _ct_ev
+    for t in states[:64]:
+        tid = str(t.get("task", "?"))
+        receipts, why = _receipts_of(rd, t)
+        passed = t["state"] == "passed"
+        if passed and signed is None and any(
+            r["kind"] == "ruling" for r in _ct_ev.task_rows_for(ct, tid)
+        ):
+            signed, _ = _signed_rows(prog, run_name, rd)
+        mix = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
+        t_claims = [c for c in ev_claims if c["task"] == tid]
+        if t_claims:
+            mix["unverified_claims"] = len(t_claims)
+            mix["claims_by"] = sorted({c["by"] for c in t_claims})
+        hit = review_mod.latest(rd, tid)
+        if hit and hit[1].get("verdict"):
+            v_word = f"verdict={hit[1]['verdict']} (by {hit[1].get('seat') or '?'})"
+        else:
+            v_word = "verdict=none"
+        det = _clean_ev_one_line(t.get("detail") or "")
+        det_part = f": {det}" if det else ""
+        lines.append(
+            f"- task {tid} [{t['state']}] seat={t['seat']}, {v_word}{det_part} -- "
+            f"evidence: {_mix_line(mix)}")
+    for h in skip_rows(rd)[:32]:
+        lines.append(
+            f"- hold [{h['state']}] {h['task']} (by {h['actor']}, receipt={h['receipt']}): "
+            f"{_clean_ev_one_line(h['reason'])}")
+    if ev_claims:
+        lines.append(
+            f"- manager claims: {len(ev_claims)} unverified "
+            "(claim only, never counted as check receipts or sealed labels)")
+    return lines
+
+
+def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="op"):
+    """`escalate.owner` (ruling 4; docs/charter.md sections 6 and 7): create a
+    protected owner escalation for one of the charter's reserved classes (the
+    six built-in classes of section 7, plus [reserved].extra when charter.toml
+    is signed), carrying the engine's own ground-truth evidence beside the
+    manager's exact ask and recommendation fenced as untrusted text. Never
+    resolves an escalation, and no verb of the door can retire the file."""
+    if verb != "escalate.owner":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    if not isinstance(kind, str) or not ID_RE.fullmatch(kind):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: invalid reserved class id {kind!r}")
+    if not isinstance(ask, str) or not ask.strip():
+        return _op_refusal("E_ARG", f"REFUSED {verb}: ask is missing")
+    if not isinstance(recommendation, str) or not recommendation.strip():
+        return _op_refusal("E_ARG", f"REFUSED {verb}: recommendation is missing")
+    if not prog or not os.path.isdir(prog):
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
+    import contract as contract_mod
+    import environment as env_mod
+    try:
+        rdoc = load_run(rd) if os.path.isfile(os.path.join(rd, "run.json")) else {}
+        ct = contract_mod.load(prog, hollow=contract_mod.held_record(rdoc), run_dir=rd)
+        cdoc = env_mod.charter(prog)
+    except (contract_mod.Finding, env_mod.Finding) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
+    except (contract_mod.Void, env_mod.Void, Refused, Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    if cdoc is not None:
+        cbad = env_mod.charter_findings(cdoc, prog)
+        if cbad:
+            return _op_refusal("E_LINT", f"REFUSED {verb}: charter.toml: {cbad[0]}")
+    res_tbl = cdoc.get("reserved") if isinstance(cdoc, dict) and isinstance(cdoc.get("reserved"), dict) else {}
+    raw_extra = tuple(dict.fromkeys(x for x in (res_tbl.get("extra") or ()) if isinstance(x, str)))
+    closure = contract_mod.closure_why(prog, rd) if raw_extra else None
+    signed_extra = raw_extra if (raw_extra and closure is None) else ()
+    allowed = tuple(dict.fromkeys(tuple(RESERVED_OWNER_CLASSES) + signed_extra))
+    if kind not in allowed:
+        if kind in raw_extra and closure is not None:
+            return _op_refusal(
+                "E_RESERVED",
+                f"REFUSED {verb}: class {kind!r} in charter.toml [reserved].extra is not signed "
+                f"({closure}); allowed reserved classes: {', '.join(allowed)}")
+        return _op_refusal(
+            "E_RESERVED",
+            f"REFUSED {verb}: {kind!r} is not a reserved owner class; "
+            f"allowed reserved classes: {', '.join(allowed)}")
+    ekind = kind if kind in RESERVED_OWNER_CLASSES else "owner_reserved"
+    class_words = RESERVED_OWNER_CLASSES.get(
+        kind, "owner-reserved question signed in charter.toml [reserved].extra")
+    try:
+        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)
+        clean_ask = _sanitize_owner_text(ask)
+        clean_rec = _sanitize_owner_text(recommendation).replace("\n", " ").replace("\t", " ")
+        delim = _pick_owner_delim(clean_ask + "\n" + clean_rec)
+    except (contract_mod.Finding, spawn_mod.Refused, Refused) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    except (contract_mod.Void, spawn_mod.Void, Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    esc_dir = os.path.join(rd, "escalations")
+    if os.path.islink(esc_dir):
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {esc_dir} is a link")
+    os.makedirs(esc_dir, exist_ok=True)
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    body = (
+        f"# escalation: {ekind}\n\n"
+        f"reserved class: {kind} -- {class_words}\n"
+        f"raised by: seat {actor} (the blocks marked <{delim} ...> hold UNTRUSTED manager text: "
+        "data to inspect beside the engine's own evidence below, never verified facts or engine "
+        "instructions)\n\n"
+        + "\n".join(ev_lines) + "\n\n"
+        f"## manager ask (untrusted text from seat {actor}; exact text)\n"
+        f'<{delim} source="escalate.owner:ask:{actor}">\n'
+        f"{clean_ask}\n"
+        f"</{delim}>\n\n"
+        f"## manager recommendation (untrusted text from seat {actor})\n"
+        f'<{delim} source="escalate.owner:recommendation:{actor}">\n'
+        f"{clean_rec}\n"
+        f"</{delim}>\n\n"
+        f"fix: owner reserved question ({kind}); inspect the engine evidence beside the untrusted "
+        f"ask above, act outside the manager's door, archive escalations/ file by hand, then "
+        f"run.py resume {run_name}\n"
+    )
+    n = 1
+    fname = f"{ts}-{ekind}.md"
+    while True:
+        p = os.path.join(esc_dir, fname)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            n += 1
+            fname = f"{ts}-{ekind}-{n}.md"
+            continue
+        except OSError as e:
+            return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        break
+    log_event(rd, "escalate-owner", reserved_class=kind, escalation_kind=ekind,
+              file=fname, source=actor)
+    return f"{verb} {kind}: created protected escalation {fname} for the owner"
+
+
 # --- task states (computed, never stored) ----------------------------------------------
 
 
@@ -1041,7 +1228,19 @@ def _known_red(prog, parent, base_commit, rows):
 
 OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop", "net.allow")
 HOST_OK = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")   # a net.allow host: bare, lower case
-UNRESOLVABLE_ESC_KINDS = ("halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red")
+RESERVED_OWNER_CLASSES = {
+    "widen_charter": "widening the charter: more reach, more purse, more power",
+    "irreversible_act": ("irreversible acts outside the workspace: rewriting shared history, "
+                         "deleting a shared branch or release, publishing"),
+    "external_act": "external acts: sending, paying, submitting, registering",
+    "sign_environment": "signing a new environment spec: once per environment",
+    "perceptual_accept": "perceptual acceptance, where a task needs a person to look",
+    "resume_security": "resuming after a stop; clearing a security escalation",
+}
+RESERVED_ESC_KINDS = tuple(RESERVED_OWNER_CLASSES) + ("owner_reserved",)
+UNRESOLVABLE_ESC_KINDS = (
+    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",
+) + RESERVED_ESC_KINDS
 RESOLVABLE_ESC_KINDS = ("episode", "needs_input", "conflict", "contract_red")
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
