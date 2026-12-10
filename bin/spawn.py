@@ -6371,7 +6371,16 @@ def selftest():
                     "{'GIT_CONFIG_COUNT': '1'}",
                     "{'GIT_CEILING_DIRECTORIES': repo}",
                     "{**engine_env(), 'GIT_DIR': repo}",
-                )), "G-git4 refuses GIT_* and unpacked env= in parent-only functions")
+                ))
+                # a parent-only function refuses an unsafe env= on any call, not
+                # only one whose argv the scan reads as git (item 10's wider law
+                # catches the literal-git cases first; this one only the parent-only
+                # clause can): SP-git-parent-env still kills as the law lands
+                and git_calls_outside(
+                    "import subprocess\ndef _import_gate(parent):\n"
+                    "    subprocess.run(['cat', 'f'], env={'GIT_DIR': parent})\n",
+                    {"_import_gate"}, ("_import_gate",)),
+                "G-git4 refuses GIT_* and unpacked env= in parent-only functions")
             check(all(not git_calls_outside(
                 f"import subprocess\ndef _import_gate(parent):\n"
                 f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
