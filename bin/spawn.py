@@ -4158,7 +4158,12 @@ def _bypass_roads(nodes, os_calls=True):
                     lines.append(n.lineno)
                 elif any(a.name in ("asyncio", "pty", "importlib") and a.asname for a in n.names):
                     lines.append(n.lineno)
-            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):
+                elif any(a.name == "ctypes" for a in n.names):
+                    # ctypes.libc is a subprocess road no list names (M2-F33 shape 5):
+                    # an import, an alias or a from-import is a finding in every
+                    # function, a launcher included, as os.system is
+                    lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty", "ctypes"):
                 lines.append(n.lineno)
             elif isinstance(n, ast.ImportFrom) and n.module == "importlib" \
                     and any(a.name == "import_module" for a in n.names):
@@ -4179,6 +4184,9 @@ def _bypass_roads(nodes, os_calls=True):
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \
                     and n.func.attr == "spawn":
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "ctypes":
                 lines.append(n.lineno)
             elif isinstance(n, ast.Call) and (
                     (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
@@ -6346,9 +6354,39 @@ def selftest():
                 "import importlib\ndef supervise(repo):\n    importlib.import_module('os').system('git status')\n",
                 "def supervise(repo):\n    __import__('subprocess').run(['git', 'status'])\n",
                 "import importlib\ndef f(mod):\n    importlib.import_module(mod)\n",
+                # scanner-2 item 6 (M2-F33 shape 5): ctypes.libc is a road to a
+                # process no list names; an import, an alias, a from-import or a
+                # ctypes attribute call is a finding in every function, launchers
+                # included (the module-level import and the call are two)
+                "import ctypes\ndef f(repo):\n    ctypes.CDLL(None).system(b'git status')\n",
+                "import ctypes as c\ndef supervise(repo):\n    c.CDLL(None).system(b'git status')\n",
+                "from ctypes import CDLL\ndef f(repo):\n    CDLL(None).system(b'git status')\n",
+                "def f(repo):\n    ctypes.CDLL(None).system(b'git status')\n",
             )) and not git_calls_outside(
-                "import importlib\ndef f():\n    importlib.import_module('json')\n", set(), ()),
-                "G-git4 catches asyncio/pty/dynamic-import in launchers too and allows benign importlib")
+                "import importlib\ndef f():\n    importlib.import_module('json')\n", set(), ())
+                and not git_calls_outside(
+                    "import json\ndef f():\n    json.dumps({})\n", set(), ()),
+                "G-git4 catches asyncio/pty/dynamic-import/ctypes in launchers too and "
+                "allows benign importlib")
+            # scanner-2 item 6 (M2-F33 shape 5): ctypes.libc is a process road no list
+            # names; each shape is its own case, so each guard's row is killed by the
+            # case written for it (an import alone, a from-import alone, a call alone)
+            check(git_calls_outside("import ctypes\ndef f():\n    pass\n", set(), ())
+                  == [("<module>", 1)]
+                  and git_calls_outside("import ctypes as c\ndef f():\n    pass\n", set(), ())
+                  == [("<module>", 1)],
+                  "G-git4 refuses an import or alias of ctypes, launchers included")
+            check(git_calls_outside("from ctypes import CDLL\ndef f():\n    pass\n", set(), ())
+                  == [("<module>", 1)],
+                  "G-git4 refuses a from-import of ctypes, launchers included")
+            check(git_calls_outside(
+                "def f(repo):\n    ctypes.CDLL(None).system(b'git status')\n", set(), ())
+                  == [("f", 2)]
+                  and git_calls_outside(
+                      "import ctypes\ndef supervise(repo):\n"
+                      "    ctypes.CDLL(None).system(b'git status')\n", set(), ())
+                  == [("<module>", 1), ("supervise", 3)],
+                  "G-git4 refuses a ctypes attribute call in every function, a launcher included")
             check(all(git_calls_outside(
                 f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
                 for stmt in (

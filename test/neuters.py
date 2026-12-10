@@ -5443,6 +5443,17 @@ NEUTERS = [
     ("SP-git-bypass-dunder-import", SP,
      '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
      '                    or False\n'),
+    # scanner-2 item 6 (M2-F33 shape 5): ctypes, a process road no list names
+    ("SP-git-bypass-ctypes-import", SP,
+     '                elif any(a.name == "ctypes" for a in n.names):\n',
+     '                elif False:\n'),
+    ("SP-git-bypass-ctypes-from", SP,
+     '            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty", "ctypes"):\n',
+     '            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):\n'),
+    ("SP-git-bypass-ctypes-call", SP,
+     '            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \\\n'
+     '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "ctypes":\n',
+     '            elif False:\n'),
     # the literal half of mount_refusal (beside EN-mount-resolved): a link
     # whose own path is refused and whose target is allowed (arm V20h)
     ("EN-mount-literal", EN,
