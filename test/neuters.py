@@ -5730,3 +5730,11 @@ NEUTERS += [
      '        and all(t["state"] in CLOSED_FOR_DONE for t in tasks)',
      '    return bool(tasks) and all(t["state"] == "passed" for t in tasks)', CDS),
 ]
+
+# Turn 2, the review's repair A2 (M4 C1b): only a row whose seat changed obeys the
+# cross-family law a new row's pair does; untouched signed rows keep existing-row judgement.
+NEUTERS += [
+    ("CD-reassign-scope", CD,
+     '        pair_new = old_r is not None and row["seat"] != old_r["seat"]',
+     '        pair_new = True', CDS),
+]
