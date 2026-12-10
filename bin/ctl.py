@@ -635,7 +635,7 @@ def _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes
     return ver, chain_sha
 
 
-def _apply_plan_rows_locked(rd, prog, verb, raw_rows, pair_new=False):
+def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
     try:
         signed_bytes = contract_mod._read_regular_bytes(os.path.join(prog, "contract.toml"), "signed contract.toml")
         signed_raw = tomllib.loads(signed_bytes.decode("utf-8"))
@@ -697,8 +697,9 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows, pair_new=False):
             return run_mod._op_refusal(
                 "E_REVIEWER",
                 f"REFUSED {verb}: row {rid}: reviewer cannot change from {old_r.get('reviewer')!r} to {row.get('reviewer')!r}")
-        # reassign keeps the reviewer and makes a new pair: the cross-family law a new
-        # row's pair obeys applies, without the reviewer's own seat law re-judged
+        # reassign keeps the reviewer and makes a new pair on the moved task's rows alone:
+        # only a row whose seat changed obeys the cross-family law a new row's pair does
+        pair_new = old_r is not None and row["seat"] != old_r["seat"]
         why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))
         if why_rev:
             return run_mod._op_refusal("E_REVIEWER", f"REFUSED {verb}: {why_rev}")
@@ -719,7 +720,7 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows, pair_new=False):
     return f"{verb}{added}: v{ver:04d} ({len(cand['rows'])} rows, chain {chain_sha[:12]})"
 
 
-def _apply_plan_rows(rd, prog, verb, raw_rows, pair_new=False):
+def _apply_plan_rows(rd, prog, verb, raw_rows):
     if not prog:
         return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
     for i, r in enumerate(raw_rows, 1):
@@ -733,7 +734,7 @@ def _apply_plan_rows(rd, prog, verb, raw_rows, pair_new=False):
         except BlockingIOError:
             return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
         try:
-            return _apply_plan_rows_locked(rd, prog, verb, raw_rows, pair_new=pair_new)
+            return _apply_plan_rows_locked(rd, prog, verb, raw_rows)
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
@@ -800,9 +801,9 @@ def _reassign(rd, prog, task, seat):
     if all(old_seats.get(rid) == seat for rid in ids):
         return run_mod._op_refusal(
             "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")
-    # the pipeline's other guards run as plan.set's; the pair of the new seat and the
-    # kept reviewer is judged by the law a new row's pair obeys (a new pair)
-    return _apply_plan_rows(rd, prog, "reassign", raw_rows, pair_new=True)
+    # the pipeline's other guards run as plan.set's; only the moved rows (whose seat
+    # changed) have their new seat/reviewer pair judged by the new-row cross-family law
+    return _apply_plan_rows(rd, prog, "reassign", raw_rows)
 
 
 def _ctl_task_skip(rd, run_name, act, prog):
@@ -2796,6 +2797,31 @@ def selftest():
         check(refused(ans, "E_REVIEWER") and "share a model family" in ans["result"]
               and contract_mod.has_plan(rd_c5s) is False,
               f"C5 a moved row whose new pair shares a model family is E_REVIEWER: {_brief(ans)}")
+        # repair A2: a signed same-family pair on an untouched task (tfree: w3 and r_cl,
+        # both claude-code) keeps its existing-row judgement when tmove is reassigned to
+        # codex seat w2, while moving tmove itself onto same-family w3 still refuses E_REVIEWER
+        ct_c5_sf = ct_c5p.replace(
+            'id = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w"\nreviewer = "r"\n',
+            'id = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w3"\nreviewer = "r_cl"\n')
+        prog_c5_sf = spawn_mod._program(home, name="ctlc5sf", team_body=team_c5p, contract_body=ct_c5_sf)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_c5_sf, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_c5_sf, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write(CHARTER)
+        rd_c5_sf1 = _fixture_run(prog_c5_sf, "c5-untouched-same")
+        ans_sf1 = _ask(Door(_op_attempt(rd_c5_sf1)), {"verb": "reassign", "task": "tmove", "seat": "w2"})
+        by_sf1 = contract_mod.load(prog_c5_sf, run_dir=rd_c5_sf1)["by_id"]
+        check(ran(ans_sf1, "reassign: v0001")
+              and by_sf1["tmove"]["seat"] == "w2" and by_sf1["tmove"]["reviewer"] == "r_cl"
+              and by_sf1["tfree"]["seat"] == "w3" and by_sf1["tfree"]["reviewer"] == "r_cl",
+              f"C5 reassign lands when an untouched signed task holds a same-family pair: {_brief(ans_sf1)}")
+        rd_c5_sf2 = _fixture_run(prog_c5_sf, "c5-moved-same")
+        ans_sf2 = _ask(Door(_op_attempt(rd_c5_sf2)), {"verb": "reassign", "task": "tmove", "seat": "w3"})
+        check(refused(ans_sf2, "E_REVIEWER") and "row tmove:" in ans_sf2["result"]
+              and "share a model family" in ans_sf2["result"]
+              and contract_mod.has_plan(rd_c5_sf2) is False,
+              f"C5 reassign still judges the moved task's new pair as E_REVIEWER on tmove: {_brief(ans_sf2)}")
 
         # C6 rebudget (ruling 9): an allocation at or below the seat's own usd ceiling in
         # team.toml lands; a raise refuses with E_CEILING naming the ceiling; a seat whose
