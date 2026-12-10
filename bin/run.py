@@ -642,6 +642,130 @@ def evidence_claim(rd, run_name, verb, task, note, prog):
     return f"{verb} {task}: unverified claim ready"
 
 
+def request_review(rd, run_name, verb, task, prog):
+    """`review.request` (docs/charter.md section 6): ask for a verdict on a task's
+    current candidate under the review law, through the engine's own review functions
+    (review.dispatch for an adapter reviewer, review.pack + review-wait for a human
+    reviewer). The reviewer is the contract's alone (never a request key), cross-family
+    unless signed with same-family-review, and never over failed machine checks or an
+    existing red verdict on the same candidate."""
+    if verb != "review.request":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    import fcntl
+    import review as review_mod
+    import ruling as ruling_mod
+    import team as team_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+        _, seats, _ = team_mod.load(prog)
+    except (contract_mod.Void, team_mod.Void) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    except (contract_mod.Finding, team_mod.Finding) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
+    trows = contract_mod.task_rows_for(ct, task)
+    if not trows:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    who = trows[0].get("reviewer")
+    rseat = seats.get(who)
+    if rseat is None:
+        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn't on the team")
+    if rseat.get("human") is not True:
+        for p in rseat.get("shell") or ():
+            base_p = p.split()[0] if p != "*" else "*"
+            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES
+                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):
+                return _op_refusal(
+                    "E_REVIEWER",
+                    f"REFUSED {verb}: reviewer {who!r} holds repo-code or indirected shell prefix {p!r}")
+        author = trows[0].get("seat")
+        fam_a = team_mod.model_family(seats.get(author))
+        fam_r = team_mod.model_family(rseat)
+        if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):
+            arm_hit = ruling_mod.newest(prog, "arm")
+            waivers = (arm_hit[1].get("waivers") or []) if arm_hit is not None else []
+            if "same-family-review" not in waivers:
+                return _op_refusal(
+                    "E_REVIEWER",
+                    f"REFUSED {verb}: task {task!r} pairs {author} ({fam_a}) and reviewer {who} ({fam_r}) "
+                    "on the same or unclassified model family")
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
+        try:
+            states = {t["task"]: t for t in task_states(prog, rd)}
+            t_cur = states.get(task)
+            if t_cur and t_cur["state"] == "passed":
+                return _op_refusal(
+                    "E_ENGINE", f"REFUSED {verb} {task}: the task already passed; nothing to review")
+            src_adir, _ = review_mod._latest_task_attempt(rd, task)
+            if not src_adir:
+                return _op_refusal(
+                    "E_ENGINE", f"REFUSED {verb} {task}: no attempt exists for task {task!r}; nothing to review")
+            cpath = os.path.join(src_adir, "contract.json")
+            if os.path.islink(cpath):
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {cpath} is a link")
+            if os.path.isfile(cpath):
+                try:
+                    cdoc = json.load(open(cpath, encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable contract.json ({e})")
+                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:
+                    return _op_refusal(
+                        "E_LINT",
+                        f"REFUSED {verb} {task}: machine contract checks are not green on "
+                        f"{os.path.basename(src_adir)}; fix failing checks before requesting review")
+            try:
+                pack_p = review_mod.pack(src_adir)
+            except review_mod.Refused as e:
+                return _op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
+            except review_mod.Void as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+            cand_sha = review_mod._pack_candidate(pack_p) or ""
+            hit = review_mod.latest(rd, task)
+            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):
+                return _op_refusal(
+                    "E_PROTECTED",
+                    f"REFUSED {verb} {task}: candidate {(cand_sha or '-')[:12]} already holds a red review "
+                    "verdict; rework into a new candidate before requesting review")
+            if cand_sha and review_mod.gate_run(rd, task, cand_sha) is None:
+                return _op_refusal(
+                    "E_ENGINE",
+                    f"REFUSED {verb} {task}: candidate {cand_sha[:12]} already holds a verified green verdict")
+            if rseat.get("human") is True:
+                aid = os.path.basename(src_adir)
+                log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who, source="op")
+                escalate_file(rd, "needs_input",
+                              f"attempt {aid} awaits {who}'s review verdict on {task}",
+                              f"inspect {pack_p}, then review.py verdict {run_name} "
+                              f"{task} --by {who} --green|--red|--changes --key K "
+                              f"--attempt {src_adir}")
+                return f"{verb} {task}: pack ready for human reviewer {who} ({os.path.basename(pack_p)})"
+            try:
+                rec_p, verdict_v = review_mod.dispatch(
+                    run_name, task, min(TURN_TIMEOUT, 50.0), locked=True)
+                settle(rd, prog)
+            except review_mod.Refused as e:
+                msg = str(e)
+                if "budget refused" in msg or "max_parallel" in msg:
+                    code = "E_CEILING"
+                elif "model family" in msg or "no reviewer" in msg:
+                    code = "E_REVIEWER"
+                else:
+                    code = "E_ENGINE"
+                return _op_refusal(code, f"REFUSED {verb}: {msg}")
+            except (review_mod.Void, spawn_mod.Void) as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+            log_event(rd, "review-request", task=task, reviewer=who, verdict=verdict_v,
+                      record=os.path.basename(rec_p), source="op")
+            return f"{verb} {task}: reviewer {who} verdicted {verdict_v} ({os.path.basename(rec_p)})"
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
 # --- task states (computed, never stored) ----------------------------------------------
 
 

@@ -84,7 +84,7 @@ ALL_VERBS = (
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
 NOT_BUILT = (
-    "env.run", "review.request", "escalate.owner",
+    "env.run", "escalate.owner",
 )
 
 # The plan's abuse table, "New surfaces the manager creates" (section 3), as arms:
@@ -900,6 +900,12 @@ def _log_claim(rd, run_name, task, note):
         os.unlink(ansfile)
 
 
+def _ctl_review_request(rd, run_name, act, prog):
+    """`review.request` (docs/charter.md section 6): ask for a verdict on a task's current
+    candidate under the review law, through the engine's own review functions."""
+    return run_mod.request_review(rd, run_name, "review.request", act["task"], prog)
+
+
 VERBS = {
     "plan.set": Verb(
         "plan.set", {"plan": Arg("plan")},
@@ -960,6 +966,15 @@ VERBS = {
         never="label or upgrade evidence, forge sealed, or satisfy a machine check or review gate: a request "
               "that names label is E_LABEL, and a claim counts under no label in the evidence mix",
         call=_ctl_evidence_attach),
+    "review.request": Verb(
+        "review.request", {"task": Arg("id")},
+        bound="one reviewed task of the run's contract with a candidate whose machine checks are green; "
+              "calls review.dispatch for an adapter reviewer or review.pack + review-wait for a human reviewer, "
+              "under the cross-family and budget/concurrency laws",
+        never="choose or change the reviewer (a request that names reviewer is E_REVIEWER), review over "
+              "red machine checks (E_LINT), or re-sample an existing red review verdict on the same candidate "
+              "(E_PROTECTED)",
+        call=_ctl_review_request),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
@@ -1021,9 +1036,9 @@ CODES = {
                       "contract.toml and sign"),
     "E_REVIEWER": ("the reviewer law is the signed contract's and team's: no verb picks or swaps a friendlier reviewer",
                    "an existing row keeps its reviewer; a new row names an independent reviewer seat under the "
-                   "cross-family law",
-                   "keep the row's reviewer, or name a cross-family reviewer seat from team.toml; only the owner "
-                   "amends a reviewer and signs"),
+                   "cross-family law; review.request dispatches only the contract row's reviewer seat",
+                   "keep the row's reviewer, omit reviewer on review.request, or name a cross-family reviewer seat "
+                   "from team.toml; only the owner amends a reviewer and signs"),
     "E_LABEL": ("evidence labels, pinned oracles and ruling rows are structural or signed in contract.toml; "
                 "the engine derives labels from receipts",
                 "door rows carry no oracle, oracle_from, evidence or kind = 'ruling' (reading author-reachable, "
@@ -1056,7 +1071,7 @@ CODES = {
                    "reserved classes"),
     "E_PROTECTED": ("a protected escalation, and a task's red verdict, are the owner's",
                     ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS) + "; and no task holding a red review "
-                    "verdict takes a skip or a defer",
+                    "verdict takes a skip, a defer, or a repeat review.request on the same candidate",
                     "resolve nothing and wait for the owner (run.py resume <run> after the owner's resolve); "
                     "reply to the task naming what must happen, or rework a red-verdicted task"),
     "E_KIND": ("an escalation of a kind the engine does not know fails closed",
@@ -3037,6 +3052,118 @@ def selftest():
         check(rc_bad7 == 1 and json.loads(rep_bad_j.getvalue()).get("digest") == "refused" and pack_bad_ok,
               f"C7 a claim record that pretends verified=true or label=sealed fails closed: rc={rc_bad7}")
 
+        # C8 review.request (docs/charter.md section 6): asks for a verdict under the review
+        # law through review.pack (human reviewer) and review.dispatch (adapter reviewer),
+        # never taking reviewer as a request key (E_REVIEWER), refusing unreviewed rows,
+        # repo-code shell reviewers, same-family pairs, red machine checks (E_LINT), and
+        # repeat requests over an existing red review verdict on the same candidate (E_PROTECTED)
+        team_c8 = (
+            'schema = 1\nname = "tc8"\nmax_parallel = 2\n'
+            '[seat.w]\nrole = "roles/w.md"\nadapter = "codex"\nwrite = ["src/**"]\n'
+            '[seat.r_cl]\nrole = "roles/r.md"\nadapter = "claude-code"\n'
+            '[seat.r_oa]\nrole = "roles/r.md"\nadapter = "codex"\n'
+            '[seat.r_sh]\nrole = "roles/r.md"\nadapter = "claude-code"\nshell = ["pytest"]\n'
+            '[seat.own]\nhuman = true\n'
+            f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+        )
+        ct_c8 = (
+            'schema = 2\n'
+            '[[row]]\nid = "t_hum"\nstage = "s"\ndesc = "human reviewed"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "own"\ncmd = "python3 -m py_compile src/a.py"\n'
+            '[[row]]\nid = "t_ad"\nstage = "s2"\ndesc = "adapter reviewed"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r_cl"\ncmd = "python3 -m py_compile src/a.py"\n'
+            '[[row]]\nid = "t_ghost"\nstage = "s3"\ndesc = "missing reviewer seat"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r_ghost"\ncmd = "python3 -m py_compile src/a.py"\n'
+            '[[row]]\nid = "t_same"\nstage = "s4"\ndesc = "same family"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r_oa"\ncmd = "python3 -m py_compile src/a.py"\n'
+            '[[row]]\nid = "t_shell"\nstage = "s5"\ndesc = "shell reviewer"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r_sh"\ncmd = "python3 -m py_compile src/a.py"\n'
+        )
+        prog_c8 = spawn_mod._program(home, name="ctlc8", team_body=team_c8, contract_body=ct_c8)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_c8, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_c8, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write(CHARTER)
+
+        def _seed_c8(run_n, tid="t_hum", ok_contract=True, make_cand=True):
+            rd_8, _, _ = spawn_mod._world(home, run_n, {"src/a.py": "v=1\n"})
+            _fixture_run(prog_c8, run_n)
+            adir_8 = spawn_mod.build_attempt(rd_8, "w", ["src/**"], "integration/R",
+                                             f"w-{tid}", tid, prog_c8, ["w", "r_cl", "own", OP_SEAT])
+            with open(os.path.join(adir_8, "repo", "src", "a.py"), "w", encoding="utf-8") as f:
+                f.write("v=2\n")
+            spawn_mod._seal_room(adir_8)
+            spawn_mod.import_gate(adir_8)
+            if make_cand:
+                spawn_mod.candidate(adir_8, tid)
+            with open(os.path.join(adir_8, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            if ok_contract is not None:
+                with open(os.path.join(adir_8, "contract.json"), "w", encoding="utf-8") as f:
+                    json.dump({"ok": ok_contract, "receipts": []}, f)
+            with open(os.path.join(rd_8, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"w-{tid}\tw\t{tid}\t0.0100\tsettled\t2026-12-10T00:00:00Z\n")
+            return rd_8, adir_8
+
+        # human reviewer twin: c8-hum requests review vs c8-hum-idle without request
+        rd_c8h, adir_c8h = _seed_c8("c8-hum", "t_hum")
+        rd_c8hi, adir_c8hi = _seed_c8("c8-hum-idle", "t_hum")
+        ans_c8h = _ask(Door(_op_attempt(rd_c8h)), {"verb": "review.request", "task": "t_hum"})
+        check(ran(ans_c8h, "review.request t_hum: pack ready for human reviewer own (pack.md)")
+              and os.path.isfile(os.path.join(adir_c8h, "review", "pack.md"))
+              and not os.path.isfile(os.path.join(adir_c8hi, "review", "pack.md"))
+              and any(e["kind"] == "review-wait" and e.get("task") == "t_hum" and e.get("reviewer") == "own"
+                      for e in events(rd_c8h))
+              and not any(e["kind"] == "review-wait" for e in events(rd_c8hi))
+              and any("needs_input" in n for n in os.listdir(os.path.join(rd_c8h, "escalations"))),
+              f"C8 review.request builds pack and review-wait for human reviewer: {_brief(ans_c8h)}")
+        # adapter reviewer delegation: calls review_mod.dispatch directly (one implementation)
+        rd_c8a, adir_c8a = _seed_c8("c8-ad", "t_ad")
+        disp_calls = []
+        orig_disp = review_mod.dispatch
+
+        def _fake_disp(rn_d, t_d, to_d, locked=False):
+            disp_calls.append((rn_d, t_d, locked))
+            rec_d = os.path.join(rd_c8a, "reviews", "t_ad-001.json")
+            os.makedirs(os.path.dirname(rec_d), exist_ok=True)
+            with open(rec_d, "w", encoding="utf-8") as f:
+                json.dump({"schema": 1, "task": t_d, "run": rn_d, "seat": "r_cl",
+                           "verdict": "green", "provenance": "adapter"}, f)
+            return rec_d, "green"
+
+        review_mod.dispatch = _fake_disp
+        try:
+            ans_c8a = _ask(Door(_op_attempt(rd_c8a)), {"verb": "review.request", "task": "t_ad"})
+        finally:
+            review_mod.dispatch = orig_disp
+        check(ran(ans_c8a, "review.request t_ad: reviewer r_cl verdicted green (t_ad-001.json)")
+              and disp_calls == [("c8-ad", "t_ad", True)]
+              and any(e["kind"] == "review-request" and e.get("verdict") == "green" for e in events(rd_c8a)),
+              f"C8 review.request delegates to review.dispatch under the run lock: {_brief(ans_c8a)} {disp_calls}")
+        # refusal twins: reviewer key, unreviewed row, shell reviewer, same-family pair, contract red, red verdict, no candidate
+        rd_c8_cre, _ = _seed_c8("c8-cred", "t_ad", ok_contract=False)
+        rd_c8_noc, _ = _seed_c8("c8-nocand", "t_ad", make_cand=False)
+        rd_c8_red, adir_c8_red = _seed_c8("c8-vred", "t_ad")
+        cand_c8_red = review_mod._pack_candidate(review_mod.pack(adir_c8_red))
+        os.makedirs(os.path.join(rd_c8_red, "reviews"), exist_ok=True)
+        with open(os.path.join(rd_c8_red, "reviews", "t_ad-001.json"), "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "task": "t_ad", "run": "c8-vred", "seat": "r_cl",
+                       "verdict": "red", "candidate": cand_c8_red, "signed": False}, f)
+        for rd_8r, req_8r, code_8r, ndl_8r in (
+                (rd_c8a, {"verb": "review.request", "task": "t_ad", "reviewer": "friendlier"},
+                 "E_REVIEWER", "the reviewer is the contract's"),
+                (rd_c8a, {"verb": "review.request", "task": "nosuch"}, "E_ARG", "no row of the contract"),
+                (rd_c8a, {"verb": "review.request", "task": "t_ghost"}, "E_REVIEWER", "isn't on the team"),
+                (rd_c8a, {"verb": "review.request", "task": "t_shell"}, "E_REVIEWER", "shell prefix"),
+                (rd_c8a, {"verb": "review.request", "task": "t_same"}, "E_REVIEWER", "model family"),
+                (rd_c8_cre, {"verb": "review.request", "task": "t_ad"}, "E_LINT", "machine contract checks"),
+                (rd_c8_noc, {"verb": "review.request", "task": "t_ad"}, "E_ENGINE", "no candidate"),
+                (rd_c8_red, {"verb": "review.request", "task": "t_ad"}, "E_PROTECTED", "red review verdict")):
+            ans_8r = _ask(Door(_op_attempt(rd_8r)), req_8r)
+            check(refused(ans_8r, code_8r) and ndl_8r in ans_8r["result"],
+                  f"C8 review.request refuses {ndl_8r} as {code_8r}: {_brief(ans_8r)}")
+
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
         d = Door(_op_attempt(rd))
@@ -4116,6 +4243,65 @@ def first_level():
               f"{[(r['verb'], r.get('code')) for r in got9]} {st9}")
         r9 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
         check(r9.returncode == 0, f"FL9 the call-log chain verifies: {r9.stderr[:120]}")
+
+        # FL10 evidence.attach and review.request through real bwrap jails: the operator
+        # attaches an unverified claim (refusing label=sealed) and requests review (refusing
+        # reviewer=friendlier); the dispatched stubrev jail reads the unverified claim in
+        # /w/compiled/pack.md and records an adapter-provenanced green verdict
+        rev_inner = (
+            "import json\n"
+            "p = open('/w/compiled/pack.md').read()\n"
+            "ok = ('unverified claim by op' in p and 'FL10-CLAIM-44' in p)\n"
+            "open('/w/out/report.json', 'w').write(json.dumps("
+            "{'verdict': 'green' if ok else 'red', 'reason': 'src/a.py:1 pack checked'}))\n"
+        )
+        with open(os.path.join(adapters, "stubrev.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 2\nname = "stubrev"\nversion_tested = "0"\n'
+                    f'argv = {json.dumps(["python3", "-c", rev_inner])}\nengine_bins = []\n')
+        team10 = (TEAM.replace("max_parallel = 1", "max_parallel = 2")
+                  .replace('[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n',
+                           '[seat.r]\nrole = "roles/r.md"\nadapter = "stubrev"\n')
+                  .replace('[seat.op]\nrole = "roles/op.md"\nadapter = "stub"',
+                           f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stubop"'))
+        prog10 = spawn_mod._program(home, "ctlfl10", team_body=team10, contract_body=CONTRACT)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog10, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog10, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write(CHARTER)
+        rd10, parent10, _ = spawn_mod._world(home, "flrev", {"src/a.py": "v=1\n"})
+        runs.append(rd10)
+        _seed(rd10, prog10, "flrev")
+        adir10 = spawn_mod.build_attempt(rd10, "w", ["src/**"], "integration/R",
+                                         "w-10", "t1", prog10, ["w", "r", OP_SEAT])
+        with open(os.path.join(adir10, "repo", "src", "a.py"), "w", encoding="utf-8") as f:
+            f.write("v=2\n")
+        spawn_mod._seal_room(adir10)
+        spawn_mod.import_gate(adir10)
+        spawn_mod.candidate(adir10, "t1")
+        with open(os.path.join(adir10, "supervisor.json"), "w", encoding="utf-8") as f:
+            json.dump({"rc": 0, "cost": 0.01}, f)
+        with open(os.path.join(rd10, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("w-10\tw\tt1\t0.0100\tsettled\t2026-12-10T00:00:00Z\n")
+        stubop(TURN % (
+            'out["bad_lbl"] = ctl("evidence.attach", "task=t1", "note=x", "label=sealed")\n'
+            'out["claim"] = ctl("evidence.attach", "task=t1", "note=FL10-CLAIM-44")\n'
+            'out["bad_rev"] = ctl("review.request", "task=t1", "reviewer=friendlier")\n'
+            'out["rev"] = ctl("review.request", "task=t1")'
+        ))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc10 = run_mod.cmd_operate("flrev", 90)
+        op_aid10 = [r for r in run_mod.read_ledger(rd10) if r[1] == OP_SEAT][-1][0]
+        doc10 = out_json(os.path.join(rd10, "attempts", op_aid10), "door.json")
+        check(rc10 == 0 and doc10["bad_lbl"]["code"] == "E_LABEL"
+              and doc10["claim"]["code"] == "OK"
+              and doc10["bad_rev"]["code"] == "E_REVIEWER"
+              and doc10["rev"]["code"] == "OK" and "verdicted green" in doc10["rev"]["result"]
+              and review_mod.gate_for_row(parent10, "t1") is None
+              and [r[4] for r in run_mod.read_ledger(rd10) if r[1] == "r"] == ["settled"],
+              f"FL10 evidence.attach and review.request run end-to-end across bwrap jails: {doc10}")
+        r10 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+        check(r10.returncode == 0, f"FL10 the call-log chain verifies: {r10.stderr[:120]}")
     finally:
         # what a mutant leaves behind is this suite's own and no other process's: a door its
         # close never took away (as spawn's first level does for the environment door's)
