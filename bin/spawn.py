@@ -3541,22 +3541,23 @@ def _seal_room(attempt):
             shutil.copyfile(excl, os.path.join(swork, ".git", "info", "exclude"))
         gdir = os.path.join(swork, ".git")
         wtree = os.path.join(attempt, "repo")
-        env = engine_env(commit=True)
         subprocess.run(["git", f"--git-dir={gdir}", "symbolic-ref", "HEAD", "refs/heads/attempt"],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "update-ref", "refs/heads/attempt", meta["start"]],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "read-tree", meta["start"]],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         for g in meta["grants"]:
-            subprocess.run(["git", f"--git-dir={gdir}", f"--work-tree={wtree}", "add",
-                            "--ignore-errors", "--", f":(glob){g}"],
-                           cwd=wtree, capture_output=True, env=env)
+            # the suite's own git, on a clone it made: -C carries the cwd, so the
+            # unit carries no cwd= at all (item 10)
+            subprocess.run(["git", "-C", wtree, f"--git-dir={gdir}", f"--work-tree={wtree}",
+                            "add", "--ignore-errors", "--", f":(glob){g}"],
+                           capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "commit", "-qm", "attempt"],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "bundle", "create", bundle,
                         "HEAD", "--not", meta["start"]],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
     return bundle
 
 
@@ -4254,6 +4255,35 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                                for kw in call.keywords)):
                     out.append((fn.name, call.lineno))
                 continue
+            # item 10 (the seam scope decision of 2026-12-05, adopted from Claude):
+            # an unsafe env= or cwd= on a git call is refused in every scanned
+            # function, not in parent-only ones alone, so a call on the contract
+            # repository or the ruling core cannot carry the operator's raw
+            # environment either. The two suites build fixture repositories of their
+            # own and stay outside the wider half; the law applies where the scan can
+            # read the call reach git (a literal git program, a shell naming git, a
+            # wrapper with a literal git after it).
+            suites = fn.name in ("selftest", "first_level")
+            argv0 = args[0] if args else next(
+                (kw.value for kw in call.keywords if kw.arg in ("args", "argv")), None)
+            # a literal argv the scan reads as reaching git: a git program, a shell
+            # whose -c string names git, or a wrapper with a literal git after it
+            arg0 = (argv0.elts[0] if isinstance(argv0, (ast.List, ast.Tuple)) and argv0.elts
+                    else None)
+            prog0 = (os.path.basename(arg0.value) if isinstance(arg0, ast.Constant)
+                     and isinstance(arg0.value, str) else None)
+            tail = (argv0.elts[1:] if isinstance(argv0, (ast.List, ast.Tuple)) else [])
+            c_at = next((i for i, e in enumerate(tail)
+                         if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                         and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)
+            shell_arg = bool(prog0 in SHELLS and c_at is not None and c_at + 1 < len(tail)
+                             and isinstance(tail[c_at + 1], ast.Constant)
+                             and isinstance(tail[c_at + 1].value, str)
+                             and _shell_runs_git(tail[c_at + 1].value))
+            wrap_arg = bool(prog0 in WRAPPER_PROGRAMS and any(
+                isinstance(e, ast.Constant) and isinstance(e.value, str)
+                and os.path.basename(e.value) == "git" for e in tail))
+            wider_arg = prog0 == "git" or shell_arg or wrap_arg
             bad_kw = any(
                 kw.arg is None or kw.arg == "executable"
                 or (kw.arg == "cwd" and fn.name in parent_only)
@@ -4262,8 +4292,14 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                                                and kw.value.value is False))
                 for kw in call.keywords
             )
-            if bad_kw:
-                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+            bad_env = any(
+                (kw.arg == "cwd" or (kw.arg == "env" and not _safe_parent_env(kw.value)))
+                for kw in call.keywords
+            )
+            wider = bad_env and wider_arg and not suites
+            if bad_kw or wider:
+                if fn.name in parent_only or wider \
+                        or (fn.name not in allowed and fn.name not in launchers):
                     out.append((fn.name, call.lineno))
                 continue
             argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
@@ -6342,6 +6378,32 @@ def selftest():
                 {"_import_gate"}, ("_import_gate",))
                 for ev in ("engine_env()", "spawn_mod.git_env()", "{'LC_ALL': 'C'}")),
                 "G-git4 accepts engine_env(), module.git_env() and non-GIT_ literal dicts")
+            # scanner-2 item 10 (the seam scope decision, adopted from Claude): an
+            # unsafe env= or cwd= is refused in every function, the two suites
+            # excepted; the law reads each shape that reaches git (a git program, a
+            # shell naming git, a wrapper with git after it), never an unreadable argv
+            check(all(git_calls_outside(
+                f"import subprocess\ndef scenario(repo):\n"
+                f"    subprocess.run({argv!r}, {kw})\n",
+                {"scenario"}, ())
+                for argv, kw in (
+                    (["git", "-C", "r", "status"], "env=os.environ"),
+                    (["/bin/sh", "-c", "git status"], "env=os.environ"),
+                    (["env", "git", "status"], "env=os.environ"),
+                    (["git", "-C", "r", "status"], "cwd='/tmp'"),
+                ))
+                and all(not git_calls_outside(
+                    f"import subprocess\ndef selftest():\n"
+                    f"    subprocess.run({argv!r}, {kw})\n",
+                    {"selftest"}, ())
+                    for argv, kw in ((["git", "-C", "r", "status"], "env=os.environ"),
+                                     (["/bin/sh", "-c", "git status"], "cwd='/tmp'")))
+                and not git_calls_outside(
+                    "import subprocess\ndef scenario(repo):\n"
+                    "    subprocess.run(['git', '-C', repo, 'status'], env=engine_env())\n",
+                    {"scenario"}, ()),
+                "G-git4 refuses an unsafe env= or any cwd= on a git call in every "
+                "function but the suites")
             check(all(_shell_runs_git(c) for c in (
                 "while git status; do sleep 1; done",
                 "for x in a b; do git status; done",

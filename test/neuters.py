@@ -5729,4 +5729,16 @@ NEUTERS = [
      '                        break\n',
      '                    if isinstance(el, ast.Starred):\n'
      '                        continue\n'),
+    # scanner-2 item 10 (the seam scope decision of 2026-12-05, adopted from
+    # Claude): an unsafe env= or cwd= is refused on a git call in every function,
+    # the two suites excepted, and the law reads the shell and wrapper shapes too
+    ("SP-git-env-all-functions", SP,
+     '            wider = bad_env and wider_arg and not suites\n',
+     '            wider = False\n'),
+    ("SP-git-env-shell-wrapper", SP,
+     '            wider_arg = prog0 == "git" or shell_arg or wrap_arg\n',
+     '            wider_arg = prog0 == "git"\n'),
+    ("SP-git-cwd-all-functions", SP,
+     '                (kw.arg == "cwd" or (kw.arg == "env" and not _safe_parent_env(kw.value)))\n',
+     '                (kw.arg == "env" and not _safe_parent_env(kw.value))\n'),
 ]

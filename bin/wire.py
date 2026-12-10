@@ -317,27 +317,26 @@ def pump(remote, key):
     works -- https, ssh, a mounted directory."""
     import spawn as spawn_mod
     wd = tempfile.mkdtemp(prefix="wire-pump.")
-    env = git_env(key)
-    r = sh(["git", "init", "-q", wd], env=env)
+    r = sh(["git", "init", "-q", wd], env=git_env(key))
     if r.returncode != 0:
         raise Void("the relay workspace wouldn't init")
     for fn in sorted(os.listdir(spool("outbox"))):
         if fn.endswith(".json"):
             sh(["cp", os.path.join(spool("outbox"), fn), wd])
-    sh(["git", "-C", wd, "add", "-A"], env=env)
+    sh(["git", "-C", wd, "add", "-A"], env=git_env(key))
     sh(["git", "-C", wd, "-c", "user.email=wire@operator", "-c", "user.name=wire",
         "commit", "-qm", f"wire out {time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"],
-       env=env)
-    r = sh(["git", "-C", wd, "push", "-q", remote, "HEAD:refs/heads/outbox"], env=env)
+       env=git_env(key))
+    r = sh(["git", "-C", wd, "push", "-q", remote, "HEAD:refs/heads/outbox"], env=git_env(key))
     if r.returncode != 0:
         import shutil
         shutil.rmtree(wd, ignore_errors=True)
         raise Refused(f"the relay push refused: {r.stderr.strip()[:160]}")
-    r = sh(["git", "-C", wd, "fetch", "-q", remote, "inbox"], env=env)
+    r = sh(["git", "-C", wd, "fetch", "-q", remote, "inbox"], env=git_env(key))
     if r.returncode != 0:
         return {"pushed": len(os.listdir(spool("outbox"))), "pulled": 0,
                 "note": "the relay holds no inbox branch yet"}
-    r = sh(["git", "-C", wd, "checkout", "-q", "FETCH_HEAD"], env=env)
+    r = sh(["git", "-C", wd, "checkout", "-q", "FETCH_HEAD"], env=git_env(key))
     got = 0
     inbox = spool("inbox")
     for fn in sorted(os.listdir(wd)):

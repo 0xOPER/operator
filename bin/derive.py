@@ -358,11 +358,10 @@ def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
     if own_room:
         room = tempfile.mkdtemp(prefix="derive-hollow.")
     clone = os.path.join(room, "r")
-    env = git_env(commit=True)
 
     def git(*args, stdin=None):
         r = run_with_git(["git", "-C", clone, *args], vclass=Void, input=stdin,
-                         capture_output=True, env=env)
+                         capture_output=True, env=git_env(commit=True))
         if r.returncode != 0:
             raise Void(f"git {' '.join(args[:2])} failed on the hollow twin: "
                        f"{(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
@@ -375,7 +374,7 @@ def hollow_twin(repo, commit, keep, match_glob, body=b"", room=None):
 
     try:
         r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--shared", repo, clone],
-                           capture_output=True, stdin=subprocess.DEVNULL, env=env)
+                           capture_output=True, stdin=subprocess.DEVNULL, env=git_env(commit=True))
         if r.returncode != 0:
             raise Void(f"the hollow twin's clone refused: {(r.stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
         empty = git("hash-object", "-w", "--stdin", stdin=body).strip()
@@ -540,14 +539,10 @@ def main(argv):
 # --- selftest ----------------------------------------------------------------------------
 
 
-def _commit_all(repo, msg, env):
+def _commit_all(repo, msg):
     for a in (["add", "-A"], ["commit", "-qm", msg]):
-        subprocess.run(["git", "-C", repo, *a], capture_output=True, env=env, check=True)
-
-
-def _git_env():
-    return {**os.environ, "GIT_AUTHOR_NAME": "d", "GIT_COMMITTER_NAME": "d",
-            "GIT_AUTHOR_EMAIL": "d@x", "GIT_COMMITTER_EMAIL": "d@x"}
+        subprocess.run(["git", "-C", repo, *a], capture_output=True, env=git_env(commit=True),
+                       check=True)
 
 
 def selftest():
@@ -578,7 +573,7 @@ def selftest():
             subprocess.run(["git", "init", "-q", r], capture_output=True, check=True)
             for p, t in files.items():
                 write(r, p, t)
-            _commit_all(r, "base", _git_env())
+            _commit_all(r, "base")
             return r
 
         def ids(repo):
@@ -782,7 +777,7 @@ def selftest():
         r = repo_of({"src/a.py": "x = 1\n", "src/b.py": "y = 2\n", "tests/test_a.py": "assert 1\n",
                      "tests/data.json": "[1]\n"})
         os.symlink("a.py", os.path.join(r, "src", "link.py"))
-        _commit_all(r, "link", _git_env())
+        _commit_all(r, "link")
         head, _files, _read = tree_of(r)
         clone, twin, hollowed = hollow_twin(r, head, ["tests"], contract_mod._match_repo_glob)
         clone_l, twin_l, hollowed_l = hollow_twin(r, head, ["tests"], contract_mod._match_repo_glob,
