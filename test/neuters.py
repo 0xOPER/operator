@@ -5786,3 +5786,31 @@ NEUTERS += [
      '            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):',
      '            if False:', CDS),
 ]
+
+# Turn 3, verb 3: escalate.owner (M4 C1b, ruling 4): reserved owner classes only (the six
+# of docs/charter.md section 7 plus signed [reserved].extra), protected from resolve, and
+# drafted with the engine's own evidence beside the fenced untrusted ask and recommendation.
+NEUTERS += [
+    ("CD-esc-reserved", RN,
+     '    if kind not in allowed:',
+     '    if False:', CDS),
+    ("CD-esc-extra", RN,
+     '    raw_extra = tuple(dict.fromkeys(x for x in (res_tbl.get("extra") or ()) if isinstance(x, str)))',
+     '    raw_extra = ()', CDS),
+    ("CD-esc-closure", RN,
+     '    signed_extra = raw_extra if (raw_extra and closure is None) else ()',
+     '    signed_extra = raw_extra', CDS),
+    ("CD-esc-protected", RN,
+     'UNRESOLVABLE_ESC_KINDS = (\n'
+     '    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",\n'
+     ') + RESERVED_ESC_KINDS',
+     'UNRESOLVABLE_ESC_KINDS = (\n'
+     '    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",\n'
+     ')', CDS),
+    ("CD-esc-fence", RN,
+     '        clean_ask = _sanitize_owner_text(ask)',
+     '        clean_ask = str(ask)', CDS),
+    ("CD-esc-evidence", RN,
+     '        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)',
+     '        ev_lines = ["## engine evidence (trusted; computed by the engine from run state and receipts)"]', CDS),
+]
