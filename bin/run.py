@@ -41,6 +41,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -951,6 +952,138 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
     log_event(rd, "escalate-owner", reserved_class=kind, escalation_kind=ekind,
               file=fname, source=actor)
     return f"{verb} {kind}: created protected escalation {fname} for the owner"
+
+
+def _talk_env_door(sock_path, req):
+    """Send one request to the attempt's live environment door socket
+    (bin/environment.py:Door), returning the decoded JSON dict, or None when
+    no live listener is serving sock_path."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sent = False
+    try:
+        s.settimeout(90000)
+        s.connect(sock_path)
+        s.sendall(json.dumps(req).encode("utf-8"))
+        sent = True
+        s.shutdown(socket.SHUT_WR)
+        chunks, total = [], 0
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 2 * 1024 * 1024:
+                break
+        data = b"".join(chunks)
+    except OSError as e:
+        if not sent:
+            return None
+        return {"rc": None, "void": f"the environment door didn't answer: {e}"}
+    finally:
+        s.close()
+    try:
+        ans = json.loads(data.decode("utf-8") or "null")
+    except (ValueError, UnicodeDecodeError):
+        return {"rc": None, "void": "the environment door answered nothing readable"}
+    return ans if isinstance(ans, dict) else {"rc": None, "void": "the environment door answered nothing readable"}
+
+
+def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
+            abort=None, env_door_box=None):
+    """`env.run` (ruling 5; docs/charter.md sections 4 and 6): run `cmd` in a signed
+    environment through the engine's one container door (`bin/environment.py:Door`),
+    and only when today's ruled `team.toml` grants `env_name` to `seat` and the
+    signed `charter.toml` declares `[[environment.<env_name>]]`. Widens nothing,
+    prints nothing, and files the engine's own `env:<env_name>` call-log receipt."""
+    if verb != "env.run":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    if not isinstance(env_name, str) or not ID_RE.fullmatch(env_name):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: invalid environment id {env_name!r}")
+    if not prog or not os.path.isdir(prog):
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
+    import environment as env_mod
+    try:
+        declared = env_mod.specs(prog)
+    except env_mod.Finding as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    except (env_mod.Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    if env_name not in declared:
+        return _op_refusal(
+            "E_GRANT",
+            f"REFUSED {verb}: environment {env_name!r} isn't declared in charter.toml "
+            f"(declared: {', '.join(sorted(declared)) or 'none'})")
+    import team as team_mod
+    try:
+        _, seats_doc, _ = team_mod.load(prog)
+    except team_mod.Finding as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    except (team_mod.Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    seat_doc = seats_doc.get(seat) or {}
+    grants = [g for g in (seat_doc.get("env") or ()) if isinstance(g, str)]
+    attempt_dir = attempt or os.path.join(rd, "attempts", f"{seat}-1")
+    aid = os.path.basename(os.path.abspath(attempt_dir))
+    ruled_meta = {"id": aid, "seat": seat, "prog": prog, "env": grants,
+                  "network": [h for h in (seat_doc.get("network") or ()) if isinstance(h, str)]}
+    try:
+        spawn_mod.env_rule_of_two(attempt_dir, ruled_meta)
+    except spawn_mod.Refused as e:
+        return _op_refusal("E_GRANT", f"REFUSED {verb}: {e}")
+    except spawn_mod.Void as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    ans = None
+    sock_rec = os.path.join(attempt_dir, "envd", "sock")
+    if env_name in grants and os.path.isfile(sock_rec) and not os.path.islink(sock_rec):
+        try:
+            sock_p = open(sock_rec, encoding="utf-8").read().strip()
+        except OSError:
+            sock_p = ""
+        if sock_p and os.path.exists(sock_p):
+            ans = _talk_env_door(sock_p, {"env": env_name, "argv": cmd})
+    if ans is None:
+        mins = (seat_doc.get("budget") or {}).get("env_minutes")
+        budget = (float(mins) * 60
+                  if isinstance(mins, (int, float)) and not isinstance(mins, bool) else None)
+        if env_door_box is not None and env_door_box[0] is not None:
+            edoor = env_door_box[0]
+            edoor.grants = sorted(set(grants))
+            edoor.budget_secs = budget
+        else:
+            edoor = env_mod.Door(attempt_dir, prog, grants, budget_secs=budget)
+            if abort is not None:
+                edoor.abort = abort
+            if env_door_box is not None:
+                env_door_box[0] = edoor
+        if env_name in grants:
+            os.makedirs(edoor.work, mode=0o700, exist_ok=True)
+        ans = edoor._handle({"env": env_name, "argv": cmd})
+    if "refused" in ans:
+        msg_r = str(ans["refused"])
+        if ("isn't granted" in msg_r or "no environment " in msg_r
+                or "no arm ruling" in msg_r or "is not signed" in msg_r or ": mount " in msg_r):
+            code = "E_GRANT"
+        elif "environment budget is spent" in msg_r:
+            code = "E_CEILING"
+        elif "argv must be" in msg_r or "a command is required" in msg_r:
+            code = "E_ARG"
+        elif msg_r.startswith(env_mod.CHARTER):
+            code = "E_LINT"
+        else:
+            code = "E_ENGINE"
+        return _op_refusal(code, f"REFUSED {verb}: {msg_r}")
+    if "void" in ans or ans.get("rc") is None:
+        vmsg = str(ans.get("void") or "no exit code came back")
+        if "call log is locked" in vmsg or "call log refused" in vmsg:
+            return _op_refusal("E_UNLOGGED", f"REFUSED {verb}: {vmsg}")
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {vmsg}")
+    log_event(rd, "env-run", run=run_name, env=env_name, rc=ans["rc"], secs=ans["secs"],
+              image=ans["image"], receipt=ans["receipt"], attempt=aid, source=seat)
+    out_tail = str(ans.get("out") or "").strip()[:360]
+    head = (f"{verb} {env_name}: rc={ans['rc']} secs={ans['secs']} "
+            f"image={ans['image']} receipt={ans['receipt']}")
+    return f"{head}\n{out_tail}" if out_tail else head
 
 
 # --- task states (computed, never stored) ----------------------------------------------
