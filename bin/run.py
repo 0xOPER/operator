@@ -436,11 +436,12 @@ def closed_for_done(tasks):
 
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
-    call-log row, so it carries that row's receipt. The row's last field says whether the
-    hold ANSWERED a red verdict (one on disk when the hold was placed): only such a hold
-    stands over it (task_states); a verdict that lands after the hold wins whatever the
-    stamps say. The file law is note_claim's: a symlink refuses, the write never follows
-    a link, and the file is 0o600."""
+    call-log row, so it carries that row's receipt; returns the row as written. The row's
+    last field says whether the hold ANSWERED a red verdict (one on disk when the hold was
+    placed): only such a hold stands over it (task_states) and only such a hold archives
+    its file (_auto_resolve_on_hold); a verdict that lands after the hold wins whatever
+    the stamps say. The file law is note_claim's: a symlink refuses, the write never
+    follows a link, and the file is 0o600."""
     if verb not in SKIP_VERBS:
         raise Void(f"{verb!r} is no hold verb")
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -458,8 +459,11 @@ def note_skip(rd, verb, task, reason, receipt, actor="op"):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\t".join([state, task, reason[:500], actor, ts,
                            receipt or "-", over]) + "\n")
+    row = {"state": state, "task": task, "reason": reason[:500], "actor": actor,
+           "ts": ts, "receipt": receipt or "-", "over": over}
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
               receipt=receipt or "-")
+    return row
 
 
 def task_hold(rd, run_name, verb, task, reason, prog):
@@ -2456,6 +2460,48 @@ def _auto_resolve_on_promote(rd, task):
             _save_run(rd, r_doc)
         except Exception:
             pass
+
+
+def _auto_resolve_on_hold(rd, task, receipt, answered_red):
+    """A hold that stands answers the task's open questions as the engine's own act, in
+    the form _auto_resolve_on_promote takes: every live file of THIS task whose kind is
+    in RESOLVABLE_ESC_KINDS is archived (the body names the task, as promotion's match
+    does), and its `review_red` file only when the hold ANSWERED that verdict (the hold
+    row's own `over`: a red verdict on disk at the hold's act -- the same presence test
+    that lets the hold stand; never the two stamps, because a verdict that lands later
+    can carry an older one, the C1b review's P2-1). One `auto-resolve` event per file,
+    carrying the hold's receipt. Never another task's file, and never halt, stop,
+    security, ruling, gate_refused, retry_cap or an owner-reserved kind: those stay. A
+    link or an unreadable file is left alone; a failed move leaves the file live and
+    never unwrites the hold."""
+    esc_dir = os.path.join(rd, "escalations")
+    try:
+        names = sorted(os.listdir(esc_dir))
+    except OSError:
+        return
+    pat = re.compile(rf"\b(?:on|task)\s+{re.escape(task)}(?![a-z0-9._-])")
+    res_dir = os.path.join(esc_dir, "resolved")
+    for fn in names:
+        if not fn.endswith(".md"):
+            continue
+        src_p = os.path.join(esc_dir, fn)
+        if os.path.islink(src_p) or not os.path.isfile(src_p):
+            continue
+        try:
+            body = open(src_p, encoding="utf-8", errors="replace").read(4096)
+        except OSError:
+            continue
+        ek = _escalation_kind(fn, body)
+        if not (ek in RESOLVABLE_ESC_KINDS or (ek == "review_red" and answered_red)):
+            continue
+        if not pat.search(body):
+            continue
+        try:
+            os.makedirs(res_dir, exist_ok=True)
+            os.replace(src_p, os.path.join(res_dir, fn))
+            log_event(rd, "auto-resolve", task=task, file=fn, receipt=receipt or "-")
+        except OSError:
+            continue
 
 
 class OpRefusal(str):
@@ -7960,8 +8006,9 @@ open("/w/out/report.json", "w").write(json.dumps(v))
         ct_s = _ct_syn.load(prog, run_dir=rd)
         with open(os.path.join(rd, "plan", "versions.tsv"), encoding="utf-8") as f:
             vrows = [ln.split("\t") for ln in f.read().splitlines() if ln.strip()]
-        # live escalations at the end: named, with the kinds (the red and the
-        # contract red stay as records; nobody resolved them)
+        # the questions the holds answered are the engine's own archive now (in turn
+        # 1 the contract red and the red review stayed live and owed a person's
+        # resolve), and nobody was paged
         esc_dir = os.path.join(rd, "escalations")
         live_kinds = sorted({_escalation_kind(n, open(os.path.join(esc_dir, n),
                                                       encoding="utf-8",
@@ -7970,6 +8017,19 @@ open("/w/out/report.json", "w").write(json.dumps(v))
                              if n.endswith(".md")})
         resolved = os.listdir(os.path.join(esc_dir, "resolved")) \
             if os.path.isdir(os.path.join(esc_dir, "resolved")) else []
+        res_kinds = {}
+        for n_r in resolved:
+            p_r = os.path.join(esc_dir, "resolved", n_r)
+            body_r = open(p_r, encoding="utf-8", errors="replace").read(1024) \
+                if os.path.isfile(p_r) else ""
+            res_kinds.setdefault(_escalation_kind(n_r, body_r), []).append(n_r)
+        hold_receipts = {r["task"]: r["receipt"] for r in skip_rows(rd)}
+        auto_res = [e for e in events if e.get("kind") == "auto-resolve"]
+        page_p = os.path.join(rd, "pages.tsv")
+        page_lines = 0
+        if os.path.isfile(page_p):
+            with open(page_p, encoding="utf-8", errors="replace") as f_p:
+                page_lines = len([ln_p for ln_p in f_p.read().splitlines() if ln_p.strip()])
         wall = time.monotonic()
         check(host_verbs == ["start", "loop", "report"],
               f"FL13 the arm's only host verbs were start, loop and report: {host_verbs}")
@@ -8017,6 +8077,20 @@ open("/w/out/report.json", "w").write(json.dumps(v))
         notes_f = (rep.get("manager_notes") or {}).get("fenced") or ""
         check("M4C4-NOTE" in notes_f and "M4C4-NOTE" in buf_t.getvalue(),
               f"FL13 the manager's notes are in the digest, fenced: {notes_f[:120]!r}")
+        answered = [("impossible", "contract_red"), ("redrev", "review_red")]
+        hold_auto_ok = True
+        for t_a, k_a in answered:
+            files_a = res_kinds.get(k_a) or []
+            evs_a = [e for e in auto_res if e.get("task") == t_a]
+            hold_auto_ok = (hold_auto_ok and bool(files_a) and len(evs_a) == 1
+                            and evs_a[0].get("file") in files_a
+                            and evs_a[0].get("receipt") == hold_receipts.get(t_a))
+        check(not live_kinds and hold_auto_ok and page_lines == 0,
+              f"FL13 the holds answer the questions they close: no escalation is live "
+              f"({live_kinds}); the contract red and the red review sit under resolved/ "
+              f"with the hold's own receipt (resolved={sorted(res_kinds)} "
+              f"auto={[(e.get('task'), e.get('receipt')) for e in auto_res]}); "
+              f"pages.tsv has no line (pages={page_lines})")
         print(f"first-level: the five-task synthetic closed in {wall - t_start:.1f}s: "
               f"goal={states.get('goal')} "
               f"sealed={(rep.get('task_evidence', {}).get('goal') or {}).get('sealed')} "
@@ -8024,7 +8098,9 @@ open("/w/out/report.json", "w").write(json.dumps(v))
               f"states={' '.join(f'{k}={v}' for k, v in sorted(states.items()))}; "
               f"non_goals={[n.get('task') for n in non_goals]}; "
               f"human={am.get('human_interventions')}; door={len(door_rows)} "
-              f"events={len(ctl_events)} holds={len(hold_rows)}")
+              f"events={len(ctl_events)} holds={len(hold_rows)}; "
+              f"resolved={sorted(k for k in res_kinds if k in ('contract_red', 'review_red'))} "
+              f"pages={page_lines}")
     finally:
         for k_e, v_e in old_env.items():
             if v_e is None:

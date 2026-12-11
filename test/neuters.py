@@ -6276,6 +6276,27 @@ NEUTERS += [
      '    for t in [x for x in tasks if x["state"] == "reviewing"]:', CDS),
 ]
 
+# M4 C4 turn 2: a hold that stands archives the task's open questions (run.py
+# _auto_resolve_on_hold): its resolvable files, its review_red only when the hold
+# answered it, and never halt, stop, security, ruling, gate_refused, retry_cap or an
+# owner-reserved kind.
+NEUTERS += [
+    ("CD-hold-archive", CD,
+     '    run_mod._auto_resolve_on_hold(rd, act["task"], receipt,\n'
+     '                                  (row or {}).get("over") == "red")',
+     '    pass', CDS),
+    ("CD-hold-archive-red", RN,
+     '        if not (ek in RESOLVABLE_ESC_KINDS or (ek == "review_red" and answered_red)):',
+     '        if not (ek in RESOLVABLE_ESC_KINDS or ek == "review_red"):', CDS),
+    ("CD-hold-archive-never", RN,
+     '        ek = _escalation_kind(fn, body)\n'
+     '        if not (ek in RESOLVABLE_ESC_KINDS or (ek == "review_red" and answered_red)):\n'
+     '            continue',
+     '        ek = _escalation_kind(fn, body)\n'
+     '        if not True:\n'
+     '            continue', CDS),
+]
+
 # R3 (P1-1): no verdict asked for, no candidate promoted, without the machine checks'
 # record (M4 C1b).
 NEUTERS += [
