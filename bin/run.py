@@ -7771,9 +7771,11 @@ def m4_synthetic(check):
         os.makedirs(core)
         with open(os.path.join(core, "V"), "w", encoding="utf-8") as f:
             f.write("0.1\n")
-        ce = dict(spawn_mod.engine_env(commit=True))
-        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce, check=True)
+        # the fixtures' git goes through the engine's helper, as every arm's
+        # does: a raw git call in a function the seam's roster does not name
+        # is a stray road the scan refuses
+        for args in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "c")):
+            spawn_mod.egit(core, *args, commit=True)
         os.environ["RULING_CORE_GIT"] = core
 
         # the work repository: a green suite at the base (the goal's sealed
@@ -7788,10 +7790,9 @@ def m4_synthetic(check):
         with open(os.path.join(src, "tests", "test_app.py"), "w", encoding="utf-8") as f:
             f.write("from app import value\n\n\ndef test_value():\n"
                     "    assert value() == 1\n")
-        for a_g in (["init", "-q"], ["add", "-A"],
-                    ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "t0"]):
-            subprocess.run(["git", "-C", src, *a_g], capture_output=True,
-                           env=spawn_mod.engine_env(commit=True), check=True)
+        for a_g in (("init", "-q"), ("add", "-A"),
+                    ("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "t0")):
+            spawn_mod.egit(src, *a_g, commit=True)
 
         # the program: the stub worker, reviewer and manager, cross-family
         # where the law reads a family; the goal pair the start picks is (w, r)

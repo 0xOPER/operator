@@ -3872,7 +3872,11 @@ SEAM_MODULES = {
                       ("sh",)),
     "bin/panel.py": (("attempt_cards",), ("attempt_cards",),
                      ("_cli", "census_view", "_verb")),
-    "bin/run.py": (("cmd_start", "_verdict_escalation", "_drive", "selftest", "first_level"),
+    # m4_synthetic is the body of the first-level arm FL13 (the five-task
+    # synthetic): like the two suites beside it, it builds fixture repositories,
+    # through the git helpers
+    "bin/run.py": (("cmd_start", "_verdict_escalation", "_drive", "selftest", "first_level",
+                    "m4_synthetic"),
                    ("cmd_start", "_verdict_escalation", "_drive"),
                    ("_operator_brief", "_managed_broker", "_page")),
     # ctl.main hands the verb to the one client, Door._record and the hold's and the
