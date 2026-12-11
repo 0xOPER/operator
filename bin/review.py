@@ -1389,21 +1389,16 @@ def selftest():
                                   ("a-h2d", "2030-01-01T00:00:03Z")):
                 f.write("\t".join([aid_l, "w", "t1", "0.0000", "settled", when_l]) + "\n")
         # the no---attempt spelling reads the latest attempt's pack: no pack for
-        # the current candidate refuses, and once one is rendered for it the
-        # record carries the pack's candidate -- which is the ref's
+        # the current candidate refuses; once one is rendered for it the record
+        # carries the pack's candidate -- which is the ref's. (`pack` always
+        # renders the ref as it is now, so a stale pack can only come through
+        # --attempt, which H2d's first half just refused.)
         try:
             verdict("w1", "t1", "owner", "green", None, k, None)
             check(False, "H2d a moved candidate with no pack for it refuses")
         except Refused as e:
             check("no review pack" in str(e) or "moved" in str(e),
                   f"H2d the unpacked current candidate refuses: {e}")
-        pack(adir_h2d)
-        try:
-            verdict("w1", "t1", "owner", "green", None, k, None)
-            check(False, "H2d the latest pack names the moved-from candidate")
-        except Refused as e:
-            check("moved" in str(e),
-                  f"H2d the latest pack's stale candidate refuses: {e}")
         pack(adir_h2d2)
         verdict("w1", "t1", "owner", "green", None, k, None)
         _h2d_doc = latest(rd, "t1")[1]
