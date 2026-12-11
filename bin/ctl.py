@@ -83,9 +83,7 @@ ALL_VERBS = (
     "reply", "rebudget", "env.run", "net.allow", "review.request",
     "evidence.attach", "escalate.owner", "retry", "resolve", "cancel", "stop",
 )
-NOT_BUILT = (
-    "env.run",
-)
+NOT_BUILT = ()
 
 # The plan's abuse table, "New surfaces the manager creates" (section 3), as arms:
 # each row's hostile request through the door, and the code its verb's own never
@@ -915,6 +913,18 @@ def _ctl_escalate_owner(rd, run_name, act, prog):
         actor=OP_SEAT)
 
 
+def _ctl_env_run(rd, run_name, act, prog, door=None):
+    """`env.run` (ruling 5; docs/charter.md sections 4 and 6): run `argv` in a signed
+    environment through `bin/environment.py:Door`, only when `[seat.op]` holds the
+    environment in its `env` grant and `charter.toml` signs `[[environment.<name>]]`."""
+    return run_mod.env_run(
+        rd, run_name, "env.run", act["env"], act["argv"], prog,
+        attempt=door.attempt if door is not None else None,
+        seat=door.seat if door is not None else OP_SEAT,
+        abort=door.abort if door is not None else None,
+        env_door_box=door._env_door_box if door is not None else None)
+
+
 VERBS = {
     "plan.set": Verb(
         "plan.set", {"plan": Arg("plan")},
@@ -997,6 +1007,16 @@ VERBS = {
               "resolve or retire an escalation, or present the manager's text without the engine's own evidence "
               "and untrusted fencing",
         call=_ctl_escalate_owner),
+    "env.run": Verb(
+        "env.run",
+        {"env": Arg("id"), "argv": Arg("argv")},
+        bound="one environment named in the operator seat's env grant in team.toml and declared as a signed "
+              "[[environment.<name>]] spec in charter.toml, and a non-empty argv list of up to 64 command "
+              "strings; launched through bin/environment.py:Door inside the seat's env_minutes budget, "
+              "recording the engine's own env:<name> call-log receipt",
+        never="widen an env grant, run an undeclared or unsigned environment, bypass the rule-of-two waiver, "
+              "mount a host path (mounts is E_GRANT), pass extra keys, or touch a container socket directly",
+        call=_ctl_env_run),
     "retry": Verb(
         "retry", {"task": Arg("id")},
         bound=f"the per-task retry ceiling ({run_mod.MAX_TASK_RETRIES}; run.json's max_retries replaces it), "
@@ -1068,20 +1088,20 @@ CODES = {
                 "omit label on evidence.attach (claims are stored unverified under the manager's seat name), "
                 "omit label, evidence, oracle and oracle_from on new rows (keep signed rows' values unchanged), "
                 "and ask human questions via operator ctl escalate.owner rather than kind = 'ruling'"),
-    "E_CEILING": ("every allocation, dispatch and row timeout stays inside the signed ceilings",
+    "E_CEILING": ("every allocation, dispatch, environment budget and row timeout stays inside the signed ceilings",
                   "a row's timeout is at most the largest timeout signed contract.toml holds across its rows and "
-                  "[setup] (or the 600s default); team.toml max_parallel and seat/team budgets (and charter [purse]); "
-                  "missing ceilings are not invented",
-                  "keep timeout at or below the signed contract's ceiling, reallocate at or below the signed "
-                  "budget/parallel ceiling, or ask the owner through operator ctl escalate.owner"),
+                  "[setup] (or the 600s default); team.toml max_parallel and seat/team budgets including env_minutes "
+                  "(and charter [purse]); missing ceilings are not invented",
+                  "keep timeout at or below the signed contract's ceiling, reallocate or run inside the signed "
+                  "budget/parallel/env_minutes ceiling, or ask the owner through operator ctl escalate.owner"),
     "E_GRANT": ("a seat or check acts only inside the grants, devices and environments the owner signed in "
                 "contract.toml, team.toml and charter.toml",
                 "a row's gpu and env come from signed contract.toml alone (door rows claim neither); env.run needs "
-                "the environment in the operator seat's env grant and a signed [[environment.<name>]] spec; "
-                "no verb widens a grant",
+                "the environment in the operator seat's env grant, a signed [[environment.<name>]] spec, and the "
+                "rule-of-two waiver when host mounts meet a network grant; no verb mounts a host path or widens a grant",
                 "keep signed rows' gpu and env unchanged and omit gpu/env on new rows (ask the owner via "
-                "operator ctl escalate.owner to sign them in contract.toml), or for env.run use an environment "
-                "the seat's env grant names"),
+                "operator ctl escalate.owner to sign them in contract.toml), or for env.run omit extra keys like "
+                "mounts and use an environment the seat's env grant names and the signed charter declares"),
     "E_LINT": ("every row of a plan must validate and pass the contract lint before any row lands",
                "contract.py load, repo-relative ro paths on every row kind, worker seats (no human seat on new "
                "work rows), team seat/stage checks, and contract.py lint (non-trivial check, valid deps, pinned oracles)",
@@ -1272,6 +1292,7 @@ class Door:
 
     def __init__(self, attempt):
         meta = spawn_mod.meta_load(attempt)
+        self.attempt = attempt
         self.dir = os.path.join(attempt, "ctld")
         self.record = os.path.join(self.dir, "sock")            # where the socket is, for the jail's binds
         self.table = os.path.join(self.dir, "table.json")       # the table as the jail reads it
@@ -1281,6 +1302,7 @@ class Door:
         self.attempt_id = meta["id"]
         self.seat = meta["seat"]
         self.prog = meta.get("prog")
+        self._env_door_box = [None]
         self.sock = None
         self.queue = QUEUE
         self.read_timeout = READ
@@ -1446,7 +1468,8 @@ class Door:
         entry = VERBS[verb]
         if not entry.legacy:
             try:
-                res = entry.call(self.rd, self.run_name, {"verb": verb, **act}, self.prog)
+                kw = {"door": self} if verb == "env.run" else {}
+                res = entry.call(self.rd, self.run_name, {"verb": verb, **act}, self.prog, **kw)
             except Exception as e:
                 res = f"REFUSED {verb}: {type(e).__name__}: {str(e)[:160]}"
             return res, {}
@@ -3371,6 +3394,259 @@ def selftest():
                   and os.listdir(os.path.join(rd_c9_ref, "escalations")) == [],
                   f"C9 escalate.owner refuses {ndl_9r} as {code_9r}: {_brief(ans_9r)}")
 
+        # C10 env.run (ruling 5; docs/charter.md sections 4 and 6): runs argv in a signed
+        # environment through bin/environment.py:Door only when [seat.op] holds the environment
+        # in today's team.toml env grant and charter.toml signs [[environment.<name>]], widening
+        # nothing, enforcing rule-of-two and env_minutes, and recording the engine's env:<name> receipt
+        w_gr10, w_cl10 = why_doc("E_GRANT"), why_doc("E_CEILING")
+        check("env.run" in w_gr10["bound"] and "rule-of-two" in w_gr10["bound"]
+              and "mounts" in w_gr10["fix"] and "env_minutes" in w_cl10["bound"],
+              f"C10 ctl why answers for env.run grant, rule-of-two, mounts and env_minutes: {w_gr10} / {w_cl10}")
+        c10_logdir = os.path.join(base, "c10-log")
+        c10_fakedir = os.path.join(base, "c10-fake")
+        c10_mnt = os.path.realpath(os.path.join(base, "c10-mnt"))
+        for d10 in (c10_logdir, c10_fakedir, c10_mnt):
+            os.makedirs(d10, exist_ok=True)
+        with open(os.path.join(c10_mnt, "host.txt"), "w", encoding="utf-8") as f:
+            f.write("mounted-ro\n")
+        log_c10 = os.path.join(c10_logdir, "call-log.tsv")
+        c10_env_keys = ("CALL_LOG_FILE", "OPERATOR_CONTAINER_CLI", "FAKE_CONTAINER_DIR",
+                        "FAKE_FAST", "FAKE_NO_RM", "OPERATOR_DISK_FLOOR")
+        c10_old_env = {k: os.environ.get(k) for k in c10_env_keys}
+        c10_old_st = env_mod._SELFTEST
+
+        def _c10_block(ename, extra_lines=""):
+            return (f'[[environment.{ename}]]\n'
+                    f'image = "{env_mod.IMAGE}"\nruntime = "docker"\n'
+                    f'user = "{os.getuid()}:{os.getgid()}"\nwritable = ["/scratch:8m"]\n'
+                    + extra_lines
+                    + f'  [environment.{ename}.limits]\n'
+                    '  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 60\n')
+
+        def _c10_env_rows():
+            if not os.path.isfile(log_c10):
+                return []
+            out_r = []
+            with open(log_c10, encoding="utf-8") as f:
+                for ln in f.read().splitlines():
+                    cols = ln.split("\t")
+                    if len(cols) == 10 and cols[2].startswith("env:"):
+                        kv = dict(p.split("=", 1) for p in cols[3].split(",") if "=" in p)
+                        kv["_id"], kv["_label"] = cols[1], cols[2]
+                        out_r.append(kv)
+            return out_r
+
+        def _c10_fake_runs():
+            return sorted(n for n in os.listdir(c10_fakedir) if n.endswith(".argv.json"))
+
+        def _c10_clear_fake():
+            for n in list(os.listdir(c10_fakedir)):
+                os.unlink(os.path.join(c10_fakedir, n))
+
+        try:
+            env_mod.selftest_mode()
+            os.environ.update({"CALL_LOG_FILE": log_c10, "OPERATOR_CONTAINER_CLI": env_mod.FAKE,
+                               "FAKE_CONTAINER_DIR": c10_fakedir, "FAKE_FAST": "1",
+                               "FAKE_NO_RM": "1", "OPERATOR_DISK_FLOOR": "0"})
+            charter_c10 = CHARTER + "\n" + _c10_block("tests") + "\n" + _c10_block("other")
+            team_c10_ok = TEAM.replace(
+                f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n',
+                f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\nenv = ["tests"]\n')
+            prog_c10_ok = spawn_mod._program(home, "ctlc10ok", team_body=team_c10_ok, contract_body=CONTRACT)
+            prog_c10_no = spawn_mod._program(home, "ctlc10no", team_body=TEAM, contract_body=CONTRACT)
+            prog_c10_unsig = spawn_mod._program(home, "ctlc10un", team_body=team_c10_ok, contract_body=CONTRACT)
+            prog_c10_tamp = spawn_mod._program(home, "ctlc10tp", team_body=team_c10_ok, contract_body=CONTRACT)
+            for p10 in (prog_c10_ok, prog_c10_no, prog_c10_unsig, prog_c10_tamp):
+                for rn10 in ("op.md", "r.md"):
+                    with open(os.path.join(p10, "roles", rn10), "w", encoding="utf-8") as f:
+                        f.write("You are a seat.\n")
+                with open(os.path.join(p10, "charter.toml"), "w", encoding="utf-8") as f:
+                    f.write(charter_c10)
+            for p10_s in (prog_c10_ok, prog_c10_no, prog_c10_tamp):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ruling_mod.sign(p10_s, "arm", None, key_c9)
+            with open(os.path.join(prog_c10_tamp, "charter.toml"), "w", encoding="utf-8") as f:
+                f.write(charter_c10.replace('memory = "64m"', 'memory = "32m"', 1))
+
+            # twin 1: granted seat runs inside its signed environment on non-default attempt op-turn7,
+            # while identical request on ungranted twin refuses E_GRANT and starts nothing
+            rd_c10_ok = _fixture_run(prog_c10_ok, "c10-ok")
+            op7 = os.path.join(rd_c10_ok, "attempts", "op-turn7")
+            os.makedirs(os.path.join(op7, "envd", "work"), exist_ok=True)
+            with open(os.path.join(op7, "attempt.json"), "w", encoding="utf-8") as f:
+                json.dump({"id": "op-turn7", "seat": OP_SEAT, "grants": [], "ref": "integration/R",
+                           "task": "operate", "prog": prog_c10_ok, "seats": ["w", "r", OP_SEAT],
+                           "ctl": True, "env": ["tests"]}, f)
+            with open(os.path.join(op7, "envd", "work", "in.txt"), "w", encoding="utf-8") as f:
+                f.write("staged-for-op\n")
+            rd_c10_no = _fixture_run(prog_c10_no, "c10-no")
+            op_no = _op_attempt(rd_c10_no)
+            meta_no = spawn_mod.meta_load(op_no)
+            meta_no["env"] = ["tests"]   # stale claim in attempt.json: today's team.toml holds no grant
+            with open(os.path.join(op_no, "attempt.json"), "w", encoding="utf-8") as f:
+                json.dump(meta_no, f)
+            req_c10 = {"verb": "env.run", "env": "tests",
+                       "argv": ["/bin/sh", "-c", "cat in.txt && printf 'wrote-back\\n' > out.txt"]}
+            _c10_clear_fake()
+            ans_c10_no = _ask(Door(op_no), req_c10)
+            check(ans_c10_no == {
+                      "attempt": "op-1", "bound": CODES["E_GRANT"][1], "code": "E_GRANT",
+                      "fix": CODES["E_GRANT"][2],
+                      "logged": True, "ok": False, "rc": 1, "receipt": ans_c10_no.get("receipt"),
+                      "result": ("REFUSED env.run: environment 'tests' isn't granted to this seat. "
+                                 "granted here: none; a grant is the seat's env in team.toml, which the owner signs"),
+                      "rule": CODES["E_GRANT"][0], "run": "c10-no", "schema": SCHEMA,
+                      "seat": OP_SEAT, "verb": "env.run"}
+                  and _c10_fake_runs() == [] and _c10_env_rows() == []
+                  and not os.path.exists(os.path.join(op_no, "envd"))
+                  and not [e for e in events(rd_c10_no) if e["kind"] == "env-run"],
+                  f"C10 seat without env grant in team.toml gets E_GRANT and starts nothing: {ans_c10_no}")
+
+            ans_c10_ok = _ask(Door(op7), req_c10)
+            erows_ok = _c10_env_rows()
+            fruns_ok = _c10_fake_runs()
+            fargv_ok = json.load(open(os.path.join(c10_fakedir, fruns_ok[0]), encoding="utf-8")) if fruns_ok else {}
+            ev_ok = [e for e in events(rd_c10_ok) if e["kind"] == "env-run"]
+            want_work = env_mod.work_digest(os.path.join(op7, "envd", "work"))[0]
+            erec_id = erows_ok[-1]["_id"] if erows_ok else ""
+            esecs = ev_ok[-1]["secs"] if ev_ok else -1
+            want_res = f"env.run tests: rc=0 secs={esecs} image={'a' * 16} receipt={erec_id}\nstaged-for-op"
+            check(ans_c10_ok == {
+                      "attempt": "op-turn7", "code": "OK", "logged": True, "ok": True, "rc": 0,
+                      "receipt": ans_c10_ok.get("receipt"), "result": want_res,
+                      "run": "c10-ok", "schema": SCHEMA, "seat": OP_SEAT, "verb": "env.run"}
+                  and len(erows_ok) == 1 and erows_ok[0]["_label"] == "env:tests"
+                  and erows_ok[0]["env"] == "tests" and erows_ok[0]["image"] == "a" * 16
+                  and erows_ok[0]["rc"] == "0" and erows_ok[0]["work"] == want_work
+                  and len(fruns_ok) == 1 and fargv_ok.get("--network") == "none"
+                  and fargv_ok.get("--read-only") is True and fargv_ok.get("--cap-drop") == "ALL"
+                  and fargv_ok.get("--security-opt") == "no-new-privileges"
+                  and [os.path.join(op7, "envd", "work"), "/work", "rw"] in fargv_ok.get("mounts", [])
+                  and "operator.env=tests" in fargv_ok.get("labels", [])
+                  and "operator.run=c10-ok" in fargv_ok.get("labels", [])
+                  and "operator.attempt=op-turn7" in fargv_ok.get("labels", [])
+                  and open(os.path.join(op7, "envd", "work", "out.txt"), encoding="utf-8").read() == "wrote-back\n"
+                  and len(ev_ok) == 1 and ev_ok[0]["receipt"] == erec_id and ev_ok[0]["attempt"] == "op-turn7",
+                  f"C10 granted seat runs through environment.Door with engine env:tests receipt: {ans_c10_ok}")
+
+            # undeclared environment in charter.toml (even if team.toml names it), ungranted second
+            # declared environment, unsigned program, and post-signature tampered charter -> E_GRANT
+            team_c10_und = TEAM.replace(
+                f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n',
+                f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\nenv = ["undecl"]\n')
+            prog_c10_und = spawn_mod._program(home, "ctlc10und", team_body=team_c10_und, contract_body=CONTRACT)
+            for rn10 in ("op.md", "r.md"):
+                with open(os.path.join(prog_c10_und, "roles", rn10), "w", encoding="utf-8") as f:
+                    f.write("You are a seat.\n")
+            with open(os.path.join(prog_c10_und, "charter.toml"), "w", encoding="utf-8") as f:
+                f.write(charter_c10)
+            rd_c10_und = _fixture_run(prog_c10_und, "c10-und")
+            rd_c10_unsig = _fixture_run(prog_c10_unsig, "c10-unsig")
+            rd_c10_tamp = _fixture_run(prog_c10_tamp, "c10-tamp")
+            _c10_clear_fake()
+            n_er0 = len(_c10_env_rows())
+            for lbl10, rd10_g, env10_g, ndl10_g in (
+                    ("undeclared in charter (team names it)", rd_c10_und, "undecl", "isn't declared in charter.toml"),
+                    ("undeclared in charter (granted seat)", rd_c10_ok, "ghost", "isn't declared in charter.toml"),
+                    ("declared but ungranted other", rd_c10_ok, "other", "isn't granted to this seat"),
+                    ("unsigned program", rd_c10_unsig, "tests", "no arm ruling"),
+                    ("charter tampered after arm", rd_c10_tamp, "tests", "is not signed")):
+                ans10_g = _ask(Door(_op_attempt(rd10_g)),
+                               {"verb": "env.run", "env": env10_g, "argv": ["/bin/sh", "-c", "true"]})
+                check(refused(ans10_g, "E_GRANT") and ndl10_g in ans10_g["result"]
+                      and _c10_fake_runs() == [] and len(_c10_env_rows()) == n_er0,
+                      f"C10 {lbl10} refuses E_GRANT ({ndl10_g}) and starts nothing: {_brief(ans10_g)}")
+
+            # rule-of-two twin: host-mounting environment beside network grant refuses E_GRANT
+            # without --waive rule-of-two and runs OK when signed with --waive rule-of-two
+            charter_ro2 = CHARTER + "\n" + _c10_block("mounted", f'mounts = ["{c10_mnt}:ro"]\n')
+            team_ro2 = TEAM.replace(
+                f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n',
+                f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stub"\n'
+                'env = ["mounted"]\nnetwork = ["api.example.org"]\n')
+            prog_ro2_no = spawn_mod._program(home, "ctlc10ro2n", team_body=team_ro2, contract_body=CONTRACT)
+            prog_ro2_ok = spawn_mod._program(home, "ctlc10ro2y", team_body=team_ro2, contract_body=CONTRACT)
+            for p_ro2 in (prog_ro2_no, prog_ro2_ok):
+                for rn10 in ("op.md", "r.md"):
+                    with open(os.path.join(p_ro2, "roles", rn10), "w", encoding="utf-8") as f:
+                        f.write("You are a seat.\n")
+                with open(os.path.join(p_ro2, "charter.toml"), "w", encoding="utf-8") as f:
+                    f.write(charter_ro2)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ruling_mod.sign(prog_ro2_no, "arm", None, key_c9)
+                ruling_mod.sign(prog_ro2_ok, "arm", None, key_c9, waivers=["rule-of-two"])
+            rd_ro2_no = _fixture_run(prog_ro2_no, "c10-ro2n")
+            rd_ro2_ok = _fixture_run(prog_ro2_ok, "c10-ro2y")
+            _c10_clear_fake()
+            ans_ro2_no = _ask(Door(_op_attempt(rd_ro2_no)),
+                              {"verb": "env.run", "env": "mounted", "argv": ["cat", f"{c10_mnt}/host.txt"]})
+            check(refused(ans_ro2_no, "E_GRANT") and "rule-of-two" in ans_ro2_no["result"]
+                  and _c10_fake_runs() == [],
+                  f"C10 host-mounting env beside network without waiver refuses E_GRANT: {_brief(ans_ro2_no)}")
+            ans_ro2_ok = _ask(Door(_op_attempt(rd_ro2_ok)),
+                              {"verb": "env.run", "env": "mounted", "argv": ["cat", f"{c10_mnt}/host.txt"]})
+            check(ran(ans_ro2_ok, "mounted-ro") and len(_c10_fake_runs()) == 1,
+                  f"C10 twin signed with --waive rule-of-two runs OK: {_brief(ans_ro2_ok)}")
+
+            # env_minutes turn budget ceiling on one Door: first run spends tiny budget, second refuses E_CEILING
+            team_b10 = team_c10_ok.replace("usd = 6.0\n", "usd = 6.0\nenv_minutes = 0.00001\n")
+            prog_b10 = spawn_mod._program(home, "ctlc10bud", team_body=team_b10, contract_body=CONTRACT)
+            for rn10 in ("op.md", "r.md"):
+                with open(os.path.join(prog_b10, "roles", rn10), "w", encoding="utf-8") as f:
+                    f.write("You are a seat.\n")
+            with open(os.path.join(prog_b10, "charter.toml"), "w", encoding="utf-8") as f:
+                f.write(charter_c10)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ruling_mod.sign(prog_b10, "arm", None, key_c9)
+            rd_b10 = _fixture_run(prog_b10, "c10-bud")
+            d_b10 = Door(_op_attempt(rd_b10))
+            _c10_clear_fake()
+            ans_b10_1 = _ask(d_b10, {"verb": "env.run", "env": "tests", "argv": ["/bin/sh", "-c", "echo one"]})
+            ans_b10_2 = _ask(d_b10, {"verb": "env.run", "env": "tests", "argv": ["/bin/sh", "-c", "echo two"]})
+            check(ran(ans_b10_1, "one") and refused(ans_b10_2, "E_CEILING")
+                  and "environment budget is spent" in ans_b10_2["result"] and len(_c10_fake_runs()) == 1,
+                  f"C10 spent env_minutes budget on turn refuses second env.run with E_CEILING: {_brief(ans_b10_2)}")
+
+            # extra keys (NEVER_KEYS and unknown keys) and invalid argv/env shapes refuse before any container starts
+            _c10_clear_fake()
+            for req_10r, code_10r, ndl_10r in (
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "mounts": ["/:rw"]},
+                     "E_GRANT", "no verb mounts a host path"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "network": ["api.example.org"]},
+                     "E_GRANT", "a network grant is the owner's signature in team.toml"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "write": ["**"]},
+                     "E_GRANT", "no verb widens one"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "reviewer": "r"},
+                     "E_REVIEWER", "the reviewer is the contract's"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "label": "sealed"},
+                     "E_LABEL", "no verb sets one"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "ceiling": "none"},
+                     "E_CEILING", "no verb raises one"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "usd": "99"},
+                     "E_CEILING", "no verb raises one"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["sh"], "timeout": 10},
+                     "E_ARG", "is no argument of env.run"),
+                    ({"verb": "env.run", "env": "BAD ENV", "argv": ["sh"]},
+                     "E_ARG", "must be an id"),
+                    ({"verb": "env.run", "env": "tests", "argv": []},
+                     "E_ARG", "non-empty list"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["bad\nline"]},
+                     "E_ARG", "no control characters"),
+                    ({"verb": "env.run", "env": "tests", "argv": ["x"] * 65},
+                     "E_ARG", "at most 64 arguments")):
+                ans_10r = _ask(Door(_op_attempt(rd_c10_ok)), req_10r)
+                check(refused(ans_10r, code_10r) and ndl_10r in ans_10r["result"] and _c10_fake_runs() == [],
+                      f"C10 env.run refuses {ndl_10r} as {code_10r}: {_brief(ans_10r)}")
+            r_c10 = subprocess.run([call_log, "verify"], capture_output=True, text=True, env=dict(os.environ))
+            check(r_c10.returncode == 0, f"C10 the env.run call-log chain verifies: {r_c10.stderr[:120]}")
+        finally:
+            env_mod._SELFTEST = c10_old_st
+            for k10, v10 in c10_old_env.items():
+                if v10 is None:
+                    os.environ.pop(k10, None)
+                else:
+                    os.environ[k10] = v10
+
         # D the row: one per request, through the call log itself
         rd = _fixture_run(prog, "d-row")
         d = Door(_op_attempt(rd))
@@ -4546,6 +4822,106 @@ def first_level():
               f"FL11 escalate.owner runs end-to-end in bwrap jail and stays protected from resolve: {doc11} esc={esc11}")
         r11 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
         check(r11.returncode == 0, f"FL11 the call-log chain verifies: {r11.stderr[:120]}")
+
+        # FL12 env.run through real bwrap operator jails: an ungranted operator seat has no
+        # envd socket and gets E_GRANT with 0 runs; a granted operator seat talks through its
+        # attempt's live environment.Door, reads staged /w/envwork files, records the engine's
+        # env:tests receipt, and refuses undeclared envs and extra mounts keys as E_GRANT
+        import ruling as ruling_fl
+        fl12_fake = os.path.join(base, "fl12-fake")
+        os.makedirs(fl12_fake, exist_ok=True)
+        fl12_keys = ("RULING_CORE_GIT", "OPERATOR_CONTAINER_CLI", "FAKE_CONTAINER_DIR",
+                     "FAKE_FAST", "OPERATOR_DISK_FLOOR")
+        fl12_old = {k: os.environ.get(k) for k in fl12_keys}
+        fl12_old_st = env_mod._SELFTEST
+        try:
+            env_mod.selftest_mode()
+            _, core12, _ = spawn_mod._world(home, "fl12-core", {"VERSION": "0.1\n"})
+            key12 = os.path.join(base, "k-fl12")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fl12", "-f", key12],
+                           check=True, capture_output=True)
+            sf12 = os.path.join(home, "signers", "allowed_signers")
+            with open(sf12, "w", encoding="utf-8") as f:
+                f.write(f'owner@fixture namespaces="operator-ruling" {open(key12 + ".pub").read().strip()}\n')
+            os.chmod(sf12, 0o600)
+            os.environ.update({"RULING_CORE_GIT": core12, "OPERATOR_CONTAINER_CLI": env_mod.FAKE,
+                               "FAKE_CONTAINER_DIR": fl12_fake, "FAKE_FAST": "1",
+                               "OPERATOR_DISK_FLOOR": "0"})
+            charter12 = (CHARTER + "\n[[environment.tests]]\n"
+                         f'image = "{env_mod.IMAGE}"\nruntime = "docker"\n'
+                         f'user = "{os.getuid()}:{os.getgid()}"\nwritable = ["/scratch:8m"]\n'
+                         '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n  wall = 60\n')
+            team12_no = TEAM.replace('[seat.op]\nrole = "roles/op.md"\nadapter = "stub"\n',
+                                     f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stubop"\n')
+            team12_ok = TEAM.replace('[seat.op]\nrole = "roles/op.md"\nadapter = "stub"\n',
+                                     f'[seat.{OP_SEAT}]\nrole = "roles/op.md"\nadapter = "stubop"\nenv = ["tests"]\n')
+            prog12_no = spawn_mod._program(home, "ctlfl12no", team_body=team12_no, contract_body=CONTRACT)
+            prog12_ok = spawn_mod._program(home, "ctlfl12ok", team_body=team12_ok, contract_body=CONTRACT)
+            for p12 in (prog12_no, prog12_ok):
+                for rn12 in ("op.md", "r.md"):
+                    with open(os.path.join(p12, "roles", rn12), "w", encoding="utf-8") as f:
+                        f.write("You are a seat.\n")
+                with open(os.path.join(p12, "charter.toml"), "w", encoding="utf-8") as f:
+                    f.write(charter12)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ruling_fl.sign(p12, "arm", None, key12)
+
+            rd12_no, _, _ = spawn_mod._world(home, "flenvno", {"src/a.py": "v=1\n"})
+            runs.append(rd12_no)
+            _seed(rd12_no, prog12_no, "flenvno")
+            stubop(TURN % (
+                'out["envsock"] = os.path.exists("/op-envd.sock")\n'
+                'open("/tmp/a.json", "w").write(json.dumps({"argv": ["/bin/sh", "-c", "echo NOPE"]}))\n'
+                'out["run"] = ctl("env.run", "env=tests", "--json", "/tmp/a.json")\n'
+                'out["rep"] = ctl("reply", "task=t1", "note=no-grant-checked")'
+            ))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc12_no = run_mod.cmd_operate("flenvno", 90)
+            aid12_no = [r for r in run_mod.read_ledger(rd12_no) if r[1] == OP_SEAT][-1][0]
+            doc12_no = out_json(os.path.join(rd12_no, "attempts", aid12_no), "door.json")
+            check(rc12_no == 0 and doc12_no["envsock"] is False
+                  and doc12_no["run"]["_rc"] == 1 and doc12_no["run"]["code"] == "E_GRANT"
+                  and "isn't granted" in doc12_no["run"]["result"]
+                  and not os.listdir(fl12_fake),
+                  f"FL12 ungranted operator jail gets no envd socket and E_GRANT on env.run: {doc12_no}")
+
+            rd12_ok, _, _ = spawn_mod._world(home, "flenvok", {"src/a.py": "v=1\n"})
+            runs.append(rd12_ok)
+            _seed(rd12_ok, prog12_ok, "flenvok")
+            stubop(TURN % (
+                'out["envsock"] = os.path.exists("/op-envd.sock")\n'
+                'open("/w/envwork/staged.txt", "w").write("jailed-op-staged\\n")\n'
+                'open("/tmp/ok.json", "w").write(json.dumps({"argv": ["/bin/sh", "-c", "cat staged.txt"]}))\n'
+                'open("/tmp/mnt.json", "w").write(json.dumps({"argv": ["sh"], "mounts": ["/:rw"]}))\n'
+                'out["ok"] = ctl("env.run", "env=tests", "--json", "/tmp/ok.json")\n'
+                'out["undecl"] = ctl("env.run", "env=nope", "--json", "/tmp/ok.json")\n'
+                'out["mounts"] = ctl("env.run", "env=tests", "--json", "/tmp/mnt.json")'
+            ))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc12_ok = run_mod.cmd_operate("flenvok", 90)
+            aid12_ok = [r for r in run_mod.read_ledger(rd12_ok) if r[1] == OP_SEAT][-1][0]
+            at12_ok = os.path.join(rd12_ok, "attempts", aid12_ok)
+            doc12_ok = out_json(at12_ok, "door.json")
+            log12_lines = open(os.environ["CALL_LOG_FILE"], encoding="utf-8").read().splitlines()
+            env12_ids = [ln.split("\t")[1] for ln in log12_lines if len(ln.split("\t")) == 10 and ln.split("\t")[2] == "env:tests"]
+            esock12 = open(os.path.join(at12_ok, "envd", "sock"), encoding="utf-8").read().strip()
+            check(rc12_ok == 0 and doc12_ok["envsock"] is True
+                  and doc12_ok["ok"]["_rc"] == 0 and doc12_ok["ok"]["code"] == "OK"
+                  and "jailed-op-staged" in doc12_ok["ok"]["result"]
+                  and len(env12_ids) == 1 and f"receipt={env12_ids[0]}" in doc12_ok["ok"]["result"]
+                  and doc12_ok["undecl"]["_rc"] == 1 and doc12_ok["undecl"]["code"] == "E_GRANT"
+                  and doc12_ok["mounts"]["_rc"] == 1 and doc12_ok["mounts"]["code"] == "E_GRANT"
+                  and gone(at12_ok) and not os.path.exists(esock12),
+                  f"FL12 granted operator jail runs env.run through live environment.Door and closes both doors: {doc12_ok}")
+            r12 = subprocess.run([os.path.join(ROOT, "bin", "call-log.sh"), "verify"], capture_output=True, text=True)
+            check(r12.returncode == 0, f"FL12 the call-log chain verifies: {r12.stderr[:120]}")
+        finally:
+            env_mod._SELFTEST = fl12_old_st
+            for k12, v12 in fl12_old.items():
+                if v12 is None:
+                    os.environ.pop(k12, None)
+                else:
+                    os.environ[k12] = v12
     finally:
         # what a mutant leaves behind is this suite's own and no other process's: a door its
         # close never took away (as spawn's first level does for the environment door's)
