@@ -7970,7 +7970,8 @@ open("/w/out/report.json", "w").write(json.dumps(v))
         check(states.get("goal") == "passed" and states.get("feat.a") == "passed"
               and states.get("feat.b") == "passed"
               and states.get("impossible") == "skipped" and states.get("redrev") == "skipped",
-              f"FL13 the five tasks end as the synthetic builds them: {states}")
+              f"FL13 the five tasks end as the synthetic builds them: {states} "
+              f"claims={rep.get('claims')!r} digest={rep.get('digest')!r}")
         check(verdicts.get("goal") == "green"
               and (rep.get("task_evidence", {}).get("goal") or {}).get("sealed", 0) >= 1,
               f"FL13 the goal closes on its sealed baseline and a green verdict: "
