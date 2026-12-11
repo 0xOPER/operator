@@ -4590,25 +4590,25 @@ def _digest_manager_notes(prog):
         team_doc, seats, _ = spawn_mod.load_team(prog)
     except (spawn_mod.Void, spawn_mod.Refused):
         return None
-    op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
-    if not op_seat:
+    mgr_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
+    if not mgr_seat:
         return None
     tname = str(team_doc.get("name") or "")
     had_pid = "OPERATOR_PROG_ID" in os.environ
     if not had_pid and tname:
         os.environ["OPERATOR_PROG_ID"] = tname
     try:
-        fenced = memory_mod.self_snapshot(op_seat)
+        fenced = memory_mod.self_snapshot(mgr_seat)
     except memory_mod.Void:
         fenced = ""
     except memory_mod.Refused as e:
-        return {"seat": op_seat, "scope": "self", "untrusted": True,
+        return {"seat": mgr_seat, "scope": "self", "untrusted": True,
                 "label": "the manager's own notes; untrusted, never facts",
                 "error": str(e)[:200]}
     finally:
         if not had_pid:
             os.environ.pop("OPERATOR_PROG_ID", None)
-    return {"seat": op_seat, "scope": "self", "untrusted": True,
+    return {"seat": mgr_seat, "scope": "self", "untrusted": True,
             "label": "the manager's own notes for next time, quoted from SELF "
                      "memory; untrusted, never facts, and the only thing kept "
                      "between runs",
