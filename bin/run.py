@@ -379,14 +379,16 @@ def report_of(adir):
 # --- task holds: a task's skip or defer, and the digest's row for it ------------------
 
 SKIP_FILE = "skips.tsv"     # <run>/skips.tsv: one row per skip or defer (verb, task, reason,
-                            # actor, time, the call log's receipt)
+                            # actor, time, the call log's receipt, and whether the hold answered
+                            # a red verdict -- the only hold that stands over one). A row an
+                            # older engine wrote carries six fields and answers no verdict
 SKIP_VERBS = ("task.skip", "task.defer")
 
 
 def skip_rows(rd):
     """The run's skips and defers, oldest first, each as a dict: (state, task, reason,
-    actor, ts, the call log's receipt). A `spawn` row lifts a task's deferral. A row
-    the engine cannot read is a Void, never a task that reads unskipped."""
+    actor, ts, the call log's receipt, over). A `spawn` row lifts a task's deferral. A
+    row the engine cannot read is a Void, never a task that reads unskipped."""
     p = os.path.join(rd, SKIP_FILE)
     if not os.path.isfile(p):
         return []
@@ -394,10 +396,11 @@ def skip_rows(rd):
     with open(p, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             parts = line.rstrip("\n").split("\t")
-            if len(parts) != 6 or parts[0] not in ("skipped", "deferred", "spawn"):
+            if len(parts) not in (6, 7) or parts[0] not in ("skipped", "deferred", "spawn"):
                 raise Void(f"{SKIP_FILE} line {n} is not a hold row; inspect {p} by hand")
             out.append({"state": parts[0], "task": parts[1], "reason": parts[2],
-                        "actor": parts[3], "ts": parts[4], "receipt": parts[5]})
+                        "actor": parts[3], "ts": parts[4], "receipt": parts[5],
+                        "over": parts[6] if len(parts) == 7 else "-"})
     return out
 
 
@@ -433,19 +436,28 @@ def closed_for_done(tasks):
 
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
-    call-log row, so it carries that row's receipt. The file law is note_claim's: a
-    symlink refuses, the write never follows a link, and the file is 0o600."""
+    call-log row, so it carries that row's receipt. The row's last field says whether the
+    hold ANSWERED a red verdict (one on disk when the hold was placed): only such a hold
+    stands over it (task_states); a verdict that lands after the hold wins whatever the
+    stamps say. The file law is note_claim's: a symlink refuses, the write never follows
+    a link, and the file is 0o600."""
     if verb not in SKIP_VERBS:
         raise Void(f"{verb!r} is no hold verb")
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     state = "skipped" if verb == "task.skip" else "deferred"
+    try:
+        import review as _rv
+        hit_v = _rv.latest(rd, task)
+    except (Void, OSError):
+        hit_v = None
+    over = "red" if hit_v and hit_v[1].get("verdict") == "red" else "-"
     p = os.path.join(rd, SKIP_FILE)
     if os.path.islink(p):
         raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")
     fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\t".join([state, task, reason[:500], actor, ts,
-                           receipt or "-"]) + "\n")
+                           receipt or "-", over]) + "\n")
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
               receipt=receipt or "-")
 
@@ -456,9 +468,10 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     a red verdict stays red in the receipts, the gate and the report. Never on a task
     the contract marks must (the owner's goal), never on a task that carries an
     owner-reserved question (a ruling row or a human seat: the question is the owner's
-    and goes by escalate.owner), never over a red review verdict that is not older than
-    this act (D3: the manager may skip past a red review, and the verdict stands), and
-    the reason is required (the door bounds it: text, at most 500)."""
+    and goes by escalate.owner), and the reason is required (the door bounds it: text,
+    at most 500). A hold answers a red verdict only when one is on disk at its own act
+    (D3: the manager may skip past a red review); a verdict that lands after the hold
+    still wins (the C1b review's P2-1), which note_skip's own column records."""
     if verb not in SKIP_VERBS:
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
@@ -482,22 +495,6 @@ def task_hold(rd, run_name, verb, task, reason, prog):
             "E_RESERVED", f"REFUSED {verb} {task}: the task carries the owner's reserved question "
                           f"({', '.join(reserved)}: a ruling row or a human seat); a hold closes no "
                           "question the owner reserves -- ask it with operator ctl escalate.owner")
-    try:
-        import review as _rv
-        hit = _rv.latest(rd, task)
-    except (Void, OSError):
-        hit = None
-    verdict = str(hit[1].get("verdict") or "") if hit else ""
-    if verdict == "red" and not _hold_after_verdict(
-            rd, task, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())):
-        # the manager may close a task the reviewer refused (D3, section 6), and the
-        # verdict stays in the receipts and the digest; a verdict stamped at or after
-        # this act is not one this act can supersede, so it refuses (fail closed)
-        return _op_refusal(
-            "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict stamped "
-                           "after this act; a hold answers a verdict it is later than, and the "
-                           "verdict stands in the receipts, the gate and the report "
-                           "(rework it, or ask the owner)")
     states = {t["task"]: t for t in task_states(prog, rd)}
     cur = states.get(task)
     if cur is not None and cur["state"] == "reviewing":
@@ -570,7 +567,7 @@ def spawn_task(rd, run_name, verb, task, prog):
     if deferral and deferral["state"] == "deferred":
         with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
             f.write("\t".join(["spawn", task, "dispatched", "op",
-                               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-"]) + "\n")
+                               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-", "-"]) + "\n")
     log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
     return (f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
             f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
@@ -1331,27 +1328,6 @@ def _verdict_escalation(rd, parent, task):
             f"{str(hit[1].get('note'))[:120]}")
 
 
-def _hold_after_verdict(rd, task, held_ts):
-    """Whether a hold stands over the red verdict it answers: the manager may skip
-    or defer a task the reviewer refused (owner decision D3, docs/charter.md
-    section 6: 'retry, reassign, or skip with a reason'), and the verdict stays in
-    the receipts and the digest. The hold's stamp must be strictly later than the
-    verdict's, so a hold placed BEFORE a verdict that lands after it never masks
-    it (the C1b review's P2-1) and a tie fails closed for the verdict. A changes
-    verdict is not a red one: the manager retries it (retry is not protected for
-    changes), and its hold keeps the old precedence."""
-    import review as review_mod
-    try:
-        hit = review_mod.latest(rd, task)
-    except (Void, OSError):
-        return False
-    if not hit or hit[1].get("verdict") != "red":
-        return False
-    signed = str(hit[1].get("signed_at") or "")
-    ts = str(held_ts or "")
-    return bool(ts) and bool(signed) and ts > signed
-
-
 def task_states(prog, rd):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
     task rule), each with the state the ledger and the parent's refs compute."""
@@ -1464,11 +1440,12 @@ def task_states(prog, rd):
             # own, the reason rides it, and nothing it holds is erased -- a passed task
             # keeps passed (a skip of finished work erases nothing and changes no gate),
             # and a hold never masks the state a red or changes verdict earned unless
-            # the hold is LATER than the red verdict it answers (D3: the manager may
-            # skip past a review, and the verdict stays in the receipts and the digest;
-            # a hold placed before the verdict, the review's P2-1, does not mask it)
+            # the hold ANSWERED that red verdict (its row's `over`, written when a red
+            # verdict was on disk at the hold's own act -- D3: the manager may skip past
+            # a review, and the verdict stays in the receipts and the digest; a hold
+            # placed before the verdict, the review's P2-1, never masks it)
             v_earned = _verdict_escalation(rd, parent, tid)
-            if v_earned and not _hold_after_verdict(rd, tid, held.get("ts")):
+            if v_earned and held.get("over") != "red":
                 rec_t["state"], rec_t["detail"] = "escalated", v_earned
             elif st != "passed":
                 rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "

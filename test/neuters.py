@@ -6052,9 +6052,8 @@ NEUTERS += [
      '        return _op_refusal(\n'
      '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "', CDS),
     ("CD-skip-red", RN,
-     '    if verdict == "red" and not _hold_after_verdict(\n'
-     '            rd, task, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())):',
-     '    if False:', CDS),
+     '    over = "red" if hit_v and hit_v[1].get("verdict") == "red" else "-"',
+     '    over = "red"', CDS),
     ("CD-skip-state", RN,
      '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
      '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "', CDS),
@@ -6258,7 +6257,7 @@ NEUTERS += [
      '    if False:', CDS),
     ("CD-hold-masks-verdict", RN,
      '            v_earned = _verdict_escalation(rd, parent, tid)\n'
-     '            if v_earned and not _hold_after_verdict(rd, tid, held.get("ts")):',
+     '            if v_earned and held.get("over") != "red":',
      '            v_earned = _verdict_escalation(rd, parent, tid)\n'
      '            if v_earned and False:', CDS),
     ("CD-hold-consume", RN,

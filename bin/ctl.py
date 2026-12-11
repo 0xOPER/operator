@@ -764,9 +764,9 @@ def _reassign(rd, prog, task, seat):
 def _ctl_task_skip(rd, run_name, act, prog):
     """One task closes with its reason (ruling 7): the task's rows, results and verdicts
     stay where they are; the digest gains the row; a must task refuses with E_MUST. A
-    red review verdict is answered, not erased (D3): a hold placed after it stands, the
-    verdict stays in the receipts and the digest, and one stamped at or after the act
-    refuses with E_PROTECTED."""
+    red review verdict is answered, not erased (D3): a hold with the verdict on disk
+    stands, the verdict stays in the receipts and the digest, and a verdict that lands
+    after the hold still escalates the task (task_states reads the hold's own row)."""
     return _task_hold(rd, run_name, prog, "task.skip", act)
 
 
@@ -919,16 +919,16 @@ VERBS = {
         bound="one task of the run's contract, never a must task, with a reason of at most 500 characters; "
               "the skip is a row in the run's digest (skips.tsv) carrying its call-log receipt",
         never="erase a red verdict or a non-goal, or close a must task: the task's rows keep every result "
-              "and a red verdict stands in the receipts, the gate and the report; a red verdict stamped "
-              "at or after the hold's own act refuses it",
+              "and a red verdict stands in the receipts, the gate and the report; a hold stands over "
+              "one only when it answered it",
         call=_ctl_task_skip),
     "task.defer": Verb(
         "task.defer", {"task": Arg("id"), "reason": Arg("text", 500, nonempty=True)},
         bound="one task of the run's contract, never a must task, with a reason of at most 500 characters; "
               "the deferral is a row in the run's digest (skips.tsv) and the next `spawn` of the task lifts it",
         never="erase a red verdict or a non-goal, or postpone a must task: the task's rows keep every result "
-              "and a red verdict stands in the receipts, the gate and the report; a red verdict stamped "
-              "at or after the deferral's own act refuses it",
+              "and a red verdict stands in the receipts, the gate and the report; a hold stands over "
+              "one only when it answered it",
         call=_ctl_task_defer),
     "spawn": Verb(
         "spawn", {"task": Arg("id")},
@@ -1092,11 +1092,10 @@ CODES = {
                    + ", or a signed [reserved].extra name)"),
     "E_PROTECTED": ("a protected escalation is the owner's, and the engine refuses to act over one",
                     ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS) + "; an active review_red refuses retry "
-                    "and a repeat review.request on the same candidate; a red verdict stamped at or "
-                    "after the act refuses a hold",
+                    "and a repeat review.request on the same candidate; a hold never masks a verdict "
+                    "that lands after it",
                     "resolve nothing and wait for the owner (run.py resume <run> after the owner's resolve); "
-                    "reply to the task naming what must happen, rework it, or (after the verdict) hold it "
-                    "with its reason"),
+                    "reply to the task naming what must happen, rework it, or hold it once its verdict is in"),
     "E_KIND": ("an escalation of a kind the engine does not know fails closed",
                ", ".join(run_mod.RESOLVABLE_ESC_KINDS) + " resolve; anything else does not",
                "leave the file: a person reads it and names its kind"),
@@ -2636,11 +2635,11 @@ def selftest():
         ans = _ask(Door(_op_attempt(rd_df)), {"verb": "task.defer", "task": "goal", "reason": "later"})
         check(refused(ans, "E_MUST") and len(run_mod.skip_rows(rd_df)) == 1,
               f"C4 task.defer on a must task is E_MUST and holds nothing: {_brief(ans)}")
-        # (b) a red review verdict is answered, not erased (D3): a hold placed AFTER
-        # the verdict stands (the task reads skipped, the verdict stays in the digest
-        # and the non-goals), and a verdict stamped at or after the act refuses with
-        # E_PROTECTED -- as does a hold placed BEFORE a verdict that lands later
-        # (the C1b review's P2-1: the in-flight hold never masks it).
+        # (b) a red review verdict is answered, not erased (D3): a hold with the
+        # verdict already on disk stands (the task reads skipped, the verdict stays in
+        # the digest and the non-goals, and the hold's own row records that it answered
+        # it), while a hold placed BEFORE a verdict that lands later never masks it
+        # (the C1b review's P2-1) -- whatever the two stamps say.
         def _red_record(rd_red, when, attempt="rev-tfree-000001"):
             os.makedirs(os.path.join(rd_red, "reviews"), exist_ok=True)
             json.dump({"schema": 1, "task": "tfree", "run": os.path.basename(rd_red),
@@ -2650,12 +2649,8 @@ def selftest():
                       open(os.path.join(rd_red, "reviews", "tfree-001.json"), "w",
                            encoding="utf-8"))
 
-        def _stamp(delta=0):
-            return time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                 time.gmtime(time.time() + delta))
-
         rd_red = _fixture_run(prog_sk, "c4-red")
-        _red_record(rd_red, _stamp(-3600))
+        _red_record(rd_red, "2026-12-05T00:00:00Z")
         ans = _ask(Door(_op_attempt(rd_red)), {"verb": "task.skip", "task": "tfree",
                                               "reason": "move on; the reviewer refused it"})
         st_red = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_red)}
@@ -2665,28 +2660,25 @@ def selftest():
         doc_red = json.loads(buf_red.getvalue())
         check(ran(ans, "task.skip tfree: skipped") and st_red["tfree"]["state"] == "skipped"
               and st_red["tfree"]["hold"]["state"] == "skipped"
+              and run_mod.skip_rows(rd_red)[0]["over"] == "red"
               and doc_red["reviews"]["verdicts"].get("tfree") == "red"
               and [(h["task"], h["state"]) for h in doc_red.get("non_goals") or []]
               == [("tfree", "skipped")],
-              f"C4 a hold placed after a red verdict stands, the verdict reports its non-goal: "
-              f"{_brief(ans)} state={st_red['tfree']['state']} "
+              f"C4 a hold that answered a red verdict stands, and the verdict reports its "
+              f"non-goal: {_brief(ans)} state={st_red['tfree']['state']} "
+              f"over={run_mod.skip_rows(rd_red)[0]['over']} "
               f"verdicts={doc_red.get('reviews', {}).get('verdicts')}")
         rd_red2 = _fixture_run(prog_sk, "c4-red2")
-        _red_record(rd_red2, _stamp(120))
+        open(os.path.join(rd_red2, "attempts", "w-1", "promoted"), "w").close()
         ans = _ask(Door(_op_attempt(rd_red2)), {"verb": "task.skip", "task": "tfree",
-                                               "reason": "move on"})
-        check(refused(ans, "E_PROTECTED") and "stamped after this act" in ans["result"]
-              and run_mod.skip_rows(rd_red2) == [],
-              f"C4 a red verdict stamped after the act refuses the hold: {_brief(ans)}")
-        rd_red3 = _fixture_run(prog_sk, "c4-red3")
-        ans = _ask(Door(_op_attempt(rd_red3)), {"verb": "task.skip", "task": "tfree",
                                                "reason": "in flight, no verdict yet"})
-        _red_record(rd_red3, _stamp(120))
-        st_red3 = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_red3)}
-        check(ran(ans, "task.skip tfree: skipped")
-              and st_red3["tfree"]["state"] == "escalated"
-              and "the reviewer verdicted red" in st_red3["tfree"]["detail"],
-              f"C4 a hold placed before the verdict never masks it: {st_red3['tfree']}")
+        _red_record(rd_red2, "2026-12-05T00:00:00Z")
+        st_red2 = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_red2)}
+        check(ran(ans, "task.skip tfree: skipped") and st_red2["tfree"]["state"] == "escalated"
+              and "the reviewer verdicted red" in st_red2["tfree"]["detail"]
+              and run_mod.skip_rows(rd_red2)[0]["over"] == "-",
+              f"C4 a hold placed before the verdict never masks it, whatever the stamps: "
+              f"{st_red2['tfree']} over={run_mod.skip_rows(rd_red2)[0]['over']}")
         # (c) the reason is the door's text argument: required, at most 500, no LF or control
         for req, needle in (
                 ({"verb": "task.skip", "task": "tfree"}, "reason is missing"),
