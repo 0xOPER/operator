@@ -5464,9 +5464,9 @@ def selftest():
             f"OP10 an old needs_input file still resolves: {_ns_res}")
         # every split kind is resolvable, and an unknown situation refuses
         for _ns_sit, (_ns_kind, _, _) in _ns_want.items():
-            _ns_live = [n for n in os.listdir(_ns_esc)
-                        if _escalation_kind(n, open(os.path.join(_ns_esc, n),
-                                                    encoding="utf-8").read()) == _ns_kind]
+            _ns_live = [n for n in os.listdir(_ns_esc) if n.endswith(".md")
+                        and _escalation_kind(n, open(os.path.join(_ns_esc, n),
+                                                     encoding="utf-8").read()) == _ns_kind]
             _ns_r = _execute_operator_action(
                 _ns_rd, "op-split", {"verb": "resolve", "file": _ns_live[0]}, prog)
             check(_ns_r.startswith("resolve"),
