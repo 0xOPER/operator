@@ -5683,17 +5683,12 @@ def selftest():
             with contextlib.redirect_stdout(io.StringIO()):
                 _tick(_gb_prog2, "op-gap6b", _gb_rd2, load_run(_gb_rd2))
             _gb_run2 = load_run(_gb_rd2)
-            check(_gb_run2["state"] == "running",
-                  f"OP12 the review wait itself does not pause before the tick sees it: "
-                  f"{_gb_run2['state']}")
             _gb_states2 = {t["task"]: t["state"] for t in task_states(_gb_prog2, _gb_rd2)}
-            with contextlib.redirect_stdout(io.StringIO()):
-                _tick(_gb_prog2, "op-gap6b", _gb_rd2, load_run(_gb_rd2))
-            _gb_run2 = load_run(_gb_rd2)
             check(all(v in ("reviewing", "escalated") for v in _gb_states2.values())
-                  and _gb_run2.get("nonclean", 0) >= 1,
-                  f"OP12 a reviewing-only run counts non-clean: {_gb_states2} "
-                  f"nonclean={_gb_run2.get('nonclean')}")
+                  and _gb_run2.get("nonclean", 0) >= 1
+                  and _gb_run2["state"] == "paused",
+                  f"OP12 a reviewing-only run pauses and counts non-clean: {_gb_states2} "
+                  f"state={_gb_run2.get('state')} nonclean={_gb_run2.get('nonclean')}")
         finally:
             if _gb_oldf is None:
                 del os.environ["OPERATOR_PAGER_FILE"]
