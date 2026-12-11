@@ -1646,6 +1646,21 @@ NEUTERS = [
      'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report",\n'
      '                        "review_changes", "review_wait", "conflict", "contract_red")',
      'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "conflict", "contract_red")'),
+    # M4 C2 gap 4: a verdict on a candidate that moved is refused at the act,
+    # on the human side (RV-verdict-moved) and on the adapter side
+    # (RV-dispatch-moved). The record's pack_candidate equals its candidate by
+    # construction (the guard refused every difference), so no row can see a
+    # mutant of that field: it is a reader's fact, not a guard.
+    ("RV-verdict-moved", RV,
+     '    if now_c != pack_cand:\n'
+     '        raise Refused(\n'
+     '            f"candidate for task {task!r} moved from {str(pack_cand)[:12]} to "',
+     '    if False:\n'
+     '        raise Refused(\n'
+     '            f"candidate for task {task!r} moved from {str(pack_cand)[:12]} to "'),
+    ("RV-dispatch-moved", RV,
+     '    if now_c != cand:',
+     '    if False:'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
