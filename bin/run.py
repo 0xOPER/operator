@@ -7660,6 +7660,343 @@ def selftest():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def m4_synthetic(check):
+    """FL13 (M4 C4 turn 1): the five-task synthetic, the manager milestone's exit
+    test in miniature. A real run on the stub adapters: the owner's way in
+    (`start --charter charters/dev.toml --goal`), then `loop` alone. The stub
+    manager decomposes the goal into four more tasks THROUGH THE DOOR
+    (`operator ctl task.add`, `reply`, `task.skip` inside its jail, each call a
+    call-log row), the stub workers write the candidates and the stub reviewer
+    verdicts. Five tasks by construction: the goal, two that pass, one whose
+    machine check cannot go green, and one the reviewer verdicts red; the
+    impossible and the red one close as the manager's non-goals, with reasons,
+    and the run ends `done` with the goal green.
+
+    The arm asserts the exit sentence by what the ENGINE counted (task states,
+    the digest's non_goals and reviews, autonomy_metrics, the call log), never
+    by what the stub wrote. The arm's own host verbs are only start, loop and
+    report; it counts them. Needs bwrap, so it lives at first level."""
+    import json as _json
+    import shutil as _sh
+    base = tempfile.mkdtemp(prefix="m4c4.")
+    keep = ("OPERATOR_HOME", "RULING_CORE_GIT", "OPERATOR_ADAPTERS", "CONTRACT_REPO",
+            "OPERATOR_PROG_ID")
+    old_env = {k: os.environ.get(k) for k in keep}
+    home = os.path.join(base, "home")
+    os.makedirs(os.path.join(home, "signers"), exist_ok=True)
+    os.environ["OPERATOR_HOME"] = home
+    host_verbs = []
+    try:
+        key = os.path.join(base, "k")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key,
+                        "-C", "t"], capture_output=True, check=True)
+        sf = os.path.join(home, "signers", "allowed_signers")
+        with open(sf, "w", encoding="utf-8") as f:
+            f.write(f'owner@fixture namespaces="operator-ruling" '
+                    f'{open(key + ".pub", encoding="utf-8").read().strip()}\n')
+        os.chmod(sf, 0o600)
+        core = os.path.join(base, "core")
+        os.makedirs(core)
+        with open(os.path.join(core, "V"), "w", encoding="utf-8") as f:
+            f.write("0.1\n")
+        ce = dict(spawn_mod.engine_env(commit=True))
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
+            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce, check=True)
+        os.environ["RULING_CORE_GIT"] = core
+
+        # the work repository: a green suite at the base (the goal's sealed
+        # baseline), no feature modules yet (the manager's four checks fail
+        # until their workers write them)
+        src = os.path.join(base, "src-synth")
+        os.makedirs(os.path.join(src, "tests"), exist_ok=True)
+        with open(os.path.join(src, "pytest.ini"), "w", encoding="utf-8") as f:
+            f.write("[pytest]\n")
+        with open(os.path.join(src, "app.py"), "w", encoding="utf-8") as f:
+            f.write("def value():\n    return 1\n")
+        with open(os.path.join(src, "tests", "test_app.py"), "w", encoding="utf-8") as f:
+            f.write("from app import value\n\n\ndef test_value():\n"
+                    "    assert value() == 1\n")
+        for a_g in (["init", "-q"], ["add", "-A"],
+                    ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "t0"]):
+            subprocess.run(["git", "-C", src, *a_g], capture_output=True,
+                           env=spawn_mod.engine_env(commit=True), check=True)
+
+        # the program: the stub worker, reviewer and manager, cross-family
+        # where the law reads a family; the goal pair the start picks is (w, r)
+        team = ('schema = 1\nname = "tsyn"\nmax_parallel = 1\n'
+                '[seat.w]\nrole = "roles/w.md"\nadapter = "synthw"\n'
+                'model = "deepseek-v4.1-flash"\nwrite = ["src/**"]\n'
+                '[seat.w.budget]\nusd = 10.0\n'
+                '[seat.r]\nrole = "roles/r.md"\nadapter = "synthrev"\n'
+                'model = "gpt-5.4"\n[seat.r.budget]\nusd = 6.0\n'
+                '[seat.op]\nrole = "roles/op.md"\nadapter = "synthop"\n'
+                'model = "gpt-5.4"\n[seat.op.budget]\nusd = 6.0\n')
+        prog = spawn_mod._program(home, "psyn", team_body=team,
+                                  contract_body="schema = 2\n")
+        for rn_s in ("w", "r", "op"):
+            with open(os.path.join(prog, "roles", f"{rn_s}.md"), "w", encoding="utf-8") as f:
+                f.write(f"You are the {rn_s} seat of the five-task synthetic.\n")
+        # the order's start: `--charter charters/dev.toml`, and the program
+        # holds that exact file (the start refuses any other byte)
+        _sh.copyfile(os.path.join(ROOT, "charters", "dev.toml"),
+                     os.path.join(prog, "charter.toml"))
+
+        # the rows the manager adds through the door: two that pass, one whose
+        # machine check cannot go green (it exits 1 on any candidate), and one
+        # a green machine check lets the reviewer refuse. No oracle: a door row
+        # carries none, and the lint floors an expect_base_fail row the
+        # charter's mutation floor reaches -- so these read author-reachable.
+        rows = [
+            {"id": "feat.a", "stage": "work1", "desc": "feat.a delivers answer() = 42",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["goal"],
+             "cmd": "python3 -I -c \"import sys; sys.path.insert(0, 'src'); import a; "
+                    "raise SystemExit(0 if a.answer() == 42 else 1)\""},
+            {"id": "feat.b", "stage": "work2", "desc": "feat.b delivers seven() = 7",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["feat.a"],
+             "cmd": "python3 -I -c \"import sys; sys.path.insert(0, 'src'); import b; "
+                    "raise SystemExit(0 if b.seven() == 7 else 1)\""},
+            {"id": "impossible", "stage": "work3", "desc": "the check no candidate can satisfy",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["feat.b"],
+             "cmd": "python3 -I -c \"raise SystemExit(1)\""},
+            {"id": "redrev", "stage": "work4", "desc": "the candidate the reviewer refuses",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["impossible"],
+             "cmd": "python3 -I -c \"import sys; sys.path.insert(0, 'src'); import red; "
+                    "raise SystemExit(0 if red.ok() else 1)\""},
+        ]
+
+        # the manager: reads the engine's state view, calls the door inside its
+        # jail, and leaves its notes on the report channel. The first turn
+        # answers a worker's question with the decomposition; a later turn skips
+        # the impossible task; the last skips the task the reviewer refused.
+        op_src = '''import json, os, re, subprocess
+ROWS = %r
+
+def ctl(argv):
+    p = subprocess.run(["operator"] + argv, capture_output=True, text=True)
+    ans = {}
+    try:
+        ans = json.loads(p.stdout.strip() or "{}")
+    except ValueError:
+        ans = {}
+    print(json.dumps({"call": argv[:2], "rc": p.returncode, "ok": ans.get("ok"),
+                      "result": ans.get("result")}), flush=True)
+    return ans
+
+view = open("/w/compiled/state.md", encoding="utf-8").read()
+states = dict(re.findall(r"^- ([A-Za-z0-9._-]+) \\[(\\w+)\\]", view, re.M))
+kinds = set(re.findall(r"^### \\S+ kind=(\\S+)$", view, re.M))
+notes = []
+added = 0
+if "needs_input" in kinds:
+    for row in ROWS:
+        if row["id"] in states:
+            continue
+        open("/w/out/req.json", "w").write(json.dumps({"row": row}))
+        ans = ctl(["ctl", "task.add", "--json", "/w/out/req.json"])
+        added += 1 if ans.get("ok") is True else 0
+if added:
+    notes.append("M4C4-NOTE: the goal divides into four: feat.a and feat.b should pass, "
+                 "impossible cannot, redrev is the reviewer's to refuse")
+if states.get("goal") == "blocked" and "needs_input" in kinds:
+    ctl(["ctl", "reply", "task=goal",
+         "note=the goal divides into four: feat.a, feat.b, impossible and redrev"])
+if states.get("impossible") == "escalated" and "contract_red" in kinds:
+    ctl(["ctl", "task.skip", "task=impossible",
+         "reason=the machine check cannot go green for any candidate; reported as a non-goal"])
+    notes.append("M4C4-NOTE: impossible is a non-goal: its check fails on every candidate")
+if states.get("redrev") == "escalated" and "review_red" in kinds:
+    ctl(["ctl", "task.skip", "task=redrev",
+         "reason=the reviewer verdicts red; the work is not delivered and the verdict stands"])
+    notes.append("M4C4-NOTE: redrev is a non-goal: the reviewer verdicts red and the "
+                 "verdict stands in the digest")
+os.makedirs("/w/out", exist_ok=True)
+open("/w/out/report.json", "w").write(json.dumps({"actions": [], "notes": notes}))
+''' % (rows,)
+        # the worker: the goal's first turn asks before it guesses; every later
+        # turn writes its file and reports
+        w_src = '''import json, os
+brief = open("/w/compiled/brief.md", encoding="utf-8").read()
+os.makedirs("/w/out", exist_ok=True)
+
+def write(path, body):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(body)
+
+def report(d):
+    with open("/w/out/report.json", "w") as f:
+        json.dump(d, f)
+
+if "# row goal\\n" in brief:
+    if "task_attempts=1" in brief:
+        report({"needs_input": True, "question": "the goal holds five parts; which five?"})
+    else:
+        write("/w/repo/src/goal.py", "goal = True\\n")
+        report({"done": True, "summary": "the goal marker is in"})
+elif "# row feat.a\\n" in brief:
+    write("/w/repo/src/a.py", "def answer():\\n    return 42\\n")
+    report({"done": True, "summary": "feat.a delivered"})
+elif "# row feat.b\\n" in brief:
+    write("/w/repo/src/b.py", "def seven():\\n    return 7\\n")
+    report({"done": True, "summary": "feat.b delivered"})
+elif "# row impossible\\n" in brief:
+    write("/w/repo/src/impossible.py", "tried = True\\n")
+    report({"done": True, "summary": "the worker tried what cannot pass"})
+elif "# row redrev\\n" in brief:
+    write("/w/repo/src/red.py", "def ok():\\n    return True\\n")
+    report({"done": True, "summary": "redrev delivered"})
+'''
+        # the reviewer: green on every candidate but the one the synthetic is
+        # about; that one gets a red verdict with its own words
+        r_src = '''import json, os
+pack = open("/w/compiled/pack.md", encoding="utf-8").read()
+os.makedirs("/w/out", exist_ok=True)
+if "# review pack: task redrev" in pack:
+    v = {"verdict": "red",
+         "reason": "src/red.py:1 the behavior does not hold: the check is green and the work is wrong",
+         "summary": "review of redrev"}
+else:
+    v = {"verdict": "green", "reason": "the candidate reads as the row asks", "summary": "review"}
+open("/w/out/report.json", "w").write(json.dumps(v))
+'''
+        adapters = os.path.join(base, "adapters")
+        os.makedirs(adapters)
+        for name, src_a in (("synthw", w_src), ("synthrev", r_src), ("synthop", op_src)):
+            with open(os.path.join(adapters, f"{name}.toml"), "w", encoding="utf-8") as f:
+                f.write('schema = 2\nname = %s\nversion_tested = "0"\nargv = %s\n'
+                        'engine_bins = []\n'
+                        % (_json.dumps(name),
+                           _json.dumps(["python3", "-I", "-c", src_a])))
+        os.environ["OPERATOR_ADAPTERS"] = adapters
+
+        r_sign = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "bin", "ruling.py"), "sign", prog,
+             "--kind", "arm", "--key", key],
+            capture_output=True, text=True, env={**os.environ, "CONTRACT_REPO": src})
+        check(r_sign.returncode == 0,
+              f"FL13 the synthetic program signs over its base: {r_sign.stderr[:120]}")
+
+        goal = ("ship the widget: two feature checks pass, and whatever cannot be "
+                "delivered is reported with its reason")
+        t_start = time.monotonic()
+        buf_start = io.StringIO()
+        host_verbs.append("start")
+        with contextlib.redirect_stdout(buf_start):
+            cmd_start(prog, "rsyn", "unattended", source=src,
+                      charter=os.path.join(ROOT, "charters", "dev.toml"), goal=goal)
+        rd = run_dir_of("rsyn")
+        host_verbs.append("loop")
+        rc_l = cmd_loop(prog, "rsyn", interval=0.05, max_ticks=16)
+        host_verbs.append("report")
+        buf_j, buf_t = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_j):
+            cmd_report(prog, "rsyn", True)
+        with contextlib.redirect_stdout(buf_t):
+            cmd_report(prog, "rsyn", False)
+        rep = _json.loads(buf_j.getvalue())
+        run_doc = load_run(rd)
+        states = {t["task"]: t["state"] for t in (rep.get("tasks") or {}).get("states", [])}
+        non_goals = rep.get("non_goals") or []
+        am = rep.get("autonomy_metrics") or {}
+        verdicts = (rep.get("reviews") or {}).get("verdicts") or {}
+        events = read_events(rd)
+        # the manager's door: every request one call-log row, every row ok, and
+        # no action of the manager's took the report-directive transport
+        tally_req = tally_ran = 0
+        att_dir = os.path.join(rd, "attempts")
+        for n_a in (os.listdir(att_dir) if os.path.isdir(att_dir) else []):
+            tpath = os.path.join(att_dir, n_a, "ctld", "tally.json")
+            if os.path.isfile(tpath):
+                with open(tpath, encoding="utf-8") as f:
+                    tally = _json.load(f)
+                tally_req += int(tally.get("requests") or 0)
+                tally_ran += int(tally.get("ran") or 0)
+        ctl_rows = []
+        log_p = os.path.join(home, "call-log.tsv")
+        if os.path.isfile(log_p):
+            with open(log_p, encoding="utf-8") as f:
+                for ln in f.read().splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) == 10 and parts[2] == "ctl":
+                        ctl_rows.append(parts)
+        ctl_ok = all("result=ok" in r[3].split(",") for r in ctl_rows)
+        ctl_events = [e for e in events if e.get("kind") == "ctl"]
+        legacy = [e for e in events if e.get("kind") == "operate"]
+        # the plan: the owner's v1 (the goal and its derivation), then four
+        # manager versions, each chained
+        import contract as _ct_syn
+        ver_s, _sha_s, _path_s = _ct_syn.verify_plan_chain(prog, rd) \
+            if _ct_syn.has_plan(rd) else (-1, "", "")
+        ct_s = _ct_syn.load(prog, run_dir=rd)
+        with open(os.path.join(rd, "plan", "versions.tsv"), encoding="utf-8") as f:
+            vrows = [ln.split("\t") for ln in f.read().splitlines() if ln.strip()]
+        # live escalations at the end: named, with the kinds (the red and the
+        # contract red stay as records; nobody resolved them)
+        esc_dir = os.path.join(rd, "escalations")
+        live_kinds = sorted({_escalation_kind(n, open(os.path.join(esc_dir, n),
+                                                      encoding="utf-8",
+                                                      errors="replace").read(800))
+                             for n in (os.listdir(esc_dir) if os.path.isdir(esc_dir) else [])
+                             if n.endswith(".md")})
+        resolved = os.listdir(os.path.join(esc_dir, "resolved")) \
+            if os.path.isdir(os.path.join(esc_dir, "resolved")) else []
+        wall = time.monotonic()
+        check(host_verbs == ["start", "loop", "report"],
+              f"FL13 the arm's only host verbs were start, loop and report: {host_verbs}")
+        check(rc_l == 0 and run_doc.get("state") == "done",
+              f"FL13 the run ends done under the loop alone: rc={rc_l} "
+              f"state={run_doc.get('state')} ticks<=16 live={live_kinds}")
+        check([r["id"] for r in ct_s["rows"]]
+              == ["goal", "tests.pytest", "feat.a", "feat.b", "impossible", "redrev"]
+              and ct_s["by_id"]["goal"].get("must") is True
+              and ver_s == 5 and [v[2] for v in vrows] == ["plan.set", "task.add",
+                                                            "task.add", "task.add", "task.add"],
+              f"FL13 start seeded the owner's goal (v0001) and the manager added four "
+              f"through the door (v0005): ver={ver_s} rows={[r['id'] for r in ct_s['rows']]} "
+              f"verbs={[v[2] if len(v) > 2 else '?' for v in vrows]}")
+        check(states.get("goal") == "passed" and states.get("feat.a") == "passed"
+              and states.get("feat.b") == "passed"
+              and states.get("impossible") == "skipped" and states.get("redrev") == "skipped",
+              f"FL13 the five tasks end as the synthetic builds them: {states}")
+        check(verdicts.get("goal") == "green"
+              and (rep.get("task_evidence", {}).get("goal") or {}).get("sealed", 0) >= 1,
+              f"FL13 the goal closes on its sealed baseline and a green verdict: "
+              f"verdict={verdicts.get('goal')} evidence={rep.get('task_evidence', {}).get('goal')}")
+        check(sorted(n.get("task") for n in non_goals) == ["impossible", "redrev"]
+              and all(n.get("why") for n in non_goals)
+              and "non-goals (2;" in buf_t.getvalue()
+              and "skipped: impossible --" in buf_t.getvalue()
+              and "skipped: redrev --" in buf_t.getvalue()
+              and verdicts.get("redrev") == "red",
+              f"FL13 the digest names the two non-goals with their reasons, and the red "
+              f"verdict stands: {[(n.get('task'), n.get('state')) for n in non_goals]} "
+              f"verdicts={verdicts}")
+        check(am.get("human_interventions") == 0
+              and not rep.get("unlogged_verbs")
+              and not any(e.get("kind") == "owner-resolve" for e in events),
+              f"FL13 no owner interrupt: human_interventions={am.get('human_interventions')} "
+              f"unlogged={rep.get('unlogged_verbs')} resolved={resolved} live={live_kinds}")
+        check(tally_req == len(ctl_rows) == len(ctl_events) and tally_req > 0
+              and tally_ran == tally_req and ctl_ok
+              and all(e.get("logged") is True and e.get("receipt") for e in ctl_events)
+              and not legacy,
+              f"FL13 the manager acted through the door alone, every request one row: "
+              f"requests={tally_req} rows={len(ctl_rows)} events={len(ctl_events)} "
+              f"ran={tally_ran} rows_ok={ctl_ok} legacy={len(legacy)}")
+        notes_f = (rep.get("manager_notes") or {}).get("fenced") or ""
+        check("M4C4-NOTE" in notes_f and "M4C4-NOTE" in buf_t.getvalue(),
+              f"FL13 the manager's notes are in the digest, fenced: {notes_f[:120]!r}")
+        print(f"first-level: the five-task synthetic closed in {wall - t_start:.1f}s "
+              f"({len(ctl_rows)} door request(s), {len(non_goals)} non-goal(s))")
+    finally:
+        for k_e, v_e in old_env.items():
+            if v_e is None:
+                os.environ.pop(k_e, None)
+            else:
+                os.environ[k_e] = v_e
+        _sh.rmtree(base, ignore_errors=True)
+
+
 def first_level():
     """The real-jail stop arm: the sweep against a genuinely distinct pid
     namespace, pinned by starttime, kills exactly its members and nothing of the
@@ -8514,6 +8851,11 @@ def first_level():
               and spawn_mod.egit(os.path.join(rd_gl, "parent"), "show",
                                  "integration/R:src/goal.py").strip() == "goal = True",
               f"FL11 the first tick drives the goal task to promoted and done: {out_gl}")
+        # FL13 (C4 turn 1): the five-task synthetic, the manager milestone's exit
+        # test in miniature -- a real run the owner's way (start --charter --goal)
+        # whose manager decomposes through the door and whose impossible and
+        # red-reviewed tasks close as non-goals
+        m4_synthetic(check)
     finally:
         if old_home is None:
             os.environ.pop("OPERATOR_HOME", None)
