@@ -5849,4 +5849,7 @@ NEUTERS += [
     ("CD-envrep-argv", CD,
      '            if not isinstance(value, list) or not (1 <= len(value) <= 64) \\',
      '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\', CDS),
+    ("CD-envrep-record", RN,
+     '    if door_law is not None:',
+     '    if False:', CDS),
 ]
