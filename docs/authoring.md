@@ -603,6 +603,29 @@ naming an earlier candidate -- certifies nothing and refuses by name. Red
 refuses with the attempt standing as evidence; `--changes` re-dispatches with
 the prior round riding the next pack.
 
+### The owner's goal (`start --goal`)
+
+`run.py start <program-dir> --goal "<text>"` starts a program whose
+`contract.toml` holds no rows: the run's first plan version (`v0001`) is
+written from the owner's words and the base commit's derivation, and no model
+writes it. The goal is one `must` row (id `goal`, `driver = "external"`): its
+green is the reviewer's cross-family verdict against the goal's own text.
+Every row `derive` finds at the base commit joins it in the same task (its seat,
+stage and deps), so the task closes on the sealed baseline green and the
+verdict together. The worker is the team's first seat with write grants (the
+operator seat included when it holds them); the reviewer is the first other
+seat `run.reviewer_law_why` allows, a known cross-family pair preferred. Without
+`--goal`, `start` is unchanged and reads the program's contract as before; with
+`--goal` and a program that already holds rows, `start` refuses (`E_ARG`): one
+source of the run's first rows, never two. Later versions are the manager's,
+through `operator ctl`, append-only against the goal.
+
+`--charter <file>` names the charter this run starts under: the file must be a
+valid charter and exactly the program's own `charter.toml`, byte for byte (the
+arm ruling closes over it; the start never edits a ruled program). A program
+that should carry another charter is re-signed with it, not rewritten by a
+start.
+
 ### A derived baseline
 
 `bin/operator.sh derive rows <work-repo> --seat <seat> --reviewer <seat>` reads

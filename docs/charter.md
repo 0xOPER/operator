@@ -50,7 +50,7 @@ that.
 | Branch | Today | Charter model | Status |
 |---|---|---|---|
 | Legislature | signs `team.toml` and `contract.toml` per program | signs a **charter**: powers, purse, rules of evidence, reserved questions. Once, standing | `[[environment.<name>]]` blocks are signed and enforced; the rest is specified here |
-| Executive | `[seat.op]`: six triage verbs, no plan | the **manager**: every power to act inside the charter, through one door | in progress (M4, stage C1): the door and all seventeen verbs of section 6 are built; the stop law, the purse, the cell and the goal are specified |
+| Executive | `[seat.op]`: six triage verbs, no plan | the **manager**: every power to act inside the charter, through one door | in progress (M4, stages C1 to C3): the door and all seventeen verbs of section 6 are built; the stop law (C2) and the owner's goal (`run.py start --goal`, C3 turn 1) are built; the purse, the cell and the digest are specified |
 | Judiciary | engine, zero LLM | unchanged, plus the environment runner, reach policy and plan audit | environment runner built; reach policy M2 |
 
 The signed object moves up one level: from the plan to the rules for making
@@ -676,7 +676,11 @@ More power to act needs stronger evidence law, not weaker.
   files nothing, and `run.py start` holds its record (`derived_hollow` in
   `run.json`), which the label below reads. `run.py start` measures the baseline
   once at the base commit for the rows a contract shares with `derive`, holds
-  it in `run.json`, and the digest names the known red. The gate's law for a
+  it in `run.json`, and the digest names the known red. `run.py start --goal
+  "<text>"` writes the owner's must goal and those derived rows as the run's
+  first plan version, then measures that baseline: the goal closes on the
+  baseline green and a cross-family reviewer verdict on the goal's own text
+  together (section 7). The gate's law for a
   known red is that of any red row: a row red at the base and still red at the
   candidate blocks its task (`gate_task_green` reads the results and not the
   baseline; `test/evidence-check.py`, arm R11). Until this package four
@@ -1091,14 +1095,16 @@ each row by delegation.
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twins (every body emptied, every body one line of text, and on a row with an oracle the oracle bodies one line of text: a green that stays green there never read what the seal pins, so `sealed` means the check was shown to read the pinned oracle) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract); a receipt beats a note (`evidence.attach`, M4 stage C1) |
-| M4 | The manager | triage seat becomes executive | in progress, stage C1 built: the door and all seventeen verbs of section 6 go through `operator ctl` on the operator seat's turns alone (eight requests a turn, refusals counted), with the row guard, one row of the call log per request, twenty-six stable refusal codes (`ctl why`), and every row of the plan's abuse table green (section 6). Open: the stop law, the purse, the cell, the goal, the exit programs |
+| M4 | The manager | triage seat becomes executive | in progress, stages C1 to C3 built so far: the door and all seventeen verbs of section 6 go through `operator ctl` on the operator seat's turns alone (eight requests a turn, refusals counted), with the row guard, one row of the call log per request, twenty-six stable refusal codes (`ctl why`), and every row of the plan's abuse table green (section 6); the stop law (C2); the owner's goal, `run.py start --goal` seeding the must goal and the base commit's derivation as the run's first plan version (C3 turn 1). Open: the purse, the manager's cell, the digest, the exit programs |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |
 
 Order: M0, then M1 and M2, then M3, M4, M5, M6. M3 comes before M4 because
 more power to act needs the evidence law first.
 
-The owner's goal is the one `must` task, and no model writes it. It closes on
+The owner's goal is the one `must` task, and no model writes it.
+`run.py start --goal "<text>"` writes it, with the derivation's sealed rows
+beside it as the run's first plan version. It closes on
 two things together: the sealed baseline is green, and a cross-family reviewer
 verdicts green against the goal's own text. Everything under it is the
 manager's to decompose, and to skip with a reason.
