@@ -2854,7 +2854,8 @@ def selftest():
         open(os.path.join(rd_c5, "ledger.tsv"), "w").write(
             "w-1\tw\tt1\t0.0100\tsettled\t2026-11-30T00:00:00Z\n")
         ans = _ask(Door(_op_attempt(rd_c5)), {"verb": "spawn", "task": "tfree"})
-        check(ran(ans, "spawn tfree: queued for the next tick") and "1/1 open" in ans["result"]
+        check(ran(ans, "spawn tfree: request recorded for the next tick") and "max_parallel 1" in ans["result"]
+              and "no reservation is claimed" in ans["result"]
               and any(e["kind"] == "spawn" and e.get("task") == "tfree" for e in events(rd_c5))
               and contract_mod.has_plan(rd_c5) is False,
               f"C5 spawn inside the ceiling readies the task and changes no row: {_brief(ans)}")

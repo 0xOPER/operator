@@ -5966,3 +5966,14 @@ NEUTERS += [
      '            if not src_adir:',
      '            if False:', CDS),
 ]
+
+# R11 (P3-8): spawn's answer says what it does -- a request recorded, the next tick
+# dispatches it; no reservation is claimed (M4 C1b).
+NEUTERS += [
+    ("CD-spawn-answer", RN,
+     '    return (f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
+     '            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
+     '            "dispatches it)")',
+     '    return (f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
+     '            f"{len(open_now) + 1}/{ceiling} open)")', CDS),
+]

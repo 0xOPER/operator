@@ -557,14 +557,17 @@ def spawn_task(rd, run_name, verb, task, prog):
             "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "
                          f"({', '.join(a for a, _, _ in open_now)})")
     # the dispatch happens on the next tick, as every dispatch does (the ladder under
-    # the run's lock, run.py _drive): spawn readies the task and records the request
+    # the run's lock, run.py _drive): spawn readies the task and records the request.
+    # No reservation is claimed here (the next tick's _reserve_locked claims one), so
+    # the answer says what it does and never that a slot has been taken.
     if deferral and deferral["state"] == "deferred":
         with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
             f.write("\t".join(["spawn", task, "dispatched", "op",
                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-"]) + "\n")
     log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
-    return (f"{verb} {task}: queued for the next tick (seat {t['seat']}, "
-            f"{len(open_now) + 1}/{ceiling} open)")
+    return (f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
+            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
+            "dispatches it)")
 
 
 def rebudget(rd, run_name, verb, seat, usd, prog):
