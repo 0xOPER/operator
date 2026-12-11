@@ -5953,3 +5953,16 @@ NEUTERS += [
      '    if len(held_claims) >= CLAIM_CEILING:',
      '    if False:', CDS),
 ]
+
+# R10 (P3-7): rows for the three guards that had none -- review.request's passed-task
+# refusal and its no-attempt refusal, and reassign's same-seat refusal (M4 C1b).
+# reassign's row already exists (CD-reassign-noseat, added in 1dbc09f with its C5 arm);
+# the two review.request guards had no row and get one each.
+NEUTERS += [
+    ("CD-review-passed", RN,
+     '            if t_cur and t_cur["state"] == "passed":',
+     '            if False:', CDS),
+    ("CD-review-noattempt", RN,
+     '            if not src_adir:',
+     '            if False:', CDS),
+]

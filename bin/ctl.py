@@ -3291,6 +3291,29 @@ def selftest():
             check(refused(ans_8r, code_8r) and ndl_8r in ans_8r["result"],
                   f"C8 review.request refuses {ndl_8r} as {code_8r}: {_brief(ans_8r)}")
 
+        # R10 rows for the guards that had none: review.request's passed-task refusal, its
+        # no-attempt refusal, and reassign's same-seat refusal. Each arm drives its guard
+        # and compares the whole answer; the twin states differ by construction.
+        rd_r10p, _adir_r10p = _seed_c8("r10-passed", "t_ad")
+        with open(os.path.join(rd_r10p, "attempts", "w-t_ad", "promoted"), "w") as f:
+            f.write("t_ad\n")
+        ans_r10p = _ask(Door(_op_attempt(rd_r10p)), {"verb": "review.request", "task": "t_ad"})
+        check(refused(ans_r10p, "E_ENGINE") and "already passed" in ans_r10p["result"]
+              and not any(e.get("kind") == "review-wait" for e in events(rd_r10p)),
+              f"R10 review.request of a passed task is E_ENGINE and asks nothing: {_brief(ans_r10p)}")
+        rd_r10n = _fixture_run(prog_c8, "r10-noattempt")
+        ans_r10n = _ask(Door(_op_attempt(rd_r10n)), {"verb": "review.request", "task": "t_ad"})
+        check(refused(ans_r10n, "E_ENGINE") and "no attempt exists" in ans_r10n["result"]
+              and not any(e.get("kind") == "review-wait" for e in events(rd_r10n)),
+              f"R10 review.request with no attempt for its task is E_ENGINE: {_brief(ans_r10n)}")
+        rd_r10s = _fixture_run(prog_c5, "r10-sameseat")
+        ans_r10s = _ask(Door(_op_attempt(rd_r10s)),
+                        {"verb": "reassign", "task": "tmove", "seat": "w"})
+        check(refused(ans_r10s, "E_ARG") and "already sits on seat" in ans_r10s["result"]
+              and contract_mod.has_plan(rd_r10s) is False,
+              f"R10 reassign onto the seat the task already holds is E_ARG and lands nothing: "
+              f"{_brief(ans_r10s)}")
+
         # C9 escalate.owner (ruling 4; docs/charter.md sections 6 and 7): creates a protected
         # owner escalation for the six built-in reserved classes and signed [reserved].extra
         # classes only, carrying the engine's own ground-truth evidence beside the manager's
