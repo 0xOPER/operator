@@ -766,6 +766,11 @@ def request_review(rd, run_name, verb, task, prog):
                     f"REFUSED {verb} {task}: candidate {cand_sha[:12]} already holds a verified green verdict")
             if rseat.get("human") is True:
                 aid = os.path.basename(src_adir)
+                open_wait = _open_escalation(rd, "needs_input",
+                                             f"awaits {who}'s review verdict on {task}")
+                if open_wait:
+                    return (f"{verb} {task}: a human review wait is already open: {open_wait} "
+                            "(nothing new written; the reviewer's verdict closes it)")
                 log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who, source="op")
                 escalate_file(rd, "needs_input",
                               f"attempt {aid} awaits {who}'s review verdict on {task}",
@@ -881,6 +886,25 @@ def _owner_evidence_lines(prog, run_name, rd, ct):
     return lines
 
 
+def _open_escalation(rd, kind, needle):
+    """The name of an open escalation of `kind` whose body names `needle`, or None:
+    one open question per kind and task (the review's P3-4)."""
+    esc_dir = os.path.join(rd, "escalations")
+    if not os.path.isdir(esc_dir):
+        return None
+    for n in sorted(os.listdir(esc_dir)):
+        p_esc = os.path.join(esc_dir, n)
+        if not n.endswith(".md") or os.path.islink(p_esc) or not os.path.isfile(p_esc):
+            continue
+        try:
+            body_esc = open(p_esc, encoding="utf-8", errors="replace").read(4096)
+        except OSError:
+            continue
+        if _escalation_kind(n, body_esc) == kind and needle in body_esc:
+            return n
+    return None
+
+
 def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="op"):
     """`escalate.owner` (ruling 4; docs/charter.md sections 6 and 7): create a
     protected owner escalation for one of the charter's reserved classes (the
@@ -930,6 +954,12 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
     ekind = kind if kind in RESERVED_OWNER_CLASSES else "owner_reserved"
     class_words = RESERVED_OWNER_CLASSES.get(
         kind, "owner-reserved question signed in charter.toml [reserved].extra")
+    # one open question per kind (the review's P3-4): the reserved class rides the
+    # body's own line, so a signed extra never collapses into another one
+    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")
+    if open_fn:
+        return (f"{verb} {kind}: an open question of this class already waits: {open_fn} "
+                "(nothing new written; the owner answers the open one)")
     try:
         ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)
         clean_ask = _sanitize_owner_text(ask)

@@ -4361,6 +4361,45 @@ def selftest():
               f"R6 a signed row keeps its evidence ask; a lowered ask and a changed runner "
               f"refuse E_LABEL; a new row's ask lands: {_brief(ans_r6)} / {_brief(ans_r6l)} / "
               f"{_brief(ans_r6r)} / {_brief(ans_r6k)}")
+
+        # R7 one open question per kind and task: a second escalate.owner of a class still
+        # open writes nothing and answers with the open file's name; a second review.request
+        # for a human reviewer while that wait is open does the same. The twin runs differ in
+        # the repeat request alone.
+        rd_r7 = _fixture_run(prog_c9, "r7-dedup")
+        req_r7 = {"verb": "escalate.owner", "kind": "widen_charter",
+                  "ask": "raise the purse", "recommendation": "sign a new charter"}
+        ans_r7a = _ask(Door(_op_attempt(rd_r7)), req_r7)
+        fn_r7a = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
+                        if n.endswith(".md"))[0]
+        ans_r7b = _ask(Door(_op_attempt(rd_r7)), req_r7)
+        esc_r7 = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
+                        if n.endswith(".md"))
+        # a different reserved class is a different question and still lands
+        ans_r7c = _ask(Door(_op_attempt(rd_r7)),
+                       {"verb": "escalate.owner", "kind": "external_act",
+                        "ask": "publish the release", "recommendation": "hold it"})
+        esc_r7c = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
+                         if n.endswith(".md"))
+        check(ran(ans_r7a, "created protected escalation") and len(esc_r7) == 1
+              and ans_r7b.get("ok") is True and fn_r7a in ans_r7b["result"]
+              and "nothing new written" in ans_r7b["result"]
+              and len(esc_r7c) == 2 and len([n for n in esc_r7c if "external_act" in n]) == 1,
+              f"R7 one open owner question per class: the repeat names {fn_r7a!r} and writes "
+              f"nothing; another class still lands: {_brief(ans_r7b)} {esc_r7c}")
+        rd_r7h, _ = _seed_c8("r7-wait", "t_hum")
+        ans_r7h1 = _ask(Door(_op_attempt(rd_r7h)), {"verb": "review.request", "task": "t_hum"})
+        waits_r7 = [n for n in os.listdir(os.path.join(rd_r7h, "escalations"))
+                    if n.endswith(".md")]
+        ans_r7h2 = _ask(Door(_op_attempt(rd_r7h)), {"verb": "review.request", "task": "t_hum"})
+        waits_r7b = [n for n in os.listdir(os.path.join(rd_r7h, "escalations"))
+                     if n.endswith(".md")]
+        check(ran(ans_r7h1, "pack ready for human reviewer own")
+              and len(waits_r7) == 1 and ans_r7h2.get("ok") is True
+              and waits_r7[0] in ans_r7h2["result"] and "nothing new written" in ans_r7h2["result"]
+              and waits_r7b == waits_r7,
+              f"R7 one open human-review wait per task: the repeat names {waits_r7!r} and "
+              f"writes nothing: {_brief(ans_r7h2)}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)

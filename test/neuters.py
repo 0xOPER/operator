@@ -5921,3 +5921,19 @@ NEUTERS += [
      '        if False:\n'
      '            c_canon = _canon_row(raw_r) if raw_r else None', CDS),
 ]
+
+# R7 (P3-4): one open question per kind and task (M4 C1b).
+NEUTERS += [
+    ("CD-esc-dedup", RN,
+     '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
+     '    if open_fn:',
+     '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
+     '    if False:', CDS),
+    ("CD-review-wait-dedup", RN,
+     '                open_wait = _open_escalation(rd, "needs_input",\n'
+     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                if open_wait:',
+     '                open_wait = _open_escalation(rd, "needs_input",\n'
+     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                if False:', CDS),
+]
