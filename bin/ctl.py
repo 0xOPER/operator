@@ -3303,6 +3303,15 @@ def selftest():
             ans_8r = _ask(Door(_op_attempt(rd_8r)), req_8r)
             check(refused(ans_8r, code_8r) and ndl_8r in ans_8r["result"],
                   f"C8 review.request refuses {ndl_8r} as {code_8r}: {_brief(ans_8r)}")
+        # the seat guard refuses with its own words; the shared law behind it
+        # (reviewer_law_why, the review's P3-5) refuses the same request with the task's
+        # name first, so the words are what tells the two apart (row CD-review-noseat)
+        ans_8g = _ask(Door(_op_attempt(rd_c8a)), {"verb": "review.request", "task": "t_ghost"})
+        check(refused(ans_8g, "E_REVIEWER")
+              and ans_8g["result"].startswith("REFUSED review.request: reviewer ")
+              and "isn't on the team" in ans_8g["result"],
+              "C8 a reviewer who is not on the team is refused by the seat guard's own words: "
+              f"{_brief(ans_8g)}")
 
         # R10 rows for the guards that had none: review.request's passed-task refusal, its
         # no-attempt refusal, and reassign's same-seat refusal. Each arm drives its guard

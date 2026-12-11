@@ -1454,8 +1454,13 @@ def selftest():
             verdict("w1", "t1", "owner", "green", None, k, adir_h2d)
             check(False, "H2d a pack whose candidate moved refuses the verdict")
         except Refused as e:
-            check("moved" in str(e) and moved_from[:8] in str(e) and moved_to[:8] in str(e),
-                  f"H2d the moved refusal names both ends: {e}")
+            # the pack's own guard refuses before anything is signed, so it names no
+            # moment; the moved-ref guard behind it (M4 C2, gap 4) refuses the same act
+            # "while the verdict was being written", and both end with the same advice,
+            # so the moment is what tells the two apart (row RV-verdict-sha-bind)
+            check("moved" in str(e) and moved_from[:8] in str(e) and moved_to[:8] in str(e)
+                  and "while the verdict was being written" not in str(e),
+                  f"H2d the moved refusal names both ends and comes from the pack's own guard: {e}")
         check(len([n for n in os.listdir(os.path.join(rd, "reviews"))
                    if n.endswith(".json")]) == n_rev,
               "H2d a refused verdict records nothing")
