@@ -4151,6 +4151,8 @@ def _os_exec_literal_git(call, bindings=None):
                 return not _script_names_scanned(el)
             return True         # code (c/m, stdin) or a value-taking flag
         return True             # nothing names a file: the interpreter reads its own
+    if isinstance(arg, ast.Constant) and not isinstance(arg.value, str):
+        return False            # a number or bytes is no program path at all
     if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
         return not isinstance(arg, (ast.Name, ast.Attribute))
     prog = os.path.basename(arg.value)
@@ -6501,14 +6503,23 @@ def selftest():
                   "G-git4 reads a launcher's interpreter, flagless shell and built "
                   "shell string as everywhere, while an allowed function keeps its "
                   "flagless shell")
+            # the spawn family reads its path at arg 1, where exec* and posix_spawn*
+            # read arg 0: the git spawnv is a finding and the non-git one is quiet, so
+            # a scan that read arg 0 for every call sees an int in both and disagrees
+            # with one of them (SP-git-launcher-spawn-idx)
             check(all(git_calls_outside(
                 f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
                 for stmt in (
                     "os.execl('git', 'git', 'status')",
                     "os.posix_spawn('git', ['git', 'status'], {})",
+                    "os.spawnv(0, '/usr/bin/git', ['git', 'status'])",
                 )) and not git_calls_outside(
+                    "import os\ndef supervise():\n"
+                    "    os.spawnv(0, '/bin/ls', ['ls'])\n", set(), ())
+                  and not git_calls_outside(
                 "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n", set(), ()),
-                "G-git4 launcher catches literal git exec/spawn/posix_spawn while allowing dynamic execv")
+                "G-git4 launcher catches literal git exec/spawn/posix_spawn and keeps a "
+                "non-git spawnv quiet while allowing dynamic execv")
             check(git_calls_outside(
                 "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
                 {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
