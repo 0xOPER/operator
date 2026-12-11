@@ -1612,7 +1612,9 @@ NEUTERS = [
      '    if ekind not in OWNER_RESOLVE_KINDS:',
      '    if ekind not in OWNER_RESOLVE_KINDS and False:'),
     ("RN-owner-resolve-nofollow", RN,
+     '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
      '        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))',
+     '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
      '        fd = os.open(src_f, os.O_RDONLY)'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
