@@ -3297,6 +3297,37 @@ def selftest():
               f"R12 the reviewer's law is one function, called by the door and the request: "
               f"{why_door_r12!r} / {why_shared_r12!r} / {why_door_pair!r} / {why_shared_pair!r}")
 
+        # C3 turn 2: the manager is a seat like any when it also holds a worker
+        # seat -- a row on [seat.op] refuses a same-family reviewer (E_REVIEWER)
+        # and lands a cross-family one, through the same reviewer_law_why
+        team_mgr = ('schema = 1\nname = "tmg"\nmax_parallel = 1\n'
+                    '[seat.op]\nrole = "roles/op.md"\nadapter = "claude-code"\n'
+                    'write = ["src/**"]\n[seat.op.budget]\nusd = 6.0\n'
+                    '[seat.r]\nrole = "roles/r.md"\nadapter = "codex"\n'
+                    '[seat.r.budget]\nusd = 3.0\n'
+                    '[seat.r2]\nrole = "roles/r.md"\nadapter = "claude-code"\n'
+                    '[seat.r2.budget]\nusd = 3.0\n')
+        ct_mgr = ('schema = 2\n[[row]]\nid = "t_op"\nstage = "s"\n'
+                  'desc = "deliver the feature"\nkind = "run"\nseat = "op"\n'
+                  'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\n')
+        prog_mgr = spawn_mod._program(home, name="ctlmgr", team_body=team_mgr,
+                                      contract_body=ct_mgr)
+        for _rn_mgr in ("op", "r"):
+            with open(os.path.join(prog_mgr, "roles", f"{_rn_mgr}.md"), "w") as f:
+                f.write(f"You are the {_rn_mgr} seat.\n")
+        rd_mgr = _fixture_run(prog_mgr, "r-mgr")
+        row_mgr = {"id": "op_same", "stage": "s2", "desc": "a second check",
+                   "kind": "run", "seat": "op", "reviewer": "r2",
+                   "cmd": "python3 -m py_compile src/a.py"}
+        ans_mgr_same = _apply_plan_rows(rd_mgr, prog_mgr, "task.add", [row_mgr])
+        ans_mgr_cross = _apply_plan_rows(
+            rd_mgr, prog_mgr, "task.add", [{**row_mgr, "id": "op_cross", "reviewer": "r"}])
+        check(getattr(ans_mgr_same, "code", None) == "E_REVIEWER"
+              and "share a model family" in str(ans_mgr_same)
+              and str(ans_mgr_cross).startswith("task.add op_cross: v0001"),
+              f"C3 the manager's row obeys the reviewer's law like any seat: "
+              f"{ans_mgr_same} | {ans_mgr_cross}")
+
         # C9 escalate.owner (ruling 4; docs/charter.md sections 6 and 7): creates a protected
         # owner escalation for the six built-in reserved classes and signed [reserved].extra
         # classes only, carrying the engine's own ground-truth evidence beside the manager's

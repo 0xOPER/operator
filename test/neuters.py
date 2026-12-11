@@ -6436,3 +6436,48 @@ NEUTERS += [
      '        elif has_plan:\n            # a program whose first rows',
      '        elif False:\n            # a program whose first rows', "bin/run.py --selftest"),
 ]
+
+# C3 turn 2: the manager's cell -- one read-only fenced state view written before
+# the operator's turn, the report channel's notes as the seat's own SELF memory,
+# and the manager's family apart from every worker's (the arm's waiver aside).
+NEUTERS += [
+    ("CD-mgr-view-fence", RN,
+     '            lines.append(f\'  <span-untrusted source="hold:{held.get("state")}:{tid}">\'\n'
+     '                         f"{_fence_op_slice(why_h, 500)}</span-untrusted>")',
+     '            lines.append(f"  hold: {why_h[:500]}")'),
+    ("CD-mgr-view-kind", RN,
+     '        lines.append(f"### {safe_name} kind={kind}")',
+     '        lines.append(f"### {safe_name} kind=ask")'),
+    ("CD-mgr-view-spend", RN,
+     '    settled = sum(float(r[3]) for r in lrows if r[4] == "settled")\n'
+     '    open_rows = [r for r in lrows if r[4] == "open"]',
+     '    settled = 0.0\n'
+     '    open_rows = [r for r in lrows if r[4] == "open"]'),
+    ("CD-mgr-view-claims", RN,
+     '    claim_budget = 32',
+     '    claim_budget = 0'),
+    ("CD-note-scope", RN,
+     '                memory_mod.add(seat, "self", tmp, None)',
+     '                memory_mod.add(seat, "team", tmp, None)'),
+    ("CD-note-cap", RN,
+     'NOTE_CAP = 2000',
+     'NOTE_CAP = 200000'),
+    ("CD-note-per-turn", RN,
+     'NOTES_PER_TURN = 8',
+     'NOTES_PER_TURN = 9'),
+    ("CD-note-hygiene", RN,
+     '        elif any(unicodedata.category(c) in ("Cc", "Cf") and c not in "\\n\\t" for c in n):',
+     '        elif False:'),
+    ("CD-mgr-brief-notes", RN,
+     '            mem = memory_mod.snapshot(op_seat)',
+     '            mem = ""'),
+    ("CD-mgr-family", RN,
+     '        if fam_w and (fam_op == "unknown" or fam_w == "unknown" or fam_op == fam_w):',
+     '        if False:'),
+    ("CD-mgr-family-wire", RN,
+     '    if why_fam:',
+     '    if False:'),
+    ("CD-mgr-reach", SP,
+     '        network = list(seat_doc.get("network") or [])',
+     '        network = []'),
+]
