@@ -3243,7 +3243,7 @@ def main(argv):
             if len(argv) < 4:
                 die("resolve needs the run and the escalation file",
                     "run.py resolve <run> <escalation-file> [--json]", 2)
-            cmd_resolve(argv[2], os.path.basename(argv[3].rstrip("/")), "--json" in argv)
+            cmd_resolve(argv[2], argv[3], "--json" in argv)
         elif verb == "approvals":
             return cmd_approvals("--json" in argv[2:])
         elif verb == "gc":
