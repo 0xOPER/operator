@@ -5463,6 +5463,38 @@ NEUTERS = [
     ("SP-git-shell-midword-quote", SP,
      '    cmd = re.sub(r"(?<=[A-Za-z0-9_])[\\"\'](?=[A-Za-z0-9_])", "", cmd)\n',
      '    cmd = cmd\n'),
+    # scanner-2 item 8 (M2-F33 shape 5; M7): a launcher's exec family is exempt
+    # only for a path that names a program which is not git, a wrapper, an
+    # interpreter or a shell; the path's local string constant is read, an
+    # unreadable expression is a finding, and an interpreter's code is read as the
+    # subprocess branch reads it. One row per guard, each killed by its arm case.
+    ("SP-git-exec-launcher-wrapper", SP,
+     '    if prog == "git" or prog in WRAPPER_PROGRAMS or prog in INTERPRETERS:\n'
+     '        return True\n',
+     '    if prog == "git":\n        return True\n'),
+    ("SP-git-exec-local-binding", SP,
+     '    if isinstance(arg, ast.Name) and bindings and arg.id in bindings:\n'
+     '        arg = ast.Constant(value=bindings[arg.id])\n',
+     '    if False:\n        arg = arg\n'),
+    ("SP-git-exec-sys-executable", SP,
+     '    if _is_sys_executable(arg):\n',
+     '    if False:\n'),
+    ("SP-git-exec-unreadable", SP,
+     '        return not isinstance(arg, (ast.Name, ast.Attribute))\n',
+     '        return False\n'),
+    ("SP-git-exec-shell", SP,
+     '    if prog not in SHELLS:\n        return False\n',
+     '    return False\n'),
+    ("SP-git-interpreter-launcher", SP,
+     '            if prog in INTERPRETERS:\n'
+     '                if fn.name in parent_only or fn.name not in allowed:\n',
+     '            if prog in INTERPRETERS:\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n'),
+    ("SP-git-shell-unreadable-launcher", SP,
+     '                # launcher hands out is read as everywhere)\n'
+     '                if fn.name in parent_only or fn.name not in allowed:\n',
+     '                # launcher hands out is read as everywhere)\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n'),
     # the literal half of mount_refusal (beside EN-mount-resolved): a link
     # whose own path is refused and whose target is allowed (arm V20h)
     ("EN-mount-literal", EN,
