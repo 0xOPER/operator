@@ -1845,6 +1845,7 @@ def _tick(prog, run_name, rd, run):
     # ticks clean forever
     stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]
     if (not page_pending and stuck
+            and not _has_active_unresolvable(rd)
             and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")
                     for t in tasks)
             and not any(t["state"] in ("ready", "running") for t in tasks)):
@@ -4285,7 +4286,8 @@ def selftest():
         rr = subprocess.run([sys.executable, os.path.abspath(__file__), "tick", prog,
                              "--run", "r1"], capture_output=True, text=True,
                             env=dict(os.environ))
-        check("cancel" in rr.stderr, f"K the halt refusal names cancel: {rr.stderr[:80]}")
+        check("clear the halt" in rr.stderr and "run.py retry" in rr.stderr,
+              f"K the halt refusal names the retry that readies the task: {rr.stderr[:120]}")
         la = latest_attempt(rd, "w", "r1")
         with open(os.path.join(rd, "attempts", la, "promoted"), "w") as f:
             f.write("r1\n")

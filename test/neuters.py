@@ -1654,6 +1654,32 @@ NEUTERS = [
     ("RV-verdict-moved", RV,
      '    if now_c == packed:\n        return None',
      '    if True:\n        return None'),
+    # M4 C2 gap 5: a killed or timed-out turn is counted beside the retry
+    # events (RN-counted-turn) and the halted state's fix names moves that
+    # work, never the settled attempt's cancel (RN-halt-fix)
+    ("RN-counted-turn", RN,
+     '        if sv.get("timed_out") or (sv.get("rc") is None and sv.get("pid") and not sv.get("cost")):\n'
+     '            killed += 1',
+     '        if False:\n            killed += 1'),
+    ("RN-halt-fix", RN,
+     '    return (f"retry the halted task (run.py retry {run_name} <task>) to retire the "',
+     '    return (f"cancel the stalled attempts (run.py cancel {run_name} <attempt>), "'),
+    # M4 C2 gap 6: a run whose tasks sit blocked or reviewing with nothing
+    # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
+    # so the breaker's page lands (RN-stuck-nonclean)
+    ("RN-stuck-pause", RN,
+     '    if (not page_pending and stuck\n'
+     '            and not _has_active_unresolvable(rd)\n'
+     '            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")\n'
+     '                    for t in tasks)',
+     '    if False:\n'
+     '            and not _has_active_unresolvable(rd)\n'
+     '            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")\n'
+     '                    for t in tasks)'),
+    ("RN-stuck-nonclean", RN,
+     '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
+     '                                                 for t in tasks)):',
+     '    if halted or escalated:'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
