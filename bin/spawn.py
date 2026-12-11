@@ -3842,7 +3842,7 @@ SEAM_MODULES = {
     "bin/review.py": (("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
                        "selftest", "first_level"),
                       ("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch"),
-                      ("sh",)),
+                      ("sh", "_ref_now")),
     "bin/panel.py": (("attempt_cards", "selftest"), ("attempt_cards",),
                      ("_cli", "census_view", "_verb")),
     "bin/run.py": (("cmd_start", "task_states", "_drive", "selftest", "first_level"),

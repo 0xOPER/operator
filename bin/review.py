@@ -402,14 +402,20 @@ def pack(attempt):
     return p
 
 
-def _moved_ref_why(rd, task, packed, when):
+def _ref_now(rd, task):
+    """The candidate ref as it stands right now, or None: the second read the
+    moved-candidate guard takes (M4 C2, gap 4). The git call rides here, in a
+    function the seam's scan names as a launcher (`SEAM_MODULES`, `bin/spawn.py`)."""
+    r = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
+            f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _moved_ref_why(task, packed, now_c, when):
     """Why the candidate a verdict (or a review turn) certifies has moved, or None
-    when it has not: the ref is read AGAIN after the pack was read, and any
+    when it has not: `now_c` is the ref read AGAIN after the pack was read, and any
     difference refuses the act (M4 C2, gap 4). A green whose bytes moved under it
     is never only logged -- the record would certify what nobody read."""
-    now = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
-              f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
-    now_c = now.stdout.strip() if now.returncode == 0 else None
     if now_c == packed:
         return None
     return (f"candidate for task {task!r} moved from {str(packed)[:12]} to "
@@ -529,7 +535,8 @@ def verdict(run_name, task, seat, verdict, note_file, key, attempt_dir):
         # refusal: it records its own provenance and the gate treats ONLY a
         # signed-green or adapter-provenanced verdict as delivery consent.
         record["signed"] = False
-    why_moved = _moved_ref_why(rd, task, pack_cand, "while the verdict was being written")
+    why_moved = _moved_ref_why(task, pack_cand, _ref_now(rd, task),
+                               "while the verdict was being written")
     if why_moved:
         raise Refused(why_moved)
     d = os.path.join(rd, "reviews")
@@ -1001,7 +1008,8 @@ def dispatch(run_name, task, timeout_s, locked=False):
     if v not in VERDICTS:
         raise Refused(f"the review turn's report carries no verdict (got "
                       f"{v!r}); the report channel's shape is the contract")
-    why_moved = _moved_ref_why(rd, task, cand, "while the review turn ran")
+    why_moved = _moved_ref_why(task, cand, _ref_now(rd, task),
+                               "while the review turn ran")
     if why_moved:
         raise Refused(why_moved)
     record = {"schema": 1, "task": task, "run": run_name, "seat": who,
@@ -1409,19 +1417,27 @@ def selftest():
         # The promote above deleted the candidate ref, so a fresh one is needed
         # for the agreeing read: the guard against a ref that does not exist
         # refuses, which is the disagreeing direction again.
-        _h2e_why = _moved_ref_why(rd, "t1", "0" * 40, "while the verdict was being written")
+        _h2e_why = _moved_ref_why("t1", "0" * 40, _ref_now(rd, "t1"),
+                                  "while the verdict was being written")
         check(_h2e_why is not None and "0" * 12 in _h2e_why
               and "while the verdict was being written" in _h2e_why,
               f"H2e a packed candidate that is not the ref is refused, both ends named: {_h2e_why}")
-        _h2e_c = spawn_mod.egit(parent, "rev-parse", "integration/R").strip()
-        check(_moved_ref_why(rd, "t1", _h2e_c, "x") is not None,
-              f"H2e a ref that does not exist is no agreement: {_h2e_c[:12]}")
-        # the adapter side's own read: a review turn whose pack's candidate is not
-        # the ref is refused (the drive arm builds the turn; here the guard is
-        # asked the same question the dispatch asks after its turn)
-        _h2e_d = _moved_ref_why(rd, "t1", "1" * 40, "while the review turn ran")
+        _h2e_d = _moved_ref_why("t1", "1" * 40, _ref_now(rd, "t1"),
+                                "while the review turn ran")
         check(_h2e_d is not None and "while the review turn ran" in _h2e_d,
               f"H2e the adapter side's read refuses a moved candidate too: {_h2e_d}")
+        # the agreeing direction needs a candidate ref to exist: promote deletes
+        # it, so a fresh attempt makes one and the guard reads agreement
+        adir_h2e = spawn_mod.build_attempt(rd, "w", ["src/**"], "integration/R",
+                                          "a-h2e", "t1", prog, ["w", "owner"])
+        with open(os.path.join(adir_h2e, "repo", "src", "a.py"), "w") as f:
+            f.write("v=75\n")
+        spawn_mod._seal_room(adir_h2e)
+        spawn_mod.import_gate(adir_h2e)
+        spawn_mod.candidate(adir_h2e, "t1")
+        _h2e_cand = _ref_now(rd, "t1")
+        check(_h2e_cand and _moved_ref_why("t1", _h2e_cand, _ref_now(rd, "t1"), "x") is None,
+              f"H2e the ref's own candidate is no move: {str(_h2e_cand)[:12]}")
         # J the round's fired proof: a HAND-WRITTEN green record --
         # "signed": true, the current candidate, a future timestamp, no key --
         # must not deliver (the sig verifies or the record certifies nothing)
