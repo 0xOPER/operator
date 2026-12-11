@@ -6052,7 +6052,8 @@ NEUTERS += [
      '        return _op_refusal(\n'
      '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "', CDS),
     ("CD-skip-red", RN,
-     '    if verdict == "red":',
+     '    if verdict == "red" and not _hold_after_verdict(\n'
+     '            rd, task, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())):',
      '    if False:', CDS),
     ("CD-skip-state", RN,
      '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
@@ -6257,13 +6258,9 @@ NEUTERS += [
      '    if False:', CDS),
     ("CD-hold-masks-verdict", RN,
      '            v_earned = _verdict_escalation(rd, parent, tid)\n'
-     '            if v_earned:\n'
-     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
-     '            elif st != "passed":',
-     '            v_earned = None\n'
-     '            if v_earned:\n'
-     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
-     '            elif st != "passed":', CDS),
+     '            if v_earned and not _hold_after_verdict(rd, tid, held.get("ts")):',
+     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            if v_earned and False:', CDS),
     ("CD-hold-consume", RN,
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
      '    for t in [x for x in tasks if x["state"] == "reviewing"\n'

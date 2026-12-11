@@ -456,8 +456,9 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     a red verdict stays red in the receipts, the gate and the report. Never on a task
     the contract marks must (the owner's goal), never on a task that carries an
     owner-reserved question (a ruling row or a human seat: the question is the owner's
-    and goes by escalate.owner), never over a red review verdict (the reviewer's),
-    and the reason is required (the door bounds it: text, at most 500)."""
+    and goes by escalate.owner), never over a red review verdict that is not older than
+    this act (D3: the manager may skip past a red review, and the verdict stands), and
+    the reason is required (the door bounds it: text, at most 500)."""
     if verb not in SKIP_VERBS:
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
@@ -487,11 +488,16 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     except (Void, OSError):
         hit = None
     verdict = str(hit[1].get("verdict") or "") if hit else ""
-    if verdict == "red":
+    if verdict == "red" and not _hold_after_verdict(
+            rd, task, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())):
+        # the manager may close a task the reviewer refused (D3, section 6), and the
+        # verdict stays in the receipts and the digest; a verdict stamped at or after
+        # this act is not one this act can supersede, so it refuses (fail closed)
         return _op_refusal(
-            "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
-                           "erases nothing and the verdict stands in the receipts, the gate and "
-                           "the report (rework it, or ask the owner)")
+            "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict stamped "
+                           "after this act; a hold answers a verdict it is later than, and the "
+                           "verdict stands in the receipts, the gate and the report "
+                           "(rework it, or ask the owner)")
     states = {t["task"]: t for t in task_states(prog, rd)}
     cur = states.get(task)
     if cur is not None and cur["state"] == "reviewing":
@@ -1325,6 +1331,27 @@ def _verdict_escalation(rd, parent, task):
             f"{str(hit[1].get('note'))[:120]}")
 
 
+def _hold_after_verdict(rd, task, held_ts):
+    """Whether a hold stands over the red verdict it answers: the manager may skip
+    or defer a task the reviewer refused (owner decision D3, docs/charter.md
+    section 6: 'retry, reassign, or skip with a reason'), and the verdict stays in
+    the receipts and the digest. The hold's stamp must be strictly later than the
+    verdict's, so a hold placed BEFORE a verdict that lands after it never masks
+    it (the C1b review's P2-1) and a tie fails closed for the verdict. A changes
+    verdict is not a red one: the manager retries it (retry is not protected for
+    changes), and its hold keeps the old precedence."""
+    import review as review_mod
+    try:
+        hit = review_mod.latest(rd, task)
+    except (Void, OSError):
+        return False
+    if not hit or hit[1].get("verdict") != "red":
+        return False
+    signed = str(hit[1].get("signed_at") or "")
+    ts = str(held_ts or "")
+    return bool(ts) and bool(signed) and ts > signed
+
+
 def task_states(prog, rd):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
     task rule), each with the state the ledger and the parent's refs compute."""
@@ -1436,10 +1463,12 @@ def task_states(prog, rd):
             # the task's own hold (task.skip or task.defer, section 6): its state is its
             # own, the reason rides it, and nothing it holds is erased -- a passed task
             # keeps passed (a skip of finished work erases nothing and changes no gate),
-            # and a hold never masks the state a red or changes verdict earned (the
-            # review's P2-1: the verdict is the reviewer's, and it wins over the hold)
+            # and a hold never masks the state a red or changes verdict earned unless
+            # the hold is LATER than the red verdict it answers (D3: the manager may
+            # skip past a review, and the verdict stays in the receipts and the digest;
+            # a hold placed before the verdict, the review's P2-1, does not mask it)
             v_earned = _verdict_escalation(rd, parent, tid)
-            if v_earned:
+            if v_earned and not _hold_after_verdict(rd, tid, held.get("ts")):
                 rec_t["state"], rec_t["detail"] = "escalated", v_earned
             elif st != "passed":
                 rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
@@ -7922,7 +7951,11 @@ open("/w/out/report.json", "w").write(json.dumps(v))
                     parts = ln.split("\t")
                     if len(parts) == 10 and parts[2] == "ctl":
                         ctl_rows.append(parts)
-        ctl_ok = all("result=ok" in r[3].split(",") for r in ctl_rows)
+        # the door's rows are the ones carrying the attempt key; a successful hold
+        # adds its own task/reason row beside the request (bin/ctl.py _log_hold)
+        door_rows = [r for r in ctl_rows if "attempt=" in r[3]]
+        hold_rows = [r for r in ctl_rows if "attempt=" not in r[3]]
+        ctl_ok = all("result=ok" in r[3].split(",") for r in door_rows)
         ctl_events = [e for e in events if e.get("kind") == "ctl"]
         legacy = [e for e in events if e.get("kind") == "operate"]
         # the plan: the owner's v1 (the goal and its derivation), then four
@@ -7979,13 +8012,13 @@ open("/w/out/report.json", "w").write(json.dumps(v))
               and not any(e.get("kind") == "owner-resolve" for e in events),
               f"FL13 no owner interrupt: human_interventions={am.get('human_interventions')} "
               f"unlogged={rep.get('unlogged_verbs')} resolved={resolved} live={live_kinds}")
-        check(tally_req == len(ctl_rows) == len(ctl_events) and tally_req > 0
+        check(tally_req == len(door_rows) == len(ctl_events) and tally_req > 0
               and tally_ran == tally_req and ctl_ok
               and all(e.get("logged") is True and e.get("receipt") for e in ctl_events)
-              and not legacy,
+              and len(hold_rows) == 2 and not legacy,
               f"FL13 the manager acted through the door alone, every request one row: "
-              f"requests={tally_req} rows={len(ctl_rows)} events={len(ctl_events)} "
-              f"ran={tally_ran} rows_ok={ctl_ok} legacy={len(legacy)}")
+              f"requests={tally_req} rows={len(door_rows)} events={len(ctl_events)} "
+              f"ran={tally_ran} rows_ok={ctl_ok} holds={len(hold_rows)} legacy={len(legacy)}")
         notes_f = (rep.get("manager_notes") or {}).get("fenced") or ""
         check("M4C4-NOTE" in notes_f and "M4C4-NOTE" in buf_t.getvalue(),
               f"FL13 the manager's notes are in the digest, fenced: {notes_f[:120]!r}")
