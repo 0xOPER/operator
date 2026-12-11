@@ -487,6 +487,13 @@ def task_hold(rd, run_name, verb, task, reason, prog):
             "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
                            "erases nothing and the verdict stands in the receipts, the gate and "
                            "the report (rework it, or ask the owner)")
+    states = {t["task"]: t for t in task_states(prog, rd)}
+    cur = states.get(task)
+    if cur is not None and cur["state"] == "reviewing":
+        return _op_refusal(
+            "E_PROTECTED", f"REFUSED {verb} {task}: the task awaits a verdict (reviewing); the "
+                           "reviewer's answer is owed first -- a hold is placed once the verdict "
+                           "is in (then rework, retry or ask the owner)")
     if not isinstance(reason, str) or not reason.strip():
         return _op_refusal(
             "E_ARG", f"REFUSED {verb}: reason is missing: a hold closes a task with its reason")
@@ -967,6 +974,32 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
 # --- task states (computed, never stored) ----------------------------------------------
 
 
+def _verdict_escalation(rd, parent, task):
+    """The detail of the escalated state a red or changes verdict earns for `task`,
+    or None: the verdict must be the adapter reviewer's own turn (a rev- attempt) or
+    a human record that verifies against the current candidate. task_states and the
+    hold guard both read the verdict through this one function, so a hold masks
+    none of it (the review's P2-1)."""
+    import review as review_mod
+    hit = review_mod.latest(rd, task)
+    if not hit or hit[1].get("verdict") not in ("red", "changes"):
+        return None
+    is_rev = str(hit[1].get("attempt") or "").startswith("rev-")
+    cur_ok, cur_c = (spawn_mod.egit_ok(
+        parent, "rev-parse", "--verify",
+        f"refs/heads/candidate/{task}")
+        if not is_rev else (False, ""))
+    is_hum = (not is_rev
+              and hit[1].get("signed") is True
+              and cur_ok
+              and hit[1].get("candidate") == cur_c.strip()
+              and review_mod.verify_record(hit[1], rd) is None)
+    if not (is_rev or is_hum):
+        return None
+    return (f"the reviewer verdicted {hit[1]['verdict']}: "
+            f"{str(hit[1].get('note'))[:120]}")
+
+
 def task_states(prog, rd):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
     task rule), each with the state the ledger and the parent's refs compute."""
@@ -1048,24 +1081,10 @@ def task_states(prog, rd):
                                       f"{str(cdoc.get('summary') or '')[:120]}")
                     if not contract_red:
                         try:
-                            import review as _rm
-                            _h = _rm.latest(rd, tid)
-                            _is_rev = bool(_h and str(_h[1].get("attempt") or "").startswith("rev-"))
-                            _cur_ok, _cur_c = (spawn_mod.egit_ok(
-                                parent, "rev-parse", "--verify",
-                                f"refs/heads/candidate/{tid}")
-                                if _h and not _is_rev else (False, ""))
-                            _is_hum = (bool(_h) and not _is_rev
-                                       and _h[1].get("signed") is True
-                                       and _cur_ok
-                                       and _h[1].get("candidate") == _cur_c.strip()
-                                       and _rm.verify_record(_h[1], rd) is None)
-                            if _h and _h[1].get("verdict") in ("red", "changes") \
-                                    and (_is_rev or _is_hum):
+                            v_earned = _verdict_escalation(rd, parent, tid)
+                            if v_earned:
                                 st = "escalated"
-                                detail = (f"the reviewer verdicted "
-                                          f"{_h[1]['verdict']}: "
-                                          f"{str(_h[1].get('note'))[:120]}")
+                                detail = v_earned
                         except Exception:
                             pass
             elif ast in ("timed-out",):
@@ -1087,8 +1106,13 @@ def task_states(prog, rd):
         if held is not None:
             # the task's own hold (task.skip or task.defer, section 6): its state is its
             # own, the reason rides it, and nothing it holds is erased -- a passed task
-            # keeps passed (a skip of finished work erases nothing and changes no gate)
-            if st != "passed":
+            # keeps passed (a skip of finished work erases nothing and changes no gate),
+            # and a hold never masks the state a red or changes verdict earned (the
+            # review's P2-1: the verdict is the reviewer's, and it wins over the hold)
+            v_earned = _verdict_escalation(rd, parent, tid)
+            if v_earned:
+                rec_t["state"], rec_t["detail"] = "escalated", v_earned
+            elif st != "passed":
                 rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
                                                                  f"receipt {held['receipt']})")
             rec_t["hold"] = {"state": held["state"], "reason": held["reason"],
@@ -2455,8 +2479,11 @@ def _drive(prog, run_name, rd, tasks, adapters):
     # green promotes through the gate's own currency check, red/changes
     # escalates with the verdict's words (F4's law, the orphaned-review
     # edition -- a live run parked at reviewing with a CHANGES verdict and
-    # nothing to read it)
-    for t in [x for x in tasks if x["state"] == "reviewing"]:
+    # nothing to read it). A HELD task is read as any other (the review's
+    # P2-1): a hold never keeps a verdict from being consumed.
+    held_any = {t["task"] for t in tasks if t.get("hold") is not None}
+    for t in [x for x in tasks if x["state"] == "reviewing"
+              or (x["task"] in held_any and x["state"] not in ("passed",))]:
         hit = review_mod.latest(rd, t["task"])
         if not hit or not hit[1].get("verdict"):
             continue
@@ -2473,6 +2500,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
         if not (is_adapter or is_human):
             continue
         v = hit[1]["verdict"]
+        if t["task"] in held_any and t["state"] != "reviewing" and v != "green":
+            # a held task whose red/changes verdict already wrote its escalation is
+            # consumed once, not once a tick: the state stays escalated behind the
+            # hold, so the event is the record that the verdict was read
+            if any(e.get("kind") == "escalate" and e.get("task") == t["task"]
+                   and e.get("detail") == f"the reviewer verdicted {v}"
+                   for e in read_events(rd)):
+                continue
         try:
             w_aid = latest_attempt(rd, t["seat"], t["task"])
             ev_aid = hit[1].get("attempt") or w_aid

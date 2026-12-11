@@ -4016,6 +4016,97 @@ def selftest():
               and sk_r1[0]["task"] == "tfree" and sk_r1[0]["state"] == "skipped"
               and st_r1["tfree"] == "skipped" and "hold" not in st_r1["rr"],
               f"R1 the same skip on a plain task of the same run lands: {_brief(ans_r1)} {st_r1}")
+
+        # R2 a verb holds no task whose verdict is pending, and a hold masks no verdict:
+        # (a) a task at reviewing refuses the hold with E_PROTECTED; (b) a hold placed on
+        # a ready task, with a red verdict landing after it, is read by the tick as any
+        # other task's verdict (review_red, a page), and the run does not end done over
+        # it. The twin runs differ in the verdict file alone: each seeds t1 and goal
+        # passed and holds tfree, so without the landing verdict the run closes done.
+        def _seed_r2(name, hold, landing):
+            rd_2 = _fixture_run(prog_sk, name)
+            for tid in ("t1", "goal"):
+                w_2 = os.path.join(rd_2, "attempts", f"w-{tid}")
+                os.makedirs(w_2, exist_ok=True)
+                with open(os.path.join(w_2, "attempt.json"), "w", encoding="utf-8") as f:
+                    json.dump({"id": f"w-{tid}", "seat": "w", "grants": ["src/**"],
+                               "ref": "integration/R", "task": tid, "prog": prog_sk,
+                               "seats": ["w", "r", OP_SEAT]}, f)
+                with open(os.path.join(w_2, "supervisor.json"), "w", encoding="utf-8") as f:
+                    json.dump({"rc": 0, "cost": 0.01}, f)
+                open(os.path.join(w_2, "promoted"), "w").close()
+                with open(os.path.join(rd_2, "ledger.tsv"), "a", encoding="utf-8") as f:
+                    f.write(f"w-{tid}\tw\t{tid}\t0.0100\tsettled\t2026-12-10T00:00:00Z\n")
+            if hold:
+                # the hold lands while tfree is ready (no attempt, no verdict): the
+                # verdict it must not mask comes after it, never before
+                ans_2 = _ask(Door(_op_attempt(rd_2)),
+                             {"verb": "task.skip", "task": "tfree", "reason": "closing it early"})
+                assert ans_2.get("ok") is True, ans_2
+            if landing:
+                w_2t = os.path.join(rd_2, "attempts", "w-tfree")
+                os.makedirs(w_2t, exist_ok=True)
+                with open(os.path.join(w_2t, "attempt.json"), "w", encoding="utf-8") as f:
+                    json.dump({"id": "w-tfree", "seat": "w", "grants": ["src/**"],
+                               "ref": "integration/R", "task": "tfree", "prog": prog_sk,
+                               "seats": ["w", "r", OP_SEAT]}, f)
+                with open(os.path.join(w_2t, "supervisor.json"), "w", encoding="utf-8") as f:
+                    json.dump({"rc": 0, "cost": 0.01}, f)
+                with open(os.path.join(w_2t, "collected.json"), "w", encoding="utf-8") as f:
+                    json.dump([{"file": "report.json", "body": json.dumps({"summary": "done"})}], f)
+                with open(os.path.join(rd_2, "ledger.tsv"), "a", encoding="utf-8") as f:
+                    f.write("w-tfree\tw\ttfree\t0.0100\tsettled\t2026-12-10T00:00:01Z\n")
+            if landing == "red":
+                os.makedirs(os.path.join(rd_2, "reviews"), exist_ok=True)
+                with open(os.path.join(rd_2, "reviews", "tfree-001.json"), "w",
+                          encoding="utf-8") as f:
+                    json.dump({"schema": 1, "task": "tfree", "run": name, "seat": "r",
+                               "verdict": "red", "note": "the work does not hold",
+                               "candidate": "b" * 40,
+                               "attempt": "rev-tfree-999999", "provenance": "adapter",
+                               "signed_at": "2026-12-10T00:00:00Z", "signed": False}, f)
+            return rd_2
+
+        rd_r2_rev = _seed_r2("r2-reviewing", False, "report")
+        st_r2_rev = {t["task"]: t["state"] for t in run_mod.task_states(prog_sk, rd_r2_rev)}
+        for verb_r2 in ("task.skip", "task.defer"):
+            ans_r2 = _ask(Door(_op_attempt(rd_r2_rev)),
+                          {"verb": verb_r2, "task": "tfree", "reason": "nothing will come of it"})
+            check(st_r2_rev["tfree"] == "reviewing"
+                  and refused(ans_r2, "E_PROTECTED") and "awaits a verdict" in ans_r2["result"]
+                  and run_mod.skip_rows(rd_r2_rev) == [],
+                  f"R2 {verb_r2} of a reviewing task is E_PROTECTED and holds nothing: "
+                  f"{st_r2_rev['tfree']} {_brief(ans_r2)}")
+        rd_r2_held = _seed_r2("r2-held-red", True, "red")
+        rd_r2_twin = _seed_r2("r2-held-quiet", True, None)
+        old_ad_r2 = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = os.path.join(ROOT, "config", "adapters")
+        try:
+            for n_r2 in ("r2-held-red", "r2-held-quiet"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_mod.cmd_loop(prog_sk, n_r2, interval=0.05, max_ticks=1)
+        finally:
+            if old_ad_r2 is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = old_ad_r2
+        ends_r2 = {n: run_mod.load_run(os.path.join(home, "runs", n)).get("state")
+                   for n in ("r2-held-red", "r2-held-quiet")}
+        st_r2_red = {t["task"]: t["state"] for t in run_mod.task_states(prog_sk, rd_r2_held)}
+        esc_r2 = sorted(n for n in os.listdir(os.path.join(rd_r2_held, "escalations"))
+                        if n.endswith(".md")) if os.path.isdir(
+                            os.path.join(rd_r2_held, "escalations")) else []
+        pages_r2 = (open(os.path.join(rd_r2_held, "pages.tsv"), encoding="utf-8").read()
+                    if os.path.isfile(os.path.join(rd_r2_held, "pages.tsv")) else "")
+        check(ends_r2 == {"r2-held-red": "paused", "r2-held-quiet": "done"}
+              and st_r2_red["tfree"] == "escalated"
+              and any(run_mod._escalation_kind(
+                  n, open(os.path.join(rd_r2_held, "escalations", n), encoding="utf-8").read()) == "review_red"
+                  for n in esc_r2)
+              and "paused" in pages_r2,
+              f"R2 a red verdict landing after a hold escalates the held task and stops the "
+              f"run from closing done over it: ends={ends_r2} tfree={st_r2_red['tfree']} "
+              f"esc={esc_r2} pages={pages_r2!r}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)

@@ -5827,3 +5827,29 @@ NEUTERS += [
      '    reserved = ()\n'
      '    if reserved:', CDS),
 ]
+
+# R2 (P2-1): no hold while a verdict is pending; a hold masks no verdict (M4 C1b).
+NEUTERS += [
+    ("CD-hold-reviewing", RN,
+     '    states = {t["task"]: t for t in task_states(prog, rd)}\n'
+     '    cur = states.get(task)\n'
+     '    if cur is not None and cur["state"] == "reviewing":',
+     '    states = {t["task"]: t for t in task_states(prog, rd)}\n'
+     '    cur = states.get(task)\n'
+     '    if False:', CDS),
+    ("CD-hold-masks-verdict", RN,
+     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            if v_earned:\n'
+     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
+     '            elif st != "passed":',
+     '            v_earned = None\n'
+     '            if v_earned:\n'
+     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
+     '            elif st != "passed":', CDS),
+    ("CD-hold-consume", RN,
+     '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
+     '    for t in [x for x in tasks if x["state"] == "reviewing"\n'
+     '              or (x["task"] in held_any and x["state"] not in ("passed",))]:',
+     '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
+     '    for t in [x for x in tasks if x["state"] == "reviewing"]:', CDS),
+]
