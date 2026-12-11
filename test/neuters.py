@@ -5909,3 +5909,15 @@ NEUTERS += [
      '                      f\'<span-untrusted source="hold:{hv["state"]}:{hv["task"]}">{why_hv}</span-untrusted> \'',
      '                      f\'{why_hv} \'', CDS),
 ]
+
+# R6 (P2-3): a row the owner signed keeps its evidence ask (M4 C1b).
+NEUTERS += [
+    ("CD-signed-ask", CD,
+     '        if srow is not None:\n'
+     '            # a signed row keeps every key it signed, the evidence ask included (the\n'
+     '            # review\'s P2-3): a lowered, raised or dropped ask refuses as a new claim does;\n'
+     '            # a new row\'s ask is the manager\'s own, and the lint floors it\n'
+     '            c_canon = _canon_row(raw_r) if raw_r else None',
+     '        if False:\n'
+     '            c_canon = _canon_row(raw_r) if raw_r else None', CDS),
+]

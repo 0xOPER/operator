@@ -588,6 +588,21 @@ def _door_grant_why(signed, signed_raw, cand, raw_rows, seats):
             return ("E_CEILING",
                     f"row {rid}: timeout {row['timeout']}s exceeds the signed contract's ceiling "
                     f"of {timeout_cap}s (ask the owner via operator ctl escalate.owner)")
+        if srow is not None:
+            # a signed row keeps every key it signed, the evidence ask included (the
+            # review's P2-3): a lowered, raised or dropped ask refuses as a new claim does;
+            # a new row's ask is the manager's own, and the lint floors it
+            c_canon = _canon_row(raw_r) if raw_r else None
+            s_canon = _canon_row(sraw) if sraw is not None else None
+            for key in ("min_mutation_kill", "test_paths", "min_tests", "runner",
+                        "mutable_configs"):
+                want_v = (s_canon or {}).get(key)
+                got_v = (c_canon or {}).get(key)
+                if got_v != want_v:
+                    return ("E_LABEL",
+                            f"row {rid}: {key} is the owner's signed ask ({want_v!r}); no verb "
+                            "lowers or alters a signed row's evidence ask "
+                            "(ask the owner via operator ctl escalate.owner)")
     return None
 
 
@@ -4292,6 +4307,60 @@ def selftest():
         except review_mod.Refused as e:
             esc_ok = "escape" in str(e)
         check(esc_ok, "R5 an escape in a hold's stored reason refuses the manager block, fail-closed")
+
+        # R6 a row the owner signed keeps its evidence ask: min_mutation_kill, test_paths,
+        # min_tests, runner and mutable_configs stay at their signed values on a signed
+        # row (a difference refuses E_LABEL naming the key and the signed value); a new
+        # row's ask is the manager's own, and lands as the lint floors it.
+        ct_r6 = ('schema = 2\n'
+                 '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+                 '[[row]]\nid = "sask"\nstage = "s"\ndesc = "the signed evidence ask"\nkind = "run"\n'
+                 'seat = "w"\nreviewer = "r"\ndeps = ["t1"]\ncmd = "grep -qx ok tests/test_a.py"\n'
+                 'expect_base_fail = true\ntest_paths = ["tests"]\nmin_tests = 7\n'
+                 'runner = "raw"\nmin_mutation_kill = 0.9\nmutable_configs = ["conf/a.ini"]\n')
+        prog_r6 = spawn_mod._program(home, name="ctrlr6", team_body=TEAM, contract_body=ct_r6)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_r6, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_r6, "charter.toml"), "w") as f:
+            f.write(CHARTER + "[evidence]\nmin_mutation_kill = 0.5\n")
+        rd_r6 = _fixture_run(prog_r6, "r6-ask")
+        r6_t1 = {"id": "t1", "stage": "s", "desc": "deliver the feature", "kind": "run",
+                 "seat": "w", "reviewer": "r", "cmd": "python3 -m py_compile src/a.py",
+                 "must": True}
+        r6_signed = {"id": "sask", "stage": "s", "desc": "the signed evidence ask",
+                     "kind": "run", "seat": "w", "reviewer": "r", "deps": ["t1"],
+                     "cmd": "grep -qx ok tests/test_a.py", "expect_base_fail": True,
+                     "test_paths": ["tests"], "min_tests": 7, "runner": "raw",
+                     "min_mutation_kill": 0.9, "mutable_configs": ["conf/a.ini"]}
+        ans_r6 = _ask(Door(_op_attempt(rd_r6)),
+                      {"verb": "task.add", "row": {**r6_signed, "id": "nask",
+                                                   "test_paths": ["tests/test_a.py"],
+                                                   "min_tests": 30}})
+        lowered_r6 = {**r6_signed, "min_tests": 1}
+        ans_r6l = _ask(Door(_op_attempt(rd_r6)),
+                       {"verb": "plan.set", "plan": [r6_t1, lowered_r6]})
+        runner_r6 = {**r6_signed, "runner": "pytest"}
+        ans_r6r = _ask(Door(_op_attempt(rd_r6)),
+                       {"verb": "plan.set", "plan": [r6_t1, runner_r6]})
+        nask_r6 = {**r6_signed, "id": "nask", "test_paths": ["tests/test_a.py"],
+                   "min_tests": 30}
+        ans_r6k = _ask(Door(_op_attempt(rd_r6)),
+                       {"verb": "plan.set", "plan": [r6_t1, r6_signed, nask_r6]})
+        loaded_r6 = contract_mod.load(prog_r6, run_dir=rd_r6)
+        check(ran(ans_r6, "task.add nask: v0001")
+              and refused(ans_r6l, "E_LABEL") and "min_tests" in ans_r6l["result"]
+              and "signed ask" in ans_r6l["result"]
+              and refused(ans_r6r, "E_LABEL") and "runner" in ans_r6r["result"]
+              and ran(ans_r6k, "plan.set: v0002")
+              and contract_mod.verify_plan_chain(prog_r6, rd_r6)[0] == 2
+              and (loaded_r6["by_id"]["sask"].get("min_tests") == 7)
+              and (loaded_r6["by_id"]["sask"].get("runner") == "raw")
+              and (loaded_r6["by_id"]["nask"].get("min_tests") == 30),
+              f"R6 a signed row keeps its evidence ask; a lowered ask and a changed runner "
+              f"refuse E_LABEL; a new row's ask lands: {_brief(ans_r6)} / {_brief(ans_r6l)} / "
+              f"{_brief(ans_r6r)} / {_brief(ans_r6k)}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)
