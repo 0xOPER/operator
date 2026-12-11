@@ -5543,6 +5543,9 @@ def selftest():
         def _gw_attempt(aid, sv):
             adir_g = os.path.join(_gw_rd, "attempts", aid)
             os.makedirs(adir_g, exist_ok=True)
+            with open(os.path.join(adir_g, "attempt.json"), "w") as f:
+                json.dump({"id": aid, "seat": "w", "task": "r1", "grants": [],
+                           "ref": "integration/R", "seats": [], "prog": _gw_prog}, f)
             with open(os.path.join(adir_g, "supervisor.json"), "w") as f:
                 json.dump(sv, f)
             with open(os.path.join(_gw_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
