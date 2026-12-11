@@ -3260,6 +3260,21 @@ NEUTERS = [
     ("BK-req-header-name", BK,
      'return bool(HEADER_NAME_RE.fullmatch(k) and HEADER_VALUE_RE.fullmatch(v))',
      'return bool(HEADER_VALUE_RE.fullmatch(v))'),
+    # the provider's session header is the BROKER's: without the set, the origin sees no
+    # session header, and the arms that read an attempt's and a seat's exact line fail (S1, S2)
+    ("BK-session-header-set", BK,
+     '            headers[session_header] = sess_id',
+     '            pass  # the session header is never set'),
+    # ...and without the drop the client's own `X-Example-Session: other` rides beside the
+    # broker's value, so the arms see two session lines where they read one (S1, S2)
+    ("BK-session-header-drop", BK,
+     '                       if k.lower() != session_header.lower()}',
+     '                       if True}'),
+    # the broker's own user agent replaces the client's: without the drop both the
+    # client's `user-agent` and the broker's ride, and the arms see two lines (S1, S2)
+    ("BK-user-agent-replace", BK,
+     '            headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}',
+     '            headers = headers  # the client user agent rides'),
     # ...and the target the broker re-originates is clean wire text too: a query byte
     # above 0x7E used to reach http.client's ASCII encoder, which raised past every
     # guard -- no status, no row (M1)
