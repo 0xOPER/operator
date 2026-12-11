@@ -6480,4 +6480,9 @@ NEUTERS += [
     ("CD-mgr-reach", SP,
      '        network = list(seat_doc.get("network") or [])',
      '        network = []'),
+    ("CD-note-store", RN,
+     '            except Exception as e:  # a note never fails the turn\'s actions\n'
+     '                dropped.append(f"note {i} dropped, and the rest with it: the "',
+     '            except (memory_mod.Refused, memory_mod.Void, OSError) as e:\n'
+     '                dropped.append(f"note {i} dropped, and the rest with it: the "'),
 ]

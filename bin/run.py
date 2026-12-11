@@ -2137,26 +2137,30 @@ def _note_store(prog, seat, notes):
         os.environ["OPERATOR_PROG_ID"] = tname
     kept, dropped = 0, []
     try:
-        if not os.path.exists(memory_mod.db_path()):
-            memory_mod.init()
-        for i, note in enumerate(notes):
-            fd, tmp = tempfile.mkstemp(prefix="operate-note.", suffix=".md")
+        try:
+            if not os.path.exists(memory_mod.db_path()):
+                memory_mod.init()
+        except Exception as e:  # no store loses the notes, never the actions
+            return 0, [f"no note kept: the memory store refused the create "
+                       f"({str(e)[:160]})"]
+        for i, note in enumerate(notes, 1):
             try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(note)
-                memory_mod.add(seat, "self", tmp, None)
-                kept += 1
-            except (memory_mod.Refused, memory_mod.Void, OSError) as e:
-                dropped.append(f"note {i + 1} dropped: the memory store refused "
-                               f"({str(e)[:160]})")
-            finally:
+                fd, tmp = tempfile.mkstemp(prefix="operate-note.", suffix=".md")
                 try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-    except (memory_mod.Refused, memory_mod.Void, OSError) as e:
-        return 0, [f"no note kept: the memory store refused the create ({str(e)[:160]})"]
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(note)
+                    memory_mod.add(seat, "self", tmp, None)
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                kept += 1
+            except Exception as e:  # a note never fails the turn's actions
+                dropped.append(f"note {i} dropped, and the rest with it: the "
+                               f"memory store refused ({str(e)[:160]})")
+                break
     finally:
         if not had_pid:
             os.environ.pop("OPERATOR_PROG_ID", None)
@@ -7435,6 +7439,15 @@ def selftest():
               f"C3 the charter's reach over the manager seat is its jail's, "
               f"unchanged: network={_m_re.get('network')} "
               f"policy={'pypi.org' in _pol_txt} closed={_closed_refused}")
+        _db_g = os.path.join(home, "memory.db")
+        os.replace(_db_g, _db_g + ".bak")
+        with open(_db_g, "wb") as f:
+            f.write(b"not a database\n" * 4)
+        _kept_bad, _drop_bad_store = _note_store(_gt, "op", ["NOTE-MARKER-three"])
+        check(_kept_bad == 0 and _drop_bad_store
+              and "memory store refused" in _drop_bad_store[0],
+              f"C3 a note store failure is named and never raised into the turn: "
+              f"{_drop_bad_store}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
