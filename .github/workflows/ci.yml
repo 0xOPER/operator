@@ -73,7 +73,10 @@ jobs:
     # eight seconds slower, and the ratchet re-runs a tool's selftest about once
     # per row of its module. Shard 2/3 ran past thirty minutes on 569847e and was
     # cancelled by the limit; no row failed. The suite's time back is parked.
-    timeout-minutes: 45
+    # 60, not 45: on 8e5ec26 (2026-12-11, 21:44Z) the shards needed 43 minutes
+    # and more on that hour's runners; two were cancelled by the limit with 551
+    # and 535 of their rows killed and none left red. Again no row failed.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
