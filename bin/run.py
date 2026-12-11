@@ -639,7 +639,7 @@ def _known_red(prog, parent, base_commit, rows):
 OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop", "net.allow")
 HOST_OK = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")   # a net.allow host: bare, lower case
 UNRESOLVABLE_ESC_KINDS = ("halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red")
-RESOLVABLE_ESC_KINDS = ("episode", "needs_input", "conflict", "contract_red")
+RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "conflict", "contract_red")
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
 OP_BACKOFF_MAX_S = 3600
@@ -907,6 +907,29 @@ def _has_active_retry_cap(rd, task=None):
         if _escalation_kind(n, body) == "retry_cap":
             if needle is None or needle in body:
                 return True
+    return False
+
+
+def _has_active_budget_spent(rd, task):
+    """Return True if an active budget_spent escalation exists for `task`: the
+    tick re-dispatches a ready task every pass, and a spent budget must not
+    write one file per tick (the retry_cap dedupe's law)."""
+    esc_dir = os.path.join(rd, "escalations")
+    if not os.path.isdir(esc_dir):
+        return False
+    needle = f"task {task} ("
+    for n in os.listdir(esc_dir):
+        if not n.endswith(".md"):
+            continue
+        p = os.path.join(esc_dir, n)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        try:
+            body = open(p, encoding="utf-8", errors="replace").read(1024)
+        except OSError:
+            continue
+        if _escalation_kind(n, body) == "budget_spent" and needle in body:
+            return True
     return False
 
 
@@ -2130,6 +2153,21 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 os.replace(tmp_u, path_u)
             log_event(rd, "escalate", task=task, seat=seat,
                       detail=str(e)[:200])
+            if isinstance(e, spawn_mod.BudgetSpent):
+                # a spent budget has its own kind (M4 C2, gap 2): the task never
+                # got an attempt and stays ready, so the next move is not a
+                # retry (it refuses a ready task) but room for the seat: the
+                # manager re-budgets inside the ceiling, and only the owner
+                # raises one (no verb does). One file per task, not one a tick
+                if not _has_active_budget_spent(rd, task):
+                    escalate_file(
+                        rd, "budget_spent",
+                        f"task {task} ({seat}) could not reserve: {e}"[:300],
+                        f"the {e.label} {e.dimension} budget is spent ({e.spent} of "
+                        f"{e.ceiling}); {task} stays ready and the next tick dispatches it "
+                        "once the seat has room -- re-budget the work inside the ceiling, or "
+                        "ask the owner to raise it (no verb raises a ceiling)")
+                continue
             escalate_file(rd, "episode",
                           f"task {task} ({seat}) raised during drive: {e}"[:300],
                           f"inspect events.jsonl, then run.py retry {run_name} {task}")
@@ -5227,6 +5265,92 @@ def selftest():
             capture_output=True, text=True, env=dict(os.environ))
         check(_or_cli2.returncode == 2 and "no escalation" in _or_cli2.stderr,
               f"OP8 the CLI verb refuses a traversal: rc={_or_cli2.returncode}")
+
+        # OP9 a spent budget has its own kind (M4 C2, gap 2): the reservation's
+        # refusal is a BudgetSpent inside its ceiling, the ladder files a
+        # budget_spent escalation whose fix names a next move that works on a
+        # task still ready, once per task rather than once a tick, and the task
+        # itself stays ready.
+        _bs_prog = spawn_mod._program(
+            home, "p-budget",
+            team_body='schema = 1\nname = "tb"\nmax_parallel = 1\n'
+                      '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                      'write = ["src/**"]\n[seat.w.budget]\nusd = 6.0\n',
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(_bs_prog, "arm", None, k)
+            cmd_start(_bs_prog, "op-budget", "attended")
+        _bs_rd = run_dir_of("op-budget")
+        with open(os.path.join(_bs_rd, "ledger.tsv"), "w", encoding="utf-8") as f:
+            f.write("bs-pre\tw\tr1\t6.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        try:
+            spawn_mod._reserve_locked(_bs_prog, "op-budget", "w", "r1")
+            check(False, "OP9 a spent seat budget refuses the reservation")
+        except spawn_mod.BudgetSpent as e:
+            check(e.label == "seat" and e.dimension == "usd" and e.spent == 6.0
+                  and e.ceiling == 6.0 and "exhausted" in str(e),
+                  f"OP9 the refusal is a BudgetSpent inside its ceiling: {e} "
+                  f"({e.label} {e.dimension} {e.spent}/{e.ceiling})")
+        _bs_tasks = task_states(_bs_prog, _bs_rd)
+        with contextlib.redirect_stdout(io.StringIO()):
+            _bs_drove = _drive(_bs_prog, "op-budget", _bs_rd, _bs_tasks,
+                               os.path.join(base, "no-adapters-for-budget"))
+        _bs_esc = os.path.join(_bs_rd, "escalations")
+        _bs_files = [n for n in os.listdir(_bs_esc)
+                     if _escalation_kind(n, open(os.path.join(_bs_esc, n),
+                                                 encoding="utf-8", errors="replace").read())
+                     == "budget_spent"]
+        _bs_body = (open(os.path.join(_bs_esc, _bs_files[0]), encoding="utf-8").read()
+                    if _bs_files else "")
+        check(_bs_drove == [] and len(_bs_files) == 1
+              and "seat usd budget is spent (6.0 of 6.0)" in _bs_body
+              and "stays ready" in _bs_body
+              and "ask the owner to raise it" in _bs_body
+              and "retry" not in _bs_body.split("fix: ", 1)[-1],
+              f"OP9 the ladder files one budget_spent, whose fix works: {_bs_files} {_bs_body!r}")
+        check(_has_active_budget_spent(_bs_rd, "r1") and not _has_active_budget_spent(_bs_rd, "r9"),
+              "OP9 the spent-budget dedupe reads its own kind and task")
+        # a second pass writes no second file, and the task itself stayed ready
+        _bs_task = {t["task"]: t for t in task_states(_bs_prog, _bs_rd)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            _drive(_bs_prog, "op-budget", _bs_rd, _bs_tasks,
+                   os.path.join(base, "no-adapters-for-budget"))
+        check(len([n for n in os.listdir(_bs_esc) if _escalation_kind(
+            n, open(os.path.join(_bs_esc, n), encoding="utf-8", errors="replace").read())
+            == "budget_spent"]) == 1,
+              f"OP9 a second pass adds no budget_spent file: {os.listdir(_bs_esc)}")
+        check(_bs_task["r1"]["state"] == "ready",
+              f"OP9 the task a spent budget never attempted stays ready: {_bs_task['r1']}")
+        # the class: the manager's, so the operator's resolve retires it and the
+        # manager's own retry is not the fix (it refuses a ready task)
+        _bs_live = _bs_files[0]
+        check(_execute_operator_action(_bs_rd, "op-budget",
+                                       {"verb": "resolve", "file": _bs_live},
+                                       _bs_prog).startswith("resolve"),
+              f"OP9 budget_spent is the manager's to resolve: {_bs_live}")
+        check(len([n for n in os.listdir(os.path.join(_bs_esc, "resolved"))
+                   if _escalation_kind(n, "") == "budget_spent"]) == 1,
+              "OP9 the resolved budget_spent is archived, never deleted")
+        # the context dimension raises the same class
+        _bs_ctx = run_dir_of("op-budget-ctx")
+        os.makedirs(os.path.join(_bs_ctx, "attempts", "bc-001"), exist_ok=True)
+        with open(os.path.join(_bs_ctx, "attempts", "bc-001", "attempt.json"), "w") as f:
+            json.dump({"id": "bc-001", "seat": "w", "task": "r1", "grants": [],
+                       "ref": "integration/R", "seats": []}, f)
+        with open(os.path.join(_bs_ctx, "attempts", "bc-001", "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1, "input_tokens": 9000}, f)
+        _bs_prog2 = spawn_mod._program(
+            home, "p-budget-ctx",
+            team_body='schema = 1\nname = "tb2"\nmax_parallel = 1\n'
+                      '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                      'write = ["src/**"]\n[seat.w.budget]\nusd = 12.0\ncontext = 4000\n',
+        )
+        try:
+            spawn_mod._reserve_locked(_bs_prog2, "op-budget-ctx", "w", "r1")
+            check(False, "OP9 a spent context budget refuses the reservation")
+        except spawn_mod.BudgetSpent as e:
+            check(e.dimension == "context" and e.ceiling == 4000,
+                  f"OP9 the context dimension raises the same class: {e}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1

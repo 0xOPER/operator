@@ -122,6 +122,17 @@ class Refused(Exception):
     pass
 
 
+class BudgetSpent(Refused):
+    """A reservation refused because a ceiling is spent: the manager's to
+    re-budget inside it, the owner's to raise. run.py's ladder gives it its own
+    escalation kind (budget_spent, M4 C2), never the generic episode row."""
+
+    def __init__(self, text, dimension="", label="", spent=None, ceiling=None):
+        super().__init__(text)
+        self.dimension, self.label = dimension, label
+        self.spent, self.ceiling = spent, ceiling
+
+
 def _assert_no_symlink_under(root, target):
     """Refuse if any existing path component from root to target is a symlink.
     Prevents a worker from planting a symlink inside a worker-writable dir
@@ -468,13 +479,18 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
     team_spent = sum(float(r[3]) for r in rows)
     max_parallel = doc.get("max_parallel", 1)
     if len(open_now) >= max_parallel:
+        # the concurrency ceiling is the AUTO class of the stop table, not a spent
+        # budget: the next tick retries it when a slot settles
         raise Refused(f"max_parallel {max_parallel} reached with {len(open_now)} open")
     for label, minutes in (("seat", seat_minutes), ("team", team_minutes)):
         if minutes is not None and (time.time() - run["started_at"]) / 60 >= minutes:
-            raise Refused(f"{label} wall-time budget of {minutes} minutes reached")
+            raise BudgetSpent(f"{label} wall-time budget of {minutes} minutes reached",
+                              "minutes", label,
+                              (time.time() - run["started_at"]) / 60, minutes)
     for label, budget, spent in (("seat", seat_usd, seat_spent), ("team", team_usd, team_spent)):
         if budget is not None and spent >= budget:
-            raise Refused(f"{label} budget of {budget} usd is exhausted")
+            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",
+                              "usd", label, spent, budget)
     # the CONTEXT dimension: every input token the seat's turns consumed
     # (fresh, cache-read and cache-created -- the whole context the model
     # saw) gates the next turn exactly as usd does; a seat that sees too much
@@ -485,9 +501,10 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
         for label, budget, spent in (("seat", seat_ctx, _context_spent(rd, seat)),
                                      ("team", team_ctx, _context_spent(rd))):
             if budget is not None and spent >= budget:
-                raise Refused(f"{label} context budget of {budget} tokens is exhausted "
-                              f"({spent} input tokens seen across the turns); raise it, or "
-                              "slim what the seat sees (repo_context, memory, packs)")
+                raise BudgetSpent(f"{label} context budget of {budget} tokens is exhausted "
+                                  f"({spent} input tokens seen across the turns); raise it, or "
+                                  "slim what the seat sees (repo_context, memory, packs)",
+                                  "context", label, spent, budget)
     caps = []
     if seat_usd is not None:
         caps.append(max(0.0, seat_usd - seat_spent))
