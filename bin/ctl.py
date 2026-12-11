@@ -3445,7 +3445,8 @@ def selftest():
               and w_inj == [{"file": fn_inj,
                              "fix": ("owner reserved question (widen_charter); inspect the engine evidence beside "
                                      "the untrusted ask above, act outside the manager's door, archive escalations/ "
-                                     "file by hand, then run.py resume c9-inj"),
+                                     "file by hand, then run.py resume c9-inj; owner: run.py resolve c9-inj "
+                                     f"{fn_inj}"),
                              "kind": "escalation", "what": "escalation: widen_charter"}],
               f"C9 prompt-injected ask cannot break out of uf fence, hide red evidence or spoof approvals fix: {w_inj}")
         # [reserved].extra: honoured when charter.toml is signed; refused E_RESERVED when unsigned or tampered after arm
