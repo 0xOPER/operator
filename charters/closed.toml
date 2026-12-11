@@ -1,0 +1,13 @@
+# The `closed` charter (docs/charter.md section 9): today's behaviour kept
+# explicit -- no seat has a network, no environments are declared. A program
+# with no charter.toml is closed the same way; this file is what "closed" says
+# when an owner wants it written down.
+#
+# The purse is the owner's and is not shipped here. Until the purse is built, a
+# program with this charter and no [purse] table runs on team.toml's seat
+# budgets.
+schema = 1
+name = "closed"
+
+[reach]
+profile = "closed"

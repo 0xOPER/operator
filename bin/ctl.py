@@ -326,37 +326,10 @@ def _contract_row_ids(prog, rd=None):
         return set()
 
 
-def _toml_key(k):
-    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
-
-
-def _toml_val(v):
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, float):
-        if not math.isfinite(v):
-            raise ValueError("row contains a non-finite float")
-        return repr(v)
-    if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=False)
-    if isinstance(v, list):
-        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
-    raise ValueError(f"unsupported value type {type(v).__name__}")
-
-
 def _render_plan_toml(setup, raw_rows):
-    lines = [f"schema = {contract_mod.SCHEMA}"]
-    if isinstance(setup, dict) and setup:
-        lines.append("\n[setup]")
-        for k, v in setup.items():
-            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
-    for r in raw_rows:
-        lines.append("\n[[row]]")
-        for k, v in r.items():
-            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
-    return ("\n".join(lines) + "\n").encode("utf-8")
+    """The plan's TOML, rendered where contract.py renders it (one shape for the
+    door and the owner's start seed)."""
+    return contract_mod.render_plan_toml(setup, raw_rows)
 
 
 def _canon_row(r):
@@ -596,56 +569,19 @@ def _door_grant_why(signed, signed_raw, cand, raw_rows, seats):
     return None
 
 
-def _write_atomic_bytes(dst, data):
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(dst))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dst)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def _write_plan_version(prog, rd, verb, prev_ver, prev_sha, prev_tsv, cand_bytes):
-    ver = prev_ver + 1
-    if ver > 9999:
-        raise contract_mod.Void("plan version ceiling (9999) reached")
-    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    plan_sha = hashlib.sha256(cand_bytes).hexdigest()
-    chain_sha = hashlib.sha256(
-        f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\n".encode("utf-8")
-    ).hexdigest()
-    tsv_bytes = prev_tsv + f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\t{chain_sha}\n".encode("utf-8")
-    pdir = os.path.join(rd, "plan")
-    snap_name = f"v{ver:04d}.toml"
-    if prev_ver == 0:
-        tmp_dir = tempfile.mkdtemp(prefix=".plan-init-", dir=rd)
-        try:
-            _write_atomic_bytes(os.path.join(tmp_dir, snap_name), cand_bytes)
-            _write_atomic_bytes(os.path.join(tmp_dir, "contract.toml"), cand_bytes)
-            _write_atomic_bytes(os.path.join(tmp_dir, "versions.tsv"), tsv_bytes)
-            os.replace(tmp_dir, pdir)
-        except BaseException:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise
-    else:
-        _write_atomic_bytes(os.path.join(pdir, snap_name), cand_bytes)
-        _write_atomic_bytes(os.path.join(pdir, "versions.tsv"), tsv_bytes)
-        _write_atomic_bytes(os.path.join(pdir, "contract.toml"), cand_bytes)
-    contract_mod.verify_plan_chain(prog, rd)
-    return ver, chain_sha
+    """One chained version, written where contract.py writes it (the door's versions
+    and the owner's start seed share one writer)."""
+    return contract_mod.write_plan_version(prog, rd, verb, prev_ver, prev_sha,
+                                           prev_tsv, cand_bytes)
 
 
 def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
     try:
         signed_bytes = contract_mod._read_regular_bytes(os.path.join(prog, "contract.toml"), "signed contract.toml")
         signed_raw = tomllib.loads(signed_bytes.decode("utf-8"))
-        signed = contract_mod.load(prog)
-        if contract_mod.has_plan(rd):
+        has_plan = contract_mod.has_plan(rd)
+        if has_plan:
             prev_ver, prev_sha, cur_path = contract_mod.verify_plan_chain(prog, rd)
             cur_bytes = contract_mod._read_regular_bytes(cur_path, "active plan contract.toml")
             cur_raw = tomllib.loads(cur_bytes.decode("utf-8"))
@@ -656,8 +592,22 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
             prev_ver = 0
             prev_sha = hashlib.sha256(signed_bytes).hexdigest()
             cur_raw = signed_raw
-            cur = signed
             prev_tsv = b""
+        if signed_raw.get("row"):
+            signed = contract_mod.load(prog)
+        elif has_plan:
+            # a program whose first rows the owner's `start --goal` seeded: its signed
+            # contract.toml holds none (an empty table gates nothing by itself), so the
+            # run's plan, whose v0001 the start wrote and whose chain anchors on these
+            # bytes, is the owner's reference here; every version since passed this
+            # function's own ceilings, so its rows widen nothing
+            signed_raw, signed = cur_raw, cur
+        else:
+            return run_mod._op_refusal(
+                "E_ENGINE",
+                f"REFUSED {verb}: the contract names no rows: an empty contract gates nothing")
+        if not has_plan:
+            cur = signed
         _, seats, _ = team_mod.load(prog)
     except (contract_mod.Void, team_mod.Void, OSError) as e:
         return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
@@ -3355,6 +3305,37 @@ def selftest():
               and refused(ans_r12, "E_REVIEWER") and "shell prefix" in ans_r12["result"],
               f"R12 the reviewer's law is one function, called by the door and the request: "
               f"{why_door_r12!r} / {why_shared_r12!r} / {why_door_pair!r} / {why_shared_pair!r}")
+
+        # C3 turn 2: the manager is a seat like any when it also holds a worker
+        # seat -- a row on [seat.op] refuses a same-family reviewer (E_REVIEWER)
+        # and lands a cross-family one, through the same reviewer_law_why
+        team_mgr = ('schema = 1\nname = "tmg"\nmax_parallel = 1\n'
+                    '[seat.op]\nrole = "roles/op.md"\nadapter = "claude-code"\n'
+                    'write = ["src/**"]\n[seat.op.budget]\nusd = 6.0\n'
+                    '[seat.r]\nrole = "roles/r.md"\nadapter = "codex"\n'
+                    '[seat.r.budget]\nusd = 3.0\n'
+                    '[seat.r2]\nrole = "roles/r.md"\nadapter = "claude-code"\n'
+                    '[seat.r2.budget]\nusd = 3.0\n')
+        ct_mgr = ('schema = 2\n[[row]]\nid = "t_op"\nstage = "s"\n'
+                  'desc = "deliver the feature"\nkind = "run"\nseat = "op"\n'
+                  'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\n')
+        prog_mgr = spawn_mod._program(home, name="ctlmgr", team_body=team_mgr,
+                                      contract_body=ct_mgr)
+        for _rn_mgr in ("op", "r"):
+            with open(os.path.join(prog_mgr, "roles", f"{_rn_mgr}.md"), "w") as f:
+                f.write(f"You are the {_rn_mgr} seat.\n")
+        rd_mgr = _fixture_run(prog_mgr, "r-mgr")
+        row_mgr = {"id": "op_same", "stage": "s2", "desc": "a second check",
+                   "kind": "run", "seat": "op", "reviewer": "r2",
+                   "cmd": "python3 -m py_compile src/a.py"}
+        ans_mgr_same = _apply_plan_rows(rd_mgr, prog_mgr, "task.add", [row_mgr])
+        ans_mgr_cross = _apply_plan_rows(
+            rd_mgr, prog_mgr, "task.add", [{**row_mgr, "id": "op_cross", "reviewer": "r"}])
+        check(getattr(ans_mgr_same, "code", None) == "E_REVIEWER"
+              and "share a model family" in str(ans_mgr_same)
+              and str(ans_mgr_cross).startswith("task.add op_cross: v0001"),
+              f"C3 the manager's row obeys the reviewer's law like any seat: "
+              f"{ans_mgr_same} | {ans_mgr_cross}")
 
         # C9 escalate.owner (ruling 4; docs/charter.md sections 6 and 7): creates a protected
         # owner escalation for the six built-in reserved classes and signed [reserved].extra

@@ -59,6 +59,7 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import resource
@@ -623,6 +624,92 @@ def verify_plan_chain(prog, run_dir):
 def has_plan(run_dir):
     """True when `run_dir` carries a run-scoped plan directory (`<run>/plan`)."""
     return bool(run_dir) and os.path.lexists(os.path.join(run_dir, "plan"))
+
+
+def _toml_key(k):
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
+
+
+def _toml_val(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError("row contains a non-finite float")
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    raise ValueError(f"unsupported value type {type(v).__name__}")
+
+
+def render_plan_toml(setup, raw_rows):
+    """One plan version's TOML bytes: the signed [setup] and the rows as given. The
+    door (ctl.py, a manager's plan.set/task.add) and the run's start (the owner's
+    seeded first version) render through this one function, so both speak the shape
+    contract.load reads."""
+    lines = [f"schema = {SCHEMA}"]
+    if isinstance(setup, dict) and setup:
+        lines.append("\n[setup]")
+        for k, v in setup.items():
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+    for r in raw_rows:
+        lines.append("\n[[row]]")
+        for k, v in r.items():
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _write_atomic_bytes(dst, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(dst))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_plan_version(prog, run_dir, verb, prev_ver, prev_sha, prev_tsv, cand_bytes):
+    """Write the next hash-chained plan version under `<run>/plan/`: v0001 makes the
+    directory (snapshot, active contract and versions.tsv land together under one
+    rename); every version adds its snapshot, re-writes versions.tsv and the active
+    contract, then verifies the chain it just wrote. Returns (version, chain_sha).
+    One writer for the door's plan.set/task.add/reassign and the owner's start seed."""
+    ver = prev_ver + 1
+    if ver > 9999:
+        raise Void("plan version ceiling (9999) reached")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    plan_sha = hashlib.sha256(cand_bytes).hexdigest()
+    chain_sha = hashlib.sha256(
+        f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\n".encode("utf-8")
+    ).hexdigest()
+    tsv_bytes = prev_tsv + f"{ver}\t{ts}\t{verb}\t{prev_sha}\t{plan_sha}\t{chain_sha}\n".encode("utf-8")
+    pdir = os.path.join(run_dir, "plan")
+    snap_name = f"v{ver:04d}.toml"
+    if prev_ver == 0:
+        tmp_dir = tempfile.mkdtemp(prefix=".plan-init-", dir=run_dir)
+        try:
+            _write_atomic_bytes(os.path.join(tmp_dir, snap_name), cand_bytes)
+            _write_atomic_bytes(os.path.join(tmp_dir, "contract.toml"), cand_bytes)
+            _write_atomic_bytes(os.path.join(tmp_dir, "versions.tsv"), tsv_bytes)
+            os.replace(tmp_dir, pdir)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+    else:
+        _write_atomic_bytes(os.path.join(pdir, snap_name), cand_bytes)
+        _write_atomic_bytes(os.path.join(pdir, "versions.tsv"), tsv_bytes)
+        _write_atomic_bytes(os.path.join(pdir, "contract.toml"), cand_bytes)
+    verify_plan_chain(prog, run_dir)
+    return ver, chain_sha
 
 
 def load(prog, hollow=None, run_dir=None):

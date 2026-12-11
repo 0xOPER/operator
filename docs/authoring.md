@@ -170,6 +170,37 @@ A key no verb takes is refused by name with the code of the never it touched:
 that take none) and `mounts` answer `E_GRANT`; and `run`, `attempt`, `verdict`,
 `cmd`, `test_paths`, `deny` or any unknown key answer `E_ARG`.
 
+### The manager's cell
+
+The operator seat's turn is its own cell: one page the engine writes before
+every operator turn, its own notes, and the charter's reach.
+
+- **The state view (`/w/compiled/state.md`)** is written by the engine before
+  the operator's turn and bound read-only in the jail beside the brief. It
+  lists every task with its state, seat, stage, deps, detail, hold and evidence
+  mix, the aggregate mix of the tasks that passed, the ledger's spend (settled
+  and open, by seat), and every live escalation with its kind. The manager's or
+  a worker's own text inside it (a hold reason, a claim note, an escalation's
+  ask) is fenced and labelled untrusted, as the reviewer's pack fences it; the
+  engine's counts sit outside the fences. The page is a view, not a channel:
+  the door is `operator ctl`, and the report is still the turn's one file.
+- **Notes:** a `notes` list in the operator turn's report writes the seat's
+  own notes to program memory (`bin/memory.py`) as SELF scope: at most 8 a
+  turn, each at most 2000 characters, no control or format characters. They are
+  read back only by the same seat's later turns, fenced in its brief: never
+  TEAM, never promoted by a model, and never obeyed. A note the engine drops is
+  one `operate-note-dropped` event naming it and why.
+- **The model family** of `[seat.op]` must differ from every worker's (any
+  other non-human seat with write grants) by default; an unclassified model
+  fails closed. The check is `run.manager_family_why`, `reviewer_law_why`'s own
+  predicate, and the arm ruling's `same-family-review` waiver is the one
+  exception. A row on the operator seat obeys `reviewer_law_why` like any
+  seat's.
+- **The charter's reach:** what `charter.toml` declares for `[seat.op]` (its
+  `network` grant under `[reach]`) is what its jail gets, through the same
+  `build_attempt`/`egress_plan` path as any seat's; nothing in `bin/reach.py`
+  is manager-specific.
+
 What an author and a manager need to know of the table: in `contract.toml`,
 `must = true` marks an owner-required row that no model may drop, author, skip
 or defer (row id `operate` is reserved for the operator turn); a new row added
@@ -603,6 +634,29 @@ naming an earlier candidate -- certifies nothing and refuses by name. Red
 refuses with the attempt standing as evidence; `--changes` re-dispatches with
 the prior round riding the next pack.
 
+### The owner's goal (`start --goal`)
+
+`run.py start <program-dir> --goal "<text>"` starts a program whose
+`contract.toml` holds no rows: the run's first plan version (`v0001`) is
+written from the owner's words and the base commit's derivation, and no model
+writes it. The goal is one `must` row (id `goal`, `driver = "external"`): its
+green is the reviewer's cross-family verdict against the goal's own text.
+Every row `derive` finds at the base commit joins it in the same task (its seat,
+stage and deps), so the task closes on the sealed baseline green and the
+verdict together. The worker is the team's first seat with write grants (the
+operator seat included when it holds them); the reviewer is the first other
+seat `run.reviewer_law_why` allows, a known cross-family pair preferred. Without
+`--goal`, `start` is unchanged and reads the program's contract as before; with
+`--goal` and a program that already holds rows, `start` refuses (`E_ARG`): one
+source of the run's first rows, never two. Later versions are the manager's,
+through `operator ctl`, append-only against the goal.
+
+`--charter <file>` names the charter this run starts under: the file must be a
+valid charter and exactly the program's own `charter.toml`, byte for byte (the
+arm ruling closes over it; the start never edits a ruled program). A program
+that should carry another charter is re-signed with it, not rewritten by a
+start.
+
 ### A derived baseline
 
 `bin/operator.sh derive rows <work-repo> --seat <seat> --reviewer <seat>` reads
@@ -693,6 +747,18 @@ row not run yet counts by its shape, and a human row counts once its row ruling
 is signed. The JSON report carries the same under `done`, `task_evidence`,
 `reviewed_only_rows` and `known_red`. A task whose machine rows are all
 `reviewed-only` says on its line that it closes on reviewed-only evidence only.
+
+### The digest at the run's end
+
+`run.py report` says, beside the evidence mix: what is done (`tasks_done=N/M`), the
+non-goals and why (every `task.skip` and `task.defer` with the manager's reason,
+fenced as its own text), the spend (`spend: $X settled across N attempt(s), N
+context tokens`; `ledger` and `spend` in the JSON), and what the manager noted for
+next time: the operator seat's SELF notes from program memory, quoted fenced
+(`source="memory:self"`) and labelled as the manager's own, never facts. A TEAM
+note never rides it; a program with no store has no notes; a store that refuses is
+named and the digest still builds. Between runs, program memory is the only thing
+kept.
 
 ### The seat's shell (`shell`)
 

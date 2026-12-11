@@ -5865,9 +5865,10 @@ NEUTERS = [
     ("CD-plan-reviewer-law", CD,
      '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
      '        why_rev = None'),
-    ("CD-plan-chain-write", CD,
+    ("CD-plan-chain-write", CT,
      '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
-     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")'),
+     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
+     "bin/ctl.py --selftest"),
     ("CD-task-add-append", CD,
      '    if verb == "task.add":\n'
      '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)',
@@ -6415,4 +6416,100 @@ NEUTERS += [
     ("CD-envrep-record", RN,
      '    if door_law is not None:',
      '    if False:', CDS),
+]
+
+# C3 turn 1: `start --goal` seeds the owner's first rows (the must goal and the
+# base commit's derivation) and `--charter` names the law the run starts under.
+NEUTERS += [
+    ("CD-goal-must", RN,
+     '"must": True}]',
+     '"must": False}]'),
+    ("CD-goal-driver", RN,
+     '"driver": "external", "seat": worker, "reviewer": reviewer,',
+     '"seat": worker, "reviewer": reviewer,'),
+    ("CD-goal-source", RN,
+     '        if contract[0]:\n            die(f"E_ARG: one source',
+     '        if False:\n            die(f"E_ARG: one source'),
+    ("CD-goal-empty", RN,
+     '    if not isinstance(goal, str) or not goal.strip():',
+     '    if False:'),
+    ("CD-goal-charter", RN,
+     '    if held != raw:',
+     '    if False:'),
+    ("CD-goal-baseline", RN,
+     '    rows += _dv_mod.rows_of(_dv_mod.detect(files, read), worker, reviewer)',
+     '    rows += []'),
+    ("CD-goal-door-empty", CD,
+     '        elif has_plan:\n            # a program whose first rows',
+     '        elif False:\n            # a program whose first rows', "bin/run.py --selftest"),
+]
+
+# C3 turn 2: the manager's cell -- one read-only fenced state view written before
+# the operator's turn, the report channel's notes as the seat's own SELF memory,
+# and the manager's family apart from every worker's (the arm's waiver aside).
+NEUTERS += [
+    ("CD-mgr-view-fence", RN,
+     '            lines.append(f\'  <span-untrusted source="hold:{held.get("state")}:{tid}">\'\n'
+     '                         f"{_fence_op_slice(why_h, 500)}</span-untrusted>")',
+     '            lines.append(f"  hold: {why_h[:500]}")'),
+    ("CD-mgr-view-kind", RN,
+     '        lines.append(f"### {safe_name} kind={kind}")',
+     '        lines.append(f"### {safe_name} kind=ask")'),
+    ("CD-mgr-view-spend", RN,
+     '    settled = sum(float(r[3]) for r in lrows if r[4] == "settled")\n'
+     '    open_rows = [r for r in lrows if r[4] == "open"]',
+     '    settled = 0.0\n'
+     '    open_rows = [r for r in lrows if r[4] == "open"]'),
+    ("CD-mgr-view-claims", RN,
+     '    claim_budget = 32',
+     '    claim_budget = 0'),
+    ("CD-note-scope", RN,
+     '                memory_mod.add(seat, "self", tmp, None)',
+     '                memory_mod.add(seat, "team", tmp, None)'),
+    ("CD-note-cap", RN,
+     'NOTE_CAP = 2000',
+     'NOTE_CAP = 200000'),
+    ("CD-note-per-turn", RN,
+     'NOTES_PER_TURN = 8',
+     'NOTES_PER_TURN = 9'),
+    ("CD-note-hygiene", RN,
+     '        elif any(unicodedata.category(c) in ("Cc", "Cf") and c not in "\\n\\t" for c in n):',
+     '        elif False:'),
+    ("CD-mgr-brief-notes", RN,
+     '            mem = memory_mod.snapshot(op_seat)',
+     '            mem = ""'),
+    ("CD-mgr-family", RN,
+     '        if fam_w and (fam_op == "unknown" or fam_w == "unknown" or fam_op == fam_w):',
+     '        if False:'),
+    ("CD-mgr-family-wire", RN,
+     '    if why_fam:',
+     '    if False:'),
+    ("CD-mgr-reach", SP,
+     '        network = list(seat_doc.get("network") or [])',
+     '        network = []'),
+    ("CD-note-store", RN,
+     '            except Exception as e:  # a note never fails the turn\'s actions\n'
+     '                dropped.append(f"note {i} dropped, and the rest with it: the "',
+     '            except (memory_mod.Refused, memory_mod.Void, OSError) as e:\n'
+     '                dropped.append(f"note {i} dropped, and the rest with it: the "'),
+]
+
+# C3 turn 3: the digest quotes the manager's own SELF notes (fenced, never a TEAM
+# note), names the non-goals and the spend; memory's self view is the seat alone.
+NEUTERS += [
+    ("CD-digest-notes", RN,
+     '            "fenced": fenced}',
+     '            "fenced": ""}'),
+    ("CD-digest-notes-scope", RN,
+     '        fenced = memory_mod.self_snapshot(mgr_seat)',
+     '        fenced = memory_mod.snapshot(mgr_seat)'),
+    ("CD-digest-non-goals", RN,
+     '                if non_goals:',
+     '                if False:'),
+    ("CD-digest-spend", RN,
+     '    doc["spend"] = dict(doc["ledger"])',
+     '    doc["spend"] = {}'),
+    ("MM-self-snapshot", MM,
+     '    rows = _rows(seat=seat, last=last, scope="self")\n    if not rows:',
+     '    rows = _rows(seat=seat, last=last, scope=None)\n    if not rows:'),
 ]

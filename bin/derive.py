@@ -439,12 +439,13 @@ def hollow_of(row, prog, repo, commit):
             shutil.rmtree(room, ignore_errors=True)
 
 
-def pin(prog, parent, at=None):
+def pin(prog, parent, at=None, run_dir=None):
     """Every derived row, run at the commit through the check jail: once on the
-    tree, once on its hollow twin (hollow_of).
+    tree, once on its hollow twin (hollow_of). `run_dir` reads the run's plan
+    (a `start --goal` seeds the derived rows there) instead of the signed table.
     Returns [{id, rc, known_red, hollow_rc, hollow_green}] and never files a result."""
     import contract as contract_mod
-    doc = contract_mod.load(prog)   # a broken table is a finding before any row runs
+    doc = contract_mod.load(prog, run_dir=run_dir)   # a broken table is a finding before any row runs
     commit, _files, _read = tree_of(parent, at)
     derived = [r["id"] for r in detect(_files, _read)]
     saved = {k: os.environ.get(k) for k in ("CONTRACT_PIN", "CONTRACT_REPO")}
