@@ -7810,6 +7810,7 @@ if states.get("redrev") == "escalated" and "review_red" in kinds:
     notes.append("M4C4-NOTE: redrev is a non-goal: the reviewer verdicts red and the "
                  "verdict stands in the digest")
 os.makedirs("/w/out", exist_ok=True)
+print(json.dumps({"cost": 0.01}), flush=True)
 open("/w/out/report.json", "w").write(json.dumps({"actions": [], "notes": notes}))
 ''' % (rows,)
         # the worker: the goal's first turn asks before it guesses; every later
@@ -7817,6 +7818,7 @@ open("/w/out/report.json", "w").write(json.dumps({"actions": [], "notes": notes}
         w_src = '''import json, os
 brief = open("/w/compiled/brief.md", encoding="utf-8").read()
 os.makedirs("/w/out", exist_ok=True)
+print(json.dumps({"cost": 0.01}), flush=True)
 
 def write(path, body):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -7851,6 +7853,7 @@ elif "# row redrev\\n" in brief:
         r_src = '''import json, os
 pack = open("/w/compiled/pack.md", encoding="utf-8").read()
 os.makedirs("/w/out", exist_ok=True)
+print(json.dumps({"cost": 0.01}), flush=True)
 if "# review pack: task redrev" in pack:
     v = {"verdict": "red",
          "reason": "src/red.py:1 the behavior does not hold: the check is green and the work is wrong",
