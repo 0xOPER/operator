@@ -611,12 +611,12 @@ manager's door refuses every protected kind and archives nothing.
 | machine row red | `contract_red`, retry | rework with the diagnostics; re-plan if it repeats | M4 |
 | reviewer says "changes" | `review_changes`, retry | same | built (M4 C2) |
 | reviewer says "red" | human-only | retry, reassign, or skip with a reason; the owner only for a `must` task at its cap | M4 |
-| retry cap | 3, then human; killed and timed-out turns count, a live attempt does not | higher and per charter; alternatives tried first; the owner only for a `must` task | built (M4 C2) |
+| retry cap | 3, then human; killed and timed-out turns count, a live attempt does not | higher and per charter; alternatives tried first; the owner only for a `must` task | partly (M4 C2): the count and the protected file, for every task; alternatives tried first and a ceiling per charter wait for the purse |
 | write outside grants | `gate_refused`, human | reject, retry with the refusal as diagnostic; the owner only if the worker insists and the ask is to widen | M4 |
-| no progress | halt, human; the fix names a retry, then a resume, and the halt file is the owner's | manager first: reassign, re-plan, skip | built (M4 C2) |
-| a seat's budget is spent | `budget_spent`; the task stays ready | manager re-budgets inside the ceiling | built (M4 C2) |
+| no progress | halt, human; the fix names a retry, then a resume, and the halt file is the owner's | manager first: reassign, re-plan, skip | built (M4 C1b, C2) |
+| a seat's budget is spent | `budget_spent`; the task stays ready | manager re-budgets inside the ceiling | partly (M4 C2): the kind and its fix; a re-budget is a record until the purse |
 | out-of-policy host | not expressible | manager allows it if the rule permits, else asks | M2 |
-| charter ceiling hit | human | one clean pause and one exact ask, drafted by the manager | built (M4 C1b, C2) |
+| charter ceiling hit | human | one clean pause and one exact ask, drafted by the manager | partly (M4 C1b): a refusing verb names `escalate.owner` and the manager writes the ask; the pause on the hit itself waits for the purse |
 | stop placed | human resumes | human resumes | today |
 | task cannot be done | `task.skip` with a reason; the run finishes and reports it | same | built (M4 C1b) |
 
