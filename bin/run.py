@@ -7551,11 +7551,13 @@ def selftest():
                 os.environ.pop("OPERATOR_ADAPTERS", None)
             else:
                 os.environ["OPERATOR_ADAPTERS"] = _olda_re
+        # each policy line compared whole: a host is never looked for inside text
+        _pol_lines = [ln.strip() for ln in _pol_txt.splitlines()]
         check(_m_re.get("network") == ["pypi.org"] and bool(_pol)
-              and "pypi.org" in _pol_txt and _closed_refused,
+              and any(h == "pypi.org" for h in _pol_lines) and _closed_refused,
               f"C3 the charter's reach over the manager seat is its jail's, "
               f"unchanged: network={_m_re.get('network')} "
-              f"policy={'pypi.org' in _pol_txt} closed={_closed_refused}")
+              f"policy={any(h == 'pypi.org' for h in _pol_lines)} closed={_closed_refused}")
         _db_g = os.path.join(home, "memory.db")
         os.replace(_db_g, _db_g + ".bak")
         with open(_db_g, "wb") as f:
