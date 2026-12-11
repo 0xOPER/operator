@@ -2714,7 +2714,7 @@ def selftest():
         doc_sk = json.loads(buf_sk.getvalue())
         pack_txt = review_mod._trusted_spec_block(prog_sk, "tfree", rd=rd_sk)
         mgr_txt = review_mod._manager_text_block(prog_sk, "tfree", rd=rd_sk)
-        fenced_hold = (f'<span-untrusted source="hold:skipped:tfree">'
+        fenced_hold = ('<span-untrusted source="hold:skipped:tfree">'
                        "the feature moved to t1</span-untrusted>")
         check(doc_sk.get("holds") and doc_sk["holds"][0]["task"] == "tfree"
               and doc_sk["holds"][0]["reason"] == "the feature moved to t1"
@@ -2753,9 +2753,9 @@ def selftest():
                 assert ans_h.get("ok") is True, ans_h
             return rd_cb
 
-        rd_skip_end = _seed_closed("c4b-skip", "task.skip")
-        rd_def_end = _seed_closed("c4b-defer", "task.defer")
-        rd_ready_end = _seed_closed("c4b-ready")
+        _seed_closed("c4b-skip", "task.skip")
+        _seed_closed("c4b-defer", "task.defer")
+        _seed_closed("c4b-ready")
         # every task skipped, none passed: a contract with no must row (a must row cannot
         # be skipped, so only this shape can reach "all closed, none passed") does not
         # end done -- the plan's first ending is the goal green, and nothing ran
@@ -4624,7 +4624,7 @@ def selftest():
                   f"R2 {verb_r2} of a reviewing task is E_PROTECTED and holds nothing: "
                   f"{st_r2_rev['tfree']} {_brief(ans_r2)}")
         rd_r2_held = _seed_r2("r2-held-red", True, "red")
-        rd_r2_twin = _seed_r2("r2-held-quiet", True, None)
+        _seed_r2("r2-held-quiet", True, None)
         old_ad_r2 = os.environ.get("OPERATOR_ADAPTERS")
         os.environ["OPERATOR_ADAPTERS"] = os.path.join(ROOT, "config", "adapters")
         try:
@@ -4874,9 +4874,9 @@ def selftest():
         esc_r7 = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
                         if n.endswith(".md"))
         # a different reserved class is a different question and still lands
-        ans_r7c = _ask(Door(_op_attempt(rd_r7)),
-                       {"verb": "escalate.owner", "kind": "external_act",
-                        "ask": "publish the release", "recommendation": "hold it"})
+        _ask(Door(_op_attempt(rd_r7)),
+            {"verb": "escalate.owner", "kind": "external_act",
+             "ask": "publish the release", "recommendation": "hold it"})
         esc_r7c = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
                          if n.endswith(".md"))
         check(ran(ans_r7a, "created protected escalation") and len(esc_r7) == 1

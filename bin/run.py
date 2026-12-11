@@ -2573,7 +2573,7 @@ def cmd_tick(prog, run_name):
         _save_run(rd, run)
         log_event(rd, "stop", run=run_name, reason="STOP sentinel")
         if was_running:  # the transition alone writes; a held pause re-ticks quiet
-            escalate_file(rd, "stop", f"the run holds a STOP sentinel",
+            escalate_file(rd, "stop", "the run holds a STOP sentinel",
                           f"clear it: run.py resume {run_name}")
         die("the run holds a STOP sentinel", f"clear it: run.py resume {run_name}", 1)
     with _managed_broker(rd):
@@ -6651,7 +6651,7 @@ def selftest():
         _gw_fix = _halt_fix("op-gap5", _gw_rd)
         check("run.py retry op-gap5 <task>" in _gw_fix
               and "run.py resume op-gap5" in _gw_fix
-              and f"run.py resolve op-gap5 <file>" in _gw_fix
+              and "run.py resolve op-gap5 <file>" in _gw_fix
               and "cancel" not in _gw_fix and "raise the retry budget" not in _gw_fix,
               f"OP11 the halt's fix names moves that work: {_gw_fix}")
         with contextlib.redirect_stdout(io.StringIO()):

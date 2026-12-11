@@ -1182,7 +1182,7 @@ NEUTERS = [
     # --- R3 C1c: escalation files, the approvals screen, the reply path ---
     # every pause writes its escalation file
     ("RN-escalate-file", RN,
-     '            escalate_file(rd, "stop", f"the run holds a STOP sentinel",\n                          f"clear it: run.py resume {run_name}")',
+     '            escalate_file(rd, "stop", "the run holds a STOP sentinel",\n                          f"clear it: run.py resume {run_name}")',
      '            pass  # the pause leaves no durable surface'),
     # the screen lists what waits, with the fix named
     ("RN-approvals", RN,
