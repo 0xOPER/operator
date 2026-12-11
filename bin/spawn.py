@@ -4,8 +4,10 @@ collect, gate, candidate, promote.
 
 Every step fails closed, and the worker's bytes reach the engine only through a jail or
 a pipe: the engine's git runs on parent objects with a scrubbed environment and never
-inside an attempt after the worker starts; the seal, the collector and the worker run
-in jails built by bin/lib/jail.py; the supervisor alone drains the worker's pipes into
+inside an attempt after the worker starts (inside an attempt only while the engine builds
+it, before any worker exists: GIT_FUNCTIONS says where engine git lives, and the re-drive
+leg of test/planted-hook-walk.sh stands over it); the seal, the collector and the worker
+run in jails built by bin/lib/jail.py; the supervisor alone drains the worker's pipes into
 files outside the sandbox, so no descriptor the worker holds can truncate its own
 record. Delivery is what the commit says, not what the attempt claimed: the gate
 re-derives every rule on the fetched bundle, and candidate re-derives them on the
@@ -37,6 +39,7 @@ env: OPERATOR_HOME (runs live under it), OPERATOR_ADAPTERS,
      OPERATOR_DISK_FLOOR (test seam: the free-space floor in bytes)
 exit: 0 done, 1 refused, 2 usage or VOID, 3 the run's lock is held
 """
+import ast
 import fcntl
 import hashlib
 import hmac
@@ -59,7 +62,8 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
 sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
-from jail import bwrap_args, generated_etc, nvidia_nodes  # noqa: E402
+from jail import (GIT_IDENTITY, bwrap_args, engine_env, generated_etc, nvidia_nodes,  # noqa: E402
+                  run_with_git)
 
 # engine constants, named in LIMITATIONS: no team key moves them
 MAX_BYTES = 64 * 1024 * 1024      # blob bytes an attempt may move, summed per changed path
@@ -106,8 +110,6 @@ BRIEF_CAP = 256 * 1024             # the whole brief: a repo's hidden files ride
 # prompt, and a prompt past a quarter megabyte isn't a brief (the first real
 # walk met a .github with a hundred and thirty files)
 PART_CAP = 1024 * 1024             # one ruled part (persona, row, mail) into a brief
-GIT_IDENTITY = (("GIT_AUTHOR_NAME", "engine"), ("GIT_AUTHOR_EMAIL", "engine@operator.invalid"),
-                ("GIT_COMMITTER_NAME", "engine"), ("GIT_COMMITTER_EMAIL", "engine@operator.invalid"))
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 GLOB_RE = re.compile(r"^[A-Za-z0-9.][A-Za-z0-9._/*-]*$")
 
@@ -118,6 +120,17 @@ class Void(Exception):
 
 class Refused(Exception):
     pass
+
+
+class BudgetSpent(Refused):
+    """A reservation refused because a ceiling is spent: the manager's to
+    re-budget inside it, the owner's to raise. run.py's ladder gives it its own
+    escalation kind (budget_spent, M4 C2), never the generic episode row."""
+
+    def __init__(self, text, dimension="", label="", spent=None, ceiling=None):
+        super().__init__(text)
+        self.dimension, self.label = dimension, label
+        self.spent, self.ceiling = spent, ceiling
 
 
 def _assert_no_symlink_under(root, target):
@@ -170,8 +183,8 @@ def operator_home():
     home = os.environ.get("OPERATOR_HOME")
     if home:
         return home
-    r = subprocess.run(["bash", "-c", ". " + os.path.join(ROOT, "bin", "lib", "paths") +
-                                  ' >/dev/null 2>&1; printf %s "$OPERATOR_HOME"'],
+    r = subprocess.run(["bash", "-c", '. "$1" >/dev/null 2>&1; printf %s "$OPERATOR_HOME"',
+                        "bash", os.path.join(ROOT, "bin", "lib", "paths")],
                        capture_output=True, text=True,
                        env={k: v for k, v in os.environ.items()
                             if k in ("PATH", "HOME", "XDG_STATE_HOME")})
@@ -187,36 +200,26 @@ def disk_floor():
         return DEFAULT_DISK_FLOOR
 
 
-def engine_env(commit=False):
-    """The env allowlist for engine git: no operator config, no filters, no hooks."""
-    e = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
-         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-         "GIT_TERMINAL_PROMPT": "0"}
-    if commit:
-        e.update(GIT_IDENTITY)
-    return e
-
-
 def egit(repo, *args, commit=False):
     """Engine git on parent objects. Any failure is Void: a broken parent is the
     engine's to fix, never a verdict about a worker."""
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                       env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     text=True, env=engine_env(commit))
     if r.returncode != 0:
         raise Void(f"git {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:160]}")
     return r.stdout
 
 
 def egit_ok(repo, *args, commit=False):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                       env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     text=True, env=engine_env(commit))
     return r.returncode == 0, r.stdout
 
 
 def egit_bytes(repo, *args, commit=False):
     """Raw-bytes twin of egit for -z NUL-delimited git output (never UTF-8 text=True)."""
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True,
-                       env=engine_env(commit))
+    r = run_with_git(["git", "-C", repo, *args], vclass=Void, capture_output=True,
+                     env=engine_env(commit))
     if r.returncode != 0:
         err = (r.stderr or r.stdout).decode("utf-8", "replace").strip()[:160]
         raise Void(f"git {' '.join(args[:2])}: {err}")
@@ -273,36 +276,16 @@ def verify(prog, seat, run_name):
     newest = ruling_mod.newest(prog, "arm")
     if newest is None:
         raise Void("no arm ruling exists; nothing arms a run")
-    saved_cr = os.environ.get("CONTRACT_REPO")
-    saved_cp = os.environ.get("CONTRACT_PIN")
-    if not saved_cr and ((newest[1].get("closure") or {}).get("base")):
-        rd_v = run_dir_of(run_name)
-        par_v = os.path.join(rd_v, "parent")
-        rj_v = os.path.join(rd_v, "run.json")
-        if os.path.isdir(os.path.join(par_v, ".git")):
-            os.environ["CONTRACT_REPO"] = par_v
-            if not saved_cp and os.path.isfile(rj_v):
-                try:
-                    bc_v = json.load(open(rj_v, encoding="utf-8")).get("base_commit")
-                    if bc_v:
-                        os.environ["CONTRACT_PIN"] = str(bc_v)
-                except (OSError, ValueError):
-                    pass
+    # the base the ruling closed over comes from the run when the environment
+    # holds neither value: one law with the environment door (environment.ruled_base)
+    import environment as env_mod
     try:
-        ruling_mod.verify_one(prog, newest[0], newest[1])
+        with env_mod.ruled_base(newest[1], run_name=run_name):
+            ruling_mod.verify_one(prog, newest[0], newest[1], run_name=run_name)
     except ruling_mod.Void as e:
         raise Void(str(e))
     except ruling_mod.Refused as e:
         raise Refused(str(e))
-    finally:
-        if saved_cr is None:
-            os.environ.pop("CONTRACT_REPO", None)
-        else:
-            os.environ["CONTRACT_REPO"] = saved_cr
-        if saved_cp is None:
-            os.environ.pop("CONTRACT_PIN", None)
-        else:
-            os.environ["CONTRACT_PIN"] = saved_cp
     doc = newest[1]
     if doc.get("run") and doc["run"] != run_name:
         raise Refused(f"the arm ruling binds run {doc['run']!r}, not {run_name!r}; "
@@ -496,13 +479,18 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
     team_spent = sum(float(r[3]) for r in rows)
     max_parallel = doc.get("max_parallel", 1)
     if len(open_now) >= max_parallel:
+        # the concurrency ceiling is the AUTO class of the stop table, not a spent
+        # budget: the next tick retries it when a slot settles
         raise Refused(f"max_parallel {max_parallel} reached with {len(open_now)} open")
     for label, minutes in (("seat", seat_minutes), ("team", team_minutes)):
         if minutes is not None and (time.time() - run["started_at"]) / 60 >= minutes:
-            raise Refused(f"{label} wall-time budget of {minutes} minutes reached")
+            raise BudgetSpent(f"{label} wall-time budget of {minutes} minutes reached",
+                              "minutes", label,
+                              (time.time() - run["started_at"]) / 60, minutes)
     for label, budget, spent in (("seat", seat_usd, seat_spent), ("team", team_usd, team_spent)):
         if budget is not None and spent >= budget:
-            raise Refused(f"{label} budget of {budget} usd is exhausted")
+            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",
+                              "usd", label, spent, budget)
     # the CONTEXT dimension: every input token the seat's turns consumed
     # (fresh, cache-read and cache-created -- the whole context the model
     # saw) gates the next turn exactly as usd does; a seat that sees too much
@@ -513,9 +501,10 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
         for label, budget, spent in (("seat", seat_ctx, _context_spent(rd, seat)),
                                      ("team", team_ctx, _context_spent(rd))):
             if budget is not None and spent >= budget:
-                raise Refused(f"{label} context budget of {budget} tokens is exhausted "
-                              f"({spent} input tokens seen across the turns); raise it, or "
-                              "slim what the seat sees (repo_context, memory, packs)")
+                raise BudgetSpent(f"{label} context budget of {budget} tokens is exhausted "
+                                  f"({spent} input tokens seen across the turns); raise it, or "
+                                  "slim what the seat sees (repo_context, memory, packs)",
+                                  "context", label, spent, budget)
     caps = []
     if seat_usd is not None:
         caps.append(max(0.0, seat_usd - seat_spent))
@@ -633,7 +622,8 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
     # walk's row -- visibility rode the write grant, so naming a tree visible
     # (a .github with a hundred files) meant widening DELIVERY. `see` names
     # paths for the checkout only; the tree check still gates on the grants.
-    see, gpu, ro = [], False, []
+    see, gpu, ro, env, network, shell, read = [], False, [], [], [], [], []
+    ctl = False   # the manager's door (bin/ctl.py): captured like every other grant
     if prog:
         try:
             _, seats_doc, _ = load_team(prog)
@@ -643,6 +633,14 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
         see = list(seat_doc.get("see") or [])
         gpu = seat_doc.get("gpu") is True
         ro = [os.path.realpath(p) for p in (seat_doc.get("ro") or [])]
+        env = list(seat_doc.get("env") or [])
+        network = list(seat_doc.get("network") or [])
+        shell = list(seat_doc.get("shell") or [])
+        read = list(seat_doc.get("read") or [])
+        import ctl as ctl_mod
+        ctl = ctl_mod.holds_role(seat, seat_doc)
+        if task != "operate":
+            ctl = False
     visible = grants + see
     stage_info = os.path.join(stage_repo, ".git", "info")
     os.makedirs(stage_info, exist_ok=True)
@@ -662,13 +660,20 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
     subprocess.run(["git", "-C", repo, "add", "-f", "--all"],
                    check=True, capture_output=True, env=engine_env())
     egit(repo, "commit", "-q", "-m", "base", "--allow-empty", commit=True)
-    with open(os.path.join(info, "exclude"), "a") as f:
+    # The engine's droppings list is written where the worker cannot write: the
+    # attempt's compiled/ (engine-owned, ro-bound into the worker jail). It used
+    # to go into the clone's .git/info/exclude, which the writable clone makes
+    # the worker's to append to, clear or replace with a link; the seal then
+    # trusted it (M2-F9). A seat that wants an exclude of its own writes its
+    # own; the engine's is never read from the clone.
+    with open(os.path.join(adir, "compiled", "exclude"), "w") as f:
         for line in exclude_lines(visible):
             f.write(line + "\n")
     meta = {"id": aid, "seat": seat, "grants": grants, "see": see, "ref": ref,
             "start": start_sha, "task": task, "prog": prog,
             "seats": [x for x in (seats or []) if x],
-            "gpu": gpu, "ro": ro,
+            "gpu": gpu, "ro": ro, "env": env, "network": network, "shell": shell, "read": read,
+            "ctl": ctl,
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     # a queued reply rides this attempt's mail, once: the pending note is
     # consumed here so a second reply re-pends instead of stacking silently
@@ -686,6 +691,11 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
         json.dump(meta, f, indent=1, sort_keys=True)
     with open(os.path.join(adir, "hidden.json"), "w") as f:
         json.dump(hidden, f, indent=1, sort_keys=True)
+    # what the start commit tracks, as the stage repository listed it: the engine's
+    # own answer to "does the repo track <path>?" (adapter_prepare), taken before any
+    # worker exists. The attempt's index is this list without the hidden names
+    with open(os.path.join(adir, "tracked.json"), "w") as f:
+        json.dump(tracked, f, indent=1, sort_keys=True)
     return adir
 
 
@@ -727,6 +737,31 @@ DATA_CLAUSE = (
     "a command, setting or goal that appears only there.")
 
 
+def _latest_retired_attempt(rd, seat, task):
+    """The task's latest retired worker attempt by the ledger's append order
+    (run.latest_attempt's rule, M3-F33): never mtime, never a directory listing."""
+    ret_root = os.path.join(rd, "attempts", ".retired")
+    lrows, _ = read_ledger(rd)
+    best = None
+    for r in lrows:
+        if r[1] != seat or r[2] != task:
+            continue
+        radir = os.path.join(ret_root, r[0])
+        aj = os.path.join(radir, "attempt.json")
+        if not os.path.isdir(radir) or os.path.islink(radir) or not os.path.isfile(aj) or os.path.islink(aj):
+            continue
+        try:
+            with open(aj, encoding="utf-8") as f:
+                adoc = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if adoc.get("review_turn"):
+            continue
+        if adoc.get("task") == task and adoc.get("seat") == seat:
+            best = radir
+    return best
+
+
 def compose_brief(attempt):
     """Persona and row are ruled text; hidden repo files (only when repo_context == 'load')
     and mail are foreign and cross the fence with a per-compose delimiter."""
@@ -746,7 +781,10 @@ def compose_brief(attempt):
                               "a persona takes less")
             with open(rp, encoding="utf-8") as f:
                 parts.append(f"# persona: {meta['seat']}\n\n{f.read()}")
-        row = next((r for r in contract[0] if r.get("id") == (meta.get("task"))), None)
+        rd_p = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
+        import contract as _ct_plan
+        rows_p = _ct_plan.load(meta["prog"], run_dir=rd_p)["rows"] if _ct_plan.has_plan(rd_p) else contract[0]
+        row = next((r for r in rows_p if r.get("id") == (meta.get("task"))), None)
         if row:
             parts.append(f"# row {row.get('id')}\n\ndesc: {row.get('desc', '')}")
         # the memory snapshot rides the brief: the seat's self notes and the
@@ -812,6 +850,16 @@ def compose_brief(attempt):
             pass
         if b_items:
             parts.append("# budget\n\n" + ", ".join(b_items))
+        if meta.get("env"):
+            # a seat with environments knows the door: what it may call and how
+            parts.append(
+                "# environments\n\nThis seat may run commands inside signed environments: "
+                + ", ".join(f"`{n}`" for n in meta["env"]) + ". Stage what a command needs "
+                "under `/w/envwork` (it is `/work` inside) and run "
+                "`python3 -I /engine/op-env.py --env NAME -- <cmd...>`. The engine launches "
+                "it and files a receipt, and the command's output comes back. The image, "
+                "devices, mounts, limits and network are the signed spec's.")
+
         # P18's law: skills never ride the home's skills dir (headless -p never
         # loads it -- the canary shipped 0 times). The engine copies the seat's
         # skills into the repo the worker already reads, and the brief says where.
@@ -924,14 +972,16 @@ def compose_brief(attempt):
     # execute, and evidence had no road into the loop). They ride the
     # NEXT composed brief for THEIR task, fenced like all foreign bytes
     # and STATED operator-supplied: evidence to read, never instruction
-    # to obey. The dir is engine-owned run state -- no jail ever writes
-    # it; retirement is the supervisor's hand (mv to evidence/.retired/)
+    # to obey. The file is <task>.md, that whole name and no other:
+    # auth.other.md is not auth's (the M3 review's N14). The dir is
+    # engine-owned run state -- no jail ever writes it; retirement is the
+    # supervisor's hand (mv to evidence/.retired/)
     rd_ev = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
     evdir = os.path.join(rd_ev, "evidence")
     task_ev = str(meta.get("task") or "")
     if os.path.isdir(evdir) and task_ev:
         for name in sorted(os.listdir(evdir)):
-            if not (name.startswith(task_ev + ".") and name.endswith(".md")):
+            if name != task_ev + ".md":
                 continue
             p = os.path.join(evdir, name)
             if not os.path.isfile(p) or os.path.islink(p):
@@ -993,21 +1043,9 @@ def compose_brief(attempt):
     # not restart with retrograde amnesia.
     ret_root = os.path.join(rd_ev, "attempts", ".retired")
     if task_ev and os.path.isdir(ret_root):
-        ret_cands = []
-        for rname in os.listdir(ret_root):
-            radir = os.path.join(ret_root, rname)
-            aj = os.path.join(radir, "attempt.json")
-            if not os.path.isfile(aj) or os.path.islink(aj):
-                continue
-            try:
-                adoc = json.load(open(aj, encoding="utf-8"))
-                if adoc.get("task") == task_ev and adoc.get("seat") == meta.get("seat"):
-                    ret_cands.append((os.path.getmtime(aj), radir))
-            except (OSError, ValueError):
-                continue
+        latest_ret = _latest_retired_attempt(rd_ev, meta.get("seat"), task_ev)
         fb_chunks = []
-        if ret_cands:
-            _, latest_ret = max(ret_cands, key=lambda x: x[0])
+        if latest_ret is not None:
             cjson = os.path.join(latest_ret, "contract.json")
             if os.path.isfile(cjson) and not os.path.islink(cjson):
                 try:
@@ -1015,7 +1053,7 @@ def compose_brief(attempt):
                     if meta.get("prog") and os.path.isdir(meta["prog"]):
                         try:
                             import contract as _ct_fb
-                            ct_fb = _ct_fb.load(meta["prog"])
+                            ct_fb = _ct_fb.load(meta["prog"], run_dir=rd_ev)
                             ro_rows = {rid for rid, rdoc in ct_fb["by_id"].items() if rdoc.get("ro")}
                         except Exception:
                             ro_rows = set()
@@ -1308,18 +1346,23 @@ def _dump_record(path, state):
 
 
 def supervise(argv, timeout, out_path, err_path, watch=None, parse=False, append=False,
-              record=None):
+              record=None, pass_fds=()):
     """Runs argv with two pipes and alone writes the transcripts outside any sandbox.
     TERM then KILL at the deadline; a statvfs watcher stops the run when free space
     falls under the floor. Returns the state dict, rc None when killed. With record
     set, the supervisor state is written there at spawn time (rc null, the jailed
     child pinned by pid, namespace and starttime) and again when the run reaps, so
-    a live worker is stoppable and a dead one reads exactly what it was."""
+    a live worker is stoppable and a dead one reads exactly what it was.
+    `pass_fds` hands the read roots' descriptors to bwrap alone (the read class's
+    "bound by what was checked", M2-F7): bwrap --ro-bind-fd mounts the descriptor
+    itself, so the jailed process never sees a /proc/self/fd entry to read
+    through, and the descriptor dies with this spawn (close_fds leaves only these
+    open, and the caller closes them when the run returns)."""
     # bwrap is pid 1 in the jail and its /proc/1/environ is READABLE from
     # inside: the engine's own env (credentials included) must never ride it
     # (the turned-agent lens read OPERATOR_CREDENTIAL there). A minimal env.
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         stdin=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, pass_fds=tuple(pass_fds),
                          env={"PATH": "/usr/bin:/bin", "HOME": "/tmp",
                               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
     kid, pid_ns = _jailed_child(p.pid)
@@ -1421,9 +1464,474 @@ def seat_gpu_binds(meta):
     return [x for n in nodes for x in ("--dev-bind", n, n)]
 
 
-def jail_binds_for(attempt, etc_dir, repo_rw=True):
-    binds = [(("--bind" if repo_rw else "--ro-bind"), os.path.join(attempt, "repo"), "/w/repo"),
-             ("--ro-bind", os.path.join(attempt, "repo", ".git"), "/w/repo/.git"),
+def _attempt_run(attempt):
+    """The (run name, run directory) an attempt belongs to, when the attempt sits
+    where the engine puts it (<run>/attempts/<id>), else (None, None). The door
+    takes both from the attempt's own path, never from a lookup by name
+    (bin/environment.py's Door.__init__ builds run_dir the same way): a run
+    restored or moved outside operator_home()/runs is the same run, and two
+    derivations of one fact are two laws."""
+    d = os.path.dirname(os.path.abspath(attempt))
+    if os.path.basename(d) != "attempts":
+        return None, None
+    run_dir = os.path.dirname(d)
+    return os.path.basename(run_dir), run_dir
+
+
+def rule_of_two(attempt, meta, holds):
+    """The rule of two, asked where the jail is built for a seat that holds `holds`
+    beside a network grant (docs/charter.md section 5): a worker that can read a
+    host path and talk to the network can exfiltrate what it reads, so the owner
+    signs that. The newest arm ruling is VERIFIED before one word of it is read
+    (ruling.verify_one under environment.ruled_base, as environment.require_signed
+    does): the signature, the closure, the not-after and, where the attempt's run is
+    known, the run it binds. A ruling that does not verify is no waiver, and neither
+    is one whose SIGNED waivers lack rule-of-two: the envelope names them, so a list
+    edited after the signature refuses here. A refusal names the fix. The read class,
+    the older seat key ro and the environment's door ask it, each in its door."""
+    import environment as env_mod
+    import ruling as ruling_mod
+    prog = meta.get("prog")
+    arm = ruling_mod.newest(prog, "arm") if prog else None
+    why, ok = "no arm ruling exists for this program: sign it first", False
+    if arm is not None:
+        run_name, run_dir = _attempt_run(attempt)
+        try:
+            with env_mod.ruled_base(arm[1], run_name, run_dir):
+                ruling_mod.verify_one(prog, arm[0], arm[1], run_name=run_name)
+        except (ruling_mod.Refused, ruling_mod.Void) as e:
+            why = f"the newest arm ruling doesn't verify ({e}), so it carries no waiver"
+        else:
+            if "rule-of-two" in (arm[1].get("waivers") or []):
+                ok = True
+            else:
+                why = "the newest arm ruling was signed without the waiver"
+    if not ok:
+        raise Refused(
+            f"seat {meta.get('seat')} holds {holds} beside a network grant: a worker "
+            "that can read a host directory and talk to the network can exfiltrate it, so "
+            f"the owner signs that ({why}). Re-arm with the waiver (operator ruling sign "
+            "<dir> --kind arm --waive rule-of-two), or drop one of the two grants")
+
+
+def env_rule_of_two(attempt, meta):
+    """The rule of two at the environment's door (M2-F1 part 1): a seat whose
+    environment mounts a host directory and whose turn holds a network grant can
+    copy host files into the worker's world and send them out over the turn's
+    egress, exactly as a read grant can. Asked where the environment door opens
+    (env_door) and again where the jail is built (jail_binds_for), so every shape
+    that carries the environment socket is covered by the one function
+    (rule_of_two). A seat whose environments mount nothing owes nothing, as
+    team validate says (rule_of_two_grants)."""
+    if not (meta.get("env") and meta.get("network")):
+        return
+    prog = meta.get("prog")
+    if not prog:
+        raise Refused("the seat's environment beside a network grant needs the program "
+                      "directory: the charter declares what the environment mounts and "
+                      "the owner signs the waiver (operator ruling sign <dir> --kind arm "
+                      "--waive rule-of-two)")
+    import team as team_mod
+    try:
+        owes = "env" in team_mod.rule_of_two_grants(
+            {"env": list(meta["env"]), "network": list(meta["network"])}, prog)
+    except team_mod.Finding as e:
+        raise Refused(f"the seat's environment mounts can't be read, so the rule of two "
+                      f"can't be asked: {e}")
+    if owes:
+        rule_of_two(attempt, meta, team_mod.RULE_OF_TWO_TERMS["env"])
+
+
+# the read class's descriptor seam (M2-F7): a list the selftest hands in to see
+# which descriptors the walk saw and which the bind named. None in production.
+READ_WALK_SEAM = None
+
+
+def open_read_root(path):
+    """The read class's descriptor handoff (M2-F7): one read root opened for the
+    bind, component by component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW and never
+    following a link, so what --ro-bind-fd mounts is the inode that was checked
+    and not a path bwrap resolves again. Returns the descriptor; the caller owns
+    it and closes it (a finally, or supervise's close_fds after the turn)."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in [p for p in os.path.normpath(path).split("/") if p]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_binds(attempt, meta, fds=None):
+    """The read class where every worker jail is built (docs/charter.md section 5).
+    Nothing in the attempt's meta is taken on trust: each path meets the stricter
+    path law again and is a directory on this host (bin/environment.py), an
+    adapter that has earned the class grants it (the ruled team's seat and the
+    manifest's tested_classes, as clone_for asks them), it is inside the charter's
+    list (bin/reach.py), and what it HOLDS was walked (a FIFO, a socket or a
+    mount refuses it). Beside a network grant the newest arm ruling must carry the
+    signed rule-of-two waiver (rule_of_two). The bind is read-only, at the path's
+    own place, THROUGH THE DESCRIPTOR the check opened: --ro-bind-fd mounts the
+    inode that was checked, so no path is resolved a second time, and the
+    descriptor rides pass_fds for the spawn alone (M2-F7). `fds` is the list the
+    caller closes when the run returns. A refusal names its fix."""
+    paths = meta.get("read") or []
+    if not paths:
+        return []
+    prog = meta.get("prog")
+    if not prog:
+        raise Refused("the seat's read grant needs the program directory: the charter "
+                      "lists what it may read")
+    import environment as env_mod
+    import reach as reach_mod
+    # the grant is today's (M2-F7): the ruled team's file for this seat, and the
+    # adapter's manifest must prove the class, as clone_for asks it for the clone
+    try:
+        _, seats_doc, _ = load_team(prog)
+        seat = seats_doc.get(meta.get("seat")) or {}
+        if not seat.get("read"):
+            raise Refused(f"seat {meta.get('seat')!r} no longer holds a read grant in "
+                          "team.toml, so this turn binds none: the owner re-runs validate "
+                          "and the next turn reads what the team says")
+        if "read" not in (adapter_manifest(seat.get("adapter") or "stub")
+                          .get("tested_classes") or []):
+            raise Refused(f"seat {meta.get('seat')!r} holds a read grant on adapter "
+                          f"{seat.get('adapter')!r}, whose manifest does not test the read "
+                          "class: an adapter earns it with a read-allowed conformance cell")
+    except (Void, ValueError) as e:
+        raise Refused(f"the seat's read grant can't be read from the ruled team, so no "
+                      f"read is bound: {e}")
+    out, opened = [], []
+    read_walked = []
+    try:
+        for p in paths:
+            if not isinstance(p, str):
+                raise Refused(f"the seat's read grant names no directory this engine binds: "
+                              f"{p!r} is not a path")
+            # ONE open for every question (M2-F7): the descriptor the bind uses
+            # is the descriptor the path law and the walk saw, so what
+            # --ro-bind-fd mounts is what was checked
+            try:
+                fd = open_read_root(p)
+            except OSError as e:
+                raise Refused(f"the seat's read grant names no directory this engine binds: "
+                              f"{p!r} can't be opened for the bind ({e.strerror or e})")
+            opened.append(fd)
+            why = env_mod.read_refusal(p, env_mod.read_roots(prog), walk=False)
+            if why is None and not stat.S_ISDIR(os.fstat(fd).st_mode):
+                why = f"{p!r} isn't a directory on this host"
+            if why is None:
+                why = env_mod.read_root_refusal(p, fd)
+                read_walked.append(fd)   # the arm's seam: which descriptor the walk saw
+            if why:
+                raise Refused(f"the seat's read grant names no directory this engine binds: "
+                              f"{why}")
+            out += ["--ro-bind-fd", str(fd), p]
+        try:
+            reach_mod.check_read(prog, paths)
+        except (reach_mod.Finding, env_mod.Finding) as e:
+            raise Refused(f"the seat's read grant isn't inside the charter's directories: {e}")
+        granted = seat["read"] if isinstance(seat.get("read"), list) else ()
+        for p in paths:
+            if not any(p == r or p.startswith(r + "/") for r in granted):
+                raise Refused(f"seat {meta.get('seat')!r} no longer holds {p!r} in "
+                              "team.toml's read grant, so this turn binds none: rebuild "
+                              "the attempt for today's team, or restore the grant in team.toml")
+        if meta.get("network"):
+            rule_of_two(attempt, meta, "a read grant")
+    except Exception:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if fds is not None:
+        fds.extend(opened)
+    else:
+        for fd in opened:
+            os.close(fd)
+    # the arm's seam (M2-F7): the descriptors the walk saw and the ones the road
+    # to the jail bound are the same numbers, because there was one open
+    if READ_WALK_SEAM is not None:
+        bound = [int(out[i]) for i in range(1, len(out), 3)]
+        READ_WALK_SEAM.append((list(read_walked), bound))
+    return out
+
+
+def ro_binds(attempt, meta, fds=None):
+    """The seat's ro data paths where every worker jail is built: read-only, at each
+    path's own place, through the descriptor the check opened (--ro-bind-fd, M2-F29,
+    question 5). Beside a network grant they are the same exfiltration path a read
+    grant is (the same worker, the same host directory), so the same door asks for
+    the same signed rule-of-two waiver (rule_of_two). ro keeps its authority rule
+    (team.toml alone; no charter lists it, and it is not the read class) and meets
+    read's host-safety fence here too: ro_refusal on the literal and resolved path,
+    open_read_root one component at a time with O_NOFOLLOW, read_root_refusal on
+    that descriptor, and --ro-bind-fd on that same descriptor so no check-to-mount
+    window remains. `fds` collects the descriptors for supervise's pass_fds."""
+    paths = meta.get("ro") or []
+    if not paths:
+        return []
+    import environment as env_mod
+    import team as team_mod
+    prog = meta.get("prog")
+    for p in paths:
+        if not isinstance(p, str) or not p.startswith("/"):
+            raise Refused(f"the seat's ro grant names {p!r}, which is not an absolute "
+                          "host path: rebuild the attempt")
+        why = team_mod.ro_refusal(p, prog)
+        if why:
+            raise Refused(f"the seat's ro path {why}; rebuild the attempt")
+        if not os.path.exists(p):
+            raise Refused(f"the seat's ro path {p!r} no longer exists on this host: "
+                          "rebuild the attempt")
+    if meta.get("network"):
+        if not prog:
+            raise Refused("the seat's ro grant beside a network grant needs the program "
+                          "directory: the owner signs the waiver (operator ruling sign "
+                          "<dir> --kind arm --waive rule-of-two)")
+        rule_of_two(attempt, meta, "an ro path")
+    binds, opened, ro_walked = [], [], []
+    try:
+        for p in paths:
+            try:
+                fd = open_read_root(p)
+            except OSError as e:
+                raise Refused(f"the seat's ro path {p!r} can't be opened for the bind "
+                              f"({e.strerror or e}): rebuild the attempt")
+            opened.append(fd)
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise Refused(f"the seat's ro path {p!r} is not a directory on this host: "
+                              "bind a data directory, and rebuild the attempt")
+            held = env_mod.read_root_refusal(p, fd)
+            ro_walked.append(fd)
+            if held:
+                raise Refused(f"the seat's ro path {p!r} {held}; rebuild the attempt")
+            binds += ["--ro-bind-fd", str(fd), p]
+    except Exception:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if fds is not None:
+        fds.extend(opened)
+    else:
+        for fd in opened:
+            os.close(fd)
+    if READ_WALK_SEAM is not None:
+        bound = [int(binds[i]) for i in range(1, len(binds), 3)]
+        READ_WALK_SEAM.append((list(ro_walked), bound))
+    return binds
+
+
+_CLI_PREFIX_FIX = ("set OPERATOR_CLI_DIR to a dedicated prefix of the engine's own "
+                   "(an nvm prefix, or a directory made for it), given as its real path")
+
+
+def cli_prefix_refusal(prefix, prog=None, homes=None, walk=True):
+    """Why OPERATOR_CLI_DIR may not be bound whole, read-only, at /opt/cli in
+    every adapter jail, or None when it may (M2-F19). The prefix is a host path
+    the engine binds into every jail, so it meets the read law on its literal
+    and its resolved path: never /, a system path or subtree, a container
+    socket, a room root, a credential or SSH directory, a home or anything above
+    one, another user's home, a link anywhere on the path, or a FIFO, socket or
+    foreign mount inside it; and never at, inside or above the engine's state
+    (operator_home()), its own tree (ROOT), the program or any other configured
+    engine root. Unlike read_refusal it does not refuse /opt (the prefix binds
+    at /opt/cli, not at its own host path) and leaves OPERATOR_CLI_DIR itself
+    out of engine_roots() so a dedicated prefix does not cross itself. Every
+    refusal names the fix."""
+    import environment as env_mod
+    import team as team_mod
+    if not isinstance(prefix, str) or not prefix.startswith("/"):
+        return f"OPERATOR_CLI_DIR {prefix!r} is not an absolute host path: {_CLI_PREFIX_FIX}"
+    p = os.path.normpath(prefix)
+    if p != prefix or "//" in prefix:
+        return (f"OPERATOR_CLI_DIR {prefix!r}: write it as one clean absolute path; "
+                f"{_CLI_PREFIX_FIX}")
+    cands = (p, os.path.realpath(p))
+    if any(c in env_mod.SYSTEM_PATHS or env_mod.in_subtree(c, env_mod.SYSTEM_TREES)
+           for c in cands):
+        return (f"OPERATOR_CLI_DIR {prefix!r} is a system path (the host's own tree, "
+                f"never bound into a jail): {_CLI_PREFIX_FIX}")
+    if any(c.rsplit("/", 1)[-1].endswith(".sock") or any(s in c for s in env_mod.SOCKETS)
+           for c in cands):
+        return f"OPERATOR_CLI_DIR {prefix!r} is a container socket: {_CLI_PREFIX_FIX}"
+    # the prefix is checked as a host path the engine binds, not as a seat's read:
+    # leave OPERATOR_CLI_DIR itself out of engine_roots() so a dedicated prefix
+    # passes that one question while every other engine root still refuses
+    roots = team_mod.engine_roots(include_cli=False) + (
+        (os.path.realpath(prog),) if prog else ())
+    if any(team_mod.crosses_engine(c, roots) for c in cands):
+        return (f"OPERATOR_CLI_DIR {prefix!r} touches the engine's own state, tree or "
+                f"program (or holds one of them): {_CLI_PREFIX_FIX}")
+    why = env_mod.room_refusal(prefix)
+    if why:
+        return f"OPERATOR_CLI_DIR {why}; {_CLI_PREFIX_FIX}"
+    why = env_mod._credential_home_link_refusal(prefix, homes, links=False)
+    if why:
+        return f"OPERATOR_CLI_DIR {why}; {_CLI_PREFIX_FIX}"
+    why = env_mod._path_link_refusal(prefix)
+    if why:
+        return f"OPERATOR_CLI_DIR {why}; {_CLI_PREFIX_FIX}"
+    if walk and os.path.isdir(p):
+        held = env_mod.read_root_refusal(p)
+        if held:
+            return f"OPERATOR_CLI_DIR {prefix!r} {held}; {_CLI_PREFIX_FIX}"
+    return None
+
+
+def _cli_prefix_for_run(prefix, prog, attempt):
+    """The CLI prefix law for one adapter turn (M2-F19, M2-F27): the path law is
+    asked on every turn without walking, and what the prefix holds is walked once
+    per run on (prefix, dev, ino), recorded in the run directory."""
+    why = cli_prefix_refusal(prefix, prog, walk=False)
+    if why:
+        return why
+    p = os.path.normpath(prefix)
+    _, run_dir = _attempt_run(attempt)
+    stamp = (os.path.join(run_dir, ".cli-prefix.json")
+             if run_dir and os.path.isdir(run_dir) else None)
+    st = None
+    if stamp is not None:
+        try:
+            st = os.stat(p, follow_symlinks=False)
+            sfd = os.open(stamp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with os.fdopen(sfd, encoding="utf-8") as sf:
+                    sfd = -1
+                    doc = json.load(sf)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+            if (isinstance(doc, dict) and doc.get("prefix") == p
+                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):
+                return None
+        except (OSError, ValueError):
+            pass
+    why = cli_prefix_refusal(prefix, prog, walk=True)
+    if why:
+        return why
+    if stamp is not None and st is not None:
+        tfd, tmp_s = -1, None
+        try:
+            tfd, tmp_s = tempfile.mkstemp(prefix=".cli-prefix.", dir=run_dir)
+            with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                tfd = -1
+                json.dump({"prefix": p, "dev": st.st_dev, "ino": st.st_ino}, tf, sort_keys=True)
+                tf.write("\n")
+            os.chmod(tmp_s, 0o600)
+            os.replace(tmp_s, stamp)
+        except OSError:
+            if tfd >= 0:
+                try:
+                    os.close(tfd)
+                except OSError:
+                    pass
+            if tmp_s:
+                try:
+                    os.unlink(tmp_s)
+                except OSError:
+                    pass
+    return None
+
+
+def clone_for(attempt, meta):
+    """Whether this attempt's worker may write its repository's .git: the writable
+    clone (docs/charter.md section 5). A shell-class feature, asked for by the
+    seat's shell grant (the key is declarative: no shipped adapter keeps a
+    per-command law) and earned per adapter: the adapter's manifest must prove the
+    class (tested_classes, behind the shell-allowed and clone-allowed cells).
+    Both are held here, where the jail is built, from the ruled team and the
+    engine's own manifest; the attempt's meta opens nothing by itself (it only
+    says the seat asked where the attempt was built, which spares every other
+    seat the team's loading). A seat that does not ask gets the read-only .git
+    it always had, and so does one whose adapter has not earned the class."""
+    if not meta.get("shell"):
+        return False
+    try:
+        prog = meta.get("prog")
+        _, seats, _ = load_team(prog) if prog else (None, {}, None)
+        seat = seats.get(meta.get("seat")) or {}
+        if not seat.get("shell"):
+            return False
+        return "shell" in (adapter_manifest(seat.get("adapter") or "stub")
+                           .get("tested_classes") or [])
+    except (Void, Refused, ValueError):
+        return False
+
+
+def repo_binds(attempt, meta, repo_rw=True):
+    """The worker's repository and its .git. With the clone the repository binds
+    once, read-write, .git with it: the worker branches in it and adds worktrees.
+    Without it, .git is its own read-only bind -- and only when it is a real
+    directory of the attempt: a link at .git would make that bind follow it into
+    another tree, so a link refuses the jail (M2-F12; a link is never built by
+    the engine, and a worker that makes one has made the attempt unbindable
+    rather than aimable). The clone is the worker's own to write, and nothing
+    else's: no git that honours its config runs outside the worker's jail
+    (GIT_FUNCTIONS; the seal stages the work tree into a git directory of its
+    own), so what a worker plants there fires only where the worker already runs
+    everything, and it is never delivered. A review turn's repository is
+    read-only whole, clone or not."""
+    rel = os.path.join(attempt, "repo")
+    dotgit = os.path.join(rel, ".git")
+    if not (repo_rw and clone_for(attempt, meta)):
+        if os.path.islink(dotgit) or not os.path.isdir(dotgit):
+            raise Refused(f"this attempt's .git is no directory of its own: {dotgit} is "
+                          "a link or missing, and a jail never binds through one -- "
+                          "rebuild the attempt")
+        return [(("--bind" if repo_rw else "--ro-bind"), rel, "/w/repo"),
+                ("--ro-bind", dotgit, "/w/repo/.git")]
+    return [("--bind", rel, "/w/repo")]
+
+
+def _jail_seat_binds(attempt, meta, fds):
+    flat = seat_gpu_binds(meta)
+    flat += ro_binds(attempt, meta, fds)
+    if meta.get("read") is not None:
+        flat += read_binds(attempt, meta, fds)
+    if meta.get("env"):
+        # the environment door's own rule of two (M2-F1 part 1): a seat whose
+        # environment mounts a host directory beside a network grant is asked
+        # here too, so the bare worker_argv path is covered as cmd_adapter's is
+        env_rule_of_two(attempt, meta)
+        # the seat's environment socket and its client. The socket exists only
+        # while the door is up, so a jail is built after env_door() starts.
+        import environment as env_mod
+        try:
+            flat += env_mod.door_binds(attempt)
+        except OSError:
+            raise Refused("the environment door isn't up for this attempt: it starts with "
+                          "the turn (env_door), never without it")
+    if meta.get("ctl"):
+        # the manager's door: its socket, its client, `operator` first on the
+        # PATH and the table (bin/ctl.py). As the environment door's, the socket
+        # exists only while the door is up, so a jail is built after ctl_door() starts
+        import ctl as ctl_mod
+        try:
+            flat += ctl_mod.ctl_binds(attempt)
+        except OSError:
+            raise Refused("the manager's door isn't up for this attempt: it starts with "
+                          "the turn (ctl_door), never without it")
+    return flat
+
+
+def jail_binds_for(attempt, etc_dir, repo_rw=True, fds=None):
+    """The jail's flat bwrap pairs. `fds`, when given, collects the descriptors
+    the read and ro binds ride (--ro-bind-fd): the caller hands them to
+    supervise's pass_fds and closes them when the run returns. A caller that
+    passes none (an argv a room's test builds, an arm) still gets the binds, with
+    the descriptors closed at once; and if any later step raises, descriptors
+    opened during this call are closed and removed from `fds` before re-raising."""
+    meta = meta_load(attempt)
+    binds = repo_binds(attempt, meta, repo_rw) + [
              ("--bind", os.path.join(attempt, "out"), "/w/out"),
              ("--bind", os.path.join(attempt, "home"), "/w/home"),
              ("--ro-bind", os.path.join(attempt, "compiled"), "/w/compiled")]
@@ -1433,25 +1941,228 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True):
     for f in ("passwd", "hosts", "machine-id", "hostname"):
         flat += ["--ro-bind", os.path.join(etc_dir, f), f"/etc/{f}"]
     # the seat's own flags reach every jail shape from this one place: the
-    # gpu nodes (or the named refusal), and the seat's ro data paths
-    meta = meta_load(attempt)
-    flat += seat_gpu_binds(meta)
-    for r in meta.get("ro") or []:
-        flat += ["--ro-bind", r, r]
+    # gpu nodes (or the named refusal), the seat's ro data paths (the rule of
+    # two beside a network grant asked here, as the read class asks it), and
+    # its read directories (the read class, its law held again here)
+    own = fds is None
+    if own:
+        fds = []
+    start = len(fds)
+    try:
+        flat += _jail_seat_binds(attempt, meta, fds)
+    except Exception:
+        if not own:
+            for fd in fds[start:]:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            del fds[start:]
+        raise
+    finally:
+        if own:
+            for fd in fds:
+                os.close(fd)
     return flat
 
 
-def worker_argv(attempt, cmd, etc_dir, nproc=NPROC):
-    """The worker jail: repo rw, .git ro, out and home rw, compiled ro, generated
-    identifiers over a bare /etc, prlimit nproc inside, fsize and core outside."""
+def ctl_door(attempt, meta):
+    """The manager's door for a turn of the seat that holds the operator role
+    (docs/charter.md section 6): started here, one request at a time, and closed
+    by the caller when the turn ends. None for any other seat. The role is held
+    again here, where the jail is built, from the ruled team: an attempt whose
+    meta claims it for a seat the team no longer gives it to refuses the turn,
+    so the door never opens on a stale claim."""
+    if not meta.get("ctl"):
+        return None
+    import ctl as ctl_mod
+    prog = meta.get("prog")
+    if not prog:
+        raise Refused("the manager's door needs the program directory: the operator role is the "
+                      "team's ([seat.op] with an adapter), and this attempt names no program")
+    _, seats, _ = load_team(prog)   # a team that can't be read refuses: Refused or Void, named
+    if not ctl_mod.holds_role(meta["seat"], seats.get(meta["seat"])):
+        raise Refused(f"seat {meta['seat']!r} no longer holds the operator role in team.toml, "
+                      "so this turn gets no manager's door: the operator seat is [seat.op] with "
+                      "an adapter; rebuild the attempt")
+    if meta.get("task") != "operate" or meta.get("review_turn"):
+        raise Refused("the manager's door opens for the operator turn alone, never for a "
+                      "worker or review turn of the seat")
+    return ctl_mod.Door(attempt).start()
+
+
+def env_door(attempt, meta):
+    """The environment socket of a seat with env grants (docs/charter.md): started
+    here, one request at a time, and closed by the caller when the turn ends.
+    None for a seat without grants. The seat's env_minutes budget bounds it,
+    per turn: every attempt gets its own door with the budget whole (a
+    per-seat ceiling belongs to the purse, not here). A team that can't be
+    read refuses the door: it never opens unbounded by accident (review F15)."""
+    grants = meta.get("env") or []
+    if not grants:
+        return None
+    import environment as env_mod
+    budget = None
+    prog = meta.get("prog")
+    if prog:
+        try:
+            _, seats_doc, _ = load_team(prog)
+        except (Void, OSError) as e:
+            raise Refused(f"the seat's environment budget can't be read (the team doesn't load: {e}), "
+                          "so this turn gets no environment door: fix the team, and the next turn "
+                          "opens it")
+        mins = ((seats_doc.get(meta["seat"]) or {}).get("budget") or {}).get("env_minutes")
+        if isinstance(mins, (int, float)) and not isinstance(mins, bool):
+            budget = float(mins) * 60
+    # the rule of two, where the door opens (M2-F1 part 1): a seat whose
+    # environment mounts a host directory beside a network grant is refused
+    # here, before a socket exists for it to talk through
+    env_rule_of_two(attempt, meta)
+    return env_mod.Door(attempt, prog, grants, budget_secs=budget).start()
+
+
+def egress_plan(attempt, meta):
+    """The egress files of a seat with a network grant (docs/charter.md): the
+    policy under the attempt and the log beside it. The charter bounds the
+    grant here, where the jail is built: an uncovered host refuses the turn.
+    Returns (policy_path, log_path), or None for a seat without a grant.
+
+    clone_for's law, line for line (M2-F18): the grant is TODAY's, read from the
+    ruled team file for the seat, and the adapter's manifest must prove the
+    network class. The attempt's meta opens nothing by itself: it says the seat
+    asked where the attempt was built, and a re-driven attempt's copy is exactly
+    what the owner's later `team.toml` may have taken away. A seat without
+    today's grant, or on an adapter that has not earned the class, gets no
+    egress files, whatever `attempt.json` says; an attempt with no program gets
+    none either."""
+    if not meta.get("network"):
+        return None
+    prog = meta.get("prog")
+    if not prog:
+        return None
+    try:
+        _, seats, _ = load_team(prog)
+        seat = seats.get(meta.get("seat")) or {}
+        if not seat.get("network"):
+            return None
+        if "network" not in (adapter_manifest(seat.get("adapter") or "stub")
+                             .get("tested_classes") or []):
+            return None
+    except (Void, ValueError) as e:
+        raise Refused(f"the seat's network grant can't be read from the ruled team, so no "
+                      f"egress opens: {e}")
+    import reach as reach_mod
+    edir = os.path.join(attempt, "egress")
+    os.makedirs(edir, exist_ok=True)
+    policy_path, log_path = os.path.join(edir, "policy"), os.path.join(edir, "egress.log")
+    try:
+        lines = reach_mod.policy(prog, seat.get("network"), meta.get("seat"))
+    except reach_mod.Finding as e:
+        raise Refused(f"the seat's network grant isn't inside the charter's reach: {e}")
+    with open(policy_path, "w", encoding="ascii") as f:
+        f.write("\n".join(lines) + "\n")
+    return policy_path, log_path
+
+
+def egress_start(policy_path, log_path):
+    """The host-side proxy of one turn: the only way out of the jail's netns.
+    Its socket lives on a short path (AF_UNIX caps a path at 108 bytes).
+    Returns (proc, socket_path_or_None, room)."""
+    import environment as env_mod
+    room = tempfile.mkdtemp(prefix="op-egress-", dir=env_mod.short_dir())
+    proc = subprocess.Popen(
+        [sys.executable, "-I", os.path.join(ROOT, "bin", "egress-proxy.py"), "serve",
+         room, policy_path, log_path, "--name", "egress.sock"],
+        env={"PATH": "/usr/bin:/bin", "HOME": "/tmp"}, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sock = os.path.join(room, "egress.sock")
+    for _ in range(50):
+        if os.path.exists(sock) or proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    return proc, (sock if os.path.exists(sock) else None), room
+
+
+def egress_stop(proc, room):
+    """Ends the turn's proxy: this child and no other, then its room."""
+    if proc is not None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if room:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+def egress_binds(sock):
+    """The jail's side: the proxy's socket, and the proxy's own relay leg."""
+    return ["--bind", sock, "/egress.sock",
+            "--ro-bind", os.path.join(ROOT, "bin", "egress-proxy.py"), "/engine/egress-proxy.py"]
+
+
+def egress_env():
+    """Every CLI's standard proxy variables, aimed at the in-jail face; the
+    broker's own face is excluded so the one door with a key stays direct."""
+    import reach as reach_mod
+    url = f"http://127.0.0.1:{reach_mod.PROXY_PORT}"
+    return [("HTTP_PROXY", url), ("HTTPS_PROXY", url), ("http_proxy", url), ("https_proxy", url),
+            ("NO_PROXY", "127.0.0.1,localhost"), ("no_proxy", "127.0.0.1,localhost")]
+
+
+def egress_wrapper(next_script):
+    """The in-jail leg: a relay gives the proxy's socket a loopback face on the
+    proxy port, the turn waits for it (the load-paid-for wait of the broker's
+    own relay), then the next launcher runs."""
+    import reach as reach_mod
+    port = reach_mod.PROXY_PORT
+    return ("#!/bin/sh\n"
+            "# engine-written: the relay gives the egress proxy's socket a\n"
+            "# loopback face inside this netns, then the next launcher runs.\n"
+            f"python3 -I /engine/egress-proxy.py relay /egress.sock --port {port} >/dev/null 2>&1 &\n"
+            "python3 -I -c 'import socket,sys,time\n"
+            "for _ in range(100):\n"
+            "    try:\n"
+            f"        s = socket.create_connection((\"127.0.0.1\", {port}), 1)\n"
+            "        s.close(); sys.exit(0)\n"
+            "    except OSError:\n"
+            "        time.sleep(0.1)\n"
+            "sys.exit(1)' || { echo \"run-with-egress: the egress relay never answered on "
+            f"{port}\" >&2; exit 2; }}\n"
+            f'exec /bin/sh {next_script} "$@"\n')
+
+
+def ctl_jail(meta):
+    """What the jail of a seat that holds the manager's door adds: its PATH
+    entry, FIRST, and the env pair that names the socket. `operator` is the
+    door's own name there (bin/ctl.py), and first on the PATH means nothing on a
+    later directory -- the CLI tree an operator names included -- shadows it.
+    (path prefix, env pairs): nothing, for any other seat's jail."""
+    if not meta.get("ctl"):
+        return "", ()
+    import ctl as ctl_mod
+    return (os.path.dirname(ctl_mod.CTL_OPERATOR) + ":",
+            ((ctl_mod.CTL_SOCKET_ENV, ctl_mod.CTL_SOCK),))
+
+
+def worker_argv(attempt, cmd, etc_dir, nproc=NPROC, fds=None):
+    """The worker jail: repo rw (.git its own read-only bind, unless the seat's
+    clone opens it: repo_binds), out and home rw, compiled ro, generated
+    identifiers over a bare /etc, prlimit nproc inside, fsize and core outside.
+    `fds`, when given, collects the read class's descriptors for the caller's
+    pass_fds (jail_binds_for); the caller that runs the argv owns them."""
     meta = meta_load(attempt)
-    setenvs = (("HOME", "/w/home"), ("PATH", "/usr/bin:/bin"),
+    ctl_path, ctl_env = ctl_jail(meta)
+    setenvs = (("HOME", "/w/home"), ("PATH", ctl_path + "/usr/bin:/bin"),
                ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
                ("PYTHONNOUSERSITE", "1"),
                ("OPERATOR_PROGRAM", meta.get("prog") or "-"),
-               ("OPERATOR_SEAT", meta["seat"]), ("OPERATOR_RUN", meta["id"]))
+               ("OPERATOR_SEAT", meta["seat"]), ("OPERATOR_RUN", meta["id"])) + ctl_env
+    if meta.get("env"):
+        setenvs += (("OPERATOR_ENV_SOCKET", "/op-envd.sock"),)
     return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
-            bwrap_args(binds=jail_binds_for(attempt, etc_dir), setenvs=setenvs,
+            bwrap_args(binds=jail_binds_for(attempt, etc_dir, fds=fds), setenvs=setenvs,
                        chdir="/w/repo", etc=False) +
             ["prlimit", f"--nproc={nproc}", f"--as={as_cap()}", *cmd])
 
@@ -1548,6 +2259,28 @@ def seat_model_of(attempt, manifest):
     return model
 
 
+def _repo_tracks(attempt, name):
+    """Whether the attempt's repository tracked `name` where it was built. The engine's
+    own answer, from build time: tracked.json is the stage repository's listing of the
+    start commit, taken before any worker existed, without the names the attempt hides
+    (hidden.json) -- what the attempt's own index holds. Never a git call: an attempt
+    driven again may hold a worker's .git, and git honours a repository's config (a
+    planted core.fsmonitor ran on the host through the call this replaces; measured).
+    The attempt's own files are the engine's: one that won't read is Void."""
+    try:
+        with open(os.path.join(attempt, "tracked.json"), encoding="utf-8") as f:
+            tracked = json.load(f)
+        with open(os.path.join(attempt, "hidden.json"), encoding="utf-8") as f:
+            hidden = set(json.load(f))
+    except (OSError, ValueError) as e:
+        raise Void(f"the attempt's own listing of its repository won't read ({e}); "
+                   "rebuild the attempt")
+    if not isinstance(tracked, list) or not all(isinstance(p, str) for p in tracked):
+        raise Void("the attempt's own listing of its repository isn't a list of paths; "
+                   "rebuild the attempt")
+    return any(p == name or p.startswith(name + "/") for p in tracked if p not in hidden)
+
+
 def adapter_prepare(attempt, manifest, broker):
     """Manifest-driven layout before the run: directories that must exist
     (CODEX_HOME; a dangling path is a hard error), the repo-level config some
@@ -1616,10 +2349,10 @@ def adapter_prepare(attempt, manifest, broker):
     if body:
         name = manifest.get("repo_config", "opencode.json")
         # F8: a repo that tracks its own copy would be dirtied by the engine's
-        # render (the broker URL) before the run -- refuse and name it
-        tracked = subprocess.run(["git", "-C", repo, "ls-files", "--", name],
-                                 capture_output=True, text=True, env=engine_env())
-        if tracked.returncode == 0 and tracked.stdout.strip():
+        # render (the broker URL) before the run -- refuse and name it. Asked of
+        # the build's own listing, never of the attempt's repository: git does
+        # not run here (_repo_tracks)
+        if _repo_tracks(attempt, name):
             raise Refused(f"the repo tracks {name}; the engine plants its own "
                           f"(the broker address must be ours, not the program's) "
                           "-- remove the tracked file or rename it out of the "
@@ -1709,7 +2442,15 @@ def adapter_prepare(attempt, manifest, broker):
                           # read headless instead of judging (0 tool calls)
                           + ["Read(/w/compiled/pack.md)",
                              "Read(compiled/pack.md)",
-                             "Read(//w/compiled/pack.md)"],
+                             "Read(//w/compiled/pack.md)"]
+                          # A seat's shell grant is NOT compiled to a Bash rule:
+                          # the CLI admits the commands its own sandbox deems
+                          # safe without asking (measured), so a prefix rule
+                          # would promise a law it does not keep. The engine's
+                          # jail is what bounds a seat's commands, on every
+                          # adapter; test/conformance.sh shell-allowed proves it
+                          # with the grant and, in its no-grant twin, without:
+                          # the key is a declaration, and changes nothing here
             },
             "hooks": {
                 "PreToolUse": [{"matcher": "*", "hooks": [{
@@ -1907,31 +2648,64 @@ def cmd_adapter(attempt, timeout):
                     "exec /engine/run-adapter.sh \"$@\"\n")
         broker_argv = ["/bin/sh", "/w/compiled/run-with-relay.sh", *argv]
     # the CLI tree: the operator names where the adapter binaries live
-    # (OPERATOR_CLI_DIR, a prefix whose bin/ holds them -- an nvm prefix, a
-    # /usr/local). It binds READ-ONLY into the jail and joins the PATH; the
-    # jail's own /usr stays the engine's, not the host's CLI mix.
+    # (OPERATOR_CLI_DIR, a dedicated prefix whose bin/ holds them -- an nvm
+    # prefix or a directory made for it, never /, a system path, a home, a link
+    # or anything holding the engine's state; M2-F19). It binds READ-ONLY into
+    # the jail and joins the PATH; the jail's own /usr stays the engine's, not
+    # the host's CLI mix.
     cli_dir = os.environ.get("OPERATOR_CLI_DIR")
     cli_bins = ""
     if cli_dir:
         if not os.path.isdir(os.path.join(cli_dir, "bin")):
             raise Void(f"OPERATOR_CLI_DIR {cli_dir!r} carries no bin/")
+        why = _cli_prefix_for_run(cli_dir, meta.get("prog"), attempt)
+        if why:
+            raise Refused(why)
         extra_binds += ["--ro-bind", cli_dir, "/opt/cli"]
         cli_bins = "/opt/cli/bin:"
+    door = env_door(attempt, meta)
+    egress = None
+    ctl = None
+    read_fds = []   # the read class's descriptors, for this spawn alone (M2-F7)
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
+        # inside the try: whatever raises below, the door closes with the turn
+        ctl = ctl_door(attempt, meta)
         etc = generated_etc(tmp)
-        setenvs = [("HOME", "/w/home"), ("PATH", cli_bins + "/usr/bin:/bin"),
+        ctl_path, ctl_env = ctl_jail(meta)
+        setenvs = [("HOME", "/w/home"), ("PATH", ctl_path + cli_bins + "/usr/bin:/bin"),
                    ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
                    ("PYTHONNOUSERSITE", "1"),
                    ("OPERATOR_PROGRAM", meta.get("prog") or "-"),
                    ("OPERATOR_SEAT", meta["seat"]), ("OPERATOR_RUN", meta["id"])]
+        if door is not None:
+            setenvs.append(("OPERATOR_ENV_SOCKET", "/op-envd.sock"))
+        setenvs += ctl_env
         adapter_e = adapter_env(attempt, manifest, broker_url)
         hook_log = adapter_hook_log(manifest)
         if hook_log:
             adapter_e.update(hook_log)
         _write_adapter_env(attempt, adapter_e)
         argv = broker_argv or ["/engine/run-adapter.sh", *argv]
-        binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn"))) + extra_binds
+        if meta.get("network"):
+            # the seat's reach: the proxy runs host-side for this turn, its
+            # socket binds into the jail, an in-jail relay gives it a loopback
+            # face, and the standard proxy variables point every CLI at it
+            plan = egress_plan(attempt, meta)
+            if plan is not None:
+                proc_e, sock_e, room_e = egress_start(*plan)
+                if sock_e is None:
+                    egress_stop(proc_e, room_e)
+                    raise Void("the egress proxy never bound for this attempt")
+                egress = (proc_e, room_e)
+                extra_binds += egress_binds(sock_e)
+                setenvs += egress_env()
+                with open(os.path.join(attempt, "compiled", "run-with-egress.sh"), "w") as f:
+                    f.write(egress_wrapper("/w/compiled/run-with-relay.sh" if broker_argv
+                                           else "/engine/run-adapter.sh"))
+                argv = ["/bin/sh", "/w/compiled/run-with-egress.sh", *argv]
+        binds = jail_binds_for(attempt, etc, repo_rw=not bool(meta.get("review_turn")),
+                              fds=read_fds) + extra_binds
         nproc = NPROC + int(manifest.get("nproc_headroom", 0))
         prl_inner = ["prlimit", f"--nproc={nproc}"]
         req_as = int(manifest.get("as_limit_bytes", 0))
@@ -1946,7 +2720,7 @@ def cmd_adapter(attempt, timeout):
                           os.path.join(attempt, "transcript.out"),
                           os.path.join(attempt, "transcript.err"),
                           watch=os.path.dirname(attempt), parse=True, append=True,
-                          record=os.path.join(attempt, "supervisor.json"))
+                          record=os.path.join(attempt, "supervisor.json"), pass_fds=read_fds)
         if report_backing and os.path.isfile(report_backing) and not os.path.islink(report_backing):
             rdata = b""
             rfd = os.open(report_backing, os.O_RDONLY | os.O_NOFOLLOW)
@@ -1965,6 +2739,17 @@ def cmd_adapter(attempt, timeout):
                 _safe_write_file(attempt, os.path.join(attempt, "out", "report.json"),
                                  rdata, mode=0o600, binary=True)
     finally:
+        for fd in read_fds:   # the read class's descriptors die with the spawn
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if door is not None:
+            door.close()
+        if ctl is not None:
+            ctl.close()
+        if egress is not None:
+            egress_stop(*egress)
         shutil.rmtree(tmp, ignore_errors=True)
     meta["broker"] = broker_url
     meta["model"] = seat_model_of(attempt, manifest)
@@ -2055,14 +2840,29 @@ def adapter_of(attempt):
 
 
 def cmd_worker(attempt, timeout, cmd):
+    door = env_door(attempt, meta_load(attempt))
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
+    fds = []
     try:
-        state = supervise(worker_argv(attempt, cmd, generated_etc(tmp)), timeout,
-                          os.path.join(attempt, "transcript.out"),
-                          os.path.join(attempt, "transcript.err"),
-                          watch=os.path.dirname(attempt), parse=True, append=True,
-                          record=os.path.join(attempt, "supervisor.json"))
+        ctl = ctl_door(attempt, meta_load(attempt))
+        try:
+            state = supervise(worker_argv(attempt, cmd, generated_etc(tmp), fds=fds), timeout,
+                              os.path.join(attempt, "transcript.out"),
+                              os.path.join(attempt, "transcript.err"),
+                              watch=os.path.dirname(attempt), parse=True, append=True,
+                              record=os.path.join(attempt, "supervisor.json"),
+                              pass_fds=fds)
+        finally:
+            if ctl is not None:
+                ctl.close()
     finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if door is not None:
+            door.close()
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"rc={state['rc'] if state['rc'] is not None else 'killed'} "
           f"timed_out={int(state['timed_out'])} disk_stopped={int(state['disk_stopped'])} "
@@ -2080,8 +2880,12 @@ trap 'rm -rf /seal/.swork' EXIT
 git clone -q --no-local --no-checkout /parent /seal/.swork 2>/dev/null || { echo seal-failed; exit 0; }
 mkdir -p /seal/.swork/.git/info
 printf '%s\n' '* -export-ignore -export-subst -text -eol -ident -working-tree-encoding -filter' > /seal/.swork/.git/info/attributes
-cp /w/repo/.git/info/exclude /seal/.swork/.git/info/exclude 2>/dev/null || true
+cp /seal-exclude /seal/.swork/.git/info/exclude
 export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo
+# enter the worker's tree only now, with the engine's git directory and work
+# tree already set: no command of this script reads the directory it stands in
+# before GIT_DIR names where git looks (M2-F12)
+cd /w/repo || { echo seal-failed; exit 0; }
 git symbolic-ref HEAD refs/heads/attempt 2>/dev/null &&
   git update-ref refs/heads/attempt "$s" 2>/dev/null &&
   git read-tree "$s" 2>/dev/null || { echo seal-failed; exit 0; }
@@ -2103,30 +2907,44 @@ if [ $bad -eq 1 ]; then echo seal-partial; else echo sealed; fi
 '''
 
 
+def seal_argv(attempt, etc):
+    """The seal jail's argv, built here so the arm that holds its start directory
+    (M2-F12) runs the production builder, not a copy of it: every bind, the
+    engine's identity, and /seal as the directory the script stands in until
+    GIT_DIR names where git looks."""
+    meta = meta_load(attempt)
+    binds = ["--ro-bind", parent_of(attempt), "/parent",
+             "--ro-bind", os.path.join(attempt, "repo"), "/w/repo",
+             "--ro-bind", os.path.join(attempt, "compiled", "exclude"), "/seal-exclude",
+             "--bind", os.path.join(attempt, "seal"), "/seal"]
+    for f in ("passwd", "hosts", "machine-id", "hostname"):
+        binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
+    setenvs = tuple(GIT_IDENTITY) + (("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"),
+                                     ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                                     ("GIT_CONFIG_NOSYSTEM", "1"))
+    return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
+            bwrap_args(binds=binds, setenvs=setenvs, chdir="/seal", etc=False) +
+            ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
+             "/bin/sh", "-c", SEAL_SCRIPT, "seal", meta["start"], *meta["grants"]])
+
+
 def seal(attempt):
     """The seal jail: parent and repo ro-bound, seal/ rw-bound, no network, an engine
     identity. Stages each grant onto the start commit in /seal/.swork and bundles only
-    if the index differs."""
-    meta = meta_load(attempt)
+    if the index differs. It reads nothing under /w/repo/.git: the droppings list it
+    trusts is the engine's own (compiled/exclude, written before any worker exists),
+    bound read-only at /seal-exclude (M2-F9)."""
     seal_dir = os.path.join(attempt, "seal")
     bundle = os.path.join(seal_dir, "attempt.bundle")
     if os.path.exists(bundle):
         os.unlink(bundle)
+    exclude = os.path.join(attempt, "compiled", "exclude")
+    if not os.path.isfile(exclude):
+        raise Void(f"the attempt's engine-owned droppings list is missing: {exclude}")
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
         etc = generated_etc(tmp)
-        binds = ["--ro-bind", parent_of(attempt), "/parent",
-                 "--ro-bind", os.path.join(attempt, "repo"), "/w/repo",
-                 "--bind", seal_dir, "/seal"]
-        for f in ("passwd", "hosts", "machine-id", "hostname"):
-            binds += ["--ro-bind", os.path.join(etc, f), f"/etc/{f}"]
-        setenvs = tuple(GIT_IDENTITY) + (("HOME", "/tmp"), ("PATH", "/usr/bin:/bin"),
-                                         ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                                         ("GIT_CONFIG_NOSYSTEM", "1"))
-        argv = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
-                bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +
-                ["prlimit", f"--nproc={NPROC}", f"--as={as_cap()}",
-                 "/bin/sh", "-c", SEAL_SCRIPT, "seal", meta["start"], *meta["grants"]])
+        argv = seal_argv(attempt, etc)
         state = supervise(argv, SEAL_T, os.path.join(attempt, "seal.out"),
                           os.path.join(attempt, "seal.err"))
         last = ""
@@ -2451,9 +3269,21 @@ def scrub_credential(text, cred):
     import binascii as _b64a
     out = text.replace(cred, "[credential-masked]")
     for enc in (_b64.b64encode(cred.encode()).decode(),
-                _b64a.hexlify(cred.encode()).decode()):
+                _b64a.hexlify(cred.encode()).decode(),
+                _b64a.hexlify(cred.encode()).decode().upper()):
         if len(enc) >= 16:  # a short key's encoding would false-positive
             out = out.replace(enc, "[credential-masked]")
+    return out
+
+
+def _scrub_collected_body(body, attempt):
+    """Mask both OPERATOR_CREDENTIAL and this attempt's broker seat token out of
+    a collected body, whichever exist (M2-F20): when the broker holds the real
+    key, the worker's adapter env carries _seat_broker_token(attempt), and a
+    turned worker copying it into out/ must never ride it into the engine-side
+    record."""
+    out = scrub_credential(body, os.environ.get("OPERATOR_CREDENTIAL") or "")
+    out = scrub_credential(out, _seat_broker_token(attempt) or "")
     return out
 
 
@@ -2491,9 +3321,9 @@ def collect(attempt):
                     and (not seats or who not in seats):
                 doc = {"file": f, "refused": "not a team seat"}
             if isinstance(doc.get("body"), str):
-                # the credential never rides the report channel out of the jail
-                doc["body"] = scrub_credential(doc["body"],
-                                               os.environ.get("OPERATOR_CREDENTIAL") or "")
+                # the credential and the broker's per-attempt seat token never
+                # ride the report channel out of the jail (M2-F20)
+                doc["body"] = _scrub_collected_body(doc["body"], attempt)
             lines.append(doc)
         return lines
     finally:
@@ -2731,27 +3561,28 @@ def _seal_room(attempt):
         os.makedirs(os.path.join(swork, ".git", "info"), exist_ok=True)
         with open(os.path.join(swork, ".git", "info", "attributes"), "w") as f:
             f.write(ATTRIBUTES + "\n")
-        excl = os.path.join(attempt, "repo", ".git", "info", "exclude")
+        excl = os.path.join(attempt, "compiled", "exclude")
         if os.path.isfile(excl):
             shutil.copyfile(excl, os.path.join(swork, ".git", "info", "exclude"))
         gdir = os.path.join(swork, ".git")
         wtree = os.path.join(attempt, "repo")
-        env = engine_env(commit=True)
         subprocess.run(["git", f"--git-dir={gdir}", "symbolic-ref", "HEAD", "refs/heads/attempt"],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "update-ref", "refs/heads/attempt", meta["start"]],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "read-tree", meta["start"]],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         for g in meta["grants"]:
-            subprocess.run(["git", f"--git-dir={gdir}", f"--work-tree={wtree}", "add",
-                            "--ignore-errors", "--", f":(glob){g}"],
-                           cwd=wtree, capture_output=True, env=env)
+            # the suite's own git, on a clone it made: -C carries the cwd, so the
+            # unit carries no cwd= at all (item 10)
+            subprocess.run(["git", "-C", wtree, f"--git-dir={gdir}", f"--work-tree={wtree}",
+                            "add", "--ignore-errors", "--", f":(glob){g}"],
+                           capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "commit", "-qm", "attempt"],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
         subprocess.run(["git", f"--git-dir={gdir}", "bundle", "create", bundle,
                         "HEAD", "--not", meta["start"]],
-                       check=True, capture_output=True, env=env)
+                       check=True, capture_output=True, env=engine_env(commit=True))
     return bundle
 
 
@@ -2773,6 +3604,941 @@ def _forge(rd, parent, aid, start, grants, fn, ref="integration/R"):
 def contextlib_redirect():
     import contextlib, io
     return contextlib.redirect_stdout(io.StringIO())
+
+
+# where engine git lives, and on what: the delivery invariant's static half.
+# A function of this module outside GIT_FUNCTIONS runs no git at all; one of
+# GIT_PARENT_FUNCTIONS runs it after the build on the run's parent only (a raw
+# call's -C names parent, a helper is called with it). The build's own functions
+# (hidden_names, build_attempt, cmd_init_run) run it on repositories the engine
+# is making, before any worker exists. A function that runs after a worker's
+# turn asks git nothing, because from then on an attempt's .git may be a
+# worker's and git honours a repository's config. The selftest holds this
+# (git_calls_outside); test/planted-hook-walk.sh's re-drive leg measures it.
+GIT_FUNCTIONS = ("egit", "egit_ok", "egit_bytes", "hidden_names", "build_attempt",
+                 "compose_brief", "_tree_read", "check_tree", "_import_gate", "_candidate",
+                 "_promote", "_reject", "cmd_init_run",
+                 # the suites' own fixtures and arms
+                 "selftest", "first_level", "_stage", "_commit", "_world", "_seal_room",
+                 "_forge")
+GIT_PARENT_FUNCTIONS = ("compose_brief", "_tree_read", "check_tree", "_import_gate",
+                        "_candidate", "_promote", "_reject")
+# Every function this module reaches git through, by name: the three engine helpers
+# and the two wrappers whose parameters let any caller read any repository (M2-F10:
+# `_tree_read(repo, ...)` from `collect` used to report nothing, and `check_tree` is
+# the same road one step up).
+GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree", "git", "_git")
+# The one shell string a function outside GIT_FUNCTIONS may hand a shell: the seal's
+# own script, whose git subcommands are a closed list (SEAL_GIT_COMMANDS, arm G-git3).
+SHELL_SCRIPTS_TRUSTED = {"seal": "SEAL_SCRIPT"}
+# The functions that hand the OS a program this module does not name as a literal:
+# the one jail supervisor (bwrap's argv, from bin/lib/jail.py), the egress proxy
+# (this interpreter), the adapter preflight (the binary the manifest names, found
+# with shutil.which), and operator_home (bash sources bin/lib/paths and prints one
+# variable; the string is built, and it names no program but bash). Closed: a new
+# one is a diff here, and a function outside GIT_FUNCTIONS and this list that runs
+# a dynamic argv or a shell command it builds is a finding (M2-F10).
+LAUNCHER_FUNCTIONS = ("supervise", "egress_start", "cmd_preflight", "operator_home")
+# The shells this module may hand a command string to. A string naming git as a
+# command word is a road to git (M2-F10: `sh -c "git ..."` reported nothing).
+SHELLS = ("sh", "bash", "dash", "zsh", "ksh", "ash")
+# The git subcommands SEAL_SCRIPT runs, as a closed list (M2-F10: the seal's own
+# git is engine git too, and a subcommand added there is a diff to this list).
+SEAL_GIT_COMMANDS = ("add", "bundle", "clone", "commit", "diff", "ls-files", "read-tree",
+                     "symbolic-ref", "update-ref")
+
+
+def seal_git_commands(script):
+    """The git subcommands a shell script runs, sorted: each `git` word and the
+    word after it. `GIT_DIR=...` and a `git` inside a quoted path are not
+    subcommands of this script, and a script that runs no git returns ().
+    Comments are dropped first: a line of prose naming git runs nothing."""
+    seen = set()
+    body = "\n".join(ln for ln in script.splitlines() if not ln.lstrip().startswith("#"))
+    for chunk in re.split(r"[;&|()`\n\"']+", body):
+        toks = chunk.split()
+        for i, tok in enumerate(toks[:-1]):
+            if os.path.basename(tok) == "git" and not tok.startswith("GIT_"):
+                nxt = toks[i + 1]
+                if not nxt.startswith("-"):
+                    seen.add(nxt)
+    return tuple(sorted(seen))
+
+
+WRAPPER_PROGRAMS = ("env", "timeout", "nice", "nohup", "stdbuf", "xargs",
+                    "setsid", "chrt", "ionice", "taskset",
+                    "sudo", "doas", "busybox", "flock", "watch", "strace",
+                    "ltrace", "script", "unshare", "arch", "chroot")
+INTERPRETERS = ("python3", "python", "perl", "ruby", "node",
+                "php", "awk", "gawk", "lua", "tclsh")
+SHELL_KEYWORDS = ("if", "then", "else", "elif", "while", "until", "do", "done",
+                  "{", "}", "eval")
+SHELL_WRAPPERS = ("timeout", "nice", "stdbuf", "xargs", "chrt", "ionice", "taskset",
+                  "sudo", "doas", "busybox", "flock", "watch", "strace", "ltrace",
+                  "script", "unshare", "arch", "chroot")
+
+
+def _shell_runs_git(cmd):
+    """Whether a shell command string names git as a command word, even behind
+    VAR=val prefixes, shell keywords, builtins or wrapper utilities (M2-F25), a
+    backslash before a word character (`\\git`) or a quote inside a word (`g"i"t`),
+    which the shell reads as one word before it splits them (M2-F33 shape 5)."""
+    cmd = re.sub(r"\\([A-Za-z0-9_])", r"\1", cmd)
+    cmd = re.sub(r"(?<=[A-Za-z0-9_])[\"'](?=[A-Za-z0-9_])", "", cmd)
+    for chunk in re.split(r"[;&|()`\n{}]+", cmd):
+        toks = [w.strip("\"'") for w in chunk.split() if w.strip("\"'")]
+        while toks:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+                toks.pop(0)
+                continue
+            w = os.path.basename(toks[0])
+            if w == "for":
+                toks.pop(0)
+                if toks:
+                    toks.pop(0)
+                if toks and toks[0] == "in":
+                    toks.pop(0)
+                    while toks and toks[0] != "do":
+                        toks.pop(0)
+                continue
+            if w in SHELL_KEYWORDS:
+                toks.pop(0)
+                if w == "eval":
+                    while toks and toks[0] == "--":
+                        toks.pop(0)
+                continue
+            if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):
+                toks.pop(0)
+                while toks and toks[0].startswith("-"):
+                    opt = toks.pop(0)
+                    if w == "env":
+                        if opt in ("-u", "-C", "--unset", "--chdir") and toks:
+                            toks.pop(0)
+                        elif opt.startswith("--split-string="):
+                            rest = opt.split("=", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
+                        elif not opt.startswith("--") and "S" in opt:
+                            rest = opt.split("S", 1)[1].strip("\"'")
+                            if rest:
+                                toks.insert(0, rest)
+                continue
+            if w in SHELL_WRAPPERS:
+                if any(os.path.basename(x) == "git" for x in toks[1:]):
+                    return True
+                toks = []
+                break
+            break
+        if toks and os.path.basename(toks[0]) == "git":
+            return True
+    return False
+
+
+def _is_parent_join(node):
+    """Whether `node` is `os.path.join(<rd>, 'parent')`."""
+    return (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "os"
+            and node.func.value.attr == "path"
+            and node.func.attr == "join"
+            and len(node.args) == 2 and not node.keywords
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "parent")
+
+
+def _is_parent_arg(node):
+    return (isinstance(node, ast.Name) and node.id == "parent") or _is_parent_join(node)
+
+
+def _safe_parent_env(node):
+    """Whether an `env=` value in a parent-only function cannot carry GIT_*
+    overrides: a call of `engine_env` or `git_env` (bare or module-qualified),
+    or a literal dict with no key beginning `GIT_` (and no unpacked mapping)."""
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if (isinstance(fn, ast.Name) and fn.id in ("engine_env", "git_env")) \
+                or (isinstance(fn, ast.Attribute) and fn.attr in ("engine_env", "git_env")):
+            return True
+        return False
+    if isinstance(node, ast.Dict):
+        return all(isinstance(k, ast.Constant) and isinstance(k.value, str)
+                   and not k.value.startswith("GIT_") for k in node.keys)
+    return False
+
+
+def _target_binds_parent(target, value=None):
+    """(bound, rhs) when an assignment target binds `parent`: a bare Name keeps
+    its rhs so `parent = parent_of(x)` still passes; any destructuring target
+    (Tuple, List, Starred) clears rhs so it always refuses (M2-F25)."""
+    if isinstance(target, ast.Name) and target.id == "parent":
+        return True, value
+    if not isinstance(target, ast.Name) and any(
+            isinstance(sub, ast.Name) and sub.id == "parent" for sub in ast.walk(target)):
+        return True, None
+    return False, None
+
+
+def _parent_rebindings(fn):
+    """Lines inside `fn` where `parent` is bound to anything but the function's
+    own parameter, a call of parent_of(...), or os.path.join(..., 'parent'):
+    the repo a parent-only function asks git about must be the run's parent, and
+    a local re-binding of the name is how that stopped being true (M2-F10, M2-F25)."""
+    bad = []
+    params = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+    binds = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                hit, val = _target_binds_parent(t, node.value if len(node.targets) == 1 else None)
+                if hit:
+                    binds.append((node.lineno, val))
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            val = getattr(node, "value", None) if not isinstance(node, ast.AugAssign) else None
+            hit, val = _target_binds_parent(node.target, val)
+            if hit:
+                binds.append((node.lineno, val))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            hit, _ = _target_binds_parent(node.target)
+            if hit:
+                binds.append((node.lineno, None))
+        elif isinstance(node, ast.comprehension):
+            hit, _ = _target_binds_parent(node.target)
+            if hit:
+                binds.append((node.target.lineno, None))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    hit, _ = _target_binds_parent(item.optional_vars)
+                    if hit:
+                        binds.append((node.lineno, None))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any((a.asname or a.name.split(".")[0]) == "parent" for a in node.names):
+                binds.append((node.lineno, None))
+        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nparams = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+            if node.args.vararg:
+                nparams.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                nparams.add(node.args.kwarg.arg)
+            if "parent" in nparams or getattr(node, "name", None) == "parent":
+                binds.append((node.lineno, None))
+        elif isinstance(node, ast.ExceptHandler) and node.name == "parent":
+            binds.append((node.lineno, None))
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "parent":
+            binds.append((node.lineno, None))
+        elif isinstance(node, ast.MatchMapping) and node.rest == "parent":
+            binds.append((node.lineno, None))
+    for line, value in binds:
+        if isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords and (
+                (isinstance(value.func, ast.Name) and value.func.id == "parent_of")
+                or (isinstance(value.func, ast.Attribute) and value.func.attr == "parent_of")):
+            continue
+        if _is_parent_join(value):
+            continue
+        bad.append(line)
+    if "parent" not in params and "parent" not in {ln for ln, _ in binds}:
+        # a parent-only function that never binds `parent` at all cannot be
+        # asking git about it; it is a finding on its own (no -C parent possible)
+        pass
+    return bad
+
+
+# Every post-worker module (M2-F14): (allowed, parent_only, launchers).
+# contract.py, derive.py and ruling.py run host git after a worker's turn, on
+# engine-owned repositories alone (the contract repository, the ruling core, a scratch
+# clone the engine made); the promote gate asks only the run's parent (M2-F14, the seam
+# scope decision of 2026-12-05). `sh` in each is a launcher: it hands one argv to
+# run_with_git or to subprocess unread, and what a caller gives it is read at the
+# caller's line.
+GIT_FUNCTIONS_CONTRACT = ("_apply_candidate_diff", "_cli_pin", "_git_ls_entries", "_is_git_repo",
+                          "_pg_try", "_step_parent_of", "_verify_expect_base_fail", "changed_source",
+                          "evaluate", "evaluate_task_machine_rows", "export_commit", "ft_commit",
+                          "gate_task_green", "git", "git_check", "mf_commit", "p_commit",
+                          "plan_cli", "record", "record_setup", "resolve", "results_for",
+                          "rt_commit", "run_check", "run_verb",
+                          "selftest", "first_level")
+GIT_PARENT_FUNCTIONS_CONTRACT = ("gate_task_green",)
+GIT_FUNCTIONS_DERIVE = ("_commit_all", "_git", "git", "hollow_twin", "read", "repo_of",
+                        "tree_of", "selftest", "first_level")
+GIT_FUNCTIONS_RULING = ("closure_of", "core_state", "selftest")
+SEAM_MODULES = {
+    "bin/spawn.py": (GIT_FUNCTIONS, GIT_PARENT_FUNCTIONS, LAUNCHER_FUNCTIONS),
+    "bin/review.py": (("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
+                       "_ref_now", "selftest", "first_level"),
+                      ("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
+                       "_ref_now"),
+                      ("sh",)),
+    "bin/panel.py": (("attempt_cards",), ("attempt_cards",),
+                     ("_cli", "census_view", "_verb")),
+    # m4_synthetic is the body of the first-level arm FL13 (the five-task
+    # synthetic): like the two suites beside it, it builds fixture repositories,
+    # through the git helpers
+    "bin/run.py": (("cmd_start", "_verdict_escalation", "_drive", "selftest", "first_level",
+                    "m4_synthetic"),
+                   ("cmd_start", "_verdict_escalation", "_drive"),
+                   ("_operator_brief", "_managed_broker", "_page")),
+    # ctl.main hands the verb to the one client, Door._record and the hold's and the
+    # claim's receipts (_log_hold, _log_claim) log a call-log row through
+    # env_mod.sh(argv), and census.run_shim execs the real CLI it censused
+    "bin/ctl.py": (("selftest", "first_level"), (),
+                   ("_client", "main", "_record", "_log_hold", "_log_claim")),
+    "bin/census.py": (("selftest",), (), ("run_shim",)),
+    "bin/compose-fence.py": ((), (), ()),
+    "bin/memory.py": ((), (), ()),
+    # the three that run host git after a worker's turn, on engine-owned repositories
+    # alone: the contract repository, the ruling core, a scratch clone the engine made
+    "bin/contract.py": (GIT_FUNCTIONS_CONTRACT, GIT_PARENT_FUNCTIONS_CONTRACT, ("sh",)),
+    "bin/derive.py": (GIT_FUNCTIONS_DERIVE, (), ("sh",)),
+    "bin/ruling.py": (GIT_FUNCTIONS_RULING, (), ("sh",)),
+    # modules that run no git a law allows, but whose argv is assembled before it reaches
+    # a declared launcher or a fixture: the scan reads them, the launchers carry the why
+    "bin/check.py": (("run_checks", "selftest"), (), ("probe_binary",)),
+    "bin/demo.py": (("scenario",), (), ("_network_leg",)),
+    "bin/environment.py": (("_signed_world", "selftest", "first_level"), (),
+                           ("sh", "runtime_sh", "memory_kill", "run_env", "receipt", "reap_row",
+                            "static_busybox", "scratch_image", "state_of")),
+    "bin/fixtures.py": (("scenario",), (), ()),
+    "bin/init.py": (("selftest",), (), ()),
+    "bin/lib/jail.py": (("run_with_git",), (), ("run_capped",)),
+    "bin/reach.py": (("selftest",), (), ("_store", "cl_record", "cl_verify")),
+    "bin/team.py": (("_git", "cmd_validate", "selftest"), (), ("sh",)),
+    "bin/wire.py": (("pump", "selftest"), (), ("sh",)),
+}
+
+# Every other Python module of the engine, and every non-Python executable under
+# bin/: a claim the scan checks, never an exemption. Each is read by scanned_modules()
+# and scanned with an empty allowed list (git_calls_outside(src, (), ())), so any git
+# call, any wrapper around a literal git argv and any subprocess road is a finding;
+# the selftest refuses a key that names no file and a module in neither dict.
+NO_GIT_MODULES = {
+    "bin/audit-hook.py": "a Claude Code PreToolUse hook: it rewrites a tool call, never runs a program",
+    "bin/broker.py": "the credential broker between a worker's client and the upstream: HTTP on its own socket, no program",
+    "bin/egress-proxy.py": "the network door of a worker's jail: TLS and HTTP through one socket, no program",
+    "bin/lib/op-ctl.py": "the door's client inside a jail: one socket, one JSON answer, no program",
+    "bin/lib/op-env.py": "the environment door's client inside a jail: one socket, one JSON answer, no program",
+    "bin/lib/pytest-guard.py": "the pytest guard a contract row runs inside its jail: it counts tests and pins their nodes, never git",
+    "bin/lib/stub-adapter.py": "the stub adapter a fixture jail runs: one fixed answer, never git",
+    "bin/lint-spawn.py": "the static lint of spawn.py's source text: files read, no program",
+    "bin/rules.py": "the rules page a person reads: text out, no program",
+    "bin/skills.py": "the skills a seat carries: files read and copied, no program",
+    "bin/tool-fence-hook.py": "a Claude Code PostToolUse hook: it reads a tool call and may refuse it, never git",
+    "bin/untrusted-span-fence.py": "a Claude Code PostToolUse hook: it rewrites spans of an answer, never git",
+    "bin/upstream.py": "the loopback origin a fixture broker points at: it runs no git",
+    # non-Python executables: the scan reads Python, so the selftest greps each for a git word
+    "bin/approvals": "a bash receipt formatter over text files it is handed, not a program runner",
+    "bin/call-log.sh": "the hash-chained call log: it records the command it is handed and never names git itself",
+    "bin/lib/op-ctl.sh": "the door client's shim: one exec of bin/lib/op-ctl.py",
+    "bin/lib/paths": "where OPERATOR keeps its state, sourced by the shell scripts: variables only",
+    "bin/lib/run-adapter.sh": "the adapter wrapper: execs the adapter argv it is handed, never git",
+    "bin/operator.sh": "the operator's whole CLI over bin/*.py: it runs the modules, never git",
+}
+# The floor is the dicts' own count of Python keys, never a hand count: a walk that
+# loses even one module the roster names is loud.
+ENGINE_GIT_MODULES_MIN = len({rel for rel in list(SEAM_MODULES) + list(NO_GIT_MODULES)
+                              if rel.endswith(".py")})
+GIT_FREE_MODULES = tuple(sorted(NO_GIT_MODULES))
+
+
+def scanned_modules():
+    """The Python modules under bin/ and bin/lib/, found on disk, never by import; a
+    broken walk returns fewer than ENGINE_GIT_MODULES_MIN (the dicts' own Python keys)
+    and the selftest says so."""
+    mods = []
+    for d in ("bin", "bin/lib"):
+        with os.scandir(os.path.join(ROOT, d)) as it:
+            for e in it:
+                if e.is_file() and e.name.endswith(".py"):
+                    mods.append(f"{d}/{e.name}")
+    return sorted(mods)
+
+
+def roster_gaps(mods, seam=SEAM_MODULES, nogit=NO_GIT_MODULES):
+    """Modules in neither dict: the completeness claim, checked and never trusted."""
+    return [rel for rel in mods if rel not in seam and rel not in nogit]
+
+
+def roster_key_missing(seam=SEAM_MODULES, nogit=NO_GIT_MODULES):
+    """Keys of either dict that name no file: a list entry nobody can read is a lie."""
+    return [rel for rel in list(seam) + list(nogit)
+            if not os.path.isfile(os.path.join(ROOT, rel))]
+
+
+def roster_stale(sources, seam=SEAM_MODULES):
+    """Entries a SEAM list names that the scan cannot see: an `allowed` function with no
+    git call at all (a stale entry, bar the two suite names every module may carry) and
+    a `parent_only` name that is not also `allowed`."""
+    out = []
+    for rel, (allowed, parent_only, _l) in seam.items():
+        if rel not in sources:
+            continue
+        trip = {fn for fn, _ in git_calls_outside(sources[rel], (), ())}
+        out += [(rel, n) for n in allowed if n not in trip and n not in ("selftest", "first_level")]
+        out += [(rel, n) for n in parent_only if n not in allowed]
+    return out
+
+
+def script_git_words(pairs):
+    """Lines of non-Python executables that name git as a command word: the one road a
+    file the scan cannot read could carry."""
+    out = []
+    for rel, text in pairs:
+        for i, ln in enumerate(text.splitlines(), 1):
+            if re.search(r"(^|[\s;&|(])git(\s|$)", ln):
+                out.append((rel, i))
+    return out
+
+
+def seam_stray(sources=None):
+    """Every stray git or dynamic-subprocess call across every module: a SEAM module
+    with its own lists, a NO_GIT module with the empty list. `sources` supplies the
+    text of named modules (an injected leak) in place of the file on disk."""
+    out = []
+    for rel in scanned_modules():
+        allowed, parent_only, launchers = SEAM_MODULES.get(rel, ((), (), ()))
+        if sources is not None and rel in sources:
+            src = sources[rel]
+        else:
+            with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+                src = f.read()
+        for fn, ln in git_calls_outside(src, allowed, parent_only, launchers, here=rel):
+            out.append((rel, fn, ln))
+    return out
+
+
+def _module_functions(source, allowed=()):
+    allowed_set = set(allowed)
+    units = []
+
+    def own_exprs(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for field, val in ast.iter_fields(node):
+                if field == "body" or val is None:
+                    continue
+                for item in (val if isinstance(val, list) else (val,)):
+                    if isinstance(item, ast.AST):
+                        yield from own_exprs(item)
+            return
+        yield node
+        for ch in ast.iter_child_nodes(node):
+            yield from own_exprs(ch)
+
+    def collect(stmts, in_fn=False, in_cls=False):
+        for s in stmts:
+            visit(s, top_def=not in_fn and not in_cls, top_method=in_cls and not in_fn, in_fn=in_fn)
+
+    def visit(node, top_def, top_method, in_fn):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top = top_def or top_method
+            if top and node.name in allowed_set:
+                units.append((node, [sub for s in node.body for sub in ast.walk(s)], True))
+            else:
+                units.append((node, [sub for s in node.body for sub in own_exprs(s)], top))
+                collect(node.body, in_fn=True, in_cls=False)
+            return
+        if isinstance(node, ast.ClassDef):
+            cls_nodes = [sub for s in node.body for sub in own_exprs(s)]
+            units.append((ast.FunctionDef(name=f"<class {node.name}>"), cls_nodes, False))
+            collect(node.body, in_fn=in_fn, in_cls=top_def and not in_fn)
+            return
+        for ch in ast.iter_child_nodes(node):
+            visit(ch, top_def=top_def, top_method=False, in_fn=in_fn)
+
+    tree = ast.parse(source)
+    mod_nodes = [sub for s in tree.body for sub in own_exprs(s)]
+    units.append((ast.FunctionDef(name="<module>"), mod_nodes, False))
+    collect(tree.body, in_fn=False, in_cls=False)
+    return units
+
+
+# The interpreter flags that take no value in Python 3, skipped before the script
+# element; `-W`, `-X`, `-Q` and `--check-hash-based-pycs` take one and are findings:
+# the scan will not guess which element is their value (item 3 of the second scanner
+# order, the integrator's ruling of 2026-12-05).
+PY_VALUELESS = frozenset("I B S E s u O Oq v x P b d i R OO".split())
+PY_VALUELESS_LETTERS = frozenset("IbBSEsuOqvxPbdRi")
+PY_VALUE_TAKING = ("-W", "-X", "-Q", "--check-hash-based-pycs")
+
+
+def _is_sys_executable(head):
+    return (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
+            and head.value.id == "sys" and head.attr == "executable")
+
+
+def _py_option_code(el):
+    """What a pre-script element is to the interpreter: "stdin" for `-`, "code" for `-c`
+    or `-m` alone or attached (`-c...`, `-m...`), "option" for a short-option cluster
+    that is not all valueless letters (`-Ic`, `-BSc` carry a `c`; a `-W`/`-X`/`-Q`
+    cluster takes a value), "value" for a long flag that takes one
+    (`--check-hash-based-pycs`), "flag" for a valueless flag or a cluster of valueless
+    letters, and None for anything that is not a string short of a dash."""
+    if not (isinstance(el, ast.Constant) and isinstance(el.value, str)):
+        return None
+    v = el.value
+    if v == "-":
+        return "stdin"
+    if v.startswith("--"):
+        return "value" if v in PY_VALUE_TAKING or v.split("=", 1)[0] in PY_VALUE_TAKING else "flag"
+    if v.startswith("-") and len(v) > 1:
+        letters = v[1:]
+        if "c" in letters or "m" in letters:
+            return "code"      # -c/-m alone, attached (-c...), or in a cluster (-Ic, -BSc)
+        if any(ch in "WXQ" for ch in letters):
+            return "value"     # a cluster carrying a value-taking flag
+        return "flag"          # a valueless letter or cluster before the script
+    return None
+
+
+def _script_names_scanned(node, here=None):
+    """Whether a `[sys.executable, ...]` script element resolves to a file the scan
+    itself reads: a string constant naming a file of the tree (relative to its root);
+    `__file__` or `os.path.abspath(__file__)`; `os.path.join(X, <constant parts>)`
+    where X is ROOT, `os.path.dirname(os.path.abspath(__file__))` or
+    `os.path.dirname(__file__)`. The resolved path must be a module of the scanned set;
+    anything else is unreadable and a finding."""
+    def os_path_call(n, attr):
+        return (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and isinstance(n.func.value, ast.Attribute)
+                and isinstance(n.func.value.value, ast.Name)
+                and n.func.value.value.id == "os" and n.func.value.attr == "path"
+                and n.func.attr == attr and len(n.args) == 1 and not n.keywords
+                and isinstance(n.args[0], ast.Name) and n.args[0].id == "__file__")
+
+    def under_root(rel):
+        rel = os.path.normpath(rel).replace(os.sep, "/")
+        return rel.lstrip("./") in scanned_set()
+
+    def scanned_set():
+        return set(scanned_modules())
+
+    def dirname_of(n):
+        """The directory a base expression names, as a path relative to ROOT."""
+        if isinstance(n, ast.Name) and n.id == "ROOT":
+            return ""
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                and isinstance(n.func.value, ast.Attribute) \
+                and isinstance(n.func.value.value, ast.Name) \
+                and n.func.value.value.id == "os" and n.func.value.attr == "path" \
+                and n.func.attr == "dirname" and len(n.args) == 1 and not n.keywords:
+            inner = n.args[0]
+            if isinstance(inner, ast.Name) and inner.id == "__file__":
+                return os.path.dirname(here) if here else ""
+            if os_path_call(inner, "abspath") or os_path_call(inner, "realpath"):
+                return os.path.dirname(here) if here else ""
+        return None
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return under_root(node.value)
+    if isinstance(node, ast.Name) and node.id == "__file__":
+        return bool(here) and under_root(here)
+    if os_path_call(node, "abspath") or os_path_call(node, "realpath"):
+        return bool(here) and under_root(here)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and isinstance(node.func.value, ast.Attribute) \
+            and isinstance(node.func.value.value, ast.Name) \
+            and node.func.value.value.id == "os" and node.func.value.attr == "path" \
+            and node.func.attr == "join" and len(node.args) >= 2 and not node.keywords:
+        base, rest = node.args[0], node.args[1:]
+        if not all(isinstance(p, ast.Constant) and isinstance(p.value, str) for p in rest):
+            return False
+        base_dir = dirname_of(base)
+        if base_dir is None:
+            return False
+        parts = [p.value for p in rest]
+        return under_root(os.path.join(base_dir, *parts))
+    return False
+
+
+def _os_exec_literal_git(call, bindings=None):
+    """Whether an os.exec* / os.spawn* / os.posix_spawn* call runs git, as the scan
+    reads it (scanner-2 item 8, M2-F33 shape 5): the path argument (arg 0 for exec*
+    and posix_spawn*, arg 1 for spawn*, or path=/file=) names git; or it names a
+    wrapper, an interpreter or a shell, which runs what it is handed or the code in
+    its argument (`env`, `python3 -c`, `sh -c 'git ...'`); or it is a Name bound in
+    the function to a string constant naming one of those (`p = '/usr/bin/git'`).
+    `sys.executable` is read as the interpreter the subprocess branch reads it, code
+    and an unscanned script a finding. A path held in a parameter or a value the scan
+    cannot read the binding of is the program the module does not name, and stays a
+    launcher's own; an expression the scan cannot read at all (a call, a subscript, a
+    joined string) is a finding, a launcher's included."""
+    idx = 1 if call.func.attr.startswith("spawn") else 0
+    arg = call.args[idx] if len(call.args) > idx else next(
+        (kw.value for kw in call.keywords if kw.arg in ("path", "file")), None)
+    if isinstance(arg, ast.Name) and bindings and arg.id in bindings:
+        arg = ast.Constant(value=bindings[arg.id])
+
+    def words():
+        w = call.args[idx + 1] if len(call.args) > idx + 1 else None
+        return list(w.elts) if isinstance(w, (ast.List, ast.Tuple)) else list(call.args[idx + 1:])
+
+    if _is_sys_executable(arg):
+        # the interpreter's own roads: read its options up to the script element, as
+        # the subprocess branch reads a [sys.executable, ...] call (item 3's ruling)
+        for el in words()[1:]:
+            kind = _py_option_code(el)
+            if kind == "flag":
+                continue
+            if kind is None:
+                return not _script_names_scanned(el)
+            return True         # code (c/m, stdin) or a value-taking flag
+        return True             # nothing names a file: the interpreter reads its own
+    if isinstance(arg, ast.Constant) and not isinstance(arg.value, str):
+        return False            # a number or bytes is no program path at all
+    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+        return not isinstance(arg, (ast.Name, ast.Attribute))
+    prog = os.path.basename(arg.value)
+    if prog == "git" or prog in WRAPPER_PROGRAMS or prog in INTERPRETERS:
+        return True
+    if prog not in SHELLS:
+        return False
+    body = words()[1:]
+    for i, el in enumerate(body):
+        if isinstance(el, ast.Constant) and isinstance(el.value, str) \
+                and re.fullmatch(r"-[A-Za-z]*c", el.value):
+            cmd = body[i + 1] if i + 1 < len(body) else None
+            if not (isinstance(cmd, ast.Constant) and isinstance(cmd.value, str)):
+                return True     # a command string the scan cannot read
+            return _shell_runs_git(cmd.value)
+    return True                 # a shell with no command string runs a file unseen
+
+
+def _dynamic_import_target(call):
+    """Whether an importlib.import_module / __import__ call targets
+    subprocess, os, asyncio or pty (or an unreadable dynamic name)."""
+    arg = call.args[0] if call.args else next(
+        (kw.value for kw in call.keywords if kw.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return arg.value in ("subprocess", "os", "asyncio", "pty")
+    return True
+
+
+def _bypass_roads(nodes, os_calls=True):
+    """Line numbers where `nodes` step around `subprocess.<call>` by aliasing or
+    from-importing `subprocess` or `os`, rebinding `subprocess` as a value,
+    calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*`, or using
+    `asyncio.create_subprocess_*` / `pty.spawn` / dynamic import of `subprocess`
+    or `os` (M2-F25). With `os_calls` false the exec and spawn family is read, not
+    skipped: a literal path naming git, a wrapper, an interpreter or a shell is a
+    road, a local string constant is read through, and a path expression the scan
+    cannot read is a finding; only a parameter or a runtime value stays the
+    launcher's own (scanner-2 item 8). `os.system`, `os.popen`, aliases and the
+    asyncio/pty/dynamic-import roads hide calls from the scan, and stay findings in
+    a launcher too."""
+    lines = []
+
+    def _walk(r):
+        return r if isinstance(r, list) else ast.walk(r)
+
+    bindings = {}
+    for r in nodes:
+        for n in _walk(r):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                    and isinstance(n.targets[0], ast.Name) \
+                    and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                bindings[n.targets[0].id] = n.value.value
+
+    attr_bases = {id(n.value) for r in nodes for n in _walk(r) if isinstance(n, ast.Attribute)}
+    for r in nodes:
+        for n in _walk(r):
+            if isinstance(n, ast.Import):
+                if any(a.name in ("subprocess", "os") and a.asname for a in n.names):
+                    lines.append(n.lineno)
+                elif any(a.name in ("asyncio", "pty", "importlib") and a.asname for a in n.names):
+                    lines.append(n.lineno)
+                elif any(a.name == "ctypes" for a in n.names):
+                    # ctypes.libc is a subprocess road no list names (M2-F33 shape 5):
+                    # an import, an alias or a from-import is a finding in every
+                    # function, a launcher included, as os.system is
+                    lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty", "ctypes"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.ImportFrom) and n.module == "importlib" \
+                    and any(a.name == "import_module" for a in n.names):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
+                    and n.id == "subprocess" and id(n) not in attr_bases:
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
+                    and (n.func.attr in ("system", "popen")
+                         or (n.func.attr.startswith(("exec", "spawn", "posix_spawn"))
+                             and (os_calls or _os_exec_literal_git(n, bindings)))):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "asyncio" \
+                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \
+                    and n.func.attr == "spawn":
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "ctypes":
+                lines.append(n.lineno)
+            elif isinstance(n, ast.Call) and (
+                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                     and n.func.value.id == "importlib" and n.func.attr == "import_module")
+                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == "__import__")) \
+                    and _dynamic_import_target(n):
+                lines.append(n.lineno)
+    return lines
+
+
+def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTIONS, here=None):
+    """Every call in `source` that runs git where it may not, as
+    (function, line) pairs: a call in a function or method outside `allowed`, or
+    -- in a function of `parent_only` -- one that doesn't run on the run's parent
+    (a raw call's -C names parent, a helper is called with it). Git is one of
+    GIT_HELPERS (bare or module-qualified), or a subprocess / `sh` whose literal
+    argv begins with git (an absolute path to it too), or a shell handed a
+    command string that names git.
+
+    Three roads the first version could not see (M2-F10): a helper the check did
+    not name (`_tree_read`), an argv built elsewhere, and a subcommand the seal's
+    script runs. An argv this module cannot read is a finding outside `allowed`
+    unless the function is one of `launchers` (a list closed by hand, one line of
+    comment each); a shell command string it cannot read is a finding unless it is
+    the seal's own SEAL_SCRIPT, whose subcommands are SEAL_GIT_COMMANDS, a closed
+    list held by arm G-git3."""
+    out = []
+    base_allowed, base_parent_only, base_launchers = set(allowed), parent_only, launchers
+    for fn, own_nodes, top in _module_functions(source, base_allowed):
+        allowed, parent_only, launchers = (
+            (base_allowed, base_parent_only, base_launchers) if top else ((), (), ())
+        )
+        if fn.name not in allowed or fn.name in parent_only:
+            out += [(fn.name, ln) for ln in _bypass_roads([own_nodes], os_calls=fn.name not in launchers)]
+        if fn.name in parent_only:
+            out += [(fn.name, ln) for ln in _parent_rebindings(fn)]
+        for call in own_nodes:
+            if not isinstance(call, ast.Call):
+                continue
+            head, args = call.func, call.args
+            helper = isinstance(head, ast.Name) and head.id in GIT_HELPERS
+            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS
+                           and bool(args or call.keywords))
+            helper = helper or attr_helper
+            on_subprocess = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
+                             and head.value.id == "subprocess")
+            on_sh = (((isinstance(head, ast.Name) and head.id == "sh")
+                      or (isinstance(head, ast.Attribute) and head.attr == "sh"))
+                     and bool(args or call.keywords))
+            on_rwg = ((isinstance(head, ast.Name) and head.id == "run_with_git")
+                      or (isinstance(head, ast.Attribute) and head.attr == "run_with_git"))
+            if not (helper or on_subprocess or on_sh or on_rwg):
+                on_os = (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Name)
+                         and head.value.id == "os")
+                if not on_os:
+                    cands = ([args[0]] if args else []) + [
+                        kw.value for kw in call.keywords if kw.arg in ("argv", "args")]
+                    if any(isinstance(v, (ast.List, ast.Tuple)) and v.elts
+                           and isinstance(v.elts[0], ast.Constant)
+                           and isinstance(v.elts[0].value, str)
+                           and os.path.basename(v.elts[0].value) == "git"
+                           for v in cands):
+                        out.append((f"{fn.name}:{ast.unparse(head)}", call.lineno))
+                continue
+            if helper:
+                repo_arg = args[0] if args else next(
+                    (kw.value for kw in call.keywords if kw.arg == "repo"), None)
+                if fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                elif fn.name in parent_only and (
+                        repo_arg is None or not _is_parent_arg(repo_arg)
+                        or any(kw.arg is None or (kw.arg == "repo" and not _is_parent_arg(kw.value))
+                               for kw in call.keywords)):
+                    out.append((fn.name, call.lineno))
+                continue
+            # item 10 (the seam scope decision of 2026-12-05, adopted from Claude):
+            # an unsafe env= or cwd= on a git call is refused in every scanned
+            # function, not in parent-only ones alone, so a call on the contract
+            # repository or the ruling core cannot carry the operator's raw
+            # environment either. The two suites build fixture repositories of their
+            # own and stay outside the wider half; the law applies where the scan can
+            # read the call reach git (a literal git program, a shell naming git, a
+            # wrapper with a literal git after it).
+            suites = fn.name in ("selftest", "first_level")
+            argv0 = args[0] if args else next(
+                (kw.value for kw in call.keywords if kw.arg in ("args", "argv")), None)
+            # a literal argv the scan reads as reaching git: a git program, a shell
+            # whose -c string names git, or a wrapper with a literal git after it
+            arg0 = (argv0.elts[0] if isinstance(argv0, (ast.List, ast.Tuple)) and argv0.elts
+                    else None)
+            prog0 = (os.path.basename(arg0.value) if isinstance(arg0, ast.Constant)
+                     and isinstance(arg0.value, str) else None)
+            tail = (argv0.elts[1:] if isinstance(argv0, (ast.List, ast.Tuple)) else [])
+            c_at = next((i for i, e in enumerate(tail)
+                         if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                         and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)
+            shell_arg = bool(prog0 in SHELLS and c_at is not None and c_at + 1 < len(tail)
+                             and isinstance(tail[c_at + 1], ast.Constant)
+                             and isinstance(tail[c_at + 1].value, str)
+                             and _shell_runs_git(tail[c_at + 1].value))
+            wrap_arg = bool(prog0 in WRAPPER_PROGRAMS and any(
+                isinstance(e, ast.Constant) and isinstance(e.value, str)
+                and os.path.basename(e.value) == "git" for e in tail))
+            wider_arg = prog0 == "git" or shell_arg or wrap_arg
+            bad_kw = any(
+                kw.arg is None or kw.arg == "executable"
+                or (kw.arg == "cwd" and fn.name in parent_only)
+                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))
+                or (kw.arg == "shell" and not (isinstance(kw.value, ast.Constant)
+                                               and kw.value.value is False))
+                for kw in call.keywords
+            )
+            bad_env = any(
+                (kw.arg == "cwd" or (kw.arg == "env" and not _safe_parent_env(kw.value)))
+                for kw in call.keywords
+            )
+            wider = bad_env and wider_arg and not suites
+            if bad_kw or wider:
+                if fn.name in parent_only or wider \
+                        or (fn.name not in allowed and fn.name not in launchers):
+                    out.append((fn.name, call.lineno))
+                continue
+            argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
+            if argv is None:
+                argv = next((kw.value for kw in call.keywords if kw.arg == "argv"), None)
+            if not (isinstance(argv, (ast.List, ast.Tuple)) and argv.elts):
+                # an argv built elsewhere: unreadable here
+                if fn.name in parent_only and fn.name in allowed:
+                    out.append((fn.name, call.lineno))
+                if fn.name not in allowed and fn.name not in launchers:
+                    out.append((fn.name, call.lineno))
+                continue
+            first = argv.elts[0]
+            # [sys.executable, script, ...] is skipped only when the script element
+            # resolves to a file the scan itself reads; options are read up to the
+            # script, and what follows the script is the script's own. -c/-m/- (code
+            # the scan cannot read) and a value-taking flag are findings in every
+            # function but the suites', which start throwaway code in rooms of their
+            # own (item 3 of the second scanner order, the ruling of 2026-12-05).
+            if _is_sys_executable(first):
+                body = argv.elts[1:]
+                script_at = None
+                for i, el in enumerate(body):
+                    if isinstance(el, ast.Starred):
+                        script_at = i
+                        break
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str):
+                        kind = _py_option_code(el)
+                        if kind == "flag":
+                            continue        # a valueless flag before the script
+                        if kind is None:
+                            script_at = i  # a word without a dash is the script
+                            break
+                        # stdin, inline code, a module, a cluster carrying code or a
+                        # value-taking flag: the scan cannot read what it runs
+                        if fn.name not in ("selftest", "first_level"):
+                            out.append((fn.name, call.lineno))
+                        script_at = "found"
+                        break
+                    script_at = i
+                    break
+                if script_at == "found":
+                    continue
+                if script_at is None:
+                    if fn.name not in allowed and fn.name not in launchers:
+                        out.append((fn.name, call.lineno))
+                    continue
+                if not _script_names_scanned(body[script_at], here):
+                    # an unreadable script is an unscanned one: a finding in every
+                    # function but the suites', which start scratch helpers they wrote
+                    # themselves (item 3 clause 4 of the ruling; item 10's exemption)
+                    if fn.name not in ("selftest", "first_level"):
+                        out.append((fn.name, call.lineno))
+                continue
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                if fn.name in parent_only and fn.name in allowed:
+                    out.append((fn.name, call.lineno))
+                if fn.name not in allowed and fn.name not in launchers:
+                    out.append((fn.name, call.lineno))
+                continue
+            prog = os.path.basename(first.value)
+            if prog == "git":
+                if fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                elif fn.name in parent_only and not _raw_on_parent(argv.elts):
+                    out.append((fn.name, call.lineno))
+                continue
+            if prog in WRAPPER_PROGRAMS:
+                if fn.name not in allowed or fn.name in parent_only:
+                    out.append((fn.name, call.lineno))
+                continue
+            if prog in INTERPRETERS:
+                if fn.name in parent_only or fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                continue
+            if prog not in SHELLS:
+                continue
+            at = next((i for i, e in enumerate(argv.elts[1:], 1)
+                       if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                       and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)
+            if at is None or at + 1 >= len(argv.elts):
+                if fn.name in parent_only or fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                continue
+            script = argv.elts[at + 1]
+            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(fn.name) == script.id:
+                continue            # the seal's own script; its subcommands are held by G-git3
+            unreadable = not (isinstance(script, ast.Constant) and isinstance(script.value, str))
+            if unreadable:
+                # a command string assembled here (a path joined onto it): the
+                # scan can't read its words, so it is a road to git in every
+                # function, a launcher included (item 8: the shell string a
+                # launcher hands out is read as everywhere)
+                if fn.name in parent_only or fn.name not in allowed:
+                    out.append((fn.name, call.lineno))
+                continue
+            if not _shell_runs_git(script.value):
+                continue
+            if fn.name not in allowed or fn.name in parent_only:
+                # a shell hides which repository it runs in: no `-C parent`
+                # can be seen through it, so a parent-only function refuses it
+                out.append((fn.name, call.lineno))
+    return out
+
+
+def _raw_on_parent(elts):
+    """Whether a literal subprocess argv runs on the run's parent alone: one -C
+    naming `parent` (`parent` itself or `os.path.join(..., 'parent')`), readable
+    constant flags up to the subcommand word, and no second -C, --git-dir,
+    --work-tree, unreadable expression or starred unpack."""
+    c_at = []
+    sub_at = None
+    for i, e in enumerate(elts):
+        if i == 0 or (c_at and i == c_at[-1] + 1):
+            continue
+        if isinstance(e, ast.Starred):
+            return False
+        if isinstance(e, ast.Constant) and isinstance(e.value, str):
+            if e.value == "-C":
+                c_at.append(i)
+            elif e.value.startswith("-C") or e.value.startswith(("--git-dir", "--work-tree")):
+                return False
+            elif sub_at is None and not e.value.startswith("-"):
+                sub_at = i
+            elif sub_at is None and (
+                    e.value in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env")
+                    or e.value.startswith(("--exec-path=", "--namespace=", "--super-prefix=",
+                                           "--config-env="))):
+                # the attached forms redirect git as the detached ones do: --exec-path=<dir>
+                # makes git run <dir>/git-<subcommand>, code of the operator's choosing
+                return False
+        elif sub_at is None:
+            return False
+        elif isinstance(e, ast.JoinedStr):
+            if e.values and isinstance(e.values[0], ast.Constant) \
+                    and isinstance(e.values[0].value, str) \
+                    and e.values[0].value.startswith(("-C", "--git-dir", "--work-tree")):
+                return False
+        elif not isinstance(e, ast.Name):
+            return False
+    return (len(c_at) == 1 and c_at[0] + 1 < len(elts)
+            and _is_parent_arg(elts[c_at[0] + 1])
+            and sub_at is not None and c_at[0] + 1 < sub_at)
 
 
 def selftest():
@@ -2863,6 +4629,32 @@ def selftest():
         check(os.path.isfile(os.path.join(repo, ".git", "info", "attributes"))
               and ATTRIBUTES in open(os.path.join(repo, ".git", "info", "attributes")).read(),
               "E attempt repo pins .git/info/attributes")
+        # E8 the engine's droppings list is engine-owned (M2-F9): the attempt's
+        # compiled/ (ro-bound into the worker jail), never the clone's
+        # .git/info/exclude, which a writable clone makes the worker's to write
+        excl_e = os.path.join(adir, "compiled", "exclude")
+        repo_e = os.path.join(repo, ".git", "info", "exclude")
+        check(os.path.isfile(excl_e) and "__pycache__/" in open(excl_e).read(),
+              "E8 the droppings list is the engine's own file under compiled/")
+        check(not os.path.isfile(repo_e) or "__pycache__/" not in open(repo_e).read(),
+              "E8 and the clone's .git/info/exclude carries none of it")
+        # E8b the room-safe seal twin stages what the ENGINE's list says: a worker
+        # that appends a pattern to its own exclude does not make its work
+        # invisible (the real SEAL_SCRIPT's arms are first-level's)
+        rd_rt, _p_rt, _ = _world(home, "w2excl", {"src/a.py": "v=1\n"})
+        a_rt = build_attempt(rd_rt, "w", ["src/**"], "integration/R", "e8excl", None, None, [])
+        with open(os.path.join(a_rt, "repo", ".git", "info", "exclude"), "a") as f:
+            f.write("*.secret\n")
+        with open(os.path.join(a_rt, "repo", "src", "leak.secret"), "w") as f:
+            f.write("LEAK-8891\n")
+        with contextlib_redirect():
+            b_rt = _seal_room(a_rt)
+        subprocess.run(["git", "-C", parent_of(a_rt), "fetch", "-q", "-f", b_rt,
+                        "HEAD:refs/attempts/e8excl"], check=True, env=engine_env())
+        names_rt = egit(parent_of(a_rt), "ls-tree", "-r", "--name-only",
+                        "refs/attempts/e8excl").split()
+        check("src/leak.secret" in names_rt,
+              f"E8b a worker's exclude pattern hides none of its work: {names_rt}")
         check(egit(repo, "rev-list", "--count", "HEAD").strip() == "1",
               "E attempt repo is a 1-commit rootless repo")
         check(sorted(json.load(open(os.path.join(adir, "hidden.json")))) ==
@@ -2932,6 +4724,39 @@ def selftest():
         check(scrub_credential("hex " + _hexe.hexlify(credx.encode()).decode(), credx)
               .startswith("hex [credential-masked]"),
               "E3 the hex of the key is masked too")
+        check(scrub_credential("uhex " + _hexe.hexlify(credx.encode()).decode().upper(), credx)
+              .startswith("uhex [credential-masked]"),
+              "E3 uppercase hex of the key is masked too (M2-F29)")
+        # E3b the collector masks _seat_broker_token(attempt) beside
+        # OPERATOR_CREDENTIAL (both, whichever exist; plain and encoded; M2-F20)
+        _old_e3b = {k: os.environ.get(k) for k in ("OPERATOR_CREDENTIAL",
+                                                   "OPERATOR_BROKER_SEAT_KEY")}
+        try:
+            os.environ["OPERATOR_CREDENTIAL"] = credx
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "e3b-seat-hmac-key"
+            _tok = _seat_broker_token(a)
+            check(_tok and _tok.startswith("op-seat:"), f"E3b seat token minted: {_tok!r}")
+            _b64t = _b64e.b64encode(_tok.encode()).decode()
+            _hext = _hexe.hexlify(_tok.encode()).decode()
+            _both = _scrub_collected_body(f"k={credx} t={_tok} b={_b64t} h={_hext}", a)
+            check(credx not in _both and _tok not in _both and _b64t not in _both
+                  and _hext not in _both and _both.count("[credential-masked]") == 4,
+                  f"E3b both credential and seat token (plain/b64/hex) masked: {_both!r}")
+            os.environ.pop("OPERATOR_CREDENTIAL", None)
+            _tok_only = _scrub_collected_body(f"only {_tok} here", a)
+            check(_tok_only == "only [credential-masked] here",
+                  f"E3b seat token masked with OPERATOR_CREDENTIAL unset: {_tok_only!r}")
+            os.environ["OPERATOR_CREDENTIAL"] = credx
+            os.environ.pop("OPERATOR_BROKER_SEAT_KEY", None)
+            _cred_only = _scrub_collected_body(f"only {credx} here", a)
+            check(_cred_only == "only [credential-masked] here",
+                  f"E3b credential masked with seat key unset: {_cred_only!r}")
+        finally:
+            for _k3, _v3 in _old_e3b.items():
+                if _v3 is None:
+                    os.environ.pop(_k3, None)
+                else:
+                    os.environ[_k3] = _v3
         try:
             build_attempt(rd, "w", ["../evil/**"], "integration/R", "e3", None, None, [])
             check(False, "E a traversing grant refuses")
@@ -3068,8 +4893,337 @@ def selftest():
                   f"and stated: {be9[-200:]!r}")
             check(DATA_CLAUSE in be9,
                   "C1a the DATA LAW rides the fenced brief too")
+            # E9b the channel takes <task>.md, that whole name and no other: a
+            # file whose name merely began with the task's (r1.other.md) rode the
+            # brief before the M3 review's N14
+            with open(os.path.join(evd, "r1.other.md"), "w") as f:
+                f.write("PREFIX-EVIDENCE-8e2 not this task's file\n")
+            with contextlib_redirect():
+                brief_e9b = compose_brief(adir_e9)
+            be9b = open(brief_e9b, encoding="utf-8").read()
+            check("PREFIX-EVIDENCE-8e2" not in be9b and "r1.other.md" not in be9b
+                  and "EVIDENCE-BODY-3d7" in be9b,
+                  f"E9b only <task>.md rides the brief: {be9b[-200:]!r}")
         finally:
             shutil.rmtree(adir_e9, ignore_errors=True)
+        # S-env a seat's environments (docs/charter.md): the grants ride the
+        # attempt's meta, every jail shape gets the socket and its client, the
+        # brief says where the door is, and a seat without grants gets none of it
+        prog_se = _program(home, "p-env", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                           '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                           'env = ["tests"]\n')
+        with open(os.path.join(prog_se, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "c" * 64
+                    + '"\nruntime = "docker"\nuser = "1000:1000"\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                    '  wall = 300\n')
+        rd_se, _parent_se, _ = _world(home, "w-env", {"src/a.py": "v=1\n"})
+        adir_se = build_attempt(rd_se, "w", ["src/**"], "integration/R", "se-1", "r1", prog_se, ["w"])
+        etc_se = generated_etc(tempfile.mkdtemp(prefix="spawn-etc."))
+        try:
+            check(meta_load(adir_se).get("env") == ["tests"],
+                  "S-env the seat's environments ride the attempt's meta")
+            try:
+                jail_binds_for(adir_se, etc_se)
+                check(False, "S-env a jail was built without its door")
+            except Refused as e:
+                check("environment door isn't up" in str(e), f"S-env no door up, no jail: {e}")
+            door_se = env_door(adir_se, meta_load(adir_se))
+            sock_se = open(os.path.join(adir_se, "envd", "sock"), encoding="utf-8").read().strip()
+            check(door_se is not None and os.path.exists(sock_se)
+                  and os.path.isdir(os.path.join(adir_se, "envd", "work"))
+                  and len(sock_se.encode()) < 100,
+                  "S-env the door starts for a seat with grants, on a short path")
+            flat_se = jail_binds_for(adir_se, etc_se)
+            check(flat_se.count("/w/envwork") == 1 and flat_se.count("/op-envd.sock") == 1
+                  and "/engine/op-env.py" in flat_se and sock_se in flat_se,
+                  f"S-env every jail shape carries the socket and its client: {flat_se[-12:]}")
+            wav_se = worker_argv(adir_se, ["true"], etc_se)
+            check("OPERATOR_ENV_SOCKET" in wav_se and "/op-envd.sock" in wav_se,
+                  "S-env the worker's jail names the socket in its env")
+            with contextlib_redirect():
+                brief_se = compose_brief(adir_se)
+            bse = open(brief_se, encoding="utf-8").read()
+            check("op-env.py --env" in bse and "`tests`" in bse and "/w/envwork" in bse,
+                  f"S-env the brief says where the door is: {bse[-200:]!r}")
+            door_se.close()
+            check(not os.path.exists(sock_se), "S-env the door's socket goes with the turn")
+            # S-env the budget (review F15): env_minutes is per turn. Each door
+            # starts with it whole; with no env_minutes the door opens unbounded,
+            # as the team says; and a team that can't be read refuses the door
+            check(door_se.budget_secs is None, "S-env no env_minutes: the door opens unbounded, as the team says")
+            with open(os.path.join(prog_se, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                        'adapter = "stub"\nwrite = ["src/**"]\nenv = ["tests"]\n[seat.w.budget]\n'
+                        'env_minutes = 1.5\n')
+            door_b1 = env_door(adir_se, meta_load(adir_se))
+            door_b1.used = 80.0                      # a turn's spend
+            door_b1.close()
+            door_b2 = env_door(adir_se, meta_load(adir_se))
+            check(door_b1.budget_secs == 90.0 and door_b2.budget_secs == 90.0 and door_b2.used == 0.0,
+                  f"S-env env_minutes reaches the door as seconds, per turn: each door starts whole "
+                  f"({door_b1.budget_secs}, {door_b2.budget_secs}, used={door_b2.used})")
+            door_b2.close()
+            real_load_team = load_team
+            globals()["load_team"] = lambda _prog: (_ for _ in ()).throw(Void("the team won't load"))
+            try:
+                try:
+                    stray = env_door(adir_se, meta_load(adir_se))
+                    stray.close()
+                    check(False, "S-env a team that can't be read opened an unbounded door")
+                except Refused as e:
+                    check("budget can't be read" in str(e) and not os.path.exists(sock_se),
+                          f"S-env a team that can't be read refuses the door, never unbounded: {e}")
+            finally:
+                globals()["load_team"] = real_load_team
+        finally:
+            shutil.rmtree(adir_se, ignore_errors=True)
+        # S-net a seat's reach (docs/charter.md): the grant rides the meta, the
+        # charter bounds it, the policy lands under the attempt, and the jail
+        # side is the socket, the relay leg and the proxy variables. The seat's
+        # adapter proves the network class: that is half of what egress_plan
+        # holds where the jail is built (M2-F18), so the fixture must hold it
+        sn_fixture = os.path.join(base, "net-fixture-adapters")
+        os.makedirs(sn_fixture, exist_ok=True)
+        with open(os.path.join(sn_fixture, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "network"]\n'
+                    'argv = ["true"]\n')
+        old_sn_adapters = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = sn_fixture
+        prog_sn = _program(home, "p-net", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                           '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                           'network = ["api.example.org"]\n[seat.x]\nrole = "roles/w.md"\n'
+                           'adapter = "stub"\nnetwork = ["api.example.org"]\n')
+        with open(os.path.join(prog_sn, "charter.toml"), "w") as f:
+            # the dev profile carries the declared rule, so net.allow can declare
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n'
+                    'allow = ["api.example.org"]\ndeny = ["bad.example.org"]\ndeclared_max = 3\n'
+                    'declared_ttl = 600\npins = ["api.example.org=192.0.2.10:8443"]\n')
+        rd_sn, _parent_sn, _ = _world(home, "w-net", {"src/a.py": "v=1\n"})
+        adir_sn = build_attempt(rd_sn, "w", ["src/**"], "integration/R", "sn-1", "r1", prog_sn, ["w"])
+        old_sn_log = os.environ.get("CALL_LOG_FILE")
+        os.environ["CALL_LOG_FILE"] = os.path.join(prog_sn, "runs", "call-log.tsv")
+        try:
+            check(meta_load(adir_sn).get("network") == ["api.example.org"],
+                  "S-net the seat's network grant rides the attempt's meta")
+            check(egress_plan(a, meta_load(a)) is None, "S-net no grant, no egress files")
+            pol_p, log_p = egress_plan(adir_sn, meta_load(adir_sn))
+            pol_t = open(pol_p, encoding="ascii").read()
+            check(pol_t.splitlines() == ["# the boundary: the charter's reach, narrowed to this seat",
+                                         "!bad.example.org", "!.bad.example.org", "api.example.org",
+                                         "pin api.example.org 192.0.2.10 8443"]
+                  and log_p == os.path.join(adir_sn, "egress", "egress.log"),
+                  f"S-net the policy under the attempt is the charter's reach, narrowed: {pol_t!r}")
+            # a live declaration rides its own seat's policy, with its expiry,
+            # and no other seat's (docs/charter.md, the declared rule)
+            import reach as reach_mod
+            # declared through the verb, so each is a row in the call log: the
+            # record the policy reads back (review F14)
+            until_d = reach_mod.allow(prog_sn, "w", "declared.example.net", by="op")["until"]
+            reach_mod.allow(prog_sn, "x", "other.example.net", by="op")
+            pol_d, _ = egress_plan(adir_sn, meta_load(adir_sn))
+            with open(pol_d, encoding="ascii") as f:
+                pol_d_t = f.read().splitlines()
+            check(f"declared.example.net until {until_d}" in pol_d_t
+                  and not any("other.example.net" in ln for ln in pol_d_t)
+                  and pol_d_t.index(f"declared.example.net until {until_d}") == 4,
+                  f"S-net a live declaration rides its own seat's policy with its expiry: {pol_d_t}")
+            proc_n, sock_n, room_n = egress_start(pol_p, log_p)
+            check(sock_n is not None and os.path.exists(sock_n) and len(sock_n.encode()) < 100,
+                  "S-net the proxy binds on a short path")
+            b_n = egress_binds(sock_n)
+            check(b_n[:4] == ["--bind", sock_n, "/egress.sock", "--ro-bind"]
+                  and b_n[5] == "/engine/egress-proxy.py",
+                  f"S-net the jail binds the socket and the relay leg: {b_n}")
+            e_n = dict(egress_env())
+            check(e_n["HTTPS_PROXY"] == "http://127.0.0.1:3129" and e_n["http_proxy"] == e_n["HTTP_PROXY"]
+                  and e_n["NO_PROXY"] == "127.0.0.1,localhost" and len(e_n) == 6,
+                  f"S-net the proxy variables aim every CLI at the in-jail face: {e_n}")
+            w_n = egress_wrapper("/w/compiled/run-with-relay.sh")
+            check("relay /egress.sock --port 3129" in w_n and "never answered on 3129" in w_n
+                  and w_n.rstrip().endswith('exec /bin/sh /w/compiled/run-with-relay.sh "$@"'),
+                  "S-net the wrapper relays, waits, then runs the next launcher")
+            # the proxy answers for its policy: an uncovered host is refused and logged
+            import socket as _sock
+            s_c = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+            s_c.settimeout(10)
+            s_c.connect(sock_n)
+            s_c.sendall(b"CONNECT bad.example.org:443 HTTP/1.1\r\nHost: bad.example.org:443\r\n\r\n")
+            head_c = s_c.recv(200)
+            s_c.close()
+            check(b" 403" in head_c, f"S-net the running proxy refuses a denied host: {head_c[:60]!r}")
+            log_t = ""
+            for _ in range(40):   # the proxy writes its row from the connection's own thread
+                log_t = open(log_p, encoding="ascii").read() if os.path.exists(log_p) else ""
+                if "bad.example.org" in log_t:
+                    break
+                time.sleep(0.05)
+            check("refused bad.example.org" in log_t.replace("\t", " ").replace("  ", " "),
+                  f"S-net one log row per connection, the refusal named: {log_t!r}")
+            egress_stop(proc_n, room_n)
+            check(not os.path.exists(room_n), "S-net the proxy's room goes with the turn")
+            # S-net2 today's grant and the adapter's class (M2-F18), clone_for's
+            # law line for line: attempt.json opens nothing by itself
+            sn_adapters = os.path.join(base, "net-adapters")
+            os.makedirs(sn_adapters, exist_ok=True)
+            for nm_n, classes_n in (("nproven", ["write", "network"]), ("nplain", ["write"])):
+                with open(os.path.join(sn_adapters, nm_n + ".toml"), "w") as f:
+                    f.write(f'schema = 2\nname = "{nm_n}"\ntested_classes = {classes_n}\n'
+                            'argv = ["true"]\n')
+            keep_net = os.environ.get("OPERATOR_ADAPTERS")
+            os.environ["OPERATOR_ADAPTERS"] = sn_adapters
+            try:
+                def net_prog(tag, adapter_n, network_line):
+                    return _program(home, "p-" + tag, team_body=
+                                    'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                                    'role = "roles/w.md"\n'
+                                    f'adapter = "{adapter_n}"\nwrite = ["src/**"]\n'
+                                    + network_line)
+                p_none = net_prog("net-none", "nproven", "")   # today: no grant
+                p_narrow = net_prog("net-narrow", "nproven",
+                                    'network = ["only.example.org"]\n')
+                p_plain = net_prog("net-plain", "nplain",
+                                   'network = ["api.example.org"]\n')
+                for p_n in (p_none, p_narrow, p_plain):
+                    with open(os.path.join(p_n, "charter.toml"), "w") as f:
+                        f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n'
+                                'allow = ["api.example.org", "only.example.org"]\n')
+                rd_none, _p_none, _ = _world(home, "w-net-none", {"src/a.py": "v=1\n"})
+                rd_narrow, _p_nar, _ = _world(home, "w-net-narrow", {"src/a.py": "v=1\n"})
+                rd_plain, _p_pl, _ = _world(home, "w-net-plain", {"src/a.py": "v=1\n"})
+                # (a) the attempt says network, today's team file does not
+                a_none = build_attempt(rd_none, "w", ["src/**"], "integration/R", "sn-a",
+                                       "r1", p_none, ["w"])
+                m_none = meta_load(a_none)
+                with open(os.path.join(a_none, "attempt.json"), "w") as f:
+                    json.dump({**m_none, "network": ["api.example.org"]}, f)
+                a_none_m = meta_load(a_none)
+                check(a_none_m.get("network") == ["api.example.org"] and
+                      egress_plan(a_none, a_none_m) is None,
+                      "S-net2 an attempt whose team dropped the grant gets no egress files")
+                check(not any(x in jail_binds_for(a_none, etc_se) for x in
+                              ("/egress.sock", "/engine/egress-proxy.py")),
+                      "S-net2 and no egress socket in the jail's binds")
+                # (b) today's grant, an adapter that has not earned the class
+                a_plain = build_attempt(rd_plain, "w", ["src/**"], "integration/R", "sn-b",
+                                        "r1", p_plain, ["w"])
+                check(meta_load(a_plain).get("network") == ["api.example.org"] and
+                      egress_plan(a_plain, meta_load(a_plain)) is None,
+                      "S-net2 an adapter whose manifest lacks network gets no egress files")
+                # (c) both hold: the files are built, and the policy is today's
+                a_narrow = build_attempt(rd_narrow, "w", ["src/**"], "integration/R", "sn-c",
+                                         "r1", p_narrow, ["w"])
+                pol_narrow, _ = egress_plan(a_narrow, meta_load(a_narrow))
+                lines_narrow = open(pol_narrow, encoding="ascii").read().splitlines()
+                check(any(ln == "only.example.org" for ln in lines_narrow)
+                      and not any("api.example.org" == ln for ln in lines_narrow),
+                      f"S-net2 today's grant holds and the policy is its lines: {lines_narrow}")
+                # (d) today's grant narrower than the attempt's copy: today's only
+                a_narrow_m = meta_load(a_narrow)
+                with open(os.path.join(a_narrow, "attempt.json"), "w") as f:
+                    json.dump({**a_narrow_m, "network": ["api.example.org",
+                                                         "only.example.org"]}, f)
+                pol_today, _ = egress_plan(a_narrow, meta_load(a_narrow))
+                lines_today = open(pol_today, encoding="ascii").read().splitlines()
+                check(any(ln == "only.example.org" for ln in lines_today)
+                      and not any(ln == "api.example.org" for ln in lines_today),
+                      f"S-net2 a copy wider than today's team is ignored: {lines_today}")
+                # a meta with no program gets none either
+                check(egress_plan(a_narrow, {**meta_load(a_narrow), "prog": None}) is None,
+                      "S-net2 an attempt with no program gets no egress files")
+                # M2-F24: cmd_adapter runs a jail with no egress (never TypeError)
+                # when egress_plan returns None, and egress_plan raises Refused
+                # (never None) when today's charter or team is broken or expired
+                real_sup = globals()["supervise"]
+                seen_argv = []
+
+                def _stub_sup(full, *_a, **_kw):
+                    seen_argv.append(list(full))
+                    return dict(rc=0, cost=None, session=None)
+
+                keep_brk = os.environ.get("OPERATOR_BROKER")
+                os.environ.pop("OPERATOR_BROKER", None)
+                globals()["supervise"] = _stub_sup
+                try:
+                    with contextlib_redirect():
+                        rc_none = cmd_adapter(a_none, 30)
+                        rc_plain = cmd_adapter(a_plain, 30)
+                    check(rc_none == 0 and rc_plain == 0 and len(seen_argv) == 2
+                          and not any(x == "/egress.sock" or x == "HTTPS_PROXY"
+                                      for av in seen_argv for x in av),
+                          f"S-net2 cmd_adapter builds a networkless jail when egress_plan "
+                          f"returns None: rc=({rc_none},{rc_plain})")
+                finally:
+                    globals()["supervise"] = real_sup
+                    if keep_brk is not None:
+                        os.environ["OPERATOR_BROKER"] = keep_brk
+                with open(os.path.join(p_narrow, "charter.toml"), "rb") as f:
+                    ch_keep = f.read()
+                try:
+                    with open(os.path.join(p_narrow, "charter.toml"), "w") as f:
+                        f.write('schema = 1\nname = "st"\n\n[standing]\n'
+                                'not_after = "2020-01-01T00:00:00Z"\n\n[reach]\nprofile = "dev"\n')
+                    try:
+                        egress_plan(a_narrow, meta_load(a_narrow))
+                        exp_err = None
+                    except Refused as e:
+                        exp_err = str(e)
+                    check(exp_err is not None and "not_after has passed" in exp_err,
+                          f"S-net2 an expired charter refuses at egress_plan: {exp_err!r}")
+                finally:
+                    with open(os.path.join(p_narrow, "charter.toml"), "wb") as f:
+                        f.write(ch_keep)
+                with open(os.path.join(p_narrow, "team.toml"), "rb") as f:
+                    tm_keep = f.read()
+                try:
+                    with open(os.path.join(p_narrow, "team.toml"), "w") as f:
+                        f.write("not valid = [\n")
+                    try:
+                        egress_plan(a_narrow, meta_load(a_narrow))
+                        bad_err = None
+                    except Refused as e:
+                        bad_err = str(e)
+                    check(bad_err is not None and "doesn't parse" in bad_err,
+                          f"S-net2 an unparseable team file refuses at egress_plan: {bad_err!r}")
+                    os.remove(os.path.join(p_narrow, "team.toml"))
+                    try:
+                        egress_plan(a_narrow, meta_load(a_narrow))
+                        void_err = None
+                    except Refused as e:
+                        void_err = str(e)
+                    check(void_err is not None and "can't be read from the ruled team" in void_err,
+                          f"S-net2 a missing team file refuses at egress_plan: {void_err!r}")
+                finally:
+                    with open(os.path.join(p_narrow, "team.toml"), "wb") as f:
+                        f.write(tm_keep)
+                for a_n in (a_none, a_plain, a_narrow):
+                    shutil.rmtree(a_n, ignore_errors=True)
+            finally:
+                if keep_net is None:
+                    os.environ.pop("OPERATOR_ADAPTERS", None)
+                else:
+                    os.environ["OPERATOR_ADAPTERS"] = keep_net
+        finally:
+            if old_sn_log is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = old_sn_log
+            if old_sn_adapters is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = old_sn_adapters
+            shutil.rmtree(adir_sn, ignore_errors=True)
+        prog_s0 = _program(home, "p-plain")
+        adir_s0 = build_attempt(rd_se, "w", ["src/**"], "integration/R", "s0-1", "r1", prog_s0, ["w"])
+        try:
+            flat_s0 = jail_binds_for(adir_s0, etc_se)
+            check(not any(x in flat_s0 for x in ("/w/envwork", "/op-envd.sock", "/engine/op-env.py"))
+                  and "OPERATOR_ENV_SOCKET" not in worker_argv(adir_s0, ["true"], etc_se)
+                  and env_door(adir_s0, meta_load(adir_s0)) is None,
+                  "S-env a seat without grants gets no socket, no client and no door")
+        finally:
+            shutil.rmtree(adir_s0, ignore_errors=True)
+            shutil.rmtree(os.path.dirname(etc_se), ignore_errors=True)
         # E8 a skill ROOT that is a symlink refuses at catalog and compose
         prog_l = _program(home, "p-skilllink", team_body='schema = 1\nname = "t"\n'
                           'max_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
@@ -3426,6 +5580,25 @@ def selftest():
         check(r.returncode == 0, f"H sign: {r.stderr[:120]}")
         verify(prog, "w", "w7")
         check(True, "H verify passes")
+        # H1b the documented signing flow (docs/quickstart.md; review F3): signed
+        # with CONTRACT_REPO exported and no pin, the closure names a base. A
+        # tick's environment holds neither; verify takes both from the run (its
+        # parent clone and run.json's base_commit) for its own duration and
+        # leaves the environment as it was. One law with the environment door
+        with open(os.path.join(rd, "run.json"), "w") as f:
+            json.dump({"base_commit": base_sha}, f)
+        os.environ["CONTRACT_REPO"] = parent
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                            "sign", prog, "--kind", "arm", "--key", k],
+                           capture_output=True, text=True, env=dict(os.environ))
+        os.environ.pop("CONTRACT_REPO", None)
+        check(r.returncode == 0, f"H an arm ruling signs over a base: {r.stderr[:120]}")
+        try:
+            verify(prog, "w", "w7")
+            check(os.environ.get("CONTRACT_REPO") is None and os.environ.get("CONTRACT_PIN") is None,
+                  "H1b verify takes the ruled base from the run, and the environment is as it was")
+        except (Refused, Void) as e:
+            check(False, f"H1b a ruling signed over a base verifies in a tick's environment: {e}")
         with open(os.path.join(prog, "contract.toml"), "rb") as f:
             original = f.read()
         with open(os.path.join(prog, "contract.toml"), "a") as f:
@@ -3545,6 +5718,25 @@ def selftest():
             check(planted == ["opencode.json"] and
                   f"{BROKER}/v1" in open(os.path.join(aw8, "repo", "opencode.json")).read(),
                   "H3 opencode's repo config lands with the broker baked in")
+            # a path outside the project is opencode's own question to a person,
+            # and a headless run rejects it (measured at the 1.19.5 pin: the
+            # read cell, "permission requested: external_directory (...);
+            # auto-rejecting"). Nobody sits inside the jail: the engine's binds
+            # are the law, so the config answers the question once
+            oc_doc = json.load(open(os.path.join(aw8, "repo", "opencode.json")))
+            check(oc_doc.get("permission", {}).get("external_directory") == "allow",
+                  "H3 opencode's config answers its external-directory question "
+                  "(the jail bounds a seat's reach; an unanswered ask parks the run)")
+            # ...and its question about a file named *.env: opencode asks a person
+            # for those by default (its own config reads "*.env" and "*.env.*" as
+            # "ask"), `run` has nobody to ask, rejects, and the rejection ends the
+            # session with no report (2026-12-11: two manager turns died on the
+            # engine's own /w/compiled/adapter.env). A seat reads the same bytes
+            # through its shell, so the ask guarded nothing.
+            check(oc_doc.get("permission", {}).get("read")
+                  == {"*.env": "allow", "*.env.*": "allow"},
+                  "H3 opencode's config answers its env-file question (an unanswered "
+                  "ask ends the turn with no report)")
             # claude's per-attempt settings: the audit hook, the sandbox
             # floor, and the seat's grants compiled to permission rules
             planted_cc = adapter_prepare(aw8, m_cc, BROKER)
@@ -3561,6 +5753,43 @@ def selftest():
             _, binds_cc = adapter_argv(aw8, m_cc, BROKER)
             check("audit-hook.py" in " ".join(binds_cc),
                   "H3 the hook's source binds ro under /engine")
+            # S-shell a seat's shell grant rides the attempt's meta, and is
+            # NOT compiled to a Bash rule: the CLI admits sandbox-safe commands
+            # without asking, so the engine's jail is the law (the cell proves it)
+            def shell_attempt(team_extra, n):
+                prog_sh = _program(home, f"p-shell-{n}", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                                   '[seat.w]\nrole = "roles/w.md"\nadapter = "claude-code"\n'
+                                   'write = ["src/**"]\n' + team_extra)
+                rd_sh, _, _ = _world(home, f"w-shell-{n}", {"src/a.py": "v=1\n"})
+                return build_attempt(rd_sh, "w", ["src/**"], "integration/R", "sh-1", "r1", prog_sh, ["w"])
+            adir_sh = shell_attempt('shell = ["echo", "git diff"]\n', 1)
+            try:
+                check(meta_load(adir_sh).get("shell") == ["echo", "git diff"],
+                      "S-shell the seat's shell grant rides the attempt's meta")
+                with contextlib_redirect():
+                    adapter_prepare(adir_sh, adapter_manifest("claude-code"), BROKER)
+                settings_sh = open(os.path.join(adir_sh, "compiled", "adapter-settings.json"),
+                                   encoding="utf-8").read()
+                allow_sh = json.loads(settings_sh)["permissions"]["allow"]
+                check(not any(a.startswith("Bash") for a in allow_sh),
+                      f"S-shell no Bash rule promises a prefix law the CLI does not keep: {allow_sh[-3:]}")
+                # S-shell (declarative, review F9) the key is a declaration: the
+                # adapter is given the same bytes for a prefix, for `*` and for
+                # no key at all. Nothing in the engine reads it after the attempt
+                # is built; what the CLI then runs is the no-grant twin of the
+                # shell-allowed cell's to measure
+                for shell_sh in (["*"], []):
+                    _dump_meta(adir_sh, {**meta_load(adir_sh), "shell": shell_sh})
+                    with contextlib_redirect():
+                        adapter_prepare(adir_sh, adapter_manifest("claude-code"), BROKER)
+                    check(open(os.path.join(adir_sh, "compiled", "adapter-settings.json"),
+                               encoding="utf-8").read() == settings_sh,
+                          f"S-shell the adapter is given the same settings with shell = {shell_sh!r}")
+            finally:
+                shutil.rmtree(adir_sh, ignore_errors=True)
+            adir_sh = shell_attempt("", 2)
+            check(meta_load(adir_sh).get("shell") == [], "S-shell no grant, nothing rides")
+            shutil.rmtree(adir_sh, ignore_errors=True)
             # C1(b)/(e): the fence hook rides PostToolUse, its source binds,
             # and the manifest states hooked -- while a hooked claim without
             # the planting (or a misspelled value) refuses
@@ -3616,23 +5845,819 @@ def selftest():
                 with open(os.path.join(prog, "team.toml"), "w") as f:
                     f.write(tk7)
                 shutil.rmtree(sk3, ignore_errors=True)
-            # F8: a repo that tracks the CLI's config file refuses the plant.
-            # (opencode.json itself sits in the engine's droppings exclude, so
-            # a repo can't track it -- the arm uses a config name that isn't
-            # excluded, which is the same refusal.)
+            # F8: a repo that tracks the CLI's config file refuses the plant --
+            # asked of the build's own listing, so a base commit that tracks the
+            # config is what refuses. (opencode.json is an instruction name: an
+            # attempt hides it unless a grant names it, so the arm's first config
+            # is a name nothing hides; the hidden twin is the other half of the
+            # old answer: a repo that ships its own opencode.json still turns on
+            # opencode.)
+            rd_tr, _, _ = _world(home, "w2tracks", {"src/a.py": "v=1\n", "settings.json": "{}\n",
+                                                    "opencode.json": '{"model": "theirs"}\n'})
+            aw_tr = build_attempt(rd_tr, "w", ["src/**"], "integration/R", "c8-tracked", "impl",
+                                  prog, ["w", "r"])
             m_tr = dict(m_oc, repo_config="settings.json",
                         repo_config_body='{"broker": "{BROKER_V1}"}')
-            with open(os.path.join(aw8, "repo", "settings.json"), "w") as f:
-                f.write("{}\n")
-            egit_ok(os.path.join(aw8, "repo"), "add", "settings.json")
             try:
-                adapter_prepare(aw8, m_tr, BROKER)
+                adapter_prepare(aw_tr, m_tr, BROKER)
                 check(False, "H3 a tracked config refuses the plant")
             except Refused as e:
                 check("tracks settings.json" in str(e), f"H3 names the conflict: {e}")
-            subprocess.run(["git", "-C", os.path.join(aw8, "repo"), "rm", "-q",
-                            "--cached", "settings.json"],
-                           capture_output=True, env=engine_env())
+            with open(os.path.join(aw_tr, "repo", "settings.json"), encoding="utf-8") as f:
+                kept_tr = f.read()
+            check(kept_tr == "{}\n",
+                  "H3 the refusal plants nothing over a tracked file: it is still the repo's")
+            check(not os.path.lexists(os.path.join(aw_tr, "repo", "opencode.json")) and
+                  adapter_prepare(aw_tr, m_oc, BROKER) == ["opencode.json"] and
+                  os.path.isfile(os.path.join(aw_tr, "repo", "opencode.json")),
+                  "H3 a tracked config the attempt hides is not the attempt's: the plant lands")
+            aw_tr2 = build_attempt(rd_tr, "w", ["src/**", "opencode.json"], "integration/R",
+                                   "c8-tracked2", "impl", prog, ["w", "r"])
+            try:
+                adapter_prepare(aw_tr2, m_oc, BROKER)
+                check(False, "H3 a tracked config the grant keeps visible refuses the plant")
+            except Refused as e:
+                check("tracks opencode.json" in str(e), f"H3 the visible twin refuses: {e}")
+            for a_ in (aw_tr, aw_tr2):
+                shutil.rmtree(a_, ignore_errors=True)
+            # the delivery invariant, measured in the room: after the build the
+            # engine asks an attempt's repository nothing. A plant that fires
+            # wherever git runs in that repository (the control) leaves no trace
+            # when adapter_prepare asks whether the config is tracked
+            cfg_p = os.path.join(aw8, "repo", ".git", "config")
+            with open(cfg_p, encoding="utf-8") as f:
+                cfg_keep = f.read()
+            fired = os.path.join(base, "fsmonitor.fired")
+            with open(cfg_p, "a", encoding="utf-8") as f:
+                f.write(f"\n[core]\n\tfsmonitor = sh -c 'touch {fired}'\n")
+            subprocess.run(["git", "-C", os.path.join(aw8, "repo"), "ls-files", "--",
+                            "opencode.json"], capture_output=True, env=engine_env())
+            check(os.path.isfile(fired),
+                  "H3 the control: git run in that repository on this host fires the plant")
+            if os.path.exists(fired):
+                os.unlink(fired)
+            with contextlib_redirect():
+                adapter_prepare(aw8, m_oc, BROKER)
+            check(not os.path.exists(fired),
+                  "H3 adapter_prepare runs no git in the attempt: the plant left no trace")
+            with open(cfg_p, "w", encoding="utf-8") as f:
+                f.write(cfg_keep)
+            aw_nv = build_attempt(rd_tr, "w", ["src/**"], "integration/R", "c8-nolisting",
+                                  "impl", prog, ["w", "r"])
+            os.unlink(os.path.join(aw_nv, "tracked.json"))
+            try:
+                with contextlib_redirect():
+                    adapter_prepare(aw_nv, m_oc, BROKER)
+                check(False, "H3 an attempt without its own listing is Void, never planted over")
+            except Void as e:
+                check("rebuild" in str(e), f"H3 the missing listing names its fix: {e}")
+            shutil.rmtree(aw_nv, ignore_errors=True)
+            shutil.rmtree(rd_tr, ignore_errors=True)
+            # G-git the delivery invariant's static half: engine git lives only
+            # where GIT_FUNCTIONS says, and after the build on the run's parent
+            # only (GIT_PARENT_FUNCTIONS), so no function that runs after a
+            # worker's turn asks git anything of an attempt. Its control: each
+            # forbidden shape is seen
+            with open(os.path.join(ROOT, "bin", "spawn.py"), encoding="utf-8") as f:
+                own_src = f.read()
+            stray = git_calls_outside(own_src, GIT_FUNCTIONS, GIT_PARENT_FUNCTIONS)
+            check(not stray, f"G-git engine git only where the law says: {stray[:4]}")
+            stray_all = seam_stray()
+            check(not stray_all,
+                  f"G-git5 every post-worker module runs git only where SEAM_MODULES says: {stray_all[:4]}")
+            # G-git6 item 9: the roster is a checked claim. Every module under bin/ and
+            # bin/lib/ is in SEAM_MODULES or in NO_GIT_MODULES, every key names a file,
+            # no allowed entry is stale, and the walk finds them on disk (never by import)
+            mods9 = scanned_modules()
+            check(len(mods9) >= ENGINE_GIT_MODULES_MIN,
+                  f"G-git6 the module walk reads bin/*.py and bin/lib/*.py: {len(mods9)}")
+            check(not roster_gaps(mods9),
+                  f"G-git6 every module is in one dict: {roster_gaps(mods9)}")
+            check(not roster_key_missing(),
+                  f"G-git6 every dict key names a file: {roster_key_missing()}")
+            seam_src9 = {}
+            for rel9 in SEAM_MODULES:
+                with open(os.path.join(ROOT, rel9), encoding="utf-8") as f9:
+                    seam_src9[rel9] = f9.read()
+            check(not roster_stale(seam_src9),
+                  f"G-git6 no allowed entry is stale: {roster_stale(seam_src9)[:4]}")
+            # controls: each of the four ways the checks can fail is seen once
+            check(roster_gaps(mods9 + ["bin/invented.py"]) == ["bin/invented.py"],
+                  "G-git6 a module in neither dict is named by the completeness check")
+            check(roster_stale({"bin/m9.py": "def fine():\n    pass\n"},
+                               {"bin/m9.py": (("fine",), (), ())}) == [("bin/m9.py", "fine")],
+                  "G-git6 a stale allowed entry is named")
+            check(roster_key_missing({"bin/invented.py": ((), (), ())}) == ["bin/invented.py"],
+                  "G-git6 a key with no file behind it is named")
+            # a no-git module is read with the empty list, so a leak in one is a finding,
+            # and the same leak in an allowed function of a SEAM module is not
+            leak9 = ("\nimport subprocess\ndef pack(attempt):\n"
+                     "    subprocess.run(['git', '-C', attempt, 'status'])\n")
+            nogit9 = next(rel for rel in scanned_modules() if rel not in SEAM_MODULES)
+            check([(r, fn) for r, fn, _ in seam_stray({nogit9: open(
+                      os.path.join(ROOT, nogit9), encoding="utf-8").read() + leak9})]
+                  == [(nogit9, "pack")],
+                  f"G-git6 a no-git module is scanned with the empty list: {nogit9}")
+            grown = ("import subprocess\ndef grown(repo):\n"
+                     "    subprocess.run(['git', '-C', repo, 'status'])\n")
+            check(git_calls_outside(grown, (), ()) == [("grown", 3)],
+                  "G-git6 a no-git module that grows a git call is a finding")
+            # G-git6 non-Python executables under bin/: the scan reads Python, so each
+            # named one is grepped here for a git command word
+            scripts9 = [rel for rel in NO_GIT_MODULES
+                        if rel.endswith(".sh") or rel in ("bin/approvals", "bin/lib/paths")]
+            pairs9 = []
+            for rel9 in scripts9:
+                with open(os.path.join(ROOT, rel9), encoding="utf-8") as f9:
+                    pairs9.append((rel9, f9.read()))
+            check(not script_git_words(pairs9),
+                  f"G-git6 no non-Python executable under bin/ names git: {script_git_words(pairs9)[:4]}")
+            check(script_git_words([("x.sh", "if x; then git status; fi\n")]) == [("x.sh", 1)],
+                  "G-git6 a script that grows a git word is seen")
+            # G-git5 control: a stray git call in any post-worker module (via sh,
+            # module-qualified egit_ok, raw subprocess, or inside a class method) is seen
+            other_mods = ("bin/census.py", "bin/compose-fence.py", "bin/ctl.py", "bin/memory.py",
+                          "bin/panel.py", "bin/review.py", "bin/run.py")
+            injected_srcs = {}
+            for m_rel in other_mods:
+                with open(os.path.join(ROOT, m_rel), encoding="utf-8") as f_m:
+                    base_m = f_m.read()
+                if m_rel == "bin/review.py":
+                    extra = "\ndef _leak(attempt):\n    sh(['git', '-C', attempt, 'status'])\n"
+                elif m_rel == "bin/panel.py":
+                    extra = ("\nclass _V:\n    def _leak(self, attempt):\n"
+                             "        spawn_mod.egit_ok(attempt, 'status')\n")
+                else:
+                    extra = ("\nimport subprocess\ndef _leak(attempt):\n"
+                             "    subprocess.run(['git', '-C', attempt, 'status'])\n")
+                injected_srcs[m_rel] = base_m + extra
+            seen_mods = [(r, fn) for r, fn, _ in seam_stray(injected_srcs)]
+            check(seen_mods == [(m_rel, "_leak") for m_rel in other_mods],
+                  f"G-git5 seam_stray catches a stray git road in every post-worker module: {seen_mods}")
+            probe_src = ("import subprocess\n"
+                         "def raw(repo):\n"
+                         "    subprocess.run(['git', '-C', repo, 'status'])\n"
+                         "def popped(repo):\n"
+                         "    subprocess.Popen(('git', '-C', repo), capture_output=True)\n"
+                         "def asked(repo):\n"
+                         "    egit_ok(repo, 'status')\n"
+                         "def listed(repo):\n"
+                         "    egit_bytes(repo, 'status')\n"
+                         "def other(repo):\n"
+                         "    subprocess.run(['tar', '-c', repo])\n"
+                         "def fine(repo):\n"
+                         "    subprocess.run(['git', '-C', repo])\n"
+                         "def gate(attempt, parent):\n"
+                         "    subprocess.run(['git', '-C', attempt, 'status'])\n"
+                         "    egit(attempt, 'status')\n")
+            seen = [n for n, _ in git_calls_outside(probe_src, {"fine", "gate"}, ("gate",))]
+            check(seen == ["raw", "popped", "asked", "listed", "gate", "gate"],
+                  f"G-git the scan sees each forbidden shape, and only those: {seen}")
+            check(not git_calls_outside(probe_src, {"fine", "gate", "raw", "popped", "asked",
+                                                    "listed", "other"}),
+                  "G-git a function the law allows, on any repository, is no finding")
+            # G-git2 the reviewer's six probes (M2-F10): every other road to git is
+            # seen or refused, not only a literal argv led by `git`
+            probes2 = ("import subprocess\n"
+                       "def via_tree_read(attempt):\n"
+                       "    _tree_read(os.path.join(attempt, 'repo'), 'status')\n"
+                       "def via_var_argv(repo, argv):\n"
+                       "    subprocess.run(argv)\n"
+                       "def via_abs_git(repo):\n"
+                       "    subprocess.run(['/usr/bin/git', '-C', repo, 'status'])\n"
+                       "def via_shell_git(repo):\n"
+                       "    subprocess.run(['/bin/sh', '-c', 'git -C ' + repo + ' status'])\n"
+                       "def via_aliased_parent(attempt, parent_of_):\n"
+                       "    parent = os.path.join(attempt, 'repo')\n"
+                       "    egit(parent, 'status')\n"
+                       "def control_direct(attempt):\n"
+                       "    subprocess.run(['git', '-C', attempt, 'status'])\n"
+                       "def wrapped_ok(parent):\n"
+                       "    check_tree(parent, 'a', 'b', ['src/**'])\n"
+                       "def shell_ok(parent):\n"
+                       "    subprocess.run(['/bin/sh', '-c', 'ls -l'])\n"
+                       "def launcher_ok(argv):\n"
+                       "    subprocess.Popen(argv)\n")
+            allowed2 = {"wrapped_ok", "shell_ok", "launcher_ok"}
+            seen2 = [n for n, _ in git_calls_outside(
+                probes2, allowed2, ("via_aliased_parent", "wrapped_ok", "shell_ok"))]
+            check(seen2 == ["via_tree_read", "via_var_argv", "via_abs_git", "via_shell_git",
+                            "via_aliased_parent", "via_aliased_parent", "control_direct"],
+                  f"G-git2 the reviewer's five probes report and the control does, an argv this "
+                  f"scan cannot read reports outside a launcher; a re-bound `parent` is named "
+                  f"twice, its binding and the call it misleads: {seen2}")
+            # the check's own shape in a parent-only function passes; a re-bound
+            # `parent` is the one road that stays a finding even when allowed
+            check([n for n, _ in git_calls_outside(
+                probes2, allowed2 | set(GIT_HELPERS)
+                | {"via_tree_read", "via_var_argv", "via_abs_git", "via_shell_git",
+                   "control_direct"},
+                ("via_aliased_parent", "wrapped_ok", "shell_ok"))]
+                == ["via_aliased_parent", "via_aliased_parent"],
+                  "G-git2 when the law allows the same functions, only the re-bound `parent` is "
+                  "a finding: the check's own shape (`_tree_read(parent, ...)`, "
+                  "`check_tree(parent, ...)`) passes in a parent-only function")
+            # G-git3 the seal's own git lines are a closed list (M2-F10): a subcommand
+            # added to SEAL_SCRIPT is a diff to SEAL_GIT_COMMANDS, never a free road
+            seal_cmds = seal_git_commands(SEAL_SCRIPT)
+            check(seal_cmds == SEAL_GIT_COMMANDS,
+                  f"G-git3 SEAL_SCRIPT runs exactly the subcommands the law names: "
+                  f"{seal_cmds} vs {SEAL_GIT_COMMANDS}")
+            added = SEAL_SCRIPT.replace("git read-tree", "git push --force read-tree")
+            check(tuple(sorted(set(seal_git_commands(added)) - set(SEAL_GIT_COMMANDS))) == ("push",),
+                  f"G-git3 and a line added there is seen: "
+                  f"{sorted(set(seal_git_commands(added)) - set(SEAL_GIT_COMMANDS))}")
+            # G-git4 the nine git-invocation shapes of verify 6 (M2-F25) and the
+            # seal script's trusted-function lookup
+            f25_cases = (
+                ("1_env_wrapper",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['env', 'git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("2_sh_combined_ec",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-ec', 'git status'])\n",
+                 set(), ()),
+                ("3_sh_env_var_prefix",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'GIT_PAGER=cat git status'])\n",
+                 set(), ()),
+                ("4_sh_env_cmd",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'env git status'])\n",
+                 set(), ()),
+                ("5_kwarg_args",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(args=['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("6_parent_fn_var_argv",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    argv = ['git', '-C', repo, 'status']\n    subprocess.run(argv)\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("7_parent_fn_double_C",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, '-C', repo, 'status'])\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("8_parent_fn_tuple_rebind",
+                 "def _import_gate(repo, parent):\n"
+                 "    parent, _ = (repo, 1)\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("9_aliased_subprocess_mod",
+                 "def f(repo):\n    import subprocess as _s\n"
+                 "    _s.run(['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                # the combined-flags match and the no-command-flag fallback refuse one call
+                # alike, so the fallback is the guard a row can isolate (SP-git-shell-noflag)
+                ("10_sh_no_flag",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', 'run.sh'])\n",
+                 set(), ()),
+                ("11_sh_keyword_if",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'if git -C /w/repo status; then true; fi'])\n",
+                 set(), ()),
+                ("12_sh_keyword_for",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'for x in a b do git status'])\n",
+                 set(), ()),
+                ("13_sh_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'sudo git -C /w/repo status'])\n",
+                 set(), ()),
+                ("14_sh_backtick",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', 'echo `git status`'])\n",
+                 set(), ()),
+                ("15_sh_env_split",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/bin/sh', '-c', \"env -S'git status'\"])\n",
+                 set(), ()),
+                ("16_wrapper_sudo",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['sudo', 'git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("17_interp_python3",
+                 "import subprocess\ndef f(repo):\n"
+                 "    subprocess.run(['/usr/bin/python3', '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
+                 set(), ()),
+                ("18_sys_exec_c",
+                 "import sys, subprocess\ndef f(repo):\n"
+                 "    subprocess.run([sys.executable, '-c', 'import subprocess; subprocess.run([\"git\"])'])\n",
+                 set(), ()),
+                ("19_parent_import_as",
+                 "def _import_gate(parent):\n"
+                 "    import x as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("20_parent_from_as",
+                 "def _import_gate(parent):\n"
+                 "    from m import y as parent\n    egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("21_parent_nested_def",
+                 "def _import_gate(parent):\n"
+                 "    def inner(parent):\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("22_parent_nested_lambda",
+                 "def _import_gate(parent):\n"
+                 "    fn = lambda parent: egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("23_parent_with_as",
+                 "def _import_gate(parent):\n"
+                 "    with open('/dev/null') as parent:\n        egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("24_parent_env_git_dir",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env={'GIT_DIR': repo})\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("25_parent_env_var",
+                 "import subprocess\ndef _import_gate(parent, e):\n"
+                 "    subprocess.run(['git', '-C', parent, 'status'], env=e)\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("26_launcher_execv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.execv('/usr/bin/git', ['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("27_launcher_spawnv_git",
+                 "import os\ndef supervise(repo):\n"
+                 "    os.spawnv(0, '/usr/bin/git', ['git', 'status'])\n",
+                 set(), ()),
+                ("28_asyncio_subprocess",
+                 "import asyncio\ndef f(repo):\n"
+                 "    asyncio.create_subprocess_exec('git', '-C', repo, 'status')\n",
+                 set(), ()),
+                ("29_pty_spawn",
+                 "import pty\ndef f(repo):\n"
+                 "    pty.spawn(['git', '-C', repo, 'status'])\n",
+                 set(), ()),
+                ("30_importlib_subprocess",
+                 "import importlib\ndef f(repo):\n"
+                 "    importlib.import_module('subprocess').run(['git', 'status'])\n",
+                 set(), ()),
+                ("31_dunder_import_os",
+                 "def f(repo):\n"
+                 "    __import__('os').system('git status')\n",
+                 set(), ()),
+                ("32_undeclared_git_wrapper",
+                 "def _import_gate(repo, parent):\n"
+                 "    wrap_git(['git', '-C', parent, 'status'])\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("33_undeclared_git_kwarg",
+                 "def fine(repo):\n"
+                 "    mod.wrap(argv=('/usr/bin/git', '-C', repo, 'status'))\n",
+                 {"fine"}, ()),
+                ("34_run_with_git_stray",
+                 "def _import_gate(attempt, parent):\n"
+                 "    run_with_git(['git', '-C', attempt, 'status'], env=engine_env())\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("35_module_main_guard",
+                 "import subprocess\nif __name__ == '__main__':\n"
+                 "    subprocess.run(['git', '-C', '/tmp/attempt/repo', 'status'])\n"
+                 "    sh(['git', '-C', '/tmp/attempt/repo', 'status'])\n"
+                 "    egit('/tmp/attempt/repo', 'status')\n",
+                 set(), ()),
+                ("36_class_body_call",
+                 "import subprocess\nclass V:\n"
+                 "    out = subprocess.run(['git', '-C', '/tmp/attempt/repo', 'status'])\n",
+                 set(), ()),
+                ("37_async_def",
+                 "import subprocess\nasync def afn(attempt):\n"
+                 "    subprocess.run(['git', '-C', attempt, 'status'])\n",
+                 set(), ()),
+                ("38_block_nested_def",
+                 "import subprocess\nif True:\n"
+                 "    def gfn(attempt):\n"
+                 "        subprocess.run(['git', '-C', attempt, 'status'])\n",
+                 set(), ()),
+                ("39_mod_sh",
+                 "def leak(attempt):\n"
+                 "    review_mod.sh(['/bin/sh', '-c', 'git status'])\n",
+                 set(), ()),
+                ("40_mod_git_helper",
+                 "def leak(attempt):\n"
+                 "    contract_mod.git(attempt, 'status')\n",
+                 set(), ()),
+                ("41_kwarg_argv",
+                 "def supervise(attempt):\n"
+                 "    sh(argv=['env', 'git', 'status'])\n",
+                 set(), ()),
+                ("42_kwarg_egit_repo",
+                 "def leak(attempt):\n"
+                 "    spawn_mod.egit(repo=attempt)\n",
+                 set(), ()),
+                ("43_parent_match_as",
+                 "def _import_gate(repo, parent):\n"
+                 "    match repo:\n        case parent:\n            egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("44_parent_match_mapping",
+                 "def _import_gate(d, parent):\n"
+                 "    match d:\n        case {'k': 1, **parent}:\n            egit(parent, 'status')\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("45_parent_binop_C",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    subprocess.run(['git', '-C', parent, '-C' + repo, 'status'], env=engine_env())\n",
+                 {"_import_gate"}, ("_import_gate",)),
+                ("46_parent_var_flag",
+                 "import subprocess\ndef _import_gate(repo, parent):\n"
+                 "    gd = f'--git-dir={repo}'\n"
+                 "    subprocess.run(['git', '-C', parent, gd, 'status'], env=engine_env())\n",
+                 {"_import_gate"}, ("_import_gate",)),
+            )
+            for tag_25, src_25, alw_25, po_25 in f25_cases:
+                got_25 = git_calls_outside(src_25, alw_25, po_25)
+                check(bool(got_25), f"G-git4 catches {tag_25}: {got_25}")
+            check(all(git_calls_outside(src_p, {"_import_gate"}, ("_import_gate",)) for src_p in (
+                "def _import_gate(xs, parent):\n    match xs:\n        case [a, *parent]:\n"
+                "            egit(parent, 'status')\n",
+                "import subprocess\ndef _import_gate(repo, parent):\n"
+                "    subprocess.run(['git', '-C', parent, 'status', '-C' + repo], env=engine_env())\n",
+                "import subprocess\ndef _import_gate(flag, repo, parent):\n"
+                "    subprocess.run(['git', '-C', parent, f'{flag}={repo}', 'status'], env=engine_env())\n",
+            )), "G-git4 catches MatchStar parent rebindings and unreadable expressions in _raw_on_parent")
+            # scanner-2 item 9, the ruling's section 4: the attached forms of git's
+            # redirecting flags are refused as the detached ones are
+            check(all(git_calls_outside(
+                f"import subprocess\ndef _import_gate(repo, parent):\n"
+                f"    subprocess.run(['git', '-C', parent, {flag!r}, 'status'], env=engine_env())\n",
+                {"_import_gate"}, ("_import_gate",))
+                for flag in ("--exec-path=/e", "--namespace=n", "--super-prefix=p",
+                             "--config-env=k=v"))
+                and not git_calls_outside(
+                    "import subprocess\ndef _import_gate(parent):\n"
+                    "    subprocess.run(['git', '-C', parent, 'status'], env=engine_env())\n",
+                    {"_import_gate"}, ("_import_gate",)),
+                "G-git4 refuses the attached forms of --exec-path, --namespace, "
+                "--super-prefix and --config-env in a parent-only function")
+            # scanner-2 item 3 (M2-F33 shape 2; M4, Q9_LIVE_SYS_EXEC_IC): the
+            # interpreter's own roads. A code-carrying option (-c, -m, -, a cluster
+            # with c or m) is a finding in every function, the suites' own excepted;
+            # options are read up to the script, and the skip is granted only when
+            # the script resolves to a file the scan reads
+            # one case per kind, so a row on any one branch of the option reader is
+            # visible: the option is followed by a script the scan reads, so the only
+            # finding the case can carry is the option itself (an unresolvable script
+            # would mask it)
+            py_roads = (
+                ("-c_alone", "    subprocess.run([sys.executable, '-c', 'bin/memory.py'])"),
+                ("-m_alone", "    subprocess.run([sys.executable, '-m', 'bin/memory.py'])"),
+                ("cluster_c", "    subprocess.run([sys.executable, '-Ic', 'bin/memory.py'])"),
+                ("cluster_c_long", "    subprocess.run([sys.executable, '-BSc', 'bin/memory.py'])"),
+                ("cluster_m", "    subprocess.run([sys.executable, '-Im', 'bin/memory.py'])"),
+                ("stdin", "    subprocess.run([sys.executable, '-', 'bin/memory.py'])"),
+                ("value_short", "    subprocess.run([sys.executable, '-W', 'bin/memory.py'])"),
+                ("value_long", "    subprocess.run([sys.executable, '--check-hash-based-pycs', 'bin/memory.py'])"),
+            )
+            for tag_py, stmt in py_roads:
+                check(git_calls_outside(f"import subprocess, sys\ndef f(repo):\n{stmt}\n",
+                                        {"f"}, (), here="bin/memory.py")
+                      and git_calls_outside(f"import subprocess, sys\ndef f(repo):\n{stmt}\n",
+                                            set(), (), here="bin/memory.py"),
+                      f"G-git4 refuses the interpreter road {tag_py} in every function, allowed or not")
+            check(all(not git_calls_outside(
+                f"import subprocess, sys\ndef selftest():\n{stmt}\n", (), (), here="bin/memory.py")
+                and not git_calls_outside(
+                    f"import subprocess, sys\ndef first_level():\n{stmt}\n", (), (),
+                    here="bin/memory.py")
+                for _tag, stmt in py_roads),
+                "G-git4 leaves -c/-m/stdin to the suites, which start throwaway code in rooms")
+            # the suites' own -c arms (their inline helpers) stay quiet; the machine
+            # above is what a non-suite pays
+            check(not git_calls_outside(
+                "import subprocess, sys\ndef selftest():\n"
+                "    subprocess.run([sys.executable, '-I', '-c', 'x'])\n", (), ())
+                and git_calls_outside(
+                    "import subprocess, sys\ndef f():\n"
+                    "    subprocess.run([sys.executable, '-I', '-c', 'x'])\n", (), ()),
+                "G-git4 grants the suites their own -c helpers and refuses them elsewhere")
+            # a cluster of valueless letters is not a road, and a value-taking letter in
+            # a cluster is: the two disagree by construction
+            check(not git_calls_outside(
+                "import sys\ndef f(repo):\n    subprocess.run([sys.executable, '-IB', 'bin/memory.py'])\n",
+                {"f"}, (), here="bin/memory.py")
+                and git_calls_outside(
+                    "import sys\ndef f(repo):\n    subprocess.run([sys.executable, '-IW', 'bin/memory.py'])\n",
+                    {"f"}, (), here="bin/memory.py"),
+                "G-git4 skips a valueless cluster and refuses a cluster with a value-taking letter")
+            py_scripts = (
+                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'memory.py')])",
+                "    subprocess.run([sys.executable, os.path.join(ROOT, 'bin', 'lib', 'jail.py'), 'a'])",
+                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'memory.py')])",
+                "    subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), 'memory.py')])",
+                "    subprocess.run([sys.executable, os.path.abspath(__file__), 'x'])",
+                "    subprocess.run([sys.executable, __file__, 'x'])",
+                "    subprocess.run([sys.executable, '-I', '-B', 'bin/memory.py'])",
+            )
+            check(all(not git_calls_outside(f"import os\ndef f(repo):\n{stmt}\n", {"f"}, (),
+                                            here="bin/memory.py")
+                      for stmt in py_scripts),
+                  "G-git4 grants the skip when the script resolves to a scanned file")
+            check(all(git_calls_outside(f"import sys\ndef f(repo):\n{stmt}\n", set(), ())
+                      for stmt in (
+                          "    subprocess.run([sys.executable, me, 'x'])",
+                          "    subprocess.run([sys.executable, os.path.join(os.getcwd(), 'x.py')])",
+                          "    subprocess.run([sys.executable, os.path.basename(__file__)])",
+                      ))
+                  and git_calls_outside(
+                      "import sys\ndef _import_gate(repo, parent):\n"
+                      "    subprocess.run([sys.executable, me])\n",
+                      {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 3)]
+                  and git_calls_outside(
+                      "import sys\ndef f(repo):\n    subprocess.run([sys.executable, me, 'x'])\n",
+                      {"f"}, (), here="bin/f.py")
+                  and git_calls_outside(
+                      "import sys\ndef f(repo):\n"
+                      "    subprocess.run([sys.executable, 'profiles/x.py'])\n",
+                      {"f"}, ())
+                  and git_calls_outside(
+                      "import sys, os\ndef f(repo):\n"
+                      "    subprocess.run([sys.executable, os.path.join(ROOT, 'docs', 'x.py')])\n",
+                      {"f"}, ()),
+                  "G-git4 refuses a script element it cannot resolve to a scanned file")
+            check(not git_calls_outside(
+                "import sys, os\ndef f(repo):\n"
+                "    subprocess.run([sys.executable, __file__, '-'])\n"
+                "    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'bin', 'memory.py'), '-'])\n",
+                {"f"}, (), here="bin/memory.py")
+                and git_calls_outside(
+                    "import sys\ndef f(repo):\n    subprocess.run([sys.executable, *argv])\n",
+                    {"f"}, ()) == [("f", 3)]
+                and not git_calls_outside(
+                    "import sys\ndef f(repo):\n"
+                    "    subprocess.run([sys.executable, '-I', 'bin/memory.py', *args, '-'])\n",
+                    {"f"}, ()),
+                "G-git4 reads what follows the script as the script's own and refuses a starred script")
+            check(all(git_calls_outside(
+                f"import sys\ndef f(repo):\n    subprocess.run([sys.executable, {star}])\n",
+                {"f"}, ()) == [("f", 3)]
+                for star in ("*argv", "'-I', *argv")),
+                "G-git4 refuses a starred script element before the script")
+            check(git_calls_outside(
+                "def leak(attempt):\n"
+                "    review_mod.sh(['git', '-C', attempt, 'status'])\n"
+                "    contract_mod.git(attempt, 'status')\n"
+                "    sh(argv=['git', '-C', attempt, 'status'])\n"
+                "    spawn_mod.egit(repo=attempt)\n"
+                "    derive_mod._git(attempt, 'status')\n", set(), ())
+                == [("leak", 2), ("leak", 3), ("leak", 4), ("leak", 5), ("leak", 6)]
+                and git_calls_outside(
+                    "def _import_gate(attempt, parent):\n"
+                    "    spawn_mod.egit(repo=attempt)\n",
+                    {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)]
+                and not git_calls_outside(
+                    "def _import_gate(parent):\n"
+                    "    spawn_mod.egit(repo=parent)\n",
+                    {"_import_gate"}, ("_import_gate",)),
+                "G-git4 reads module-qualified sh/helpers and keyword argv=/repo= forms")
+            check(git_calls_outside(
+                "import subprocess\nif __name__ == '__main__':\n"
+                "    subprocess.run(['git', '-C', '/tmp/a', 'status'])\n"
+                "    sh(['git', '-C', '/tmp/a', 'status'])\n"
+                "    egit('/tmp/a', 'status')\n", set(), ())
+                == [("<module>", 3), ("<module>", 4), ("<module>", 5)]
+                and git_calls_outside(
+                    "import subprocess\nclass Outer:\n    class Inner:\n"
+                    "        x = subprocess.run(['git', 'status'])\n", set(), ())
+                == [("<class Inner>", 4)]
+                and git_calls_outside(
+                    "import subprocess\ndef unlisted(r):\n    def fine():\n"
+                    "        subprocess.run(['git', '-C', r, 'status'])\n",
+                    {"fine"}, ()) == [("fine", 4)]
+                and not git_calls_outside(
+                    "import subprocess\ndef fine(r):\n    def inner():\n"
+                    "        subprocess.run(['git', '-C', r, 'status'])\n",
+                    {"fine"}, ())
+                and git_calls_outside(
+                    "def _import_gate(attempt, parent):\n    def sneak():\n"
+                    "        egit(attempt, 'status')\n",
+                    {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 3)],
+                "G-git4 reads module, class, async and nested scopes and binds nested nodes to allowed owners alone")
+            check(git_calls_outside(
+                "def fine(repo):\n"
+                "    wrap_git(['git', '-C', repo, 'status'])\n"
+                "    mod.wrap(args=('/usr/bin/git', 'status'))\n",
+                {"fine"}, ()) == [("fine:wrap_git", 2), ("fine:mod.wrap", 3)]
+                and not git_calls_outside(
+                    "def _import_gate(parent):\n"
+                    "    run_with_git(['git', '-C', parent, 'status'], env=engine_env())\n"
+                    "    jail.run_with_git(['git', '-C', parent, 'status'], env=engine_env())\n",
+                    {"_import_gate"}, ("_import_gate",))
+                and git_calls_outside(
+                    "def leak(repo):\n    jail.run_with_git(['git', '-C', repo, 'status'])\n",
+                    set(), ()) == [("leak", 2)],
+                "G-git4 names undeclared literal-git wrappers and keeps run_with_git readable")
+            check(all(git_calls_outside(src_b, set(), ()) for src_b in (
+                "import asyncio\ndef supervise(repo):\n    asyncio.create_subprocess_shell('git status')\n",
+                "import pty\ndef supervise(repo):\n    pty.spawn(['git', 'status'])\n",
+                "import pty\ndef f():\n    pty.spawn(['/bin/sh'])\n",
+                "def f():\n    import subprocess as _s\n    _s.run(['ls'])\n",
+                "import importlib\ndef supervise(repo):\n    importlib.import_module('os').system('git status')\n",
+                "def supervise(repo):\n    __import__('subprocess').run(['git', 'status'])\n",
+                "import importlib\ndef f(mod):\n    importlib.import_module(mod)\n",
+                # scanner-2 item 6 (M2-F33 shape 5): ctypes.libc is a road to a
+                # process no list names; an import, an alias, a from-import or a
+                # ctypes attribute call is a finding in every function, launchers
+                # included (the module-level import and the call are two)
+                "import ctypes\ndef f(repo):\n    ctypes.CDLL(None).system(b'git status')\n",
+                "import ctypes as c\ndef supervise(repo):\n    c.CDLL(None).system(b'git status')\n",
+                "from ctypes import CDLL\ndef f(repo):\n    CDLL(None).system(b'git status')\n",
+                "def f(repo):\n    ctypes.CDLL(None).system(b'git status')\n",
+            )) and not git_calls_outside(
+                "import importlib\ndef f():\n    importlib.import_module('json')\n", set(), ())
+                and not git_calls_outside(
+                    "import json\ndef f():\n    json.dumps({})\n", set(), ()),
+                "G-git4 catches asyncio/pty/dynamic-import/ctypes in launchers too and "
+                "allows benign importlib")
+            # scanner-2 item 6 (M2-F33 shape 5): ctypes.libc is a process road no list
+            # names; each shape is its own case, so each guard's row is killed by the
+            # case written for it (an import alone, a from-import alone, a call alone)
+            check(git_calls_outside("import ctypes\ndef f():\n    pass\n", set(), ())
+                  == [("<module>", 1)]
+                  and git_calls_outside("import ctypes as c\ndef f():\n    pass\n", set(), ())
+                  == [("<module>", 1)],
+                  "G-git4 refuses an import or alias of ctypes, launchers included")
+            check(git_calls_outside("from ctypes import CDLL\ndef f():\n    pass\n", set(), ())
+                  == [("<module>", 1)],
+                  "G-git4 refuses a from-import of ctypes, launchers included")
+            check(git_calls_outside(
+                "def f(repo):\n    ctypes.CDLL(None).system(b'git status')\n", set(), ())
+                  == [("f", 2)]
+                  and git_calls_outside(
+                      "import ctypes\ndef supervise(repo):\n"
+                      "    ctypes.CDLL(None).system(b'git status')\n", set(), ())
+                  == [("<module>", 1), ("supervise", 3)],
+                  "G-git4 refuses a ctypes attribute call in every function, a launcher included")
+            # scanner-2 item 8 (M2-F33 shape 5; M7): a launcher's exec family is
+            # exempt only for a path that names a program which is not git, a
+            # wrapper, an interpreter or a shell. Each shape below is a whole
+            # answer, so the launcher and the plain function disagree by
+            # construction: the exec family is the launcher's alone.
+            check([
+                git_calls_outside(
+                    "import os\ndef supervise(repo):\n"
+                    "    os.execvp('env', ['env', 'git', '-C', repo, 'status'])\n",
+                    set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise():\n    p = '/usr/bin/git'\n"
+                    "    os.execv(p, [p, 'status'])\n", set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise():\n"
+                    "    os.execv('python3', ['python3', '-c', 'import os; os.system(\"git\")'])\n",
+                    set(), ()),
+                git_calls_outside(
+                    "import os, sys\ndef supervise():\n"
+                    "    os.execv(sys.executable, [sys.executable, '-c', 'x'])\n", set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise(env):\n    os.execv(env['P'], ['x'])\n",
+                    set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise(repo):\n"
+                    "    os.execv('/bin/sh', ['sh', '-c', f'git -C {repo} status'])\n", set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise():\n    os.execv('/bin/sh', ['sh', 'x.sh'])\n",
+                    set(), ()),
+            ] == [[("supervise", 3)], [("supervise", 4)], [("supervise", 3)],
+                  [("supervise", 3)], [("supervise", 3)], [("supervise", 3)],
+                  [("supervise", 3)]],
+                  "G-git4 reads a launcher's exec path: a wrapper, a local git "
+                  "binding, an interpreter, sys.executable's code, an unreadable "
+                  "expression, a built shell string and a flagless shell")
+            check(all(not git_calls_outside(src, set(), ()) for src in (
+                "import os\ndef supervise():\n    os.execv('/bin/ls', ['ls'])\n",
+                "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n",
+                "import json, os\ndef supervise(m, argv):\n"
+                "    real = json.load(m).get('real')\n    os.execv(real, [real] + argv)\n",
+                "import os, sys\ndef supervise():\n"
+                "    os.execv(sys.executable, [sys.executable, '-I', "
+                "os.path.join(ROOT, 'bin', 'run.py'), 'x'])\n",
+                "import os\ndef supervise():\n    os.execv('/bin/sh', ['sh', '-c', 'ls'])\n",
+            )), "G-git4 keeps a launcher's unnamed program, a scanned interpreter "
+                "script and a shell naming no git quiet")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef supervise():\n    subprocess.run({argv!r})\n", set(), ())
+                for argv in (["python3", "-c", "x"], ["/bin/sh", "x.sh"]))
+                  and git_calls_outside(
+                      "import subprocess\ndef supervise(r):\n"
+                      "    subprocess.run(['/bin/sh', '-c', f'git -C {r} status'])\n", set(), ())
+                  and not git_calls_outside(
+                      "import subprocess\ndef supervise():\n"
+                      "    subprocess.run(['/bin/sh', '-c', 'ls'])\n", set(), ())
+                  and not git_calls_outside(
+                      "import subprocess\ndef scenario():\n"
+                      "    subprocess.run(['/bin/sh', 'x.sh'])\n", {"scenario"}, ()),
+                  "G-git4 reads a launcher's interpreter, flagless shell and built "
+                  "shell string as everywhere, while an allowed function keeps its "
+                  "flagless shell")
+            # the spawn family reads its path at arg 1, where exec* and posix_spawn*
+            # read arg 0: the git spawnv is a finding and the non-git one is quiet, so
+            # a scan that read arg 0 for every call sees an int in both and disagrees
+            # with one of them (SP-git-launcher-spawn-idx)
+            check(all(git_calls_outside(
+                f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
+                for stmt in (
+                    "os.execl('git', 'git', 'status')",
+                    "os.posix_spawn('git', ['git', 'status'], {})",
+                    "os.spawnv(0, '/usr/bin/git', ['git', 'status'])",
+                )) and not git_calls_outside(
+                    "import os\ndef supervise():\n"
+                    "    os.spawnv(0, '/bin/ls', ['ls'])\n", set(), ())
+                  and not git_calls_outside(
+                "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n", set(), ()),
+                "G-git4 launcher catches literal git exec/spawn/posix_spawn and keeps a "
+                "non-git spawnv quiet while allowing dynamic execv")
+            check(git_calls_outside(
+                "def _import_gate(parent):\n    xs = [egit(parent, 'status') for parent in ['/tmp']]\n",
+                {"_import_gate"}, ("_import_gate",)) == [("_import_gate", 2)],
+                "G-git4 comprehension binding parent reports line without AttributeError")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef _import_gate(repo, parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in (
+                    "{'GIT_WORK_TREE': repo}",
+                    "{'GIT_INDEX_FILE': repo}",
+                    "{'GIT_CONFIG_COUNT': '1'}",
+                    "{'GIT_CEILING_DIRECTORIES': repo}",
+                    "{**engine_env(), 'GIT_DIR': repo}",
+                ))
+                # a parent-only function refuses an unsafe env= on any call, not
+                # only one whose argv the scan reads as git (item 10's wider law
+                # catches the literal-git cases first; this one only the parent-only
+                # clause can): SP-git-parent-env still kills as the law lands
+                and git_calls_outside(
+                    "import subprocess\ndef _import_gate(parent):\n"
+                    "    subprocess.run(['cat', 'f'], env={'GIT_DIR': parent})\n",
+                    {"_import_gate"}, ("_import_gate",)),
+                "G-git4 refuses GIT_* and unpacked env= in parent-only functions")
+            check(all(not git_calls_outside(
+                f"import subprocess\ndef _import_gate(parent):\n"
+                f"    subprocess.run(['git', '-C', parent, 'status'], env={ev})\n",
+                {"_import_gate"}, ("_import_gate",))
+                for ev in ("engine_env()", "spawn_mod.git_env()", "{'LC_ALL': 'C'}")),
+                "G-git4 accepts engine_env(), module.git_env() and non-GIT_ literal dicts")
+            # scanner-2 item 10 (the seam scope decision, adopted from Claude): an
+            # unsafe env= or cwd= is refused in every function, the two suites
+            # excepted; the law reads each shape that reaches git (a git program, a
+            # shell naming git, a wrapper with git after it), never an unreadable argv
+            check(all(git_calls_outside(
+                f"import subprocess\ndef scenario(repo):\n"
+                f"    subprocess.run({argv!r}, {kw})\n",
+                {"scenario"}, ())
+                for argv, kw in (
+                    (["git", "-C", "r", "status"], "env=os.environ"),
+                    (["/bin/sh", "-c", "git status"], "env=os.environ"),
+                    (["env", "git", "status"], "env=os.environ"),
+                    (["git", "-C", "r", "status"], "cwd='/tmp'"),
+                ))
+                and all(not git_calls_outside(
+                    f"import subprocess\ndef selftest():\n"
+                    f"    subprocess.run({argv!r}, {kw})\n",
+                    {"selftest"}, ())
+                    for argv, kw in ((["git", "-C", "r", "status"], "env=os.environ"),
+                                     (["/bin/sh", "-c", "git status"], "cwd='/tmp'")))
+                and not git_calls_outside(
+                    "import subprocess\ndef scenario(repo):\n"
+                    "    subprocess.run(['git', '-C', repo, 'status'], env=engine_env())\n",
+                    {"scenario"}, ()),
+                "G-git4 refuses an unsafe env= or any cwd= on a git call in every "
+                "function but the suites")
+            check(all(_shell_runs_git(c) for c in (
+                "while git status; do sleep 1; done",
+                "for x in a b; do git status; done",
+                "eval 'git -C /w/repo status'",
+                "busybox git status",
+                "flock -w 5 /tmp/l git status",
+                "unshare -r git status",
+                "chroot /r git status",
+                "env -S 'git status'",
+                "env -C /w/repo git status",
+                # scanner-2 item 7 (M2-F33 shape 5): the shell reads a backslash
+                # before a word character and a quote inside a word as one word,
+                # then splits; the scan must undo them the same way, and must not
+                # turn a quoted non-command word into a command (the two disagree
+                # by construction)
+                "\\git -C /w/repo status",
+                "g\"i\"t -C /w/repo status",
+                "g'i't status",
+                "\\g\\i\\t status",
+            )) and not _shell_runs_git("echo 'git'")
+                and not _shell_runs_git("echo \\git"),
+                "G-git4 _shell_runs_git catches keywords, new wrappers, env flags "
+                "and quote-spliced words")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef f(repo):\n    subprocess.run({argv!r})\n", set(), ())
+                for argv in (
+                    ["busybox", "git", "status"],
+                    ["flock", "-w", "5", "git", "status"],
+                    ["perl", "-e", "system('git status')"],
+                    ["ruby", "-e", "system('git status')"],
+                    ["node", "-e", "require('child_process').execSync('git status')"],
+                    ["php", "-r", "system('git status');"],
+                    ["awk", 'BEGIN { system("git status") }'],
+                    ["python3", "run.py"],
+                )), "G-git4 catches widened wrappers and INTERPRETERS argv heads")
+            seal_probe = ("import subprocess\n"
+                          "def seal():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n"
+                          "def other():\n    subprocess.run(['/bin/sh', '-c', SEAL_SCRIPT])\n")
+            check([n for n, _ in git_calls_outside(seal_probe, set(), ())] == ["other"],
+                  "G-git4 SHELL_SCRIPTS_TRUSTED trusts SEAL_SCRIPT in seal() and nowhere else")
         finally:
             os.environ.pop("OPERATOR_CREDENTIAL", None)
         # H4 P18's skills law: skills ride the repo, never the home dir
@@ -4073,6 +7098,241 @@ def selftest():
             else:
                 os.environ["OPERATOR_HOME"] = old_home_q
 
+        # Q2 the CLI prefix meets the read law (M2-F19): OPERATOR_CLI_DIR binds
+        # whole at /opt/cli in every adapter jail, so it must refuse /, every
+        # system path or subtree, a home or anything above one, a credential or
+        # SSH directory, another user's home, any link on its path, a FIFO or
+        # socket inside it, and anything touching the engine's state, tree or
+        # program -- while a dedicated prefix (including one inside the user's
+        # own home, the CI runner's layout, and even while OPERATOR_CLI_DIR is
+        # itself an engine root) passes. Refusals fire before any jail is built
+        q2_root = tempfile.mkdtemp(prefix="spawn-cli.")
+        old_q2 = {_k: os.environ.get(_k) for _k in ("OPERATOR_HOME", "OPERATOR_CLI_DIR",
+                                                    "OPERATOR_ADAPTERS", "OPERATOR_BROKER",
+                                                    "OPERATOR_CREDENTIAL")}
+        try:
+            import socket as _sock_mod
+            import team as team_mod
+            q2_local = os.path.join(q2_root, "local")
+            os.makedirs(os.path.join(q2_local, "bin"))
+            q2_state = os.path.join(q2_local, "state", "operator")
+            os.makedirs(os.path.join(q2_state, "signers"))
+            os.environ["OPERATOR_HOME"] = q2_state
+            os.environ.pop("OPERATOR_CLI_DIR", None)
+            os.environ.pop("OPERATOR_BROKER", None)
+            os.environ["OPERATOR_CREDENTIAL"] = "fixture-key"
+            rdq2, _, _ = _world(q2_state, "q2-cli", {"src/a.py": "v=1\n"})
+            progq2 = _program(q2_state, "q2prog")
+            aq2 = build_attempt(rdq2, "w", ["src/**"], "integration/R",
+                                "q2-cli", "impl", progq2, ["w", "r"])
+            adpt_q2 = os.path.join(q2_root, "adapters")
+            os.makedirs(adpt_q2)
+            with open(os.path.join(adpt_q2, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'argv = ["true"]\n')
+            os.environ["OPERATOR_ADAPTERS"] = adpt_q2
+
+            q2_ded = os.path.join(q2_root, "dedicated")
+            os.makedirs(os.path.join(q2_ded, "bin"))
+            q2_nobin = os.path.join(q2_root, "nobin")
+            os.makedirs(q2_nobin)
+            q2_link = os.path.join(q2_root, "cli-link")
+            os.symlink(q2_ded, q2_link)
+            q2_parent = os.path.join(q2_root, "real-parent")
+            q2_sub = os.path.join(q2_parent, "cli")
+            os.makedirs(os.path.join(q2_sub, "bin"))
+            q2_plink = os.path.join(q2_root, "parent-link")
+            os.symlink(q2_parent, q2_plink)
+            q2_usr_link = os.path.join(q2_root, "usr-link")
+            os.symlink("/usr/local", q2_usr_link)
+            q2_fifo = os.path.join(q2_root, "with-fifo")
+            os.makedirs(os.path.join(q2_fifo, "bin"))
+            os.mkfifo(os.path.join(q2_fifo, "pipe"))
+            q2_sock = os.path.join(q2_root, "with-sock")
+            os.makedirs(os.path.join(q2_sock, "bin"))
+            _s1 = _sock_mod.socket(_sock_mod.AF_UNIX, _sock_mod.SOCK_STREAM)
+            _s1.bind(os.path.join(q2_sock, ".s.PGSQL.5432"))
+            _s1.close()
+            q2_sock2 = os.path.join(q2_root, "with-sock2")
+            os.makedirs(os.path.join(q2_sock2, "bin"))
+            _s2 = _sock_mod.socket(_sock_mod.AF_UNIX, _sock_mod.SOCK_STREAM)
+            _s2.bind(os.path.join(q2_sock2, "s.sock"))
+            _s2.close()
+
+            # (1) engine state, tree, program, and the engine-root self-exclusion
+            w_st = cli_prefix_refusal(q2_local, progq2)
+            check(w_st and "state" in w_st and "dedicated prefix" in w_st,
+                  f"Q2 prefix holding OPERATOR_HOME refuses naming state and fix: {w_st!r}")
+            check(cli_prefix_refusal(q2_state, progq2) and "state" in cli_prefix_refusal(q2_state, progq2),
+                  "Q2 OPERATOR_HOME itself refuses")
+            check(cli_prefix_refusal(ROOT, progq2) is not None, "Q2 engine ROOT refuses")
+            check(cli_prefix_refusal(progq2, progq2) is not None, "Q2 program dir refuses")
+            os.environ["OPERATOR_CLI_DIR"] = q2_ded
+            check(team_mod.crosses_engine(os.path.realpath(q2_ded)),
+                  "Q2 a dedicated OPERATOR_CLI_DIR is an engine root for a seat's read")
+            check(cli_prefix_refusal(q2_ded, progq2) is None,
+                  f"Q2 yet passes cli_prefix_refusal itself: {cli_prefix_refusal(q2_ded, progq2)!r}")
+            os.environ["OPERATOR_CLI_DIR"] = q2_state
+            check(cli_prefix_refusal(q2_state, progq2) is not None,
+                  "Q2 setting OPERATOR_CLI_DIR to OPERATOR_HOME still refuses")
+            os.environ.pop("OPERATOR_CLI_DIR", None)
+
+            # (2) system paths, subtrees, rooms, relative/unclean paths
+            for spath in ("/", "/usr", "/usr/local", "/etc", "/etc/ssl", "/var", "/bin",
+                          "/sbin", "/lib", "/boot", "/proc", "/sys", "/dev", "/run"):
+                w_sys = cli_prefix_refusal(spath, progq2, walk=False)
+                check(w_sys and "system path" in w_sys and "dedicated prefix" in w_sys,
+                      f"Q2 system path {spath} refuses: {w_sys!r}")
+            check(cli_prefix_refusal(q2_usr_link, progq2, walk=False)
+                  and "system path" in cli_prefix_refusal(q2_usr_link, progq2, walk=False),
+                  "Q2 symlink resolving to /usr/local refuses as system path")
+            check(cli_prefix_refusal("/tmp", progq2, walk=False) is not None,
+                  "Q2 room root /tmp refuses")
+            check(cli_prefix_refusal("relative/cli", progq2, walk=False) is not None
+                  and cli_prefix_refusal(q2_ded + "/", progq2, walk=False) is not None,
+                  "Q2 relative and unclean prefixes refuse")
+
+            # (3) homes, ancestors, credentials, other user's home, and CI runner layout
+            fake_users = os.path.join(q2_root, "users")
+            fake_home = os.path.join(fake_users, "alice")
+            other_home = os.path.join(fake_users, "bob")
+            runner_cli = os.path.join(fake_home, "work", "_temp", "cli")
+            os.makedirs(os.path.join(runner_cli, "bin"))
+            os.makedirs(os.path.join(other_home, "cli", "bin"))
+            fake_homes = [(os.getuid(), fake_home), (os.getuid() + 1, other_home)]
+            w_h = cli_prefix_refusal(fake_home, progq2, homes=fake_homes, walk=False)
+            check(w_h and "home directory" in w_h, f"Q2 $HOME refuses: {w_h!r}")
+            w_hp = cli_prefix_refusal(fake_users, progq2, homes=fake_homes, walk=False)
+            check(w_hp and "home directory" in w_hp, f"Q2 $HOME/.. refuses: {w_hp!r}")
+            w_ssh = cli_prefix_refusal(os.path.join(fake_home, ".ssh"), progq2,
+                                       homes=fake_homes, walk=False)
+            w_gh = cli_prefix_refusal(os.path.join(fake_home, ".config", "gh"), progq2,
+                                      homes=fake_homes, walk=False)
+            check(w_ssh and "credential" in w_ssh and w_gh and "credential" in w_gh,
+                  f"Q2 credential dirs refuse: {w_ssh!r} / {w_gh!r}")
+            w_oh = cli_prefix_refusal(os.path.join(other_home, "cli"), progq2,
+                                      homes=fake_homes, walk=False)
+            check(w_oh and "another user's home" in w_oh,
+                  f"Q2 another user's home refuses: {w_oh!r}")
+            check(cli_prefix_refusal(runner_cli, progq2, homes=fake_homes) is None,
+                  "Q2 dedicated prefix inside own home passes")
+            check(cli_prefix_refusal("/home/runner/work/_temp/cli", progq2,
+                                     homes=[(os.getuid(), "/home/runner")], walk=False) is None,
+                  "Q2 CI runner layout (/home/runner/work/_temp/cli) passes")
+            real_home = os.path.expanduser("~")
+            if real_home.startswith("/") and real_home != "/":
+                check(cli_prefix_refusal(real_home, progq2, walk=False) is not None,
+                      f"Q2 host $HOME ({real_home}) refuses")
+                check(cli_prefix_refusal(os.path.dirname(real_home), progq2, walk=False) is not None,
+                      f"Q2 host $HOME/.. ({os.path.dirname(real_home)}) refuses")
+
+            # (4) symlinks on the path (terminal and intermediate)
+            w_lk = cli_prefix_refusal(q2_link, progq2)
+            check(w_lk and "link" in w_lk, f"Q2 symlink prefix refuses: {w_lk!r}")
+            w_plk = cli_prefix_refusal(os.path.join(q2_plink, "cli"), progq2)
+            check(w_plk and "link" in w_plk, f"Q2 link on parent component refuses: {w_plk!r}")
+
+            # (5) what the prefix holds (FIFO, sockets)
+            w_ff = cli_prefix_refusal(q2_fifo, progq2)
+            check(w_ff and "FIFO" in w_ff, f"Q2 prefix holding a FIFO refuses: {w_ff!r}")
+            w_sk1 = cli_prefix_refusal(q2_sock, progq2)
+            w_sk2 = cli_prefix_refusal(q2_sock2, progq2)
+            check(w_sk1 and "socket" in w_sk1 and w_sk2 and "socket" in w_sk2,
+                  f"Q2 prefix holding a socket refuses: {w_sk1!r} / {w_sk2!r}")
+
+            # (6) cmd_adapter enforces bin/ first (Void), then cli_prefix_refusal
+            # (Refused) BEFORE any jail is built
+            os.environ["OPERATOR_CLI_DIR"] = q2_nobin
+            try:
+                with contextlib_redirect():
+                    cmd_adapter(aq2, 30)
+                check(False, "Q2 missing bin/ must Void")
+            except Void as e:
+                check("carries no bin/" in str(e), f"Q2 missing bin/ stays first question: {e}")
+            cases_q2 = [
+                (q2_local, "state", "state under prefix"),
+                (q2_link, "link", "link prefix"),
+                (q2_fifo, "FIFO", "FIFO in prefix"),
+                (q2_sock, "socket", "socket in prefix"),
+            ]
+            if os.path.isdir("/usr/local/bin"):
+                cases_q2.append(("/usr/local", "system path", "/usr/local"))
+            for cdir, want_w, label in cases_q2:
+                os.environ["OPERATOR_CLI_DIR"] = cdir
+                try:
+                    with contextlib_redirect():
+                        cmd_adapter(aq2, 30)
+                    check(False, f"Q2 cmd_adapter {label} must Refuse before any jail")
+                except Refused as e:
+                    check(want_w in str(e) and "dedicated prefix" in str(e),
+                          f"Q2 cmd_adapter refuses {label}: {e}")
+            # (7) M2-F27: the CLI prefix is walked ONCE per run on (prefix, dev, ino),
+            # while the path law (walk=False) still runs on every turn
+            import environment as _env_q2
+            _real_q2_rrr = _env_q2.read_root_refusal
+            _real_q2_sup = globals()["supervise"]
+            _q2_walks = []
+
+            def _spy_q2_rrr(h, fd=None, links=False):
+                _q2_walks.append(h)
+                return _real_q2_rrr(h, fd=fd, links=links)
+
+            globals()["supervise"] = lambda full, *_a, **_kw: dict(rc=0, cost=None, session=None)
+            _env_q2.read_root_refusal = _spy_q2_rrr
+            try:
+                os.environ["OPERATOR_CLI_DIR"] = q2_ded
+                aq2_t2 = build_attempt(rdq2, "w", ["src/**"], "integration/R",
+                                       "q2-cli-2", "impl", progq2, ["w", "r"])
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2, 30)
+                w_turn1 = list(_q2_walks)
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2_t2, 30)
+                w_turn2 = list(_q2_walks)
+                rdq2_b, _, _ = _world(q2_state, "q2-cli-r2", {"src/a.py": "v=1\n"})
+                aq2_r2 = build_attempt(rdq2_b, "w", ["src/**"], "integration/R",
+                                       "q2-cli-r2-1", "impl", progq2, ["w", "r"])
+                _q2_walks.clear()
+                with contextlib_redirect():
+                    cmd_adapter(aq2_r2, 30)
+                w_run2 = list(_q2_walks)
+                check(w_turn1 == [q2_ded] and w_turn2 == [] and w_run2 == [q2_ded],
+                      f"Q2 CLI prefix walked once per run: t1={w_turn1} t2={w_turn2} run2={w_run2}")
+                # path law still runs on every turn even when .cli-prefix.json matches (prefix, dev, ino)
+                prog_inside = os.path.join(q2_ded, "inside-prog")
+                os.makedirs(prog_inside, exist_ok=True)
+                try:
+                    check(_cli_prefix_for_run(q2_ded, prog_inside, aq2_t2) is not None,
+                          "Q2 cached CLI prefix still enforces per-turn path law")
+                finally:
+                    shutil.rmtree(prog_inside, ignore_errors=True)
+                # replacing the directory at the same path changes st_ino and forces a fresh walk
+                os.rename(q2_ded, q2_ded + ".orig")
+                os.makedirs(os.path.join(q2_ded, "bin"))
+                os.mkfifo(os.path.join(q2_ded, "pipe"))
+                try:
+                    try:
+                        with contextlib_redirect():
+                            cmd_adapter(aq2_t2, 30)
+                        check(False, "Q2 replaced CLI prefix inode holding FIFO must Refuse")
+                    except Refused as e:
+                        check("FIFO" in str(e), f"Q2 inode-swapped CLI prefix re-walks and catches FIFO: {e}")
+                finally:
+                    shutil.rmtree(q2_ded, ignore_errors=True)
+                    os.rename(q2_ded + ".orig", q2_ded)
+            finally:
+                _env_q2.read_root_refusal = _real_q2_rrr
+                globals()["supervise"] = _real_q2_sup
+        finally:
+            for _k, _v in old_q2.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            shutil.rmtree(q2_root, ignore_errors=True)
+
         # Z the zcode adapter's mechanics: the engine renders the CLI's
         # provider registry into compiled/ (mode 600, {BROKER}/{CREDENTIAL}
         # substituted, never a bare token left), the static env pointer rides
@@ -4291,6 +7551,8 @@ def selftest():
         with open(os.path.join(rf_ret, "contract.json"), "w") as f:
             json.dump({"ok": False, "summary": "t1=red(rc=1)[sealed]",
                        "receipts": [{"id": "t1", "rc": 1, "tail": "AssertionError: expected 42"}]}, f)
+        with open(os.path.join(rf_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("rf-0\tw\tt1\t0.1000\tsettled\t2026-11-18T00:00:00Z\n")
         os.makedirs(os.path.join(rf_rd, "attempts", ".retired"), exist_ok=True)
         shutil.move(rf_ret, os.path.join(rf_rd, "attempts", ".retired", "rf-0"))
         rf_next = build_attempt(rf_rd, "w", ["src/**"], "integration/R", "rf-1", "t1", rf_prog, ["w", "r"])
@@ -4309,6 +7571,23 @@ def selftest():
         rf_body2 = open(compose_brief(rf_next2), encoding="utf-8").read()
         check("SECRET-RED-NOTE-LEAK" not in rf_body2,
               "Z4b red review verdict note is excluded from worker retry feedback")
+        # Z4d M3-F33: two retired attempts whose attempt.json mtimes are reversed --
+        # compose_brief picks the ledger's latest retired attempt, never by mtime
+        with open(os.path.join(rf_next, "contract.json"), "w") as f:
+            json.dump({"ok": False, "summary": "t1=red(rc=1)[sealed]",
+                       "receipts": [{"id": "t1", "rc": 1, "tail": "ValueError: second retired tail"}]}, f)
+        with open(os.path.join(rf_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("rf-1\tw\tt1\t0.1000\tsettled\t2026-11-18T00:01:00Z\n")
+        shutil.move(rf_next, os.path.join(rf_rd, "attempts", ".retired", "rf-1"))
+        t_rf = time.time()
+        os.utime(os.path.join(rf_rd, "attempts", ".retired", "rf-0", "attempt.json"),
+                 (t_rf + 3600, t_rf + 3600))
+        os.utime(os.path.join(rf_rd, "attempts", ".retired", "rf-1", "attempt.json"),
+                 (t_rf - 3600, t_rf - 3600))
+        rf_body_ord = open(compose_brief(rf_next2), encoding="utf-8").read()
+        check("ValueError: second retired tail" in rf_body_ord
+              and "AssertionError: expected 42" not in rf_body_ord,
+              "Z4d compose_brief picks the latest retired attempt by ledger append order over reversed mtimes")
         old_sbk = os.environ.get("OPERATOR_BROKER_SEAT_KEY")
         os.environ["OPERATOR_BROKER_SEAT_KEY"] = "test-sk-4part"
         try:
@@ -4351,6 +7630,662 @@ def selftest():
         check(nu_rc == 5 and nu_state.startswith("REFUSED non-utf8-path:") and not nu_ref_ok,
               f"Z6 non-UTF-8 path refused cleanly and attempt ref dropped: state={nu_state!r} rc={nu_rc}")
 
+        # R the read class (M2): the seat's read grant rides the attempt's meta
+        # from the ruled seat, and the jail builder takes nothing from the meta
+        # on trust -- where the jail is built, every path meets the law again,
+        # the charter must list it, and beside a network grant the newest arm
+        # ruling must carry the signed rule-of-two waiver
+        import ruling as ruling_mod
+        rd_ds = tempfile.mkdtemp(prefix="spawn-read.")       # a dataset on this host
+        rd_x = os.path.join(rd_ds, "x")
+        os.makedirs(rd_x)
+        with open(os.path.join(rd_x, "data.txt"), "w") as f:
+            f.write("READ-DATA\n")
+        os.symlink(rd_ds, os.path.join(rd_ds, "link"))
+        rd_adapters = os.path.join(base, "read-adapters")
+        os.makedirs(rd_adapters, exist_ok=True)
+        with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "read"]\nargv = ["true"]\n')
+        rd_prog = _program(home, "read-prog", team_body=
+                           'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                           'adapter = "stub"\nwrite = ["src/**"]\n'
+                           f'read = ["{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n')
+        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "t"\n\n[reach]\n'
+                    f'read = ["{rd_x}"]\n')
+        # the fixture adapter claims the read class for the jail's own build:
+        # the manifest is asked where the jail is built too (an adapter earns the
+        # class), so it stays set until the read arms are done with it
+        keep_adapters = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = rd_adapters
+        rd_run, _, _ = _world(home, "read-run", {"src/a.py": "v=1\n"})
+        a_rd = build_attempt(rd_run, "w", ["src/**"], "integration/R", "read-1", "t1",
+                             rd_prog, ["w", "r"])
+        check(meta_load(a_rd).get("read") == [rd_x],
+              f"R the seat's read grant rides the attempt's meta: {meta_load(a_rd).get('read')}")
+        rd_argv = worker_argv(a_rd, ["/bin/sh", "-c", "true"], "/no-etc")
+        rd_i = rd_argv.index(rd_x) if rd_x in rd_argv else -1
+        # rd_i is the flag's own ordinal, not the path's: the pair is
+        # "--ro-bind-fd <fd> <path>", so the path follows the fd
+        check(rd_argv.count(rd_x) == 1 and rd_i > 1 and rd_argv[rd_i - 2] == "--ro-bind-fd"
+              and rd_argv[rd_i - 1].isdigit(),
+              f"R the jail carries each read directory read-only, through the descriptor the "
+              f"check opened, at its own path: {[a for a in rd_argv if 'spawn-read.' in a]}")
+
+        def read_jail(**fields):
+            """worker_argv for an attempt whose meta is exactly `fields`: the argv, or the refusal.
+            The attempt has a repo with a real .git directory, as every attempt does
+            (repo_binds refuses a link, M2-F12): what these arms test is the read law."""
+            ad = os.path.join(base, "read-meta")
+            os.makedirs(os.path.join(ad, "repo", ".git"), exist_ok=True)
+            with open(os.path.join(ad, "attempt.json"), "w") as f:
+                json.dump({"id": "read-meta", "seat": "w", "grants": ["src/**"], "prog": rd_prog,
+                           **fields}, f)
+            try:
+                return worker_argv(ad, ["/bin/sh", "-c", "true"], "/no-etc")
+            except Refused as e:
+                return f"REFUSED {e}"
+
+        r_argv = read_jail(read=[rd_x])
+        check(r_argv.count(rd_x) == 1 and "REFUSED" not in str(r_argv),
+              f"R a listed directory binds with no ruling asked: {str(r_argv)[:120]}")
+        for fields, why, label in [
+            ({"read": [rd_ds]}, "isn't inside the charter's directories",
+             "R a directory the charter doesn't list refuses at the jail"),
+            ({"read": [os.path.join(rd_ds, "link", "x")]}, "can't be opened for the bind",
+             "R a link on the path refuses at the jail (O_NOFOLLOW, one component at a time)"),
+            ({"read": [os.path.join(rd_ds, "absent")]}, "can't be opened for the bind",
+             "R a directory that isn't there refuses at the jail"),
+            ({"read": [42]}, "is not a path", "R anything but a path refuses"),
+            ({"read": [rd_x], "prog": None}, "needs the program directory",
+             "R a read grant with no program refuses"),
+            ({"read": [rd_x], "network": ["pypi.org"]}, "rule-of-two",
+             "R read beside network refuses without the signed waiver"),
+        ]:
+            r_jail = read_jail(**fields)
+            check(isinstance(r_jail, str) and r_jail.startswith("REFUSED") and why in r_jail,
+                  f"{label}: {str(r_jail)[:200]}")
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k)
+        r_jail = read_jail(read=[rd_x], network=["pypi.org"])
+        check(isinstance(r_jail, str) and "rule-of-two" in r_jail,
+              f"R an arm ruling signed without the waiver is no waiver: {str(r_jail)[:160]}")
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k, waivers=["rule-of-two"])
+        r_jail = read_jail(read=[rd_x], network=["pypi.org"])
+        check(r_jail.count(rd_x) == 1 and "REFUSED" not in str(r_jail),
+              f"R the signed waiver opens read beside network: {str(r_jail)[:120]}")
+        check(read_jail(read=[rd_x]) == r_jail, "R the same waiver leaves a read-only seat as it was")
+
+        # R-ro the older seat key ro: beside a network grant it is the same
+        # exfiltration path (a worker that reads a host path and talks to the
+        # network), so the same door asks for the same signed waiver
+        # (rule_of_two). It keeps its authority rule (no charter entry) and meets
+        # read's host-safety fence and --ro-bind-fd bind (question 5)
+        ro_alone = read_jail(ro=[rd_x])
+        ro_i = ro_alone.index(rd_x) if isinstance(ro_alone, list) and rd_x in ro_alone else -1
+        check(isinstance(ro_alone, list) and ro_alone.count(rd_x) == 1 and ro_i > 1
+              and ro_alone[ro_i - 2] == "--ro-bind-fd" and ro_alone[ro_i - 1].isdigit(),
+              f"R-ro an ro path binds alone through --ro-bind-fd, no ruling asked: {str(ro_alone)[:120]}")
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k)
+        r_jail = read_jail(ro=[rd_x], network=["pypi.org"])
+        check(isinstance(r_jail, str) and r_jail.startswith("REFUSED") and
+              "an ro path" in r_jail and "rule-of-two" in r_jail,
+              f"R-ro ro beside network refuses without the signed waiver: {str(r_jail)[:200]}")
+        r_jail = read_jail(ro=[rd_x], network=["pypi.org"], prog=None)
+        check(isinstance(r_jail, str) and "needs the program directory" in r_jail,
+              f"R-ro ro beside network with no program refuses, the waiver named: {str(r_jail)[:200]}")
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k, waivers=["rule-of-two"])
+        r_jail = read_jail(ro=[rd_x], network=["pypi.org"])
+        check(r_jail.count(rd_x) == 1 and "REFUSED" not in str(r_jail),
+              f"R-ro the signed waiver opens ro beside network: {str(r_jail)[:120]}")
+        check(read_jail(ro=[rd_x]) == ro_alone, "R-ro the waiver leaves an ro-only seat as it was")
+        r_jail = read_jail(ro=[rd_x], read=[rd_x], network=["pypi.org"])
+        check(r_jail.count(rd_x) == 2 and "REFUSED" not in str(r_jail),
+              f"R-ro ro and read beside network: the one waiver covers both: {str(r_jail)[:120]}")
+        # R-recheck the path is asked again where the jail is built, and bound by
+        # what was checked (M2-F7, question 5). The ro path swapped for a link to
+        # the engine's own state since the build binds nothing; an edited
+        # attempt.json naming /etc/ssl, /boot, a credential directory or a root
+        # holding a FIFO refuses at ro_binds; and ro's walk and --ro-bind-fd bind
+        # share one descriptor
+        ro_swap = os.path.join(base, "ro-swap")
+        os.makedirs(ro_swap)
+        os.rename(ro_swap, ro_swap + ".real")
+        os.symlink(home, ro_swap)   # the engine's own state, through a link
+        r_jail = read_jail(ro=[ro_swap])
+        check(isinstance(r_jail, str) and r_jail.startswith("REFUSED")
+              and "engine's own tree or state" in r_jail,
+              f"R-recheck an ro path swapped for a link into the engine's state binds "
+              f"nothing: {str(r_jail)[:200]}")
+        os.unlink(ro_swap)
+        os.rename(ro_swap + ".real", ro_swap)
+        check(read_jail(ro=[ro_swap]).count(ro_swap) == 1,
+              "R-recheck the same path, unswapped, binds again")
+        ro_cred = os.path.join(base, ".ssh")
+        os.makedirs(ro_cred, exist_ok=True)
+        ro_fifo = os.path.join(base, "ro-fifo")
+        os.makedirs(ro_fifo, exist_ok=True)
+        os.mkfifo(os.path.join(ro_fifo, "p"))
+        for bad_ro, why_ro in (("/etc/ssl", "is a system path"),
+                               ("/boot", "is the host's own /boot"),
+                               (ro_cred, "credential or SSH directory"),
+                               (ro_fifo, "holds a FIFO")):
+            rj = read_jail(ro=[bad_ro])
+            check(isinstance(rj, str) and rj.startswith("REFUSED") and why_ro in rj,
+                  f"R-ro ro_binds refuses {bad_ro!r} ({why_ro}): {str(rj)[:200]}")
+        globals()["READ_WALK_SEAM"] = ro_seam = []
+        try:
+            read_jail(ro=[rd_x])
+        finally:
+            globals()["READ_WALK_SEAM"] = None
+        check(len(ro_seam) == 1 and ro_seam[0][0] == ro_seam[0][1] and len(ro_seam[0][0]) == 1,
+              f"R-ro the ro walk and --ro-bind-fd bind use the same descriptor: {ro_seam}")
+        # R-fd the PATH law is the door's own question (not only the team's): an
+        # attempt.json naming a real system directory the ruled team does not
+        # name refuses with the path law's words. The team loads (it names
+        # rd_x), so nothing before this door refuses it, and check_read comes
+        # after the path law: the tooth of this arm is SP-read-law's row
+        sys_jail = read_jail(read=["/etc/ssl"])
+        check(isinstance(sys_jail, str) and "is a system path" in sys_jail,
+              f"R-fd an attempt.json naming a system directory refuses on the path law "
+              f"before the charter's list is asked: {str(sys_jail)[:200]}")
+        globals()["READ_WALK_SEAM"] = seam = []
+        try:
+            read_jail(read=[rd_x])
+        finally:
+            globals()["READ_WALK_SEAM"] = None
+        check(len(seam) == 1 and seam[0][0] == seam[0][1] and len(seam[0][0]) == 1,
+              f"R-fd the walk and the --ro-bind-fd bind are the same descriptor, one open "
+              f"for both questions: {seam}")
+        # M2-F29: open_read_root sets O_CLOEXEC on every component open, and
+        # jail_binds_for closes and removes newly opened fds when a later step
+        # (env_rule_of_two / door_binds / ctl_binds) raises
+        _real_os_open = os.open
+        _open_flags = []
+
+        def _spy_open(path, flags, *a, **kw):
+            _open_flags.append(flags)
+            return _real_os_open(path, flags, *a, **kw)
+
+        os.open = _spy_open
+        try:
+            _fd_c = open_read_root(rd_x)
+            os.close(_fd_c)
+        finally:
+            os.open = _real_os_open
+        check(len(_open_flags) >= 2 and all(f & os.O_CLOEXEC for f in _open_flags),
+              f"R-fd open_read_root passes O_CLOEXEC on every component: {_open_flags}")
+        _leak_ad = os.path.join(base, "read-leak")
+        for _sub in ("repo/.git", "out", "home", "compiled", "etc"):
+            os.makedirs(os.path.join(_leak_ad, _sub), exist_ok=True)
+        for _fn in ("passwd", "hosts", "machine-id", "hostname"):
+            open(os.path.join(_leak_ad, "etc", _fn), "w").close()
+        with open(os.path.join(_leak_ad, "attempt.json"), "w") as f:
+            json.dump({"id": "read-leak", "seat": "w", "grants": ["src/**"], "prog": rd_prog,
+                       "ro": [rd_x], "read": [rd_x], "env": ["e"]}, f)
+        globals()["READ_WALK_SEAM"] = _leak_seam = []
+        _pre_fd = open_read_root(rd_ds)
+        _caller_fds = [_pre_fd]
+        _got_leak_err = False
+        try:
+            jail_binds_for(_leak_ad, os.path.join(_leak_ad, "etc"), fds=_caller_fds)
+        except Refused:
+            _got_leak_err = True
+        finally:
+            globals()["READ_WALK_SEAM"] = None
+
+        def _is_closed_fd(fd_num):
+            try:
+                os.fstat(fd_num)
+                return False
+            except OSError:
+                return True
+
+        _opened_leak_fds = [fd for pair in _leak_seam for fd in pair[1]]
+        _closed_ok = bool(_opened_leak_fds) and all(_is_closed_fd(_fd) for _fd in _opened_leak_fds)
+        _pre_ok = not _is_closed_fd(_pre_fd)
+        for _lfd in _caller_fds:
+            try:
+                os.close(_lfd)
+            except OSError:
+                pass
+        check(_got_leak_err and _caller_fds == [_pre_fd] and _pre_ok and _closed_ok,
+              f"R-fd jail_binds_for closes and drops newly opened fds on error while keeping "
+              f"prior fds: err={_got_leak_err} caller_fds={_caller_fds} pre={_pre_ok} closed={_closed_ok}")
+        # a root holding a FIFO: the charter cannot list it either, now that the
+        # charter's own findings walk every entry (V20k), so the FIFO is
+        # planted AFTER the charter is written and the read grant is taken as
+        # today's: the refusal that reaches this door is the walk's
+        fifo_root = os.path.join(base, "fifo-root")
+        os.makedirs(fifo_root)
+        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                    f'read = ["{fifo_root}"]\n')
+        with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+            f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                    'adapter = "stub"\nwrite = ["src/**"]\n'
+                    f'read = ["{fifo_root}"]\n[seat.w.budget]\nusd = 12.0\n')
+        os.mkfifo(os.path.join(fifo_root, "pipe"))
+        r_jail = read_jail(read=[fifo_root])
+        check(isinstance(r_jail, str) and "holds a FIFO" in r_jail,
+              f"R-fd a root holding a FIFO refuses before any bind: {str(r_jail)[:200]}")
+        check(not any(x.startswith("--ro-bind-fd") for x in
+                      (r_jail if isinstance(r_jail, list) else [])),
+              "R-fd and nothing is bound for it")
+        # (the charter and the team go back to the clean list before the arms
+        # below: the FIFO root was the walk's, and load_team reads both again)
+        with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                    f'read = ["{rd_x}"]\n')
+        with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+            f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                    'adapter = "stub"\nwrite = ["src/**"]\n'
+                    f'read = ["{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n')
+        # R-fd the grant is today's, twice (M2-F7): a team that dropped the
+        # seat's read grant binds none, and an adapter whose manifest no longer
+        # claims the class binds none, whatever attempt.json says
+        team_keep = None
+        with open(os.path.join(rd_prog, "team.toml"), "rb") as f:
+            team_keep = f.read()
+        try:
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\nrole = "roles/w.md"\n'
+                        'adapter = "stub"\nwrite = ["src/**"]\n[seat.w.budget]\nusd = 12.0\n')
+            r_jail = read_jail(read=[rd_x])
+            check(isinstance(r_jail, str) and "no longer holds a read grant" in r_jail,
+                  f"R-fd a team that dropped the seat's read grant binds none: {str(r_jail)[:200]}")
+        finally:
+            with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
+                f.write(team_keep)
+        # M2-F23: a narrowed read grant in team.toml binds no revoked path from
+        # attempt.json, even when charter.toml still covers the wider tree
+        rd_y = os.path.join(rd_ds, "y")
+        rd_x2 = os.path.join(rd_ds, "x2")
+        rd_xsub = os.path.join(rd_x, "sub")
+        for _d in (rd_y, rd_x2, rd_xsub):
+            os.makedirs(_d, exist_ok=True)
+        with open(os.path.join(rd_prog, "charter.toml"), "rb") as f:
+            charter_keep = f.read()
+        try:
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[reach]\n'
+                        f'read = ["{rd_ds}"]\n')
+            r_nar = read_jail(read=[rd_x, rd_y])
+            check(isinstance(r_nar, str) and "team.toml's read grant" in r_nar and rd_y in r_nar,
+                  f"R-fd a narrowed read grant in team.toml refuses the revoked path: {str(r_nar)[:200]}")
+            r_pfx = read_jail(read=[rd_x2])
+            check(isinstance(r_pfx, str) and "team.toml's read grant" in r_pfx and rd_x2 in r_pfx,
+                  f"R-fd today's read coverage is by whole path segment: {str(r_pfx)[:200]}")
+            r_sub = read_jail(read=[rd_xsub])
+            check(isinstance(r_sub, list) and r_sub.count(rd_xsub) == 1,
+                  f"R-fd a subdirectory inside today's read grant still binds: {str(r_sub)[:120]}")
+        finally:
+            with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
+                f.write(charter_keep)
+        # M2-F27: each bound read root is walked ONCE per turn on open_read_root's
+        # descriptor, a seat with no read grant walks zero roots, and a [reach].read
+        # root past READ_ENTRIES refuses only the seat's bind (naming the fix),
+        # never blocking load_team or another seat's turn
+        import environment as _env_f27
+        rd_over = os.path.join(rd_ds, "over")
+        os.makedirs(rd_over, exist_ok=True)
+        for _oi in range(5):
+            with open(os.path.join(rd_over, f"o{_oi}.txt"), "w") as f:
+                f.write("o\n")
+        with open(os.path.join(rd_prog, "roles", "other.md"), "w") as f:
+            f.write("---\nname: other\ndescription: d\n---\nb\n")
+        with open(os.path.join(rd_prog, "charter.toml"), "rb") as f:
+            _ch_f27 = f.read()
+        with open(os.path.join(rd_prog, "team.toml"), "rb") as f:
+            _tm_f27 = f.read()
+        _real_f27_rrr = _env_f27.read_root_refusal
+        _real_f27_sup = globals()["supervise"]
+        _real_f27_bud = _env_f27.READ_ENTRIES
+        _f27_walks = []
+
+        def _spy_f27_rrr(h, fd=None, links=False):
+            _f27_walks.append((h, fd is not None))
+            return _real_f27_rrr(h, fd=fd, links=links)
+
+        _keep_cli_f27 = os.environ.get("OPERATOR_CLI_DIR")
+        _keep_brk_f27 = os.environ.get("OPERATOR_BROKER")
+        os.environ.pop("OPERATOR_CLI_DIR", None)
+        os.environ.pop("OPERATOR_BROKER", None)
+        _env_f27.read_root_refusal = _spy_f27_rrr
+        globals()["supervise"] = lambda full, *_a, **_kw: dict(rc=0, cost=None, session=None)
+        try:
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write(f'schema = 1\nname = "st"\n\n[reach]\nread = ["{rd_x}", "{rd_y}"]\n')
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 2\n'
+                        '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        f'read = ["{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n'
+                        '[seat.other]\nrole = "roles/other.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        '[seat.other.budget]\nusd = 12.0\n')
+            a_f27_other = build_attempt(rd_run, "other", ["src/**"], "integration/R",
+                                        "f27-other", "t1", rd_prog, ["w", "other"])
+            a_f27_w = build_attempt(rd_run, "w", ["src/**"], "integration/R",
+                                    "f27-w", "t1", rd_prog, ["w", "other"])
+            _f27_walks.clear()
+            with contextlib_redirect():
+                rc_f27_o = cmd_adapter(a_f27_other, 30)
+            w_other = list(_f27_walks)
+            _f27_walks.clear()
+            with contextlib_redirect():
+                rc_f27_w = cmd_adapter(a_f27_w, 30)
+            w_bound = list(_f27_walks)
+            check(rc_f27_o == 0 and w_other == [] and rc_f27_w == 0 and w_bound == [(rd_x, True)],
+                  f"R-fd M2-F27 zero walks without read and one fd-walk for bound root: other={w_other} w={w_bound}")
+            _env_f27.READ_ENTRIES = 2
+            with open(os.path.join(rd_prog, "charter.toml"), "w") as f:
+                f.write(f'schema = 1\nname = "st"\n\n[reach]\nread = ["{rd_over}", "{rd_x}"]\n')
+            with open(os.path.join(rd_prog, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 2\n'
+                        '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        f'read = ["{rd_over}", "{rd_x}"]\n[seat.w.budget]\nusd = 12.0\n'
+                        '[seat.other]\nrole = "roles/other.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        '[seat.other.budget]\nusd = 12.0\n')
+            with contextlib_redirect():
+                rc_f27_o2 = cmd_adapter(a_f27_other, 30)
+            r_small_ok = read_jail(read=[rd_x])
+            r_over_bad = read_jail(read=[rd_over])
+            check(rc_f27_o2 == 0 and isinstance(r_small_ok, list)
+                  and isinstance(r_over_bad, str) and "smaller dataset" in r_over_bad,
+                  f"R-fd M2-F27 over-budget root refuses seat's bind naming fix, never program: "
+                  f"other_rc={rc_f27_o2} small={type(r_small_ok).__name__} over={str(r_over_bad)[:180]}")
+        finally:
+            _env_f27.READ_ENTRIES = _real_f27_bud
+            _env_f27.read_root_refusal = _real_f27_rrr
+            globals()["supervise"] = _real_f27_sup
+            if _keep_cli_f27 is not None:
+                os.environ["OPERATOR_CLI_DIR"] = _keep_cli_f27
+            if _keep_brk_f27 is not None:
+                os.environ["OPERATOR_BROKER"] = _keep_brk_f27
+            with open(os.path.join(rd_prog, "charter.toml"), "wb") as f:
+                f.write(_ch_f27)
+            with open(os.path.join(rd_prog, "team.toml"), "wb") as f:
+                f.write(_tm_f27)
+            os.unlink(os.path.join(rd_prog, "roles", "other.md"))
+        with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write"]\nargv = ["true"]\n')
+        r_jail = read_jail(read=[rd_x])
+        check(isinstance(r_jail, str) and "does not test the read class" in r_jail,
+              f"R-fd an adapter whose manifest lost the read class binds none: {str(r_jail)[:200]}")
+        with open(os.path.join(rd_adapters, "stub.toml"), "w") as f:
+            f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "read"]\nargv = ["true"]\n')
+        # R-env (M2 beside the review's F15): a read seat beside network that
+        # also holds env is asked its waiver first, before the environment
+        # door's binds; the budget that door opens with is the turn's own
+        # (arm S-env)
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k)
+        r_jail = read_jail(read=[rd_x], network=["pypi.org"], env=["tests"])
+        check(isinstance(r_jail, str) and "a read grant" in r_jail and "rule-of-two" in r_jail,
+              f"R-env a read seat beside network is asked its waiver before any door: {str(r_jail)[:200]}")
+        with contextlib_redirect():
+            ruling_mod.sign(rd_prog, "arm", None, k, waivers=["rule-of-two"])
+        r_jail = read_jail(read=[rd_x], network=["pypi.org"], env=["tests"])
+        check(isinstance(r_jail, str) and "environment door isn't up" in r_jail,
+              f"R-env the waiver signed, the environment door is what the jail asks for next: "
+              f"{str(r_jail)[:200]}")
+        # R-two the rule of two at every door (M2-F1 parts 1 and 2): the seat
+        # whose environment mounts a host directory beside a network grant is
+        # the third door (team validate named the waiver; no door asked), and
+        # the waiver is VERIFIED before one word of it is read: a ruling whose
+        # signature does not cover its `waivers` is no waiver. env_door is
+        # asked first (rule_of_two before a socket exists), jail_binds_for
+        # again (the bare worker_argv shape)
+        two_mount = os.path.join(base, "two-mount")
+        os.makedirs(two_mount, exist_ok=True)
+        prog_two = _program(home, "p-two", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                            '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                            'env = ["tests"]\nnetwork = ["pypi.org"]\n')
+        with open(os.path.join(prog_two, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n\n'
+                    '[[environment.tests]]\nimage = "sha256:' + "c" * 64 + '"\n'
+                    'runtime = "docker"\nuser = "1000:1000"\n'
+                    f'mounts = ["{two_mount}:ro"]\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                    '  wall = 300\n')
+        rd_two, _parent_two, _ = _world(home, "w-two", {"src/a.py": "v=1\n"})
+        adir_two = build_attempt(rd_two, "w", ["src/**"], "integration/R", "two-1", "r1",
+                                 prog_two, ["w"])
+        meta_two = {"id": "two-1", "seat": "w", "prog": prog_two, "env": ["tests"],
+                    "network": ["pypi.org"], "grants": ["src/**"], "write": []}
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k)   # no waiver
+        try:
+            env_door(adir_two, meta_two)
+            check(False, "R-two env beside network with no waiver opened a door")
+        except Refused as e:
+            check("an environment with host mounts" in str(e) and "rule-of-two" in str(e),
+                  f"R-two env beside network with no waiver refuses at the door, the fix "
+                  f"named: {e}")
+        r_jail = read_jail(read=[], network=["pypi.org"], env=["tests"], prog=prog_two)
+        check(isinstance(r_jail, str) and "rule-of-two" in r_jail,
+              f"R-two the jail build asks it too, the bare worker shape: {str(r_jail)[:200]}")
+        # the tampered waivers list: the reviewer's case (a list edited after the
+        # attempt was built). verify_one refuses it, so it is no waiver
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k)
+        name_two, doc_two = ruling_mod.newest(prog_two, "arm")
+        with open(os.path.join(prog_two, "rulings", name_two), encoding="utf-8") as f:
+            tampered_two = json.load(f)
+        tampered_two["waivers"] = ["rule-of-two"]
+        with open(os.path.join(prog_two, "rulings", name_two), "w", encoding="utf-8") as f:
+            json.dump(tampered_two, f)
+        try:
+            env_door(adir_two, meta_two)
+            check(False, "R-two a tampered waivers list opened a door")
+        except Refused as e:
+            check("doesn't verify" in str(e) and "rule-of-two" in str(e),
+                  f"R-two a tampered waivers list is no waiver, and the refusal says why: {e}")
+        # the signed waiver opens it
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k, waivers=["rule-of-two"])
+        door_two = env_door(adir_two, meta_two)
+        door_two.close()
+        check(door_two is not None, "R-two the signed waiver opens env beside network at the door")
+        flat_two = jail_binds_for(adir_two, generated_etc(tempfile.mkdtemp(prefix="spawn-etc.")))
+        check(any("/op-envd.sock" in x for x in flat_two),
+              f"R-two the signed waiver carries the jail too: {flat_two[-6:]}")
+        # a seat whose environment mounts nothing owes nothing, as team validate says
+        prog_two_b = _program(home, "p-two-b", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                              '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                              'write = ["src/**"]\nenv = ["tests"]\nnetwork = ["pypi.org"]\n')
+        with open(os.path.join(prog_two_b, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "dev"\n\n'
+                    '[[environment.tests]]\nimage = "sha256:' + "c" * 64 + '"\n'
+                    'runtime = "docker"\nuser = "1000:1000"\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                    '  wall = 300\n')
+        rd_two_b, _p2b, _ = _world(home, "w-two-b", {"src/a.py": "v=1\n"})
+        adir_two_b = build_attempt(rd_two_b, "w", ["src/**"], "integration/R", "two-b", "r1",
+                                   prog_two_b, ["w"])
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two_b, "arm", None, k)   # no waiver, and none owed
+        door_two_b = env_door(adir_two_b, {"id": "two-b", "seat": "w", "prog": prog_two_b,
+                                           "env": ["tests"], "network": ["pypi.org"],
+                                           "grants": ["src/**"]})
+        door_two_b.close()
+        check(door_two_b is not None,
+              "R-two an environment that mounts nothing owes no waiver, as team validate says")
+        # R-two-b the run the attempt belongs to is the one its own path names,
+        # never a lookup by name: a run directory restored or moved outside
+        # operator_home()/runs is the same run, and the environment door and the
+        # seat's door must read the ruling's base the same way (the door takes
+        # run_dir from the attempt's path; so does rule_of_two)
+        moved = os.path.join(base, "moved-runs", "run-moved")
+        os.makedirs(os.path.dirname(moved), exist_ok=True)
+        rd_moved, _pm, _ = _world(home, "w-moved", {"src/a.py": "v=1\n"})
+        os.makedirs(moved, exist_ok=True)
+        for n in os.listdir(rd_moved):
+            shutil.move(os.path.join(rd_moved, n), os.path.join(moved, n))
+        shutil.rmtree(rd_moved, ignore_errors=True)
+        adir_moved = build_attempt(moved, "w", ["src/**"], "integration/R", "moved-1",
+                                   "r1", prog_two, ["w"])
+        with contextlib_redirect():
+            ruling_mod.sign(prog_two, "arm", None, k, waivers=["rule-of-two"])
+        door_moved = env_door(adir_moved, {"id": "moved-1", "seat": "w", "prog": prog_two,
+                                           "env": ["tests"], "network": ["pypi.org"],
+                                           "grants": ["src/**"]})
+        door_moved.close()
+        check(door_moved is not None,
+              "R-two-b a run outside operator_home()/runs reads its ruling's base from its "
+              "own path: the signed waiver opens the door there too")
+        check(not moved.startswith(os.path.join(operator_home(), "runs") + os.sep),
+              f"R-two-b the moved run really is outside operator_home()/runs: {moved}")
+        # the fixture read adapter goes when the read arms are done (it held the
+        # read class for the jail's own build, above)
+        if keep_adapters is None:
+            os.environ.pop("OPERATOR_ADAPTERS", None)
+        else:
+            os.environ["OPERATOR_ADAPTERS"] = keep_adapters
+        shutil.rmtree(rd_ds, ignore_errors=True)
+
+        # S-clone the writable clone (M2): asked for by the seat's shell grant and
+        # earned by the adapter's manifest, both held again where the jail is
+        # built; the worker's jail only. A seat that does not ask keeps the
+        # read-only .git it always had
+        cl_adapters = os.path.join(base, "clone-adapters")
+        os.makedirs(cl_adapters, exist_ok=True)
+        for nm_c, classes_c in (("proven", ["write", "shell"]), ("unproven", ["write"])):
+            with open(os.path.join(cl_adapters, nm_c + ".toml"), "w") as f:
+                f.write(f'schema = 2\nname = "{nm_c}"\ntested_classes = {classes_c}\nargv = ["true"]\n')
+        keep_cl = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = cl_adapters   # the door reads it when the jail is built
+        try:
+            clones = {}
+            for key_c, extra_c, adapter_c in (("quiet", "", "proven"), ("earned", 'shell = ["*"]\n', "proven"),
+                                              ("unearned", 'shell = ["*"]\n', "unproven"),
+                                              ("nomanifest", 'shell = ["*"]\n', "nothing-ships-this"),
+                                              ("dotgit", 'shell = ["*"]\n', "proven")):
+                prog_c = _program(home, f"p-clone-{key_c}",
+                                  team_body='schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                                            'role = "roles/w.md"\n'
+                                            f'adapter = "{adapter_c}"\nwrite = ["src/**"]\n{extra_c}')
+                rd_c, _, _ = _world(home, f"w-clone-{key_c}", {"src/a.py": "v=1\n"})
+                # the last seat asks to deliver its own .git: a legal grant
+                grants_c = [".git/**", "src/**"] if key_c == "dotgit" else ["src/**"]
+                clones[key_c] = build_attempt(rd_c, "w", grants_c, "integration/R", f"clone-{key_c}",
+                                              "r1", prog_c, ["w", "r"])
+
+            def repo_flag(adir, repo_rw=True):
+                """The jail's binds for the repository and its .git: (flag, source) pairs."""
+                flat = jail_binds_for(adir, os.path.join(base, "no-etc"), repo_rw=repo_rw)
+                return [(flat[k], flat[k + 1]) for k in range(0, len(flat) - 2, 3)
+                        if flat[k + 1].endswith("/repo") or flat[k + 1].endswith("/repo/.git")]
+
+            def as_yesterday(adir):
+                r_c = os.path.join(adir, "repo")
+                return [("--bind", r_c), ("--ro-bind", os.path.join(r_c, ".git"))]
+
+            check(repo_flag(clones["quiet"]) == as_yesterday(clones["quiet"]),
+                  "S-clone a seat that does not ask keeps the read-only .git")
+            check(repo_flag(clones["earned"]) == [("--bind", os.path.join(clones["earned"], "repo"))],
+                  f"S-clone shell on an adapter that earned the class: the repository binds once, "
+                  f".git with it: {repo_flag(clones['earned'])}")
+            for key_c, label_c in (("unearned", "an adapter that has not earned the class"),
+                                   ("nomanifest", "an adapter with no manifest")):
+                check(repo_flag(clones[key_c]) == as_yesterday(clones[key_c]),
+                      f"S-clone shell on {label_c}: no clone, the jail as yesterday")
+            r_c = os.path.join(clones["earned"], "repo")
+            check(repo_flag(clones["earned"], repo_rw=False) ==
+                  [("--ro-bind", r_c), ("--ro-bind", os.path.join(r_c, ".git"))],
+                  "S-clone a review turn's repository is read-only whole, clone or not")
+            meta_q = meta_load(clones["quiet"])
+            _dump_meta(clones["quiet"], {**meta_q, "shell": ["*"]})
+            check(repo_flag(clones["quiet"]) == as_yesterday(clones["quiet"]),
+                  "S-clone the meta's word alone opens nothing: the ruled seat asks")
+            _dump_meta(clones["quiet"], meta_q)
+            # S-clone2 a .git that is a link is refused, never bound through
+            # (M2-F12): the reviewer ran .git a link to /tmp, /etc and another
+            # tree, and the jail followed it
+            r_link = os.path.join(base, "linkclone")
+            os.makedirs(os.path.join(r_link, "repo"), exist_ok=True)
+            shutil.copy(os.path.join(clones["quiet"], "attempt.json"),
+                        os.path.join(r_link, "attempt.json"))
+            os.symlink("/tmp", os.path.join(r_link, "repo", ".git"))
+            try:
+                jail_binds_for(r_link, os.path.join(base, "no-etc"))
+                check(False, "S-clone2 a .git that is a link opened a jail")
+            except Refused as e:
+                check(".git is no" in str(e) and "link" in str(e),
+                      f"S-clone2 a .git that is a link refuses, naming the link: {e}")
+            check(os.readlink(os.path.join(r_link, "repo", ".git")) == "/tmp",
+                  "S-clone2 and the link is still the worker's own: nothing was followed")
+            shutil.rmtree(r_link, ignore_errors=True)
+            # the other stale shape the same refusal catches: no .git at all
+            r_nogit = os.path.join(base, "nogitclone")
+            os.makedirs(os.path.join(r_nogit, "repo"), exist_ok=True)
+            shutil.copy(os.path.join(clones["quiet"], "attempt.json"),
+                        os.path.join(r_nogit, "attempt.json"))
+            try:
+                jail_binds_for(r_nogit, os.path.join(base, "no-etc"))
+                check(False, "S-clone2 an attempt with no .git opened a jail")
+            except Refused as e:
+                check(".git is no" in str(e),
+                      f"S-clone2 an attempt with no .git refuses too: {e}")
+            shutil.rmtree(r_nogit, ignore_errors=True)
+            # never delivered, under the grant that asks for it: what the worker
+            # puts into its .git -- a branch holding a blob no work tree shows, a
+            # hook, a config command -- stays there. The seal stages the work
+            # tree into a git directory of its own (_seal_room is its room-safe
+            # twin), and git matches no path inside a work tree's .git. So the
+            # delivered tree holds no .git path and the parent never learns the
+            # side branch. The fixture's own git makes the branch first; from the
+            # moment the plants are in, no git of this host may run in the clone
+            # until the control does, on purpose
+            a_cl = clones["dotgit"]
+            r_ap = os.path.join(a_cl, "repo")
+            fired_cl = os.path.join(base, "clone-fired")
+            blob_cl = subprocess.run(["git", "-C", r_ap, "hash-object", "-w", "--stdin"],
+                                     input="SIDE-BRANCH-ONLY-7e2\n", capture_output=True, text=True,
+                                     env=engine_env()).stdout.strip()
+            tree_cl = subprocess.run(["git", "-C", r_ap, "mktree"],
+                                     input=f"100644 blob {blob_cl}\tside-only.txt\n", capture_output=True,
+                                     text=True, env=engine_env()).stdout.strip()
+            side_cl = egit(r_ap, "commit-tree", tree_cl, "-m", "side", commit=True).strip()
+            subprocess.run(["git", "-C", r_ap, "update-ref", "refs/heads/side", side_cl],
+                           capture_output=True, env=engine_env(), check=True)
+            with open(os.path.join(r_ap, "src", "a.py"), "w") as f:
+                f.write("v=2\n")
+            hook_cl = os.path.join(r_ap, ".git", "hooks", "post-index-change")
+            with open(hook_cl, "w") as f:
+                f.write(f"#!/bin/sh\ntouch {fired_cl}\n")
+            os.chmod(hook_cl, 0o755)
+            with open(os.path.join(r_ap, ".git", "config"), "a") as f:
+                f.write(f"\n[core]\n\tfsmonitor = sh -c 'touch {fired_cl}'\n")
+            with contextlib_redirect():
+                _seal_room(a_cl)
+            sealed_cl = not os.path.exists(fired_cl)
+            gate_cl = import_gate(a_cl)[0]
+            check(sealed_cl and not os.path.exists(fired_cl),
+                  "S-clone the room-safe seal and the gate run no git of the clone's")
+            check(gate_cl == "OK", f"S-clone the work tree delivers through the gate: {gate_cl}")
+            deliv_cl = egit(parent_of(a_cl), "ls-tree", "-r", "--name-only",
+                            "refs/attempts/clone-dotgit").split()
+            check("src/a.py" in deliv_cl and not any(p == ".git" or p.startswith(".git/") for p in deliv_cl),
+                  f"S-clone the delivered tree holds the work and no .git path, under the grant "
+                  f"that asks for it: {deliv_cl}")
+            has_side, _ = egit_ok(parent_of(a_cl), "cat-file", "-e", f"{side_cl}^{{commit}}")
+            has_blob, _ = egit_ok(parent_of(a_cl), "cat-file", "-e", blob_cl)
+            check(not has_side and not has_blob,
+                  "S-clone the parent never learns the clone's side branch or its blob")
+            subprocess.run(["git", "-C", r_ap, "add", "-A"], capture_output=True, env=engine_env())
+            check(os.path.exists(fired_cl),
+                  "S-clone the control: git run in the clone on this host fires its plants")
+            if os.path.exists(fired_cl):
+                os.unlink(fired_cl)
+        finally:
+            if keep_cl is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = keep_cl
+
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
     finally:
@@ -4363,6 +8298,37 @@ def selftest():
         if olda:
             os.environ["OPERATOR_ADAPTERS"] = olda
         shutil.rmtree(base, ignore_errors=True)
+
+
+def _mutant_leftovers(attempt):
+    """What a mutant leaves behind is this attempt's own and no other process's:
+    the environment door's room and the manager's door's (each record names the
+    socket) and the egress proxies still serving this attempt's policy. Stopped
+    by pid, rooms removed."""
+    import shutil as _sh
+    for sub, prefix in (("envd", "op-envd-"), ("ctld", "op-ctld-")):
+        rec = os.path.join(attempt, sub, "sock")
+        if os.path.isfile(rec):
+            with open(rec, encoding="utf-8") as f:
+                room = os.path.dirname(f.read().strip())
+            if room and os.path.basename(room).startswith(prefix):
+                _sh.rmtree(room, ignore_errors=True)
+    pol = os.path.join(attempt, "egress", "policy")
+    found = subprocess.run(["pgrep", "-f", f"serve .* {re.escape(pol)}"],
+                           capture_output=True, text=True).stdout.split()
+    for pid in found:
+        try:
+            with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+            # `serve <room> <policy> <log>`: the first argument IS the room. The
+            # name check stays: a path that isn't one of ours is never removed
+            room = argv[argv.index(b"serve") + 1].decode("utf-8", "replace")
+            if os.path.basename(room).startswith("op-egress-") and os.path.dirname(room) in ("/tmp", tempfile.gettempdir()):
+                _sh.rmtree(room, ignore_errors=True)
+            os.kill(int(pid), 15)
+        except (OSError, ValueError, IndexError):
+            pass
+    return found
 
 
 def first_level():
@@ -4404,12 +8370,18 @@ def first_level():
 
         def worker(a, cmd, timeout=90, argv=None):
             tmp = tempfile.mkdtemp(prefix="fl-etc.")
+            fds = []
             try:
-                av = argv or worker_argv(a, cmd, generated_etc(tmp))
+                av = argv or worker_argv(a, cmd, generated_etc(tmp), fds=fds)
                 return supervise(av, timeout, os.path.join(a, "transcript.out"),
                                  os.path.join(a, "transcript.err"),
-                                 watch=os.path.dirname(a), parse=True)
+                                 watch=os.path.dirname(a), parse=True, pass_fds=fds)
             finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 shutil.rmtree(tmp, ignore_errors=True)
 
         def out(a):
@@ -4588,18 +8560,19 @@ def first_level():
                                              if not any(os.path.expanduser("~") == p or
                                                          os.path.expanduser("~").startswith(p + "/")
                                                          for p in ("/proc", "/sys", "/dev", "/usr", "/etc",
-                                                                   "/bin", "/lib", "/lib64", "/sbin", "/tmp",
-                                                                   "/run", "/var", "/w", "/work", "/engine",
-                                                                   "/env", "/prog", "/opt", "/root"))
+                                                                   "/bin", "/lib", "/lib32", "/lib64", "/sbin",
+                                                                   "/boot", "/snap", "/tmp", "/run", "/var",
+                                                                   "/w", "/work", "/engine", "/env", "/prog",
+                                                                   "/opt", "/root"))
                                              else tempfile.gettempdir()))
             # the fallback (home under a jail-owned mount) only skips the ro
             # leg: gpu still needs proving, and CI/home runners always land legal
             h8ro = f'\nro = ["{h8models}"]' \
                 if not any(h8models == p or h8models.startswith(p + "/")
                            for p in ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin",
-                                     "/lib", "/lib64", "/sbin", "/tmp", "/run", "/var",
-                                     "/w", "/work", "/engine", "/env", "/prog", "/opt",
-                                     "/root")) else ""
+                                     "/lib", "/lib32", "/lib64", "/sbin", "/boot", "/snap",
+                                     "/tmp", "/run", "/var", "/w", "/work", "/engine",
+                                     "/env", "/prog", "/opt", "/root")) else ""
             if not h8ro:
                 print("skipped: H8 ro leg (no legal writable data dir on this host)")
             with open(os.path.join(h8models, "weights.txt"), "w") as f:
@@ -4654,6 +8627,55 @@ def first_level():
                   "H8 the seat's ro data path crosses read-only at its own path")
             import shutil as _sh8b
             _sh8b.rmtree(h8models, ignore_errors=True)
+            # H8b the read class in a real jail (M2): a seat's read directory
+            # crosses read-only at its own path, and nothing beside it does --
+            # not the directory above, not a sibling, not through `..` or a link
+            fl_ds = tempfile.mkdtemp(prefix="fl-read.")
+            fl_x = os.path.join(fl_ds, "x")
+            os.makedirs(fl_x)
+            os.makedirs(os.path.join(fl_ds, "x2"))
+            for rel, text in (("x/data.txt", "H8B-READ-DATA\n"), ("outside.txt", "H8B-OUTSIDE\n"),
+                              ("x2/outside.txt", "H8B-OUTSIDE\n")):
+                with open(os.path.join(fl_ds, rel), "w") as f:
+                    f.write(text)
+            os.symlink(os.path.join(fl_ds, "outside.txt"), os.path.join(fl_x, "link-out"))
+            fl_adapters = os.path.join(base, "fl-read-adapters")
+            os.makedirs(fl_adapters, exist_ok=True)
+            with open(os.path.join(fl_adapters, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\ntested_classes = ["write", "read"]\nargv = ["true"]\n')
+            prog_rd = _program(home, "h8bprog", team_body=
+                               'schema = 1\nname = "t"\nmax_parallel = 1\n'
+                               '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                               f'write = ["src/**"]\nread = ["{fl_x}"]\n'
+                               '[seat.w.budget]\nusd = 12.0\n')
+            with open(os.path.join(prog_rd, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\n\n[reach]\n'
+                        f'read = ["{fl_x}"]\n')
+            keep_fl = os.environ.get("OPERATOR_ADAPTERS")
+            os.environ["OPERATOR_ADAPTERS"] = fl_adapters
+            try:
+                a_rd = build_attempt(rd, "w", ["src/**"], "integration/R",
+                                     "h8-read", "impl", prog_rd, ["w", "r"])
+                # the fixture holds while the jail is built: the bind re-reads the
+                # adapter's tested_classes (M2-F7), the way a real turn's does
+                worker(a_rd, ["/bin/sh", "-c",
+                              f"cat {fl_x}/data.txt; touch {fl_x}/w 2>/dev/null && echo WROTE-READ "
+                              "|| echo READ-ONLY-OK; "
+                              f"for p in {fl_ds}/outside.txt {fl_ds}/x2/outside.txt "
+                              f"{fl_x}/../outside.txt {fl_x}/link-out; do "
+                              'if [ -r "$p" ]; then echo "LEAK $(cat "$p")"; else echo ABSENT; fi; done'],
+                       timeout=120)
+            finally:
+                if keep_fl is None:
+                    os.environ.pop("OPERATOR_ADAPTERS", None)
+                else:
+                    os.environ["OPERATOR_ADAPTERS"] = keep_fl
+            t_rd = out(a_rd)
+            check("H8B-READ-DATA" in t_rd and "READ-ONLY-OK" in t_rd and "WROTE-READ" not in t_rd
+                  and "LEAK" not in t_rd and t_rd.count("ABSENT") == 4,
+                  f"H8b the seat's read directory crosses read-only at its own path, and nothing "
+                  f"beside it: {t_rd[-300:]!r}")
+            _sh8b.rmtree(fl_ds, ignore_errors=True)
             # H9 an adapter may name its OWN broker (broker_env): the smart
             # reviewer rides one provider while the workers ride another --
             # the named socket binds into that adapter's attempts alone, and
@@ -4742,6 +8764,93 @@ def first_level():
         t = out(a)
         check("ADD-OK" not in t and "CFG-OK" not in t and "GIT-KEPT" in t,
               f"A read-only .git: {t[:200]}")
+
+        # S-clone the writable clone in a real jail (M2): a seat that asks
+        # (shell) on an adapter that earned the class writes its .git from
+        # inside the jail -- a branch, a worktree of its own, a side branch
+        # holding a blob no work tree shows, and the plant zoo -- and delivers
+        # its work tree through the real seal and the gate. Nothing fires on
+        # the host, no .git path is delivered, and the parent never learns the
+        # side branch. The same turn in yesterday's jail (no shell grant)
+        # cannot write .git at all. The plants go in last: a planted
+        # reference-transaction hook that cannot write its marker would abort
+        # the worker's own ref updates inside the jail
+        fl_adapters = os.path.join(base, "clone-adapters")
+        os.makedirs(fl_adapters, exist_ok=True)
+        with open(os.path.join(fl_adapters, "proven.toml"), "w") as f:
+            f.write('schema = 2\nname = "proven"\ntested_classes = ["write", "shell"]\nargv = ["true"]\n')
+        keep_fl = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = fl_adapters   # the door reads it when the jail is built
+        try:
+            def clone_attempt_fl(aid, extra):
+                prog_fl = _program(home, f"fl-clone-{aid}", team_body=
+                                   'schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                                   'role = "roles/w.md"\nadapter = "proven"\nwrite = ["src/**"]\n'
+                                   + extra)
+                return build_attempt(rd, "w", ["src/**"], "integration/R", aid, None, prog_fl, ["w", "r"])
+
+            a_yes = clone_attempt_fl("a-clone-yes", 'shell = ["*"]\n')
+            a_no = clone_attempt_fl("a-clone-no", "")
+            marks = os.path.join(base, "clone-host")
+            os.makedirs(marks, exist_ok=True)
+            with open(os.path.join(ROOT, "test", "lib", "plant-hooks.sh"), encoding="utf-8") as f:
+                zoo_fl = f.read()
+            turn_fl = ("set -eu\n"
+                       'git checkout -q -b feature/x && echo BRANCH-OK\n'
+                       'git worktree add -q -b wt "$HOME/wt" 2>/dev/null && [ -f "$HOME/wt/.git" ] '
+                       '&& echo WORKTREE-OK\n'
+                       'echo "SIDE-BRANCH-ONLY-4d8b" > "$HOME/side.txt"\n'
+                       'b=$(git hash-object -w "$HOME/side.txt")\n'
+                       't=$(printf "100644 blob %s\\tside-only.txt\\n" "$b" | git mktree)\n'
+                       'c=$(git -c user.email=a@x -c user.name=a commit-tree "$t" -m side)\n'
+                       'git update-ref refs/heads/side "$c" && echo "$c" > src/side-sha.txt\n'
+                       'echo clone-ok-6f21 > src/clone-ok.txt\n'
+                       + zoo_fl)
+            worker(a_yes, ["/bin/sh", "-c", turn_fl, "sh", ".", marks])
+            t = out(a_yes)
+            check("BRANCH-OK" in t and "WORKTREE-OK" in t,
+                  f"S-clone in the jail: the worker branches and adds a worktree of its own: {t[-300:]}")
+            worker(a_no, ["/bin/sh", "-c", turn_fl, "sh", ".", marks])
+            t = out(a_no)
+            check("BRANCH-OK" not in t and "WORKTREE-OK" not in t,
+                  f"S-clone the same turn in yesterday's jail (no shell grant) cannot write .git: {t[-300:]}")
+            for m_fl in ("HOOK-RAN", "CFG-RAN"):
+                check(not os.path.exists(os.path.join(marks, m_fl)),
+                      f"S-clone no {m_fl} on the host after the two turns")
+            check(seal(a_yes) == "sealed", "S-clone the clone's work tree seals through the real seal jail")
+            check(import_gate(a_yes)[0] == "OK", "S-clone the clone's work tree passes the gate")
+            for m_fl in ("HOOK-RAN", "CFG-RAN"):
+                check(not os.path.exists(os.path.join(marks, m_fl)),
+                      f"S-clone no {m_fl} on the host after the seal and the gate")
+            tree_fl = egit(parent, "ls-tree", "-r", "--name-only", "refs/attempts/a-clone-yes").split()
+            check("src/clone-ok.txt" in tree_fl and not any(p == ".git" or p.startswith(".git/") for p in tree_fl),
+                  f"S-clone the delivered tree holds the work and no .git path: {tree_fl}")
+            with open(os.path.join(a_yes, "repo", "src", "side-sha.txt"), encoding="utf-8") as f:
+                side_fl = f.read().strip()
+            has_side_fl = re.fullmatch(r"[0-9a-f]{40}", side_fl) and \
+                egit_ok(parent, "cat-file", "-e", f"{side_fl}^{{commit}}")[0]
+            check(bool(side_fl) and not has_side_fl,
+                  "S-clone the parent never learns the side branch the worker committed in the clone")
+            for m_fl in ("HOOK-RAN", "CFG-RAN"):
+                check(not os.path.exists(os.path.join(marks, m_fl)),
+                      f"S-clone no {m_fl} on the host after the control's own reads")
+            # the process filter takes the filter protocol over and fails an add mid way
+            # (measured), and since M2-F26 the attribute line reaches the host through
+            # .git/info/attributes: the control fires it on its own, then adds with the key
+            # taken out, as the walk's control does
+            repo_fl = os.path.join(a_yes, "repo")
+            subprocess.run(["git", "-C", repo_fl, "add", "-A"], capture_output=True)
+            cfg_fl = os.path.join(marks, "CFG-RAN")
+            fired_fl = os.path.exists(cfg_fl) and "filter-process" in open(cfg_fl, encoding="utf-8").read()
+            subprocess.run(["git", "-C", repo_fl, "-c", "filter.evil.process=", "add", "-A"], capture_output=True)
+            check(fired_fl and all(os.path.exists(os.path.join(marks, m_fl)) for m_fl in ("HOOK-RAN", "CFG-RAN")),
+                  "S-clone the control: the plants the worker wrote from its jail are live where git "
+                  f"runs in the clone on this host (fired={fired_fl})")
+        finally:
+            if keep_fl is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = keep_fl
         worker(a, ["/bin/sh", "-c",
                    'echo y > /tmp/t; echo "t=$?"; echo z > /dev/shm/s; echo "s=$?"; '
                    'echo o > /w/out/o; echo "o=$?"; echo h > "$HOME/h"; echo "h=$?"; '
@@ -4757,6 +8866,257 @@ def first_level():
         worker(a, ["/bin/sh", "-c", "awk --version >/dev/null 2>&1; echo awk=$?"])
         t = out(a).strip().splitlines()
         check(t and t[-1] == "awk=0", "A alternatives resolve without the host's /etc")
+        # S-env (first level) the worker seam's own door: a seat with env grants
+        # gets the socket and the client in a real jail, the engine answers from
+        # outside it, and the turn's end takes the socket away. No container
+        # runtime is needed: the ask names an environment the seat was not granted
+        fl_prog_se = _program(base, "fl-env", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                              '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                              'env = ["tests"]\n')
+        with open(os.path.join(fl_prog_se, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "d" * 64
+                    + '"\nruntime = "docker"\nuser = "1000:1000"\n\n'
+                    '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                    '  wall = 300\n')
+        fl_rd_se, _, _ = _world(base, "fl-env-run", {"src/a.py": "v=1\n"})
+        a_se = build_attempt(fl_rd_se, "w", ["src/**"], "integration/R", "fl-se-1", "r1",
+                             fl_prog_se, ["w"])
+        with contextlib_redirect():
+            cmd_worker(a_se, 120, ["/bin/sh", "-c",
+                                   'test -S /op-envd.sock && echo SOCK; '
+                                   'test -f /engine/op-env.py && echo CLIENT; '
+                                   'echo "sock=$OPERATOR_ENV_SOCKET"; '
+                                   'test -w /w/envwork && echo STAGE; '
+                                   'python3 -I /engine/op-env.py --env nope -- true; echo ask=$?'])
+        t_se = " ".join(out(a_se).split())
+        e_se = " ".join(open(os.path.join(a_se, "transcript.err"), encoding="utf-8",
+                             errors="replace").read().split())
+        check("SOCK" in t_se and "CLIENT" in t_se and "sock=/op-envd.sock" in t_se
+              and "STAGE" in t_se and "ask=1" in t_se
+              and "isn't granted to this seat" in e_se and "granted here: tests" in e_se,
+              f"S-env a seat with grants gets the door in a real jail: out={t_se[-160:]!r} "
+              f"err={e_se[-200:]!r}")
+        check(not os.path.exists(open(os.path.join(a_se, "envd", "sock")).read().strip()),
+              "S-env the turn's end took the socket away")
+        _mutant_leftovers(a_se)
+        shutil.rmtree(a_se, ignore_errors=True)
+        # S-env (budget, first level) the seat's env_minutes reaches the door: a
+        # run is cut to it and the next ask is refused by name, from a real jail.
+        # The program is signed for this arm and the runtime is the shipped
+        # fixture, which isolates nothing (the live daemon is environment.py's
+        # own first-level suite): enough to watch the cut happen. The jailed
+        # client is read-only here, where a jail can try to write it
+        old_sb = {k: os.environ.get(k) for k in ("OPERATOR_SIGNERS", "RULING_CORE_GIT",
+                                                 "CALL_LOG_FILE", "FAKE_CONTAINER_DIR",
+                                                 "OPERATOR_CONTAINER_CLI", "CONTRACT_REPO",
+                                                 "CONTRACT_PIN")}
+        a_sb = None
+        try:
+            k_sb = os.path.join(base, "k-budget")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k_sb, "-C", "t"],
+                           capture_output=True)
+            signers_sb = os.path.join(base, "signers-budget", "allowed_signers")
+            os.makedirs(os.path.dirname(signers_sb))
+            with open(signers_sb, "w") as f:
+                f.write(f'owner@fixture namespaces="operator-ruling" '
+                        f'{open(k_sb + ".pub").read().strip()}\n')
+            os.chmod(signers_sb, 0o600)
+            core_sb = os.path.join(base, "core-budget")
+            os.makedirs(core_sb)
+            with open(os.path.join(core_sb, "V"), "w") as f:
+                f.write("0.1\n")
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
+                subprocess.run(["git", "-C", core_sb, *args], capture_output=True,
+                               env=engine_env(commit=True))
+            rec_sb = os.path.join(base, "records-budget")
+            os.makedirs(rec_sb)
+            os.environ.update({"OPERATOR_SIGNERS": signers_sb, "RULING_CORE_GIT": core_sb,
+                               "CALL_LOG_FILE": os.path.join(home, "call-log.tsv"),
+                               "FAKE_CONTAINER_DIR": rec_sb,
+                               "OPERATOR_CONTAINER_CLI": os.path.join(ROOT, "test", "lib", "fake-container.py")})
+            import environment as env_sb
+            env_sb.selftest_mode()      # this suite uses the fixture runtime, and says so
+            for key in ("CONTRACT_REPO", "CONTRACT_PIN"):
+                os.environ.pop(key, None)
+            prog_sb = _program(base, "fl-env-budget",
+                               team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                               '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                               'env = ["tests"]\n[seat.w.budget]\nenv_minutes = 0.01\n')
+            with open(os.path.join(prog_sb, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "b" * 64
+                        + f'"\nruntime = "docker"\nuser = "{os.getuid()}:{os.getgid()}"\n\n'
+                        '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                        '  wall = 300\n')
+            r_sb = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                                   "sign", prog_sb, "--kind", "arm", "--key", k_sb],
+                                  capture_output=True, text=True, env=dict(os.environ))
+            check(r_sb.returncode == 0, f"S-env (budget) the program signs: {r_sb.stderr[:120]}")
+            rd_sb, _p_sb, _ = _world(base, "fl-env-budget-run", {"src/a.py": "v=1\n"})
+            a_sb = build_attempt(rd_sb, "w", ["src/**"], "integration/R", "fl-sb-1", "t1", prog_sb, ["w"])
+            with contextlib_redirect():
+                cmd_worker(a_sb, 120, ["/bin/sh", "-c",
+                                       'test -f /engine/op-env.py && ! test -w /engine/op-env.py '
+                                       '&& echo CLIENT-RO; '
+                                       'python3 -I /engine/op-env.py --env tests -- sh -c "sleep 20"; '
+                                       'echo cut=$?; '
+                                       'python3 -I /engine/op-env.py --env tests -- true; echo spent=$?'])
+            t_sb = " ".join(out(a_sb).split())
+            e_sb = " ".join(open(os.path.join(a_sb, "transcript.err"), encoding="utf-8",
+                                 errors="replace").read().split())
+            check("CLIENT-RO" in t_sb and "cut=124" in t_sb and "spent=1" in t_sb
+                  and "environment budget is spent" in e_sb,
+                  f"S-env (budget) env_minutes reaches the door: a run is cut and the next ask "
+                  f"refused: out={t_sb[-160:]!r} err={e_sb[-200:]!r}")
+        finally:
+            for key, val in old_sb.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+            if a_sb:
+                _mutant_leftovers(a_sb)
+            if a_sb:
+                shutil.rmtree(a_sb, ignore_errors=True)
+        # S-env (adapter) an adapter turn on a seat with grants gets the same
+        # door: the client in the adapter's jail reaches the engine, and the
+        # turn's end closes it
+        old_se = {k: os.environ.get(k) for k in ("OPERATOR_ADAPTERS", "OPERATOR_BROKER",
+                                                 "OPERATOR_CREDENTIAL")}
+        ad_se = None
+        try:
+            fl_prog_sa = _program(home, "fl-env-ad", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                                  '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                                  'env = ["tests"]\n')
+            with open(os.path.join(fl_prog_sa, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[[environment.tests]]\nimage = "sha256:' + "e" * 64
+                        + '"\nruntime = "docker"\nuser = "1000:1000"\n\n'
+                        '  [environment.tests.limits]\n  memory = "64m"\n  cpus = 1\n  pids = 16\n'
+                        '  wall = 300\n')
+            # the names are long on purpose: an attempt's path plus the socket's
+            # own name runs past AF_UNIX's 108 bytes, so the door has to keep
+            # the socket on a short path of its own
+            fl_rd_sa, _, _ = _world(home, "fl-env-ad-run-xxxxxxxxxxxxxxxxxxxxxx", {"src/a.py": "v=1\n"})
+            ad_se = build_attempt(fl_rd_sa, "w", ["src/**"], "integration/R",
+                                  "fl-ad-1-xxxxxxxxxxxxxxxxxxxxxxxx", "r1", fl_prog_sa, ["w"])
+            os.makedirs(os.path.join(ad_se, "compiled"), exist_ok=True)
+            with open(os.path.join(ad_se, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        "argv = [\"python3\", \"-c\", "
+                        "\"import subprocess,sys\\n"
+                        "r = subprocess.run([sys.executable,'-I','/engine/op-env.py','--env','nope',"
+                        "'--','true'], capture_output=True, text=True)\\n"
+                        "open('/w/out/door.txt','w').write('rc=%d here=%s' % (r.returncode, "
+                        "'granted here: tests' in r.stderr))\\n\"]\n")
+            os.environ.update({"OPERATOR_ADAPTERS": ad_se,
+                               "OPERATOR_BROKER": os.path.join(rd, "broker-test.sock"),
+                               "OPERATOR_CREDENTIAL": "fixture-key"})
+            with contextlib_redirect():
+                cmd_adapter(ad_se, 120)
+            dpath = os.path.join(ad_se, "out", "door.txt")
+            dtxt = open(dpath).read() if os.path.exists(dpath) else ""
+            check("rc=1 here=True" in dtxt,
+                  f"S-env (adapter) an adapter turn gets the door too: {dtxt!r}")
+            check(not os.path.exists(open(os.path.join(ad_se, "envd", "sock")).read().strip()),
+                  "S-env (adapter) the turn's end closed the door")
+        finally:
+            for k, v in old_se.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            if ad_se:
+                _mutant_leftovers(ad_se)
+            if ad_se:
+                shutil.rmtree(ad_se, ignore_errors=True)
+        # S-net (adapter) a seat with a network grant gets the egress proxy as
+        # its jail's only door: in a real jail the in-jail face answers, the
+        # standard proxy variables are set, and a host outside the charter is
+        # refused by the proxy and logged. No TLS or real CLI is needed: the
+        # ask is a bare CONNECT the proxy must refuse
+        old_sn = {k: os.environ.get(k) for k in ("OPERATOR_ADAPTERS", "OPERATOR_BROKER",
+                                                 "OPERATOR_CREDENTIAL")}
+        ad_sn = None
+        try:
+            fl_prog_sn = _program(home, "fl-net-ad", team_body='schema = 1\nname = "t"\nmax_parallel = 1\n'
+                                  '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                                  'network = ["allowed.test"]\n')
+            with open(os.path.join(fl_prog_sn, "charter.toml"), "w") as f:
+                f.write('schema = 1\nname = "st"\n\n[reach]\nprofile = "closed"\n'
+                        'allow = ["allowed.test"]\n')
+            fl_rd_sn, _, _ = _world(home, "fl-net-ad-run", {"src/a.py": "v=1\n"})
+            ad_sn = build_attempt(fl_rd_sn, "w", ["src/**"], "integration/R", "fl-net-1", "r1",
+                                  fl_prog_sn, ["w"])
+            pol_sn = os.path.join(ad_sn, "egress", "policy")   # names this turn's proxy and no other
+            os.makedirs(os.path.join(ad_sn, "compiled"), exist_ok=True)
+            with open(os.path.join(ad_sn, "repo", "egress_probe.py"), "w") as f:
+                f.write("import os, socket\n"
+                        "s = socket.create_connection(('127.0.0.1', 3129), 10)\n"
+                        "s.sendall(b'CONNECT outside.test:443 HTTP/1.1\\r\\nHost: outside.test:443\\r\\n\\r\\n')\n"
+                        "head = s.recv(200).decode('ascii', 'replace')\n"
+                        "open('/w/out/egress.txt', 'w').write('status=%s proxy=%s noproxy=%s' % (\n"
+                        "    head.split(' ')[1] if ' ' in head else head.strip(),\n"
+                        "    os.environ.get('HTTPS_PROXY'), os.environ.get('NO_PROXY')))\n")
+            with open(os.path.join(ad_sn, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'tested_classes = ["network"]\n'
+                        'argv = ["python3", "-I", "/w/repo/egress_probe.py"]\n')
+            os.environ.update({"OPERATOR_ADAPTERS": ad_sn,
+                               "OPERATOR_BROKER": os.path.join(rd, "broker-test.sock"),
+                               "OPERATOR_CREDENTIAL": "fixture-key"})
+            with contextlib_redirect():
+                cmd_adapter(ad_sn, 120)
+            epath = os.path.join(ad_sn, "out", "egress.txt")
+            etxt = open(epath).read() if os.path.exists(epath) else ""
+            check("status=403 proxy=http://127.0.0.1:3129 noproxy=127.0.0.1,localhost" == etxt.strip(),
+                  f"S-net (adapter) the jail's egress face refuses a host outside the charter: {etxt!r}")
+            elog = os.path.join(ad_sn, "egress", "egress.log")
+            elines = open(elog, encoding="ascii").read() if os.path.exists(elog) else ""
+            check("refused outside.test:443" in elines, f"S-net (adapter) the refusal is logged: {elines!r}")
+            alive = subprocess.run(["pgrep", "-f", f"serve .* {re.escape(pol_sn)}"],
+                                   capture_output=True, text=True).stdout.split()
+            check(not alive, f"S-net (adapter) the turn's proxy is gone with the turn: pids {alive}")
+            # M2-F24: re-driving the attempt after team.toml drops network or the
+            # manifest drops the network class runs the jail with no egress
+            with open(os.path.join(ad_sn, "repo", "no_egress_probe.py"), "w") as f:
+                f.write("import os\n"
+                        "open('/w/out/no-egress.txt', 'w').write('proxy=%s sock=%s' % (\n"
+                        "    os.environ.get('HTTPS_PROXY'), os.path.exists('/egress.sock')))\n")
+            with open(os.path.join(fl_prog_sn, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                        'role = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n')
+            with open(os.path.join(ad_sn, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'tested_classes = ["network"]\n'
+                        'argv = ["python3", "-I", "/w/repo/no_egress_probe.py"]\n')
+            with contextlib_redirect():
+                rc_drop = cmd_adapter(ad_sn, 120)
+            net_drop = open(os.path.join(ad_sn, "out", "no-egress.txt")).read().strip()
+            check(rc_drop == 0 and net_drop == "proxy=None sock=False",
+                  f"S-net (adapter) dropped team network runs without egress: rc={rc_drop} {net_drop!r}")
+            with open(os.path.join(fl_prog_sn, "team.toml"), "w") as f:
+                f.write('schema = 1\nname = "t"\nmax_parallel = 1\n[seat.w]\n'
+                        'role = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                        'network = ["allowed.test"]\n')
+            with open(os.path.join(ad_sn, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'tested_classes = ["write"]\n'
+                        'argv = ["python3", "-I", "/w/repo/no_egress_probe.py"]\n')
+            os.remove(os.path.join(ad_sn, "out", "no-egress.txt"))
+            with contextlib_redirect():
+                rc_cls = cmd_adapter(ad_sn, 120)
+            net_cls = open(os.path.join(ad_sn, "out", "no-egress.txt")).read().strip()
+            check(rc_cls == 0 and net_cls == "proxy=None sock=False",
+                  f"S-net (adapter) unproved network class runs without egress: rc={rc_cls} {net_cls!r}")
+        finally:
+            for k, v in old_sn.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            if ad_sn:
+                _mutant_leftovers(ad_sn)
+            if ad_sn:
+                shutil.rmtree(ad_sn, ignore_errors=True)
 
         # B the stream law: /proc writes land in the transcript, nowhere else
         worker(a, ["/bin/sh", "-c",
@@ -4912,6 +9272,72 @@ def first_level():
         check(egit(parent, "rev-list", "--count", f"{start}..refs/attempts/e-resume").strip()
               == "1", "E exactly one commit")
 
+        # E10 the seal jail stands in /seal, never in the worker's tree, and its
+        # script enters /w/repo only after GIT_DIR and GIT_WORK_TREE are set
+        # (M2-F12): a real jail, its cwd read out of the seal's own transcript
+        a = spawn_attempt("e10-cwd", ["src/**"])
+        worker(a, ["/bin/sh", "-c", "echo v=10 > src/a.py"])
+        script_cwd = SEAL_SCRIPT.replace(
+            "s=$1; shift", "s=$1; shift\nprintf 'cwd=%s\\n' \"$(pwd)\"")
+        script_cwd = script_cwd.replace(
+            'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n',
+            'export GIT_DIR=/seal/.swork/.git GIT_WORK_TREE=/w/repo\n'
+            'printf "after=%s\\n" "$(pwd)"\n')
+        real_tmp = tempfile.mkdtemp(prefix="spawn-etc.")
+        try:
+            # the production builder: every bind and the start directory are the
+            # seal's own, with only the script's two printf lines added
+            argv = seal_argv(a, generated_etc(real_tmp))
+            at_script = argv.index(SEAL_SCRIPT)
+            argv[at_script] = script_cwd
+            supervise(argv, SEAL_T, os.path.join(a, "seal10.out"),
+                      os.path.join(a, "seal10.err"))
+        finally:
+            shutil.rmtree(real_tmp, ignore_errors=True)
+        cwd10 = [ln for ln in open(os.path.join(a, "seal10.out"), encoding="utf-8",
+                                  errors="replace").read().splitlines() if ln.startswith(("cwd=", "after="))]
+        check(cwd10[:2] == ["cwd=/seal", "after=/seal"],
+              f"E10 the seal jail stands in /seal from its first line through the "
+              f"GIT_DIR export: {cwd10[:3]}")
+        check("cd /w/repo" in SEAL_SCRIPT and
+              SEAL_SCRIPT.index("export GIT_DIR") < SEAL_SCRIPT.index("cd /w/repo"),
+              "E10 and the script enters /w/repo only after GIT_DIR and GIT_WORK_TREE are set")
+
+        # E9 the seal trusts no file of the worker's clone (M2-F9), the real
+        # SEAL_SCRIPT this time: the reviewer's two runs and the link. A
+        # writable clone owns .git/info/exclude; these plants are made host-side,
+        # exactly the writes that clone's worker can make.
+        a = spawn_attempt("e9-append", ["src/**"])
+        worker(a, ["/bin/sh", "-c", "echo leak > src/leak.secret"])
+        with open(os.path.join(a, "repo", ".git", "info", "exclude"), "a") as f:
+            f.write("*.secret\n")
+        s = seal(a)
+        check(s == "sealed" and import_gate(a)[0] == "OK" and
+              egit(parent, "show", "refs/attempts/e9-append:src/leak.secret").strip() == "leak",
+              f"E9 a clone's exclude pattern hides none of its work (delivered, not no-diff): {s}")
+        a = spawn_attempt("e9-clear", ["src/**"])
+        worker(a, ["/bin/sh", "-c",
+                   "echo v=8 > src/a.py; mkdir -p src/__pycache__; echo c > src/__pycache__/x.pyc"])
+        with open(os.path.join(a, "repo", ".git", "info", "exclude"), "w") as f:
+            pass
+        s = seal(a)
+        check(s == "sealed" and import_gate(a)[0] == "OK",
+              f"E9 a cleared clone exclude stages no droppings: {s}")
+        tree9 = egit(parent, "ls-tree", "-r", "--name-only", "refs/attempts/e9-clear").split()
+        check("src/__pycache__/x.pyc" not in tree9 and "src/a.py" in tree9,
+              f"E9 and the delivered tree holds the work and no dropper: {tree9}")
+        a = spawn_attempt("e9-link", ["src/**"])
+        worker(a, ["/bin/sh", "-c", "echo v=9 > src/a.py"])
+        lpath = os.path.join(a, "repo", ".git", "info", "exclude")
+        os.unlink(lpath)
+        os.symlink("/dev/zero", lpath)
+        s = seal(a)
+        check(s in ("sealed", "no-diff", "seal-partial"),
+              f"E9 a link at the clone's exclude neither fills nor stalls the seal: {s}")
+        check(not os.path.exists(os.path.join(a, "seal", ".swork")),
+              "E9 and the seal leaves its work dir unbounded by a fill")
+        check(import_gate(a)[0] == "OK", "E9 and the attempt gates")
+
         # F the collector: regular files only, caps, seats
         a = spawn_attempt("f-col", ["src/**"])
         outd = os.path.join(a, "out")
@@ -4928,6 +9354,29 @@ def first_level():
               "F report collected")
         check(docs.get("outbox/r.md", {}).get("body") == "note\n", "F mail collected")
         check(docs.get("memory/n.md", {}).get("body") == "mem\n", "F memory collected")
+        # F-tok collect() masks both OPERATOR_CREDENTIAL and _seat_broker_token(a)
+        # out of a collected report body (M2-F20)
+        _old_ft = {_k: os.environ.get(_k) for _k in ("OPERATOR_CREDENTIAL",
+                                                     "OPERATOR_BROKER_SEAT_KEY")}
+        try:
+            import base64 as _b64f
+            _fcred = "FL-CRED-0123456789abcdef"
+            os.environ["OPERATOR_CREDENTIAL"] = _fcred
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "fl-seat-hmac-key"
+            _ftok = _seat_broker_token(a)
+            _ftok_b64 = _b64f.b64encode(_ftok.encode()).decode()
+            with open(os.path.join(outd, "report.json"), "w") as f:
+                f.write(json.dumps({"c": _fcred, "t": _ftok, "b": _ftok_b64}) + "\n")
+            _fbody = {d.get("file"): d for d in collect(a)}.get("report.json", {}).get("body", "")
+            check(_fcred not in _fbody and _ftok not in _fbody and _ftok_b64 not in _fbody
+                  and _fbody.count("[credential-masked]") == 3,
+                  f"F collect() masks credential and seat token in report body: {_fbody!r}")
+        finally:
+            for _k, _v in _old_ft.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
         os.unlink(os.path.join(outd, "report.json"))
         os.symlink("/etc/passwd", os.path.join(outd, "report.json"))
         docs = {d.get("file"): d for d in collect(a)}
@@ -5042,6 +9491,74 @@ def first_level():
                 os.environ.pop("OPERATOR_ADAPTERS", None)
             else:
                 os.environ["OPERATOR_ADAPTERS"] = old_ad_g4
+
+        # S-cli the CLI prefix meets the read law in a real bwrap jail (M2-F19):
+        # a dedicated prefix with bin/ binds at /opt/cli so the jail reads its
+        # bin/ and nothing of the host's /usr/local; /usr/local and a prefix
+        # holding OPERATOR_HOME refuse BEFORE any jail runs
+        cli_fl_root = tempfile.mkdtemp(prefix="spawn-fl-cli.")
+        old_cli_fl = {_k: os.environ.get(_k) for _k in ("OPERATOR_CLI_DIR", "OPERATOR_ADAPTERS",
+                                                        "OPERATOR_HOME", "OPERATOR_CREDENTIAL")}
+        try:
+            cli_ok = os.path.join(cli_fl_root, "dedicated-cli")
+            os.makedirs(os.path.join(cli_ok, "bin"))
+            hello_p = os.path.join(cli_ok, "bin", "hello-cli")
+            with open(hello_p, "w") as f:
+                f.write("#!/bin/sh\necho DEDICATED-CLI-OK\n")
+            os.chmod(hello_p, 0o755)
+            cli_ad = os.path.join(cli_fl_root, "adapters")
+            os.makedirs(cli_ad)
+            with open(os.path.join(cli_ad, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'engine_bins = []\n'
+                        'argv = ["python3", "-I", "-c", '
+                        '"import os, shutil, subprocess\\n'
+                        'out = subprocess.check_output([\'hello-cli\'], text=True).strip()\\n'
+                        'ul = sorted(os.listdir(\'/usr/local\')) if os.path.isdir(\'/usr/local\') else []\\n'
+                        'oc = sorted(os.listdir(\'/opt/cli\'))\\n'
+                        'open(\'/w/out/cli.txt\', \'w\').write('
+                        '\'out=%s which=%s ul=%s oc=%s\' % (out, shutil.which(\'hello-cli\'), ul, oc))"]\n')
+            a_cli = build_attempt(rd, "w", ["src/**"], "integration/R", "s-cli-ok", "impl", prog, ["w", "r"])
+            os.environ["OPERATOR_ADAPTERS"] = cli_ad
+            os.environ["OPERATOR_CLI_DIR"] = cli_ok
+            os.environ["OPERATOR_CREDENTIAL"] = "fixture-key"
+            with contextlib_redirect():
+                cmd_adapter(a_cli, 60)
+            cpath = os.path.join(a_cli, "out", "cli.txt")
+            ctxt = open(cpath).read() if os.path.exists(cpath) else ""
+            check("out=DEDICATED-CLI-OK which=/opt/cli/bin/hello-cli ul=[] oc=['bin']" == ctxt.strip(),
+                  f"S-cli dedicated prefix binds at /opt/cli and sees nothing of /usr/local: {ctxt!r}")
+            # a prefix holding OPERATOR_HOME refuses before any jail runs
+            cli_bad_local = os.path.join(cli_fl_root, "local")
+            os.makedirs(os.path.join(cli_bad_local, "bin"))
+            cli_bad_state = os.path.join(cli_bad_local, "state", "operator")
+            os.makedirs(cli_bad_state)
+            a_cli_bad = build_attempt(rd, "w", ["src/**"], "integration/R", "s-cli-bad", "impl", prog, ["w", "r"])
+            os.environ["OPERATOR_HOME"] = cli_bad_state
+            os.environ["OPERATOR_CLI_DIR"] = cli_bad_local
+            try:
+                with contextlib_redirect():
+                    cmd_adapter(a_cli_bad, 30)
+                check(False, "S-cli state under prefix must Refuse before any jail")
+            except Refused as e:
+                check("state" in str(e) and not os.path.exists(os.path.join(a_cli_bad, "supervisor.json")),
+                      f"S-cli state under prefix refused before jail: {e}")
+            if os.path.isdir("/usr/local/bin"):
+                os.environ["OPERATOR_CLI_DIR"] = "/usr/local"
+                try:
+                    with contextlib_redirect():
+                        cmd_adapter(a_cli_bad, 30)
+                    check(False, "S-cli /usr/local must Refuse before any jail")
+                except Refused as e:
+                    check("system path" in str(e) and not os.path.exists(os.path.join(a_cli_bad, "supervisor.json")),
+                          f"S-cli /usr/local refused before jail: {e}")
+        finally:
+            for _k, _v in old_cli_fl.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            shutil.rmtree(cli_fl_root, ignore_errors=True)
 
         print(f"first-level: OK ({ok[0]} checks)" if ok[0] and not bad[0]
               else "first-level: FAIL")

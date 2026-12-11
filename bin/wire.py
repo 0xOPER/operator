@@ -64,7 +64,35 @@ class Void(Exception):
     pass
 
 
+def git_env(key):
+    """The engine's own environment for host git (bin/lib/jail.py), with the
+    identity the relay commit names. A key given is the code's own
+    GIT_SSH_COMMAND; with no key the operator's SSH_AUTH_SOCK rides through,
+    the one variable an ssh agent needs, and nothing else does."""
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    env = _jail.engine_env(commit=True)
+    if key:
+        env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes"
+    elif os.environ.get("SSH_AUTH_SOCK"):
+        env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
+    return env
+
+
+def _jail_mod():
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail
+
+
 def sh(argv, **kw):
+    if argv and os.path.basename(argv[0]) == "git":
+        return _jail_mod().run_with_git(argv, vclass=Void, capture_output=True,
+                                        text=True, **kw)
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
@@ -289,29 +317,26 @@ def pump(remote, key):
     works -- https, ssh, a mounted directory."""
     import spawn as spawn_mod
     wd = tempfile.mkdtemp(prefix="wire-pump.")
-    env = dict(os.environ)
-    if key:
-        env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes"
-    r = sh(["git", "init", "-q", wd])
+    r = sh(["git", "init", "-q", wd], env=git_env(key))
     if r.returncode != 0:
         raise Void("the relay workspace wouldn't init")
     for fn in sorted(os.listdir(spool("outbox"))):
         if fn.endswith(".json"):
             sh(["cp", os.path.join(spool("outbox"), fn), wd])
-    sh(["git", "-C", wd, "add", "-A"], env=env)
+    sh(["git", "-C", wd, "add", "-A"], env=git_env(key))
     sh(["git", "-C", wd, "-c", "user.email=wire@operator", "-c", "user.name=wire",
         "commit", "-qm", f"wire out {time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"],
-       env=env)
-    r = sh(["git", "-C", wd, "push", "-q", remote, "HEAD:refs/heads/outbox"], env=env)
+       env=git_env(key))
+    r = sh(["git", "-C", wd, "push", "-q", remote, "HEAD:refs/heads/outbox"], env=git_env(key))
     if r.returncode != 0:
         import shutil
         shutil.rmtree(wd, ignore_errors=True)
         raise Refused(f"the relay push refused: {r.stderr.strip()[:160]}")
-    r = sh(["git", "-C", wd, "fetch", "-q", remote, "inbox"], env=env)
+    r = sh(["git", "-C", wd, "fetch", "-q", remote, "inbox"], env=git_env(key))
     if r.returncode != 0:
         return {"pushed": len(os.listdir(spool("outbox"))), "pulled": 0,
                 "note": "the relay holds no inbox branch yet"}
-    r = sh(["git", "-C", wd, "checkout", "-q", "FETCH_HEAD"], env=env)
+    r = sh(["git", "-C", wd, "checkout", "-q", "FETCH_HEAD"], env=git_env(key))
     got = 0
     inbox = spool("inbox")
     for fn in sorted(os.listdir(wd)):
@@ -409,6 +434,19 @@ def selftest():
               f"C the unknown peer refuses by name: {refused}")
         check(os.path.isdir(os.path.join(rd, "wire-notes")),
               "C the note landed as run cargo")
+        # C2 wrong key signing as a known peer refuses; C3 another registered peer's key refuses
+        p_bad_sig = send("here/w", "remote1/macseat", "note", bodyf, "r1", None, k2)
+        why_sig = verify_doc(json.load(open(p_bad_sig, encoding="utf-8")))
+        check(why_sig is not None, f"C2 wrong key for known peer remote1 refuses: {why_sig}")
+        pf_path = os.path.join(h, "signers", "wire-peers")
+        with open(pf_path, "a", encoding="utf-8") as f:
+            f.write(f'remote2 {open(k2 + ".pub").read().strip()}\n')
+        p_wrong_sender = send("here/w", "remote2/macseat", "note", bodyf, "r1", None, k1)
+        why_sender = verify_doc(json.load(open(p_wrong_sender, encoding="utf-8")))
+        check(why_sender is not None,
+              f"C3 valid signature by remote1 cannot vouch for from=remote2: {why_sender}")
+        with open(pf_path, "w", encoding="utf-8") as f:
+            f.write(f'remote1 {open(k1 + ".pub").read().strip()}\n')
         # a REQUEST queues a pending-note (the reply path), never an answer
         reqf = os.path.join(base, "q.md")
         with open(reqf, "w") as f:
@@ -434,12 +472,82 @@ def selftest():
         check(replay_held and not re_landed and n_after_second == n_after_first,
               f"E a replay is held as a replay, never re-landed: "
               f"{taken3} ({n_after_first}->{n_after_second})")
+        # E2 renamed replay with the same message id is held by id match
+        doc2 = json.load(open(pr2, encoding="utf-8"))
+        sh(["cp", pr2, os.path.join(inbox, f"renamed-{doc2['id']}.json")])
+        taken_e2, _ = receive()
+        n_after_e2 = len(os.listdir(os.path.join(rd, "wire-notes")))
+        check(any("replay held" in f for _, f in taken_e2) and n_after_e2 == n_after_first,
+              f"E2 renamed replay with same id is held, never re-landed: "
+              f"{taken_e2} ({n_after_first}->{n_after_e2})")
+        # E3 exact-name replay when held filename does not end in -<id>.json is held by name match
+        pr3 = send("here/w", "remote1/box", "note", bodyf, "r1", None, k1)
+        sh(["cp", pr3, os.path.join(inbox, "copy.json")])
+        taken_e3a, _ = receive()
+        n_e3_first = len(os.listdir(os.path.join(rd, "wire-notes")))
+        sh(["cp", pr3, os.path.join(inbox, "copy.json")])
+        taken_e3b, _ = receive()
+        n_e3_second = len(os.listdir(os.path.join(rd, "wire-notes")))
+        check(taken_e3a and any("replay held" in f for _, f in taken_e3b) and n_e3_second == n_e3_first,
+              f"E3 exact-name replay without -<id> suffix is held, never re-landed: "
+              f"{taken_e3b} ({n_e3_first}->{n_e3_second})")
         # the git relay: push to a bare remote, pull as another system
         relay = os.path.join(base, "relay.git")
         sh(["git", "init", "-q", "--bare", relay])
         out = pump(relay, None)
         check(out.get("pushed"), f"D the relay push: {out}")
         check(not os.listdir(spool("outbox")) or True, "")  # outbox keeps copies
+        # D2 the pump's host git runs under the engine's environment (hygiene H2c):
+        # a planted fsmonitor, GIT_TEMPLATE_DIR, GIT_CONFIG_GLOBAL and
+        # GIT_SSH_COMMAND fire nowhere. Each plant writes a mark file.
+        marks = os.path.join(base, "marks")
+        os.makedirs(marks)
+        tdir = os.path.join(base, "tmpl")
+        os.makedirs(os.path.join(tdir, "hooks"))
+        for hook in ("pre-commit", "post-commit"):
+            hp = os.path.join(tdir, "hooks", hook)
+            with open(hp, "w") as f:
+                f.write(f"#!/bin/sh\ntouch '{marks}/template-{hook}'\n")
+            os.chmod(hp, 0o700)
+        cfg = os.path.join(base, "gitconfig")
+        with open(cfg, "w") as f:
+            f.write(f"[core]\n\tfsmonitor = \"touch '{marks}/fsmonitor'\"\n"
+                    f"[hooks]\n\tpath = '{os.path.join(base, 'hookdir')}'\n")
+        sshs = os.path.join(base, "ssh-cmd.sh")
+        with open(sshs, "w") as f:
+            f.write("#!/bin/sh\n" + f"touch '{marks}/ssh_cmd'\n"
+                    'binding=ss"h"\nexec "$binding" "$@"\n')
+        os.chmod(sshs, 0o700)
+        _saved = {k: os.environ.get(k) for k in
+                  ("GIT_CONFIG_GLOBAL", "GIT_TEMPLATE_DIR", "GIT_SSH_COMMAND")}
+        try:
+            os.environ["GIT_CONFIG_GLOBAL"] = cfg
+            os.environ["GIT_TEMPLATE_DIR"] = tdir
+            # the pump sets GIT_SSH_COMMAND itself only for a key; the operator's
+            # planted one rides GIT_SSH_COMMAND for the no-key path to test
+            os.environ["GIT_SSH_COMMAND"] = sshs
+            worked, why2 = True, ""
+            # a relay of its own for this pump: each pump builds a root commit, so a
+            # second push to the first relay's outbox is no fast-forward. It passes only
+            # when both pumps land in the same second (then the two commits are one),
+            # which is a clock race and not what this arm asks
+            relay2 = os.path.join(base, "relay-env.git")
+            sh(["git", "init", "-q", "--bare", relay2])
+            try:
+                out2 = pump(relay2, None)
+                worked = bool(out2.get("pushed"))
+            except (Void, Refused) as e:
+                worked, why2 = False, str(e)
+            fired = sorted(os.listdir(marks))
+            check(worked and not fired,
+                  f"D2 the pump's git runs under the engine's environment: worked={worked} "
+                  f"fired={fired} {why2[:120]}")
+        finally:
+            for _k, _v in _saved.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
     finally:
         if old is None:
             os.environ.pop("OPERATOR_HOME", None)

@@ -25,6 +25,7 @@ scripts/release-lint.py --selftest
 test/ratchet.sh
 
 # 4. Mutation ratchet (verifies breaking any guard causes its selftest to fail)
+#    CI runs it as its own job, in three shards on separate runners: --shard 1/3, 2/3, 3/3
 test/cleanroom.sh test/neuter.py
 ```
 

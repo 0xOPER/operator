@@ -158,3 +158,44 @@ def run_capped(argv, timeout, cap):
             p.kill()
             p.wait()
         return 124, bytes(kept)
+
+
+GIT_IDENTITY = (("GIT_AUTHOR_NAME", "engine"), ("GIT_AUTHOR_EMAIL", "engine@operator.invalid"),
+                ("GIT_COMMITTER_NAME", "engine"), ("GIT_COMMITTER_EMAIL", "engine@operator.invalid"))
+
+
+def engine_env(commit=False):
+    """The env allowlist for engine git: no operator config, no filters, no hooks."""
+    e = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
+         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+         "GIT_TERMINAL_PROMPT": "0"}
+    if commit:
+        e.update(GIT_IDENTITY)
+    return e
+
+
+def no_git():
+    """The fix a caller reads when git is outside the engine's own PATH
+    (/usr/bin:/bin, engine_env's allowlist): the front door says ok for the
+    operator's PATH and every engine call then dies. One sentence, one place
+    (hygiene H2c item 6)."""
+    return ("git is not on the engine's PATH (/usr/bin:/bin), which is the only PATH "
+            "the engine runs host git with: put git in /usr/bin or /bin")
+
+
+class EngineGitMissing(Exception):
+    """The engine's own git is not on /usr/bin:/bin: one sentence, the fix, comes
+    from no_git(). Each tool's entry names it as its own VOID (hygiene H2c)."""
+
+
+def run_with_git(argv, vclass=EngineGitMissing, **kw):
+    """subprocess.run with the engine's refusal in place of a traceback when git
+    itself is missing: a FileNotFoundError for git becomes EngineGitMissing (or
+    the caller's own Void) naming the fix, not a crash (hygiene H2c item 6;
+    docs/charter.md section 10). Any other missing program is untouched."""
+    try:
+        return subprocess.run(argv, **kw)
+    except FileNotFoundError as e:
+        if os.path.basename(argv[0]) == "git":
+            raise vclass(no_git()) from e
+        raise

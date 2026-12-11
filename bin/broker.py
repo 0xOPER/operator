@@ -435,6 +435,22 @@ class Handler(BaseHTTPRequestHandler):
         headers["x-api-key"] = cred
         headers["Accept-Encoding"] = "identity"
         headers["Content-Length"] = str(len(body))
+        # the provider's session header is the BROKER's, never the client's: whatever
+        # spelling the client sent is dropped, and the id names this conversation -- the
+        # attempt when its token names one, the seat alone, else anon
+        session_header = getattr(self.server, "session_header", "")
+        if session_header:
+            sess_id = (f"operator:{client_attempt}" if client_attempt
+                       else f"operator:{client_seat}" if client_seat
+                       else "operator:anon")
+            headers = {k: v for k, v in headers.items()
+                       if k.lower() != session_header.lower()}
+            headers[session_header] = sess_id
+        # ...and so is the user agent: the broker names itself, never the client
+        user_agent = getattr(self.server, "user_agent", "")
+        if user_agent:
+            headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+            headers["User-Agent"] = user_agent
         try:
             up = (http.client.HTTPSConnection if scheme == "https"
                   else http.client.HTTPConnection)(host, timeout=IDLE)
@@ -732,6 +748,20 @@ def serve(sock, origin_base, credential, log, max_body=MAX_BODY, turn_cap=0,
     """origin_base like https://api.example.com/api/anthropic (or '-' when
     --upstream entries provide the provider table). Supports cumulative per-attempt
     input/output/USD ceilings and route+model multi-provider upstream selection."""
+    # the provider's session header (a name) and the broker's own user agent (one clean
+    # line): both off unless set, and a value that is not clean wire text refuses here,
+    # before a socket exists, in the form of the other bad arguments
+    session_header = os.environ.get("OPERATOR_BROKER_SESSION_HEADER")
+    user_agent = os.environ.get("OPERATOR_BROKER_USER_AGENT")
+    if session_header is not None and not clean_header(session_header, ""):
+        print("broker: VOID, OPERATOR_BROKER_SESSION_HEADER must be a header name",
+              file=sys.stderr)
+        return 2
+    if user_agent is not None and (not user_agent
+                                   or not clean_header("User-Agent", user_agent)):
+        print("broker: VOID, OPERATOR_BROKER_USER_AGENT must be one clean line",
+              file=sys.stderr)
+        return 2
     default_up = None
     if origin_base != "-":
         default_up = _parse_origin_pair(origin_base, credential)
@@ -759,6 +789,8 @@ def serve(sock, origin_base, credential, log, max_body=MAX_BODY, turn_cap=0,
     srv.turn_output_cap = int(turn_output_cap or 0)
     srv.turn_usd_cap = float(turn_usd_cap or 0.0)
     srv.seat_key = os.environ.get("OPERATOR_BROKER_SEAT_KEY", "")
+    srv.session_header = session_header or ""
+    srv.user_agent = user_agent or ""
     srv._totals_lock = threading.Lock()
     srv._totals = {}
 
@@ -1381,8 +1413,55 @@ def selftest():
               and r_g1_3.status == 429,
               f"I3 early client disconnect still logs usage/cost and enforces attempt cap: rows={rows_g1} r3={r_g1_3.status}")
         p_bmp2.terminate()
-        p_omp.terminate()
         p_bmp2.wait(timeout=10)
+        # I4 cumulative output-token pre-flight cap rejects call 2 before hitting upstream
+        # I5 cumulative USD pre-flight cap rejects call 2 before hitting upstream
+        for cap_flag, cap_val, att_id, label_i in (
+            ("--turn-output-cap", "40", "a_out", "I4 output-token pre-flight cap"),
+            ("--turn-usd-cap", "0.0001", "a_usd", "I5 USD pre-flight cap"),
+        ):
+            sock_c = os.path.join(T, f"b_{att_id}.sock")
+            log_c = os.path.join(T, f"b_{att_id}.jsonl")
+            p_bc = subprocess.Popen(
+                [sys.executable, broker, "serve", sock_c, "-", "-", log_c,
+                 cap_flag, cap_val,
+                 "--upstream", f"anthropic=http://127.0.0.1:{port_mp},env:TEST_ANTH_CRED"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=dict(os.environ, OPERATOR_BROKER_SEAT_KEY=sk, TEST_ANTH_CRED="anth-k"))
+            try:
+                p_bc.stdout.readline()
+                tok_c = (f"op-seat:writer:{att_id}:"
+                         f"{hmac.new(sk.encode(), f'writer:{att_id}'.encode(), hashlib.sha256).hexdigest()[:16]}")
+
+                class UnixCap(_hc.HTTPConnection):
+                    def __init__(self, _sp=sock_c):
+                        super().__init__("localhost")
+                        self._sp = _sp
+
+                    def connect(self):
+                        sk_s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+                        sk_s.connect(self._sp)
+                        self.sock = sk_s
+
+                st_c = []
+                for _ in range(2):
+                    cc = UnixCap()
+                    cc.request("POST", "/v1/messages", body=json.dumps({"model": "claude-sonnet-4-6"}),
+                               headers={"Content-Type": "application/json", "x-api-key": tok_c})
+                    rc_c = cc.getresponse()
+                    rc_c.read()
+                    st_c.append(rc_c.status)
+                    cc.close()
+                rows_after(log_c, 1)
+                rows_c = rows_of(log_c)
+                check(st_c[1] == 429 and len(rows_c) == 2
+                      and "usage" in rows_c[0] and "usage" not in rows_c[1]
+                      and rows_c[1].get("capped") is True,
+                      f"{label_i} rejects call 2 pre-flight: statuses={st_c} rows={rows_c}")
+            finally:
+                p_bc.terminate()
+                p_bc.wait(timeout=10)
+        p_omp.terminate()
         p_omp.wait(timeout=10)
         # J/K/L a raw origin answering with exact bytes: the broker meets a folded,
         # a control-bearing, a repeated and a short frame as a hostile origin sends it
@@ -1439,6 +1518,7 @@ def selftest():
                 "    b'/v1/messages?k=identity': head(SSE, b'Content-Encoding: identity\\r\\n', cl=b'88') + sse,\n"
                 "    b'/v1/messages?l=clean': head(JSON, cl=b'2') + b'{}',\n"
                 "    b'/v1/messages?l=name': head(JSON, cl=b'2') + b'{}',\n"
+                "    b'/v1/messages?s=session': head(JSON, cl=b'2') + b'{}',\n"
                 "}\n"
                 "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
                 "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
@@ -1650,6 +1730,85 @@ def selftest():
                       if p == "/v1/messages?l=name"]
         check(not any("x-r(1)" in h.lower() for h in seen_n),
               f"L4 the origin never saw the name: {seen_n}")
+        # S the provider's session header and the broker's own user agent: both off
+        # unless set, and neither ever carries the client's value
+        def last_seen(target):
+            with open(seen_raw, encoding="latin-1") as sf:
+                return [h for p, h in (json.loads(x) for x in sf.read().splitlines())
+                        if p == target][-1]
+
+        def seen_named(block, name):
+            return named([ln.lower() for ln in block.encode("latin-1").split(b"\r\n")],
+                         name)
+
+        raw_turn(b"/v1/messages?s=session", extra=b"User-Agent: client-cli/1.0\r\n")
+        lines_s0 = last_seen("/v1/messages?s=session")
+        check(seen_named(lines_s0, "user-agent") == [b"user-agent: client-cli/1.0"]
+              and seen_named(lines_s0, "x-example-session") == [],
+              f"S0 neither variable set: the client's user agent rides and no session header is set: {lines_s0!r}")
+        sock_s = os.path.join(T, "bs.sock")
+        log_s = os.path.join(T, "bs.jsonl")
+        p_bs = subprocess.Popen([sys.executable, broker, "serve", sock_s,
+                                 f"http://127.0.0.1:{port_raw}", "engine-secret", log_s],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=dict(os.environ, OPERATOR_BROKER_SEAT_KEY=sk,
+                                         OPERATOR_BROKER_SESSION_HEADER="x-example-session",
+                                         OPERATOR_BROKER_USER_AGENT="operator-broker/1.0"))
+        p_bs.stdout.readline()
+
+        class UnixS(_hc.HTTPConnection):
+            def __init__(self):
+                super().__init__("localhost")
+
+            def connect(self):
+                sk_s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+                sk_s.connect(sock_s)
+                self.sock = sk_s
+
+        def sess_turn(headers_s):
+            cs = UnixS()
+            cs.request("POST", "/v1/messages?s=session", body="{}",
+                       headers={"Content-Type": "application/json", **headers_s})
+            rs = cs.getresponse()
+            rs.read()
+            return last_seen("/v1/messages?s=session")
+
+        tok_sa = ("op-seat:writer:s1:"
+                  f"{hmac.new(sk.encode(), b'writer:s1', hashlib.sha256).hexdigest()[:16]}")
+        lines_s1 = sess_turn({"x-api-key": tok_sa, "X-Example-Session": "other",
+                              "user-agent": "client-cli/1.0"})
+        check(seen_named(lines_s1, "x-example-session") == [b"x-example-session: operator:s1"]
+              and seen_named(lines_s1, "user-agent") == [b"user-agent: operator-broker/1.0"],
+              f"S1 an attempt token names the session and the broker's agent replaces the client's: {lines_s1!r}")
+        tok_ss = ("op-seat:writer:"
+                  f"{hmac.new(sk.encode(), b'writer', hashlib.sha256).hexdigest()[:16]}")
+        lines_s2 = sess_turn({"x-api-key": tok_ss, "X-Example-Session": "other",
+                              "user-agent": "client-cli/1.0"})
+        check(seen_named(lines_s2, "x-example-session") == [b"x-example-session: operator:writer"]
+              and seen_named(lines_s2, "user-agent") == [b"user-agent: operator-broker/1.0"],
+              f"S2 a seat-only token names the seat and the client's own session value never rides: {lines_s2!r}")
+        p_bs.terminate()
+        p_bs.wait(timeout=10)
+        # ...and a value that is not clean wire text refuses at startup, exit 2, as the
+        # other bad arguments do
+        for bad_var, bad_val in (
+                ("OPERATOR_BROKER_SESSION_HEADER", "x bad"),
+                ("OPERATOR_BROKER_SESSION_HEADER", "x\r\nInjected: 1"),
+                ("OPERATOR_BROKER_USER_AGENT", "two\r\nlines"),
+                ("OPERATOR_BROKER_USER_AGENT", "")):
+            # bounded: a broker whose validation is broken starts serving instead of
+            # refusing, and this arm must fail, not wait on it
+            try:
+                bv = subprocess.run([sys.executable, broker, "serve",
+                                     os.path.join(T, "bad_s.sock"),
+                                     f"http://127.0.0.1:{port_raw}", "k", os.devnull],
+                                    capture_output=True, text=True, timeout=10,
+                                    env=dict(os.environ, **{bad_var: bad_val}))
+                rc_b = bv.returncode
+            except subprocess.TimeoutExpired:
+                rc_b = "served on"
+            check(rc_b == 2,
+                  f"S3 a dirty {bad_var} refuses at startup: {rc_b}")
         # M the law holds for the target too: a query byte above 0x7E used to reach
         # http.client's ASCII encoder, whose error is no HTTPException -- the handler
         # died, the client learned no status and the ledger kept no row

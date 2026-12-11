@@ -84,7 +84,9 @@ Stay in the repository root and pass `myteam` positionally to every verb (`init`
 - `contract.toml`: rows naming `cmd` checks. **A check that cannot fail is a
   lie**; `bin/operator.sh contract lint` refuses trivial commands, `|| true` / `true ||`
   short-circuits, dummy `test -f` stats on unsealed paths, and unanchored
-  `control` twins. Rows with the same seat, stage and deps form one task.
+  `control` twins, and when a row runs the engine runs it once more against two
+  hollow twins of the candidate and labels `reviewed-only` a green that stays
+  green on either. Rows with the same seat, stage and deps form one task.
 
 ```bash
 bin/operator.sh team validate myteam
@@ -122,8 +124,14 @@ that outlives a session. Signing prompts for the passphrase; `ssh-agent` or
 bin/operator.sh run start myteam --run r1 --autonomy attended --from /path/to/work-repo
 bin/operator.sh run tick myteam --run r1     # dispatch, collect, review, settle
 
+# Or start from the owner's goal alone (no contract to write: the goal is the
+# one must row and the derivation supplies the sealed baseline; a stub worker
+# reads plans/goal.json for the task):
+bin/operator.sh run start myteam --run r2 --goal "add a health endpoint; the suite stays green" --from /path/to/work-repo
+bin/operator.sh run tick myteam --run r2
+
 # With real CLIs (single-origin or multi-provider; real keys stay host-side in broker.py):
-OPERATOR_CLI_DIR=/usr/local \
+OPERATOR_CLI_DIR=/path/to/cli-prefix \
 OPERATOR_ANTHROPIC_ORIGIN=https://api.example.com \
 OPERATOR_ANTHROPIC_CREDENTIAL="$YOUR_ANTHROPIC_KEY" \
 OPERATOR_OPENAI_ORIGIN=https://api.example.com \
@@ -165,6 +173,13 @@ Before spending API credits on a real CLI run:
    - OpenAI: `OPERATOR_OPENAI_ORIGIN`, `OPERATOR_OPENAI_CREDENTIAL`
    - ZCode (`zcode`): `OPERATOR_ZAI_ORIGIN`, `OPERATOR_ZAI_CREDENTIAL`
    - Single-origin fallback: `OPERATOR_BROKER_ORIGIN`, `OPERATOR_BROKER_CREDENTIAL`
+   - The broker's wire identity, both off unless set:
+     `OPERATOR_BROKER_SESSION_HEADER` names a header the upstream wants on every
+     request; the broker drops the client's spelling and sets it to a stable id for
+     the conversation (`operator:<attempt>`, `operator:<seat>` for a seat-only
+     token, else `operator:anon`). `OPERATOR_BROKER_USER_AGENT` is the broker's own
+     user agent, one clean line, replacing the client's. A value that is not clean
+     wire text refuses at startup (exit 2).
 3. **Per-attempt turn ceilings:** Override the default host-side per-attempt
    broker limits if needed:
    - `OPERATOR_TURN_USD_CAP` (default `10.00`, estimated from `broker.py`'s model price table)

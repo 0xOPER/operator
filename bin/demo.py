@@ -210,6 +210,13 @@ def _network_leg(base):
         srv.close()
 
 
+def _check_net_triple(net):
+    if net["denied_ok"] and net["through"] == 1 and net["allowed_ok"]:
+        return True
+    raise Refused(f"the fence missed: {net['denied_ok']} "
+                  f"through={net['through']} {net['allowed_ok']}")
+
+
 def scenario(keep=None):
     """The whole demo. Returns its numbers; refuses on any miss."""
     checks = ok = 0
@@ -239,9 +246,9 @@ def scenario(keep=None):
         os.makedirs(core, exist_ok=True)
         with open(os.path.join(core, "V"), "w") as f:
             f.write("0.1\n")
-        ce = dict(spawn_mod.engine_env(commit=True))
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce)
+            subprocess.run(["git", "-C", core, *args], capture_output=True,
+                           env=spawn_mod.engine_env(commit=True))
         os.environ["RULING_CORE_GIT"] = core
         r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
                             "sign", prog, "--kind", "arm", "--key", k],
@@ -371,11 +378,8 @@ def scenario(keep=None):
         # the network fence: +0 denied, +1 allowed through the jail, +1 host
         net = _network_leg(base)
         checks += 3
-        if net["denied_ok"] and net["through"] == 1 and net["allowed_ok"]:
+        if _check_net_triple(net):
             ok += 1
-        else:
-            raise Refused(f"the fence missed: {net['denied_ok']} "
-                          f"through={net['through']} {net['allowed_ok']}")
         if net["host_side"] == 1:
             ok += 1
         else:
@@ -449,6 +453,17 @@ def selftest():
         r = subprocess.run([sys.executable, os.path.abspath(__file__)],
                            capture_output=True, text=True, timeout=60)
         check(r.returncode == 2 and "usage" in r.stderr, "A bare usage refuses")
+        check(_check_net_triple({"denied_ok": True, "through": 1, "allowed_ok": True}) is True,
+              "B healthy net triple passes")
+        for label, bad_net in (
+                ("B1 denied_ok=False refuses", {"denied_ok": False, "through": 1, "allowed_ok": True}),
+                ("B2 through=2 refuses", {"denied_ok": True, "through": 2, "allowed_ok": True}),
+                ("B3 allowed_ok=False refuses", {"denied_ok": True, "through": 1, "allowed_ok": False})):
+            try:
+                _check_net_triple(bad_net)
+                check(False, label)
+            except Refused:
+                check(True, label)
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0]
               else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
