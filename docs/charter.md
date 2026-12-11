@@ -930,10 +930,16 @@ everywhere evidence is shown and never counted as a receipt or a label.
 
 ## 9. Default charters
 
-Four profiles share one schema. The purse is never defaulted: each example
-shows a number that is its owner's. None declares a read path: a host
-directory a seat may read (`[reach].read`, section 5) is the owner's own
-addition to a charter.
+Four profiles share one schema. They ship as files a program can start from in
+`charters/` (`dev.toml`, `research.toml`, `closed.toml`, `standing.toml`), each
+passing the charter's lint. The purse is never defaulted: none of the shipped
+files carries a `[purse]` table -- the purse is the owner's, and until the
+purse is built a program with a charter and no purse runs on `team.toml`'s seat
+budgets, as today (each file says so in its comment). None declares a read
+path: a host directory a seat may read (`[reach].read`, section 5) is the
+owner's own addition to a charter. The examples below show numbers that are
+their owner's; copy a file into a program and sign the program, never edit the
+shipped file.
 
 ### `dev`
 

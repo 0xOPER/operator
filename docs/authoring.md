@@ -748,6 +748,18 @@ is signed. The JSON report carries the same under `done`, `task_evidence`,
 `reviewed_only_rows` and `known_red`. A task whose machine rows are all
 `reviewed-only` says on its line that it closes on reviewed-only evidence only.
 
+### The digest at the run's end
+
+`run.py report` says, beside the evidence mix: what is done (`tasks_done=N/M`), the
+non-goals and why (every `task.skip` and `task.defer` with the manager's reason,
+fenced as its own text), the spend (`spend: $X settled across N attempt(s), N
+context tokens`; `ledger` and `spend` in the JSON), and what the manager noted for
+next time: the operator seat's SELF notes from program memory, quoted fenced
+(`source="memory:self"`) and labelled as the manager's own, never facts. A TEAM
+note never rides it; a program with no store has no notes; a store that refuses is
+named and the digest still builds. Between runs, program memory is the only thing
+kept.
+
 ### The seat's shell (`shell`)
 
 `shell = ["*"]` is a declaration: the seat says it uses shell-class
