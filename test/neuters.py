@@ -5814,3 +5814,31 @@ NEUTERS += [
      '        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)',
      '        ev_lines = ["## engine evidence (trusted; computed by the engine from run state and receipts)"]', CDS),
 ]
+
+# Turn 3, verb 4: env.run (M4 C1b, ruling 5): runs argv through bin/environment.py:Door
+# only when charter.toml declares the environment and today's ruled team.toml grants it
+# to the seat, enforcing rule-of-two, env_minutes budget, E_GRANT mapping, and door context.
+NEUTERS += [
+    ("CD-env-declared", RN,
+     '    if env_name not in declared:',
+     '    if False:', CDS),
+    ("CD-env-grant", RN,
+     '    grants = [g for g in (seat_doc.get("env") or ()) if isinstance(g, str)]',
+     '    grants = list(declared)', CDS),
+    ("CD-env-rule-of-two", RN,
+     '        spawn_mod.env_rule_of_two(attempt_dir, ruled_meta)',
+     '        None', CDS),
+    ("CD-env-budget", RN,
+     '        budget = (float(mins) * 60\n'
+     '                  if isinstance(mins, (int, float)) and not isinstance(mins, bool) else None)',
+     '        budget = None', CDS),
+    ("CD-env-grant-code", RN,
+     '        if ("isn\'t granted" in msg_r or "no environment " in msg_r\n'
+     '                or "no arm ruling" in msg_r or "is not signed" in msg_r or ": mount " in msg_r):\n'
+     '            code = "E_GRANT"',
+     '        if False:\n'
+     '            code = "E_GRANT"', CDS),
+    ("CD-env-door-ctx", CD,
+     '                kw = {"door": self} if verb == "env.run" else {}',
+     '                kw = {}', CDS),
+]
