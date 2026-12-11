@@ -1630,6 +1630,22 @@ NEUTERS = [
      '                              "usd", label, spent, budget)',
      '            raise Refused(f"{label} budget of {budget} usd is exhausted")',
      "bin/run.py --selftest"),
+    # M4 C2 gap 3: needs_input is split into its situations, one kind and one
+    # fix each (RN-split-situations), and the kinds are the resolvable set the
+    # door and the auto-resolve read (RN-split-resolvable)
+    ("RN-split-situations", RN,
+     '    if situation == "no_report":\n'
+     '        return escalate_file(rd, "needs_report",\n'
+     '                             f"attempt {aid_s} left no report on {task}",\n'
+     '                             f"inspect it, then run.py retry {run_name} {task}")',
+     '    if situation == "no_report":\n'
+     '        return escalate_file(rd, "needs_input",\n'
+     '                             f"attempt {aid_s} asks for input on {task}",\n'
+     '                             f"run.py reply {run_name} {task} --note F")'),
+    ("RN-split-resolvable", RN,
+     'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report",\n'
+     '                        "review_changes", "review_wait", "conflict", "contract_red")',
+     'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "conflict", "contract_red")'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
