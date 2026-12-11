@@ -1385,8 +1385,8 @@ def selftest():
         # the throwaway parent cannot be left with a moved ref this task re-uses
         # below: the run's own ledger rows are added for the latest-pack spelling
         with open(os.path.join(rd, "ledger.tsv"), "a") as f:
-            for aid_l, when_l in (("a-h2d2", "2030-01-01T00:00:02Z"),
-                                  ("a-h2d", "2030-01-01T00:00:03Z")):
+            for aid_l, when_l in (("a-h2d", "2030-01-01T00:00:02Z"),
+                                  ("a-h2d2", "2030-01-01T00:00:03Z")):
                 f.write("\t".join([aid_l, "w", "t1", "0.0000", "settled", when_l]) + "\n")
         # the no---attempt spelling reads the latest attempt's pack: no pack for
         # the current candidate refuses; once one is rendered for it the record
