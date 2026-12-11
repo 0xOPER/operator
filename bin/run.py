@@ -2574,14 +2574,11 @@ def cmd_resolve(run_name, name, as_json):
     src_f = os.path.join(esc_dir, name)
     fd = -1
     try:
+        # a link is never an escalation: O_NOFOLLOW refuses it before it is read
         fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        st_f = os.fstat(fd)
-        if not stat.S_ISREG(st_f.st_mode):
-            die(f"no escalation {name!r}",
-                "a link or a directory is not an escalation; inspect it by hand", 1)
         body = os.read(fd, 2048).decode("utf-8", "replace")
     except OSError:
-        die(f"escalation {name!r} is unreadable", "inspect it under "
+        die(f"escalation {name!r} is unreadable or a link", "inspect it under "
             f"{esc_dir}/ by hand", 1)
     finally:
         if fd >= 0:
@@ -5198,6 +5195,15 @@ def selftest():
         _or_out = os.path.join(base, "owner-link-target.md")
         with open(_or_out, "w", encoding="utf-8") as f:
             f.write("# escalation: halt\n\noutside\n")
+        _or_dir = os.path.join(_or_esc, "20260101T000013Z-halt.md")
+        os.makedirs(_or_dir)
+        try:
+            cmd_resolve(_or_run, "20260101T000013Z-halt.md", True)
+            check(False, "OP8 a directory is no escalation")
+        except SystemExit as e:
+            check(e.code == 1 and os.path.isdir(_or_dir),
+                  f"OP8 a directory refuses and stays: rc={e.code}")
+        os.rmdir(_or_dir)
         _or_link = "20260101T000012Z-halt.md"
         os.symlink(_or_out, os.path.join(_or_esc, _or_link))
         try:
