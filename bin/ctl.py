@@ -187,9 +187,9 @@ class Arg:
 
     def _check_compound(self, value):
         if self.kind == "argv":
-            if not isinstance(value, list) or not (1 <= len(value) <= 256) \
+            if not isinstance(value, list) or not (1 <= len(value) <= 64) \
                     or not all(isinstance(x, str) and env_mod._intext(x) and env_mod._utf8_ok(x) for x in value):
-                return "must be a non-empty list of up to 256 command strings with no control characters"
+                return "must be a non-empty list of up to 64 command strings with no control characters"
             return None
         if self.kind == "plan":
             if not isinstance(value, list) or not (1 <= len(value) <= 256) \
@@ -1938,10 +1938,10 @@ def selftest():
               "B nothing of the boundary's refusals reached a verb")
         # B2 compound argument shapes (argv, plan, row), text control/format classes, advisory tag, and reply row check
         a_argv, a_plan, a_row = Arg("argv"), Arg("plan"), Arg("row")
-        check(a_argv.check(["sh", "-c", "true"]) is None
+        check(a_argv.check(["sh", "-c", "true"]) is None and a_argv.check(["x"] * 64) is None
               and a_argv.check([]) is not None and a_argv.check("sh") is not None
-              and a_argv.check(["a\nb"]) is not None and a_argv.check(["x"] * 257) is not None,
-              "B2 Arg('argv') accepts bounded command string lists and refuses empty, non-list, control or >256")
+              and a_argv.check(["a\nb"]) is not None and a_argv.check(["x"] * 65) is not None,
+              "B2 Arg('argv') accepts bounded command string lists and refuses empty, non-list, control or >64")
         check(a_plan.check([{"id": "t1", "cmd": "true"}]) is None
               and a_plan.check([]) is not None and a_plan.check(["not-a-dict"]) is not None
               and a_plan.check([{"id": "t1\u202e"}]) is not None and a_plan.check([{"id": "x"}] * 257) is not None,
@@ -3633,7 +3633,7 @@ def selftest():
                     ({"verb": "env.run", "env": "tests", "argv": ["bad\nline"]},
                      "E_ARG", "no control characters"),
                     ({"verb": "env.run", "env": "tests", "argv": ["x"] * 65},
-                     "E_ARG", "at most 64 arguments")):
+                     "E_ARG", "up to 64 command strings")):
                 ans_10r = _ask(Door(_op_attempt(rd_c10_ok)), req_10r)
                 check(refused(ans_10r, code_10r) and ndl_10r in ans_10r["result"] and _c10_fake_runs() == [],
                       f"C10 env.run refuses {ndl_10r} as {code_10r}: {_brief(ans_10r)}")

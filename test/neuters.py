@@ -5842,3 +5842,11 @@ NEUTERS += [
      '                kw = {"door": self} if verb == "env.run" else {}',
      '                kw = {}', CDS),
 ]
+
+# Turn 3, verb 4's review repairs (wp/m4-envrun-repairs): the record law, the bounded
+# wait, the output law, the unrecorded run and the argv shape.
+NEUTERS += [
+    ("CD-envrep-argv", CD,
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 64) \\',
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\', CDS),
+]
