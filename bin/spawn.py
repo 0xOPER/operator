@@ -3840,9 +3840,10 @@ def _parent_rebindings(fn):
 SEAM_MODULES = {
     "bin/spawn.py": (GIT_FUNCTIONS, GIT_PARENT_FUNCTIONS, LAUNCHER_FUNCTIONS),
     "bin/review.py": (("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
-                       "selftest", "first_level"),
-                      ("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch"),
-                      ("sh", "_ref_now")),
+                       "_ref_now", "selftest", "first_level"),
+                      ("_strip_verified_lockfiles", "pack", "verdict", "gate_for_row", "dispatch",
+                       "_ref_now"),
+                      ("sh",)),
     "bin/panel.py": (("attempt_cards", "selftest"), ("attempt_cards",),
                      ("_cli", "census_view", "_verb")),
     "bin/run.py": (("cmd_start", "task_states", "_drive", "selftest", "first_level"),
