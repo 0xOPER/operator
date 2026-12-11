@@ -7748,6 +7748,68 @@ def first_level():
               and spawn_mod.egit(os.path.join(rd_f1, "parent"), "show",
                                  "integration/R:src/hum.py").strip() == "ok = True",
               f"FL10d signed green human verdict promotes candidate and finishes run: {out_f1_2}")
+        # FL11 (C3 turn 1): start --goal on a repository with tests seeds the
+        # owner's must goal and the derivation's sealed row, measures the
+        # baseline at the base commit (hollow twin and all), and the first tick
+        # drives the one task to done -- the goal closes on the baseline green
+        # and the reviewer's verdict on the goal's own text together
+        import contract as _ct_fl
+        src_gl = os.path.join(base, "src-goal")
+        os.makedirs(os.path.join(src_gl, "tests"), exist_ok=True)
+        with open(os.path.join(src_gl, "pytest.ini"), "w") as f:
+            f.write("[pytest]\n")
+        with open(os.path.join(src_gl, "app.py"), "w") as f:
+            f.write("def value():\n    return 1\n")
+        with open(os.path.join(src_gl, "tests", "test_app.py"), "w") as f:
+            f.write("from app import value\n\n\ndef test_value():\n    assert value() == 1\n")
+        for a_g in (["init", "-q"], ["add", "-A"],
+                    ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "t0"]):
+            subprocess.run(["git", "-C", src_gl, *a_g], capture_output=True,
+                           env=spawn_mod.engine_env(commit=True), check=True)
+        team_gl = ('schema = 1\nname = "tgl"\nmax_parallel = 1\n'
+                   '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                   'write = ["src/**"]\n[seat.w.budget]\nusd = 6.0\n'
+                   '[seat.r]\nrole = "roles/r.md"\nadapter = "stubrev"\n'
+                   '[seat.r.budget]\nusd = 3.0\n')
+        prog_gl = spawn_mod._program(home, "pgl", team_body=team_gl,
+                                     contract_body="schema = 2\n")
+        for rn_g in ("w", "r"):
+            with open(os.path.join(prog_gl, "roles", f"{rn_g}.md"), "w") as f:
+                f.write(f"You are seat {rn_g}.\n")
+        os.makedirs(os.path.join(prog_gl, "plans"), exist_ok=True)
+        with open(os.path.join(prog_gl, "plans", "goal.json"), "w") as f:
+            _json.dump([{"do": "write", "path": "src/goal.py",
+                         "body": "goal = True\n"},
+                        {"do": "report", "json": {"summary": "wrote the goal file"}},
+                        {"do": "cost", "usd": 0.01}], f)
+        r_gl_sign = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "bin", "ruling.py"), "sign", prog_gl,
+             "--kind", "arm", "--key", k],
+            capture_output=True, text=True,
+            env={**os.environ, "CONTRACT_REPO": src_gl})
+        check(r_gl_sign.returncode == 0, f"FL11 the goal program signs over its base: {r_gl_sign.stderr[:80]}")
+        cmd_start(prog_gl, "rgl", "attended", source=src_gl,
+                  goal="add src/goal.py and keep the suite green")
+        rd_gl = run_dir_of("rgl")
+        ct_gl = _ct_fl.load(prog_gl, run_dir=rd_gl)
+        run_gl = load_run(rd_gl)
+        check([r["id"] for r in ct_gl["rows"]] == ["goal", "tests.pytest"]
+              and ct_gl["by_id"]["goal"].get("must") is True
+              and list(_ct_fl.tasks_of(ct_gl).values()) == [["goal", "tests.pytest"]]
+              and run_gl.get("known_red") == []
+              and (run_gl.get("derived_hollow") or {}).get("tests.pytest", {}).get(
+                  "hollow_green") is False
+              and _ct_fl.closure_why(prog_gl, rd_gl) is None,
+              f"FL11 start --goal seeds goal+tests.pytest, measures the baseline "
+              f"(known_red={run_gl.get('known_red')}, "
+              f"hollow={run_gl.get('derived_hollow')})")
+        out_gl = cmd_tick(prog_gl, "rgl")
+        check(load_run(rd_gl).get("state") == "done"
+              and isinstance(out_gl["dispatched"], list) and len(out_gl["dispatched"]) == 1
+              and out_gl["dispatched"][0]["result"] == "promoted"
+              and spawn_mod.egit(os.path.join(rd_gl, "parent"), "show",
+                                 "integration/R:src/goal.py").strip() == "goal = True",
+              f"FL11 the first tick drives the goal task to promoted and done: {out_gl}")
     finally:
         if old_home is None:
             os.environ.pop("OPERATOR_HOME", None)
