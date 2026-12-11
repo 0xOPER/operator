@@ -2998,6 +2998,7 @@ def selftest():
               and [e.get("usd") for e in ev_r8] == ["999999999.999999999", "1000000000"],
               f"R8 rebudget compares exactly (no float rounding past the ceiling) and says "
               f"recorded, inside the ceiling: {_brief(ans_r8)} / {_brief(ans_r8e)} / {_brief(ans_r8c)}")
+
         for bad_usd in ("6.5e1", "-1", "lots", "1.2.3"):
             ans = _ask(Door(_op_attempt(rd_c6)), {"verb": "rebudget", "seat": OP_SEAT, "usd": bad_usd})
             check(refused(ans, "E_ARG") and "must be a number" in ans["result"],
@@ -3141,6 +3142,37 @@ def selftest():
             pack_bad_ok = True
         check(rc_bad7 == 1 and json.loads(rep_bad_j.getvalue()).get("digest") == "refused" and pack_bad_ok,
               f"C7 a claim record that pretends verified=true or label=sealed fails closed: rc={rc_bad7}")
+
+        # R9 the claims file is bounded per run: at CLAIM_CEILING claims the attach
+        # refuses E_CEILING naming the bound, and nothing is appended; one below it
+        # lands. The twin runs differ in the one stored claim alone.
+        rd_r9, _adir_r9 = _seed_c7("c7-ceiling")
+        with open(os.path.join(rd_r9, run_mod.CLAIM_FILE), "w", encoding="utf-8") as f:
+            for n_r9 in range(run_mod.CLAIM_CEILING):
+                f.write(json.dumps({"task": "t1", "note": f"claim {n_r9}", "by": OP_SEAT,
+                                    "verified": False, "label": "unverified",
+                                    "ts": "2026-12-10T00:00:00Z",
+                                    "receipt": f"c-r9-{n_r9}"}) + "\n")
+        ans_r9 = _ask(Door(_op_attempt(rd_r9)),
+                      {"verb": "evidence.attach", "task": "t1", "note": "one past the bound"})
+        cl_r9 = run_mod.claim_rows(rd_r9)
+        rd_r9b, _adir_r9b = _seed_c7("c7-ceiling-b")
+        with open(os.path.join(rd_r9b, run_mod.CLAIM_FILE), "w", encoding="utf-8") as f:
+            for n_r9 in range(run_mod.CLAIM_CEILING - 1):
+                f.write(json.dumps({"task": "t1", "note": f"claim {n_r9}", "by": OP_SEAT,
+                                    "verified": False, "label": "unverified",
+                                    "ts": "2026-12-10T00:00:00Z",
+                                    "receipt": f"c-r9b-{n_r9}"}) + "\n")
+        ans_r9b = _ask(Door(_op_attempt(rd_r9b)),
+                       {"verb": "evidence.attach", "task": "t1", "note": "the last one inside"})
+        cl_r9b = run_mod.claim_rows(rd_r9b)
+        check(refused(ans_r9, "E_CEILING") and str(run_mod.CLAIM_CEILING) in ans_r9["result"]
+              and "per run" in ans_r9["result"] and len(cl_r9) == run_mod.CLAIM_CEILING
+              and ran(ans_r9b, "unverified claim recorded")
+              and len(cl_r9b) == run_mod.CLAIM_CEILING,
+              f"R9 the claims file is bounded at {run_mod.CLAIM_CEILING} per run: the next "
+              f"refuses E_CEILING and writes nothing, the last one inside lands: "
+              f"{_brief(ans_r9)} / {_brief(ans_r9b)}")
 
         # C8 review.request (docs/charter.md section 6): asks for a verdict under the review
         # law through review.pack (human reviewer) and review.dispatch (adapter reviewer),

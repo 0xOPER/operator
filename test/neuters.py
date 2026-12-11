@@ -5745,10 +5745,12 @@ NEUTERS += [
     ("CD-claim-task", RN,
      '    if not contract_mod.task_rows_for(ct, task):\n'
      '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
-     '    if not isinstance(note, str)',
+     '    try:\n'
+     '        held_claims = claim_rows(rd)',
      '    if False:\n'
      '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
-     '    if not isinstance(note, str)', CDS),
+     '    try:\n'
+     '        held_claims = claim_rows(rd)', CDS),
     ("CD-claim-unverified", RN,
      '                    or d.get("verified") is not False\n'
      '                    or d.get("label") != "unverified"):',
@@ -5943,4 +5945,11 @@ NEUTERS += [
     ("CD-rebudget-exact", CD,
      '            if self.args[k].kind == "num" and isinstance(val, str) and "." not in val:',
      '            if self.args[k].kind == "num" and isinstance(val, str):', CDS),
+]
+
+# R9 (P3-6): the claims file is bounded per run (M4 C1b).
+NEUTERS += [
+    ("CD-claim-ceiling", RN,
+     '    if len(held_claims) >= CLAIM_CEILING:',
+     '    if False:', CDS),
 ]

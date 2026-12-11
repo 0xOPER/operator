@@ -665,10 +665,16 @@ def note_claim(rd, task, note, receipt, actor="op"):
     return rec
 
 
+CLAIM_CEILING = 64        # <run>/evidence-claims.jsonl holds at most this many claims: an
+                          # engine resource bound (as the plan's 256 rows); past it the verb
+                          # refuses with E_CEILING naming the bound (the review's P3-6)
+
+
 def evidence_claim(rd, run_name, verb, task, note, prog):
     """`evidence.attach` (ruling 3): validate an operator-supplied evidence claim on
     one contract task. The claim is stored unverified with the manager's name on it;
-    it alters no contract row, satisfies no check or verdict, and earns no label."""
+    it alters no contract row, satisfies no check or verdict, and earns no label.
+    The claims file is bounded per run: past CLAIM_CEILING claims the verb refuses."""
     if verb != "evidence.attach":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
@@ -678,6 +684,15 @@ def evidence_claim(rd, run_name, verb, task, note, prog):
         return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
     if not contract_mod.task_rows_for(ct, task):
         return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    try:
+        held_claims = claim_rows(rd)
+    except Void as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    if len(held_claims) >= CLAIM_CEILING:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb} {task}: the run holds {len(held_claims)} claims, "
+                         f"the ceiling is {CLAIM_CEILING} per run; no claim past the bound "
+                         "lands (attach evidence with the result, or ask the owner)")
     if not isinstance(note, str) or not note.strip():
         return _op_refusal("E_ARG", f"REFUSED {verb}: note is missing: attach the claim text")
     return f"{verb} {task}: unverified claim ready"
