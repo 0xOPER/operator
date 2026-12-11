@@ -728,16 +728,21 @@ def request_review(rd, run_name, verb, task, prog):
             cpath = os.path.join(src_adir, "contract.json")
             if os.path.islink(cpath):
                 return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {cpath} is a link")
-            if os.path.isfile(cpath):
-                try:
-                    cdoc = json.load(open(cpath, encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable contract.json ({e})")
-                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:
-                    return _op_refusal(
-                        "E_LINT",
-                        f"REFUSED {verb} {task}: machine contract checks are not green on "
-                        f"{os.path.basename(src_adir)}; fix failing checks before requesting review")
+            if not os.path.isfile(cpath):
+                return _op_refusal(
+                    "E_LINT",
+                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "
+                    f"{os.path.basename(src_adir)} (no contract.json); nothing is certified, so "
+                    "no verdict is asked for on it -- re-drive the checks, then ask again")
+            try:
+                cdoc = json.load(open(cpath, encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable contract.json ({e})")
+            if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:
+                return _op_refusal(
+                    "E_LINT",
+                    f"REFUSED {verb} {task}: machine contract checks are not green on "
+                    f"{os.path.basename(src_adir)}; fix failing checks before requesting review")
             try:
                 pack_p = review_mod.pack(src_adir)
             except review_mod.Refused as e:
@@ -2508,8 +2513,31 @@ def _drive(prog, run_name, rd, tasks, adapters):
                    and e.get("detail") == f"the reviewer verdicted {v}"
                    for e in read_events(rd)):
                 continue
+        w_aid = latest_attempt(rd, t["seat"], t["task"])
+        if v == "green":
+            # the engine promotes nothing its own checks have not certified (the
+            # review's P1-1): the worker attempt must hold the machine checks'
+            # record, whatever the verdict says. The task stays unpromoted and its
+            # detail names why; it is escalated so a retry can re-drive the checks.
+            cpath = os.path.join(rd, "attempts", w_aid, "contract.json") if w_aid else None
+            if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):
+                msg = (f"the engine did not promote {t['task']}: attempt {w_aid or '-'} holds no "
+                       "contract.json -- the machine checks have not run on it, whatever the "
+                       "verdict says; re-drive the checks, then review and promote again")
+                w_dir = os.path.join(rd, "attempts", w_aid) if w_aid else None
+                if w_dir and os.path.isdir(w_dir):
+                    try:
+                        with open(os.path.join(w_dir, "drive_failed"), "w",
+                                  encoding="utf-8") as f:
+                            f.write(msg[:200] + "\n")
+                    except OSError:
+                        pass
+                log_event(rd, "escalate", attempt=w_aid, task=t["task"], detail=msg[:200])
+                escalate_file(rd, "episode", msg[:300],
+                              f"inspect the attempt's machine checks for {t['task']}, then "
+                              f"run.py retry {run_name} {t['task']}")
+                continue
         try:
-            w_aid = latest_attempt(rd, t["seat"], t["task"])
             ev_aid = hit[1].get("attempt") or w_aid
             if v == "green":
                 r = spawn_mod._promote(parent, t["task"])

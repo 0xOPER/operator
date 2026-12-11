@@ -3169,6 +3169,9 @@ def selftest():
         # refusal twins: reviewer key, unreviewed row, shell reviewer, same-family pair, contract red, red verdict, no candidate
         rd_c8_cre, _ = _seed_c8("c8-cred", "t_ad", ok_contract=False)
         rd_c8_noc, _ = _seed_c8("c8-nocand", "t_ad", make_cand=False)
+        # a candidate whose machine checks never ran (no contract.json at all) is not
+        # certified: the request refuses E_LINT naming the absent checks (the review's P1-1)
+        rd_c8_nct, _ = _seed_c8("c8-noctl", "t_ad", ok_contract=None)
         rd_c8_red, adir_c8_red = _seed_c8("c8-vred", "t_ad")
         cand_c8_red = review_mod._pack_candidate(review_mod.pack(adir_c8_red))
         os.makedirs(os.path.join(rd_c8_red, "reviews"), exist_ok=True)
@@ -3183,6 +3186,8 @@ def selftest():
                 (rd_c8a, {"verb": "review.request", "task": "t_shell"}, "E_REVIEWER", "shell prefix"),
                 (rd_c8a, {"verb": "review.request", "task": "t_same"}, "E_REVIEWER", "model family"),
                 (rd_c8_cre, {"verb": "review.request", "task": "t_ad"}, "E_LINT", "machine contract checks"),
+                (rd_c8_nct, {"verb": "review.request", "task": "t_ad"}, "E_LINT",
+                 "machine checks have not run"),
                 (rd_c8_noc, {"verb": "review.request", "task": "t_ad"}, "E_ENGINE", "no candidate"),
                 (rd_c8_red, {"verb": "review.request", "task": "t_ad"}, "E_PROTECTED", "red review verdict")):
             ans_8r = _ask(Door(_op_attempt(rd_8r)), req_8r)
@@ -4107,6 +4112,81 @@ def selftest():
               f"R2 a red verdict landing after a hold escalates the held task and stops the "
               f"run from closing done over it: ends={ends_r2} tfree={st_r2_red['tfree']} "
               f"esc={esc_r2} pages={pages_r2!r}")
+
+        # R3 no verdict is asked for, and no candidate promoted, on an attempt the machine
+        # checks never certified: (a) is the C8 row c8-noctl above; (b) a green verdict
+        # whose worker attempt holds no contract.json is not consumed as a promote: the
+        # task is escalated with the named refusal, no promote happens, and the run does
+        # not close done over it. The twin differs in the contract.json file alone.
+        def _seed_r3(name, with_contract):
+            rd_3 = _fixture_run(prog_sk, name)
+            for tid in ("t1", "goal"):
+                w_3 = os.path.join(rd_3, "attempts", f"w-{tid}")
+                os.makedirs(w_3, exist_ok=True)
+                with open(os.path.join(w_3, "attempt.json"), "w", encoding="utf-8") as f:
+                    json.dump({"id": f"w-{tid}", "seat": "w", "grants": ["src/**"],
+                               "ref": "integration/R", "task": tid, "prog": prog_sk,
+                               "seats": ["w", "r", OP_SEAT]}, f)
+                with open(os.path.join(w_3, "supervisor.json"), "w", encoding="utf-8") as f:
+                    json.dump({"rc": 0, "cost": 0.01}, f)
+                open(os.path.join(w_3, "promoted"), "w").close()
+                with open(os.path.join(rd_3, "ledger.tsv"), "a", encoding="utf-8") as f:
+                    f.write(f"w-{tid}\tw\t{tid}\t0.0100\tsettled\t2026-12-10T00:00:00Z\n")
+            w_3t = os.path.join(rd_3, "attempts", "w-tfree")
+            os.makedirs(w_3t, exist_ok=True)
+            with open(os.path.join(w_3t, "attempt.json"), "w", encoding="utf-8") as f:
+                json.dump({"id": "w-tfree", "seat": "w", "grants": ["src/**"],
+                           "ref": "integration/R", "task": "tfree", "prog": prog_sk,
+                           "seats": ["w", "r", OP_SEAT]}, f)
+            with open(os.path.join(w_3t, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(w_3t, "collected.json"), "w", encoding="utf-8") as f:
+                json.dump([{"file": "report.json", "body": json.dumps({"summary": "done"})}], f)
+            if with_contract:
+                with open(os.path.join(w_3t, "contract.json"), "w", encoding="utf-8") as f:
+                    json.dump({"ok": True, "candidate": "b" * 40, "receipts": []}, f)
+            with open(os.path.join(rd_3, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write("w-tfree\tw\ttfree\t0.0100\tsettled\t2026-12-10T00:00:01Z\n")
+            os.makedirs(os.path.join(rd_3, "reviews"), exist_ok=True)
+            with open(os.path.join(rd_3, "reviews", "tfree-001.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"schema": 1, "task": "tfree", "run": name, "seat": "r",
+                           "verdict": "green", "note": "looks right",
+                           "candidate": "b" * 40,
+                           "attempt": "rev-tfree-999999", "provenance": "adapter",
+                           "signed_at": "2026-12-10T00:00:00Z", "signed": False}, f)
+            return rd_3
+
+        rd_r3_no = _seed_r3("r3-uncertified", False)
+        rd_r3_ye = _seed_r3("r3-certified", True)
+        old_ad_r3 = os.environ.get("OPERATOR_ADAPTERS")
+        os.environ["OPERATOR_ADAPTERS"] = os.path.join(ROOT, "config", "adapters")
+        try:
+            for n_r3 in ("r3-uncertified", "r3-certified"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_mod.cmd_loop(prog_sk, n_r3, interval=0.05, max_ticks=1)
+        finally:
+            if old_ad_r3 is None:
+                os.environ.pop("OPERATOR_ADAPTERS", None)
+            else:
+                os.environ["OPERATOR_ADAPTERS"] = old_ad_r3
+        st_r3_no = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_r3_no)}
+        st_r3_ye = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_r3_ye)}
+        ev_r3_no = [e for e in events(rd_r3_no) if e.get("kind") == "promote"
+                    and e.get("task") == "tfree"]
+        ev_r3_ye = [e for e in events(rd_r3_ye) if e.get("kind") == "promote"
+                    and e.get("task") == "tfree"]
+        run_r3_no = run_mod.load_run(rd_r3_no)
+        check(st_r3_no["tfree"]["state"] != "passed"
+              and "holds no contract.json" in st_r3_no["tfree"]["detail"]
+              and "the machine checks have not run" in st_r3_no["tfree"]["detail"]
+              and ev_r3_no == [] and run_r3_no.get("state") != "done"
+              and st_r3_ye["tfree"]["state"] != "passed"
+              and st_r3_ye["tfree"]["detail"] != st_r3_no["tfree"]["detail"]
+              and ev_r3_ye == [],
+              f"R3 a green verdict on an attempt with no machine checks is never promoted and "
+              f"the task names why: uncertified={st_r3_no['tfree']} certified={st_r3_ye['tfree']} "
+              f"run={run_r3_no.get('state')}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)

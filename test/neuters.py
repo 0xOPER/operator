@@ -5780,8 +5780,8 @@ NEUTERS += [
      '            if "same-family-review" not in waivers:',
      '            if False:', CDS),
     ("CD-review-contract-red", RN,
-     '                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
-     '                if False:', CDS),
+     '            if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
+     '            if False:', CDS),
     ("CD-review-red", RN,
      '            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):',
      '            if False:', CDS),
@@ -5852,4 +5852,21 @@ NEUTERS += [
      '              or (x["task"] in held_any and x["state"] not in ("passed",))]:',
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
      '    for t in [x for x in tasks if x["state"] == "reviewing"]:', CDS),
+]
+
+# R3 (P1-1): no verdict asked for, no candidate promoted, without the machine checks'
+# record (M4 C1b).
+NEUTERS += [
+    ("CD-review-nocontract", RN,
+     '            if not os.path.isfile(cpath):\n'
+     '                return _op_refusal(\n'
+     '                    "E_LINT",\n'
+     '                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "',
+     '            if False:\n'
+     '                return _op_refusal(\n'
+     '                    "E_LINT",\n'
+     '                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "', CDS),
+    ("CD-promote-uncertified", RN,
+     '            if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):',
+     '            if False:', CDS),
 ]
