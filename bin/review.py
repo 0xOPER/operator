@@ -461,6 +461,7 @@ def verdict(run_name, task, seat, verdict, note_file, key, attempt_dir):
             f"candidate for task {task!r} moved from {str(exp_cand)[:12]} to "
             f"{cand[:12]}; re-pack and review the current candidate"
         )
+    pack_cand = exp_cand
     who = reviewer_of(prog, task, rd=rd)
     if who is None:
         raise Refused(f"task {task!r} has no reviewer; nothing to verdict")
@@ -476,6 +477,7 @@ def verdict(run_name, task, seat, verdict, note_file, key, attempt_dir):
                           "briefly")
     record = {"schema": 1, "task": task, "run": run_name, "seat": seat,
               "verdict": verdict, "note": note, "candidate": cand,
+              "pack_candidate": pack_cand,
               "signed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     sig = ""
     if key:
@@ -512,6 +514,18 @@ def verdict(run_name, task, seat, verdict, note_file, key, attempt_dir):
         # refusal: it records its own provenance and the gate treats ONLY a
         # signed-green or adapter-provenanced verdict as delivery consent.
         record["signed"] = False
+    # the candidate moved underneath the verdict: refused at the act, not only
+    # logged and refused later at promote (M4 C2, gap 4). A move after the pack
+    # (or the --attempt) was read means the record certifies bytes nobody read.
+    now = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
+              f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
+    now_c = now.stdout.strip() if now.returncode == 0 else None
+    if now_c != pack_cand:
+        raise Refused(
+            f"candidate for task {task!r} moved from {str(pack_cand)[:12]} to "
+            f"{str(now_c)[:12]} while the verdict was being written; nothing is "
+            "recorded -- re-pack and review the current candidate"
+        )
     d = os.path.join(rd, "reviews")
     os.makedirs(d, exist_ok=True)
     n = 1
@@ -981,6 +995,18 @@ def dispatch(run_name, task, timeout_s, locked=False):
     if v not in VERDICTS:
         raise Refused(f"the review turn's report carries no verdict (got "
                       f"{v!r}); the report channel's shape is the contract")
+    # the candidate moved underneath the turn: refused at the act (M4 C2, gap
+    # 4), never merely recorded. The turn read the pack for `cand`; a ref that
+    # has moved since certifies bytes the reviewer never saw.
+    now = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
+              f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
+    now_c = now.stdout.strip() if now.returncode == 0 else None
+    if now_c != cand:
+        raise Refused(
+            f"candidate for task {task!r} moved from {cand[:12]} to "
+            f"{str(now_c)[:12]} while the review turn ran; no verdict is "
+            "recorded -- re-pack and review the current candidate"
+        )
     record = {"schema": 1, "task": task, "run": run_name, "seat": who,
               "verdict": v, "note": str(rep.get("reason", ""))[:NOTE_CAP],
               "candidate": cand, "provenance": "adapter", "attempt": aid,
@@ -1325,6 +1351,67 @@ def selftest():
         check(spawn_mod.promote(parent, "t1") == "promoted"
               and spawn_mod.egit(parent, "show", "integration/R:src/a.py").strip() == "v=72",
               "H2c packed current candidate signs and promotes without --attempt")
+        # H2d (M4 C2, gap 4) a green on a candidate that MOVED underneath the pack
+        # is refused at the act, not only logged: the pack is rendered for one
+        # candidate, a rework moves refs/heads/candidate/<task>, and the sign
+        # that follows records nothing -- by --attempt and by the latest pack alike
+        adir_h2d = spawn_mod.build_attempt(rd, "w", ["src/**"], "integration/R",
+                                          "a-h2d", "t1", prog, ["w", "owner"])
+        with open(os.path.join(adir_h2d, "repo", "src", "a.py"), "w") as f:
+            f.write("v=73\n")
+        spawn_mod._seal_room(adir_h2d)
+        spawn_mod.import_gate(adir_h2d)
+        spawn_mod.candidate(adir_h2d, "t1")
+        pack(adir_h2d)
+        moved_from = spawn_mod.egit(parent, "rev-parse", "refs/heads/candidate/t1").strip()
+        adir_h2d2 = spawn_mod.build_attempt(rd, "w", ["src/**"], "integration/R",
+                                           "a-h2d2", "t1", prog, ["w", "owner"])
+        with open(os.path.join(adir_h2d2, "repo", "src", "a.py"), "w") as f:
+            f.write("v=74\n")
+        spawn_mod._seal_room(adir_h2d2)
+        spawn_mod.import_gate(adir_h2d2)
+        spawn_mod.candidate(adir_h2d2, "t1")
+        moved_to = spawn_mod.egit(parent, "rev-parse", "refs/heads/candidate/t1").strip()
+        n_rev = len([n for n in os.listdir(os.path.join(rd, "reviews")) if n.endswith(".json")])
+        try:
+            verdict("w1", "t1", "owner", "green", None, k, adir_h2d)
+            check(False, "H2d a pack whose candidate moved refuses the verdict")
+        except Refused as e:
+            check("moved" in str(e) and moved_from[:8] in str(e) and moved_to[:8] in str(e),
+                  f"H2d the moved refusal names both ends: {e}")
+        check(len([n for n in os.listdir(os.path.join(rd, "reviews"))
+                   if n.endswith(".json")]) == n_rev,
+              "H2d a refused verdict records nothing")
+        # the throwaway parent cannot be left with a moved ref this task re-uses
+        # below: the run's own ledger rows are added for the latest-pack spelling
+        with open(os.path.join(rd, "ledger.tsv"), "a") as f:
+            for aid_l, when_l in (("a-h2d2", "2030-01-01T00:00:02Z"),
+                                  ("a-h2d", "2030-01-01T00:00:03Z")):
+                f.write("\t".join([aid_l, "w", "t1", "0.0000", "settled", when_l]) + "\n")
+        # the no---attempt spelling reads the latest attempt's pack: no pack for
+        # the current candidate refuses, and once one is rendered for it the
+        # record carries the pack's candidate -- which is the ref's
+        try:
+            verdict("w1", "t1", "owner", "green", None, k, None)
+            check(False, "H2d a moved candidate with no pack for it refuses")
+        except Refused as e:
+            check("no review pack" in str(e) or "moved" in str(e),
+                  f"H2d the unpacked current candidate refuses: {e}")
+        pack(adir_h2d)
+        try:
+            verdict("w1", "t1", "owner", "green", None, k, None)
+            check(False, "H2d the latest pack names the moved-from candidate")
+        except Refused as e:
+            check("moved" in str(e),
+                  f"H2d the latest pack's stale candidate refuses: {e}")
+        pack(adir_h2d2)
+        verdict("w1", "t1", "owner", "green", None, k, None)
+        _h2d_doc = latest(rd, "t1")[1]
+        check(_h2d_doc.get("pack_candidate") == moved_to
+              and _h2d_doc.get("candidate") == moved_to,
+              f"H2d the record carries the pack's candidate: {_h2d_doc.get('pack_candidate')}")
+        check(spawn_mod.promote(parent, "t1") == "promoted",
+              "H2d the packed current candidate promotes")
         # J the round's fired proof: a HAND-WRITTEN green record --
         # "signed": true, the current candidate, a future timestamp, no key --
         # must not deliver (the sig verifies or the record certifies nothing)
