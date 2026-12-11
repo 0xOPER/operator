@@ -246,9 +246,9 @@ def scenario(keep=None):
         os.makedirs(core, exist_ok=True)
         with open(os.path.join(core, "V"), "w") as f:
             f.write("0.1\n")
-        ce = dict(spawn_mod.engine_env(commit=True))
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "c"]):
-            subprocess.run(["git", "-C", core, *args], capture_output=True, env=ce)
+            subprocess.run(["git", "-C", core, *args], capture_output=True,
+                           env=spawn_mod.engine_env(commit=True))
         os.environ["RULING_CORE_GIT"] = core
         r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
                             "sign", prog, "--kind", "arm", "--key", k],

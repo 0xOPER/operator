@@ -5287,8 +5287,8 @@ NEUTERS = [
      '    import jail as _jail\n    return _jail.engine_env(commit)',
      '    return dict(os.environ, GIT_AUTHOR_NAME="d", GIT_COMMITTER_NAME="d", GIT_AUTHOR_EMAIL="d@x", GIT_COMMITTER_EMAIL="d@x")'),
     ("SP-seam-modules", SP,
-     '    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():',
-     '    for rel, (allowed, parent_only, launchers) in (("bin/spawn.py", SEAM_MODULES["bin/spawn.py"]),):'),
+     '    for rel in scanned_modules():',
+     '    for rel in ("bin/spawn.py",):'),
     ("PHW-sab-review-pack", RV,
      'def pack(attempt):\n',
      'def pack(attempt):\n    import subprocess as _s\n'
@@ -5314,7 +5314,7 @@ NEUTERS = [
     # case 10 of G-git4
     ("SP-git-shell-noflag", SP,
      '            if at is None or at + 1 >= len(argv.elts):\n'
-     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):',
+     '                if fn.name in parent_only or fn.name not in allowed:',
      '            if at is None or at + 1 >= len(argv.elts):\n'
      '                if False:'),
     ("SP-git-shell-envvar", SP,
@@ -5400,9 +5400,8 @@ NEUTERS = [
      '            if prog in INTERPRETERS:\n',
      '            if False:\n'),
     ("SP-git-ispy-c", SP,
-     '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
-     '                                 for e in argv.elts[1:]))',
-     '                     )'),
+     '        if "c" in letters or "m" in letters:\n',
+     '        if "m" in letters:\n'),
     # scanner-edges: _parent_rebindings import/from-import, nested def/lambda shadow, with/comp lineno
     ("SP-git-parent-import", SP,
      '        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n',
@@ -5425,7 +5424,7 @@ NEUTERS = [
      '                   for k in node.keys)\n'),
     # scanner-edges: launcher literal git via os.exec* / os.spawn* / os.posix_spawn*
     ("SP-git-launcher-exec-git", SP,
-     '                             and (os_calls or _os_exec_literal_git(n)))):\n',
+     '                             and (os_calls or _os_exec_literal_git(n, bindings)))):\n',
      '                             and os_calls)):\n'),
     ("SP-git-launcher-spawn-idx", SP,
      '    idx = 1 if call.func.attr.startswith("spawn") else 0\n',
@@ -5445,6 +5444,58 @@ NEUTERS = [
     ("SP-git-bypass-dunder-import", SP,
      '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
      '                    or False\n'),
+    # scanner-2 item 6 (M2-F33 shape 5): ctypes, a process road no list names
+    ("SP-git-bypass-ctypes-import", SP,
+     '                elif any(a.name == "ctypes" for a in n.names):\n',
+     '                elif False:\n'),
+    ("SP-git-bypass-ctypes-from", SP,
+     '            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty", "ctypes"):\n',
+     '            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):\n'),
+    ("SP-git-bypass-ctypes-call", SP,
+     '            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \\\n'
+     '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "ctypes":\n',
+     '            elif False:\n'),
+    # scanner-2 item 7 (M2-F33 shape 5): the shell reads `\git` and `g"i"t` as the
+    # word git; each undo is its own row so each row's arm case is the one written
+    # for it (the arm also holds that a quoted non-command word stays no command)
+    ("SP-git-shell-backslash-word", SP,
+     '    cmd = re.sub(r"\\\\([A-Za-z0-9_])", r"\\1", cmd)\n',
+     '    cmd = cmd\n'),
+    ("SP-git-shell-midword-quote", SP,
+     '    cmd = re.sub(r"(?<=[A-Za-z0-9_])[\\"\'](?=[A-Za-z0-9_])", "", cmd)\n',
+     '    cmd = cmd\n'),
+    # scanner-2 item 8 (M2-F33 shape 5; M7): a launcher's exec family is exempt
+    # only for a path that names a program which is not git, a wrapper, an
+    # interpreter or a shell; the path's local string constant is read, an
+    # unreadable expression is a finding, and an interpreter's code is read as the
+    # subprocess branch reads it. One row per guard, each killed by its arm case.
+    ("SP-git-exec-launcher-wrapper", SP,
+     '    if prog == "git" or prog in WRAPPER_PROGRAMS or prog in INTERPRETERS:\n'
+     '        return True\n',
+     '    if prog == "git":\n        return True\n'),
+    ("SP-git-exec-local-binding", SP,
+     '    if isinstance(arg, ast.Name) and bindings and arg.id in bindings:\n'
+     '        arg = ast.Constant(value=bindings[arg.id])\n',
+     '    if False:\n        arg = arg\n'),
+    ("SP-git-exec-sys-executable", SP,
+     '    if _is_sys_executable(arg):\n',
+     '    if False:\n'),
+    ("SP-git-exec-unreadable", SP,
+     '        return not isinstance(arg, (ast.Name, ast.Attribute))\n',
+     '        return False\n'),
+    ("SP-git-exec-shell", SP,
+     '    if prog not in SHELLS:\n        return False\n',
+     '    return False\n'),
+    ("SP-git-interpreter-launcher", SP,
+     '            if prog in INTERPRETERS:\n'
+     '                if fn.name in parent_only or fn.name not in allowed:\n',
+     '            if prog in INTERPRETERS:\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n'),
+    ("SP-git-shell-unreadable-launcher", SP,
+     '                # launcher hands out is read as everywhere)\n'
+     '                if fn.name in parent_only or fn.name not in allowed:\n',
+     '                # launcher hands out is read as everywhere)\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n'),
     # the literal half of mount_refusal (beside EN-mount-resolved): a link
     # whose own path is refused and whose target is allowed (arm V20h)
     ("EN-mount-literal", EN,
@@ -5764,4 +5815,127 @@ NEUTERS = [
      '        if False:\n'
      '            return run_mod._op_refusal(\n'
      '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")'),
+    # scanner-2 item 2 (M2-F36): undeclared literal-git wrappers and readable run_with_git
+    ("SP-git-undeclared-wrapper", SP,
+     '                if not on_os:\n',
+     '                if False:\n'),
+    ("SP-git-run-with-git", SP,
+     '            if not (helper or on_subprocess or on_sh or on_rwg):\n',
+     '            if on_rwg:\n                continue\n'
+     '            if not (helper or on_subprocess or on_sh):\n'),
+    # scanner-2 item 1 (M2-F33 shape 1): module, class, async def, block-wrapped and nested scopes
+    ("SP-git-scope-module", SP,
+     '    mod_nodes = [sub for s in tree.body for sub in own_exprs(s)]\n',
+     '    mod_nodes = []\n'),
+    ("SP-git-scope-class", SP,
+     '            cls_nodes = [sub for s in node.body for sub in own_exprs(s)]\n',
+     '            cls_nodes = []\n'),
+    ("SP-git-scope-async", SP,
+     '        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):\n',
+     '        if isinstance(node, ast.FunctionDef):\n'),
+    ("SP-git-scope-block", SP,
+     '        for ch in ast.iter_child_nodes(node):\n'
+     '            visit(ch, top_def=top_def, top_method=False, in_fn=in_fn)\n',
+     '        pass\n'),
+    ("SP-git-scope-nested", SP,
+     '            (base_allowed, base_parent_only, base_launchers) if top else ((), (), ())\n',
+     '            (base_allowed, base_parent_only, base_launchers)\n'),
+    # scanner-2 item 4 (M2-F33 shape 3): module-qualified sh/helpers and argv=/repo= keywords
+    ("SP-git-mod-sh", SP,
+     '                      or (isinstance(head, ast.Attribute) and head.attr == "sh"))\n',
+     '                      or False)\n'),
+    ("SP-git-helper-extra", SP,
+     'GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree", "git", "_git")\n',
+     'GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree")\n'),
+    ("SP-git-kwarg-argv", SP,
+     '            if argv is None:\n'
+     '                argv = next((kw.value for kw in call.keywords if kw.arg == "argv"), None)\n',
+     '            pass\n'),
+    ("SP-git-attr-helper-kw", SP,
+     '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
+     '                           and bool(args or call.keywords))\n',
+     '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
+     '                           and bool(args))\n'),
+    # scanner-2 item 5 (M2-F33 shape 4): match/case parent rebindings and _raw_on_parent unreadable flags
+    ("SP-git-parent-match-as", SP,
+     '        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "parent":\n',
+     '        elif False:\n'),
+    ("SP-git-parent-match-map", SP,
+     '        elif isinstance(node, ast.MatchMapping) and node.rest == "parent":\n',
+     '        elif False:\n'),
+    ("SP-git-parent-raw-flag", SP,
+     '        elif sub_at is None:\n            return False\n',
+     '        elif False:\n            return False\n'),
+    ("SP-git-parent-raw-expr", SP,
+     '        elif not isinstance(e, ast.Name):\n            return False\n',
+     '        elif False:\n            return False\n'),
+    # scanner-2 item 9 (the seam scope decision of 2026-12-05): every module scanned,
+    # the roster a checked claim, and the attached forms of git's redirecting flags
+    ("SP-seam-roster", SP,
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py"):\n'
+     '                    mods.append(f"{d}/{e.name}")\n',
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py") and e.name not in ("memory.py", "rules.py"):\n'
+     '                    mods.append(f"{d}/{e.name}")\n'),
+    ("SP-seam-every-module", SP,
+     '    return [rel for rel in mods if rel not in seam and rel not in nogit]\n',
+     '    return [rel for rel in mods if rel not in nogit]\n'),
+    ("SP-seam-key-file", SP,
+     '    return [rel for rel in list(seam) + list(nogit)\n'
+     '            if not os.path.isfile(os.path.join(ROOT, rel))]\n',
+     '    return []\n'),
+    ("SP-seam-stale", SP,
+     '        out += [(rel, n) for n in allowed if n not in trip and n not in ("selftest", "first_level")]\n',
+     '        out += []\n'),
+    ("SP-seam-nogit-scan", SP,
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, ((), (), ()))\n',
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, (("pack",), (), ()))\n'),
+    ("SP-seam-script-git", SP,
+     '            if re.search(r"(^|[\\s;&|(])git(\\s|$)", ln):\n',
+     '            if False:\n'),
+    ("SP-git-raw-attached", SP,
+     '            elif sub_at is None and (\n'
+     '                    e.value in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env")\n'
+     '                    or e.value.startswith(("--exec-path=", "--namespace=", "--super-prefix=",\n'
+     '                                           "--config-env="))):\n',
+     '            elif sub_at is None and e.value in (\n'
+     '                    "-c", "--exec-path", "--namespace", "--super-prefix", "--config-env"):\n'),
+    # scanner-2 item 3 (M2-F33 shape 2; M4, Q9_LIVE_SYS_EXEC_IC): the interpreter's
+    # own roads, the option reader and the script's membership in the scanned set
+    ("SP-git-py-code-option", SP,
+     '        if "c" in letters or "m" in letters:\n',
+     '        if "c" in letters:\n'),
+    ("SP-git-py-value-flag", SP,
+     '        if any(ch in "WXQ" for ch in letters):\n',
+     '        if False:\n'),
+    ("SP-git-py-script-read", SP,
+     '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
+     '        return under_root(node.value)\n',
+     '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
+     '        return True\n'),
+    ("SP-git-py-unreadable", SP,
+     '                    if fn.name not in ("selftest", "first_level"):\n'
+     '                        out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n',
+     '                    pass\n'
+     '                continue\n'
+     '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n'),
+    ("SP-git-py-starred", SP,
+     '                    if isinstance(el, ast.Starred):\n'
+     '                        script_at = i\n'
+     '                        break\n',
+     '                    if isinstance(el, ast.Starred):\n'
+     '                        continue\n'),
+    # scanner-2 item 10 (the seam scope decision of 2026-12-05, adopted from
+    # Claude): an unsafe env= or cwd= is refused on a git call in every function,
+    # the two suites excepted, and the law reads the shell and wrapper shapes too
+    ("SP-git-env-all-functions", SP,
+     '            wider = bad_env and wider_arg and not suites\n',
+     '            wider = False\n'),
+    ("SP-git-env-shell-wrapper", SP,
+     '            wider_arg = prog0 == "git" or shell_arg or wrap_arg\n',
+     '            wider_arg = prog0 == "git"\n'),
+    ("SP-git-cwd-all-functions", SP,
+     '                (kw.arg == "cwd" or (kw.arg == "env" and not _safe_parent_env(kw.value)))\n',
+     '                (kw.arg == "env" and not _safe_parent_env(kw.value))\n'),
 ]
