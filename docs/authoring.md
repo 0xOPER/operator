@@ -170,6 +170,37 @@ A key no verb takes is refused by name with the code of the never it touched:
 that take none) and `mounts` answer `E_GRANT`; and `run`, `attempt`, `verdict`,
 `cmd`, `test_paths`, `deny` or any unknown key answer `E_ARG`.
 
+### The manager's cell
+
+The operator seat's turn is its own cell: one page the engine writes before
+every operator turn, its own notes, and the charter's reach.
+
+- **The state view (`/w/compiled/state.md`)** is written by the engine before
+  the operator's turn and bound read-only in the jail beside the brief. It
+  lists every task with its state, seat, stage, deps, detail, hold and evidence
+  mix, the aggregate mix of the tasks that passed, the ledger's spend (settled
+  and open, by seat), and every live escalation with its kind. The manager's or
+  a worker's own text inside it (a hold reason, a claim note, an escalation's
+  ask) is fenced and labelled untrusted, as the reviewer's pack fences it; the
+  engine's counts sit outside the fences. The page is a view, not a channel:
+  the door is `operator ctl`, and the report is still the turn's one file.
+- **Notes:** a `notes` list in the operator turn's report writes the seat's
+  own notes to program memory (`bin/memory.py`) as SELF scope: at most 8 a
+  turn, each at most 2000 characters, no control or format characters. They are
+  read back only by the same seat's later turns, fenced in its brief: never
+  TEAM, never promoted by a model, and never obeyed. A note the engine drops is
+  one `operate-note-dropped` event naming it and why.
+- **The model family** of `[seat.op]` must differ from every worker's (any
+  other non-human seat with write grants) by default; an unclassified model
+  fails closed. The check is `run.manager_family_why`, `reviewer_law_why`'s own
+  predicate, and the arm ruling's `same-family-review` waiver is the one
+  exception. A row on the operator seat obeys `reviewer_law_why` like any
+  seat's.
+- **The charter's reach:** what `charter.toml` declares for `[seat.op]` (its
+  `network` grant under `[reach]`) is what its jail gets, through the same
+  `build_attempt`/`egress_plan` path as any seat's; nothing in `bin/reach.py`
+  is manager-specific.
+
 What an author and a manager need to know of the table: in `contract.toml`,
 `must = true` marks an owner-required row that no model may drop, author, skip
 or defer (row id `operate` is reserved for the operator turn); a new row added

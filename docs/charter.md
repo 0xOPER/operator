@@ -50,7 +50,7 @@ that.
 | Branch | Today | Charter model | Status |
 |---|---|---|---|
 | Legislature | signs `team.toml` and `contract.toml` per program | signs a **charter**: powers, purse, rules of evidence, reserved questions. Once, standing | `[[environment.<name>]]` blocks are signed and enforced; the rest is specified here |
-| Executive | `[seat.op]`: six triage verbs, no plan | the **manager**: every power to act inside the charter, through one door | in progress (M4, stages C1 to C3): the door and all seventeen verbs of section 6 are built; the stop law (C2) and the owner's goal (`run.py start --goal`, C3 turn 1) are built; the purse, the cell and the digest are specified |
+| Executive | `[seat.op]`: six triage verbs, no plan | the **manager**: every power to act inside the charter, through one door | in progress (M4, stages C1 to C3): the door and all seventeen verbs of section 6 are built; the stop law (C2), the owner's goal (`run.py start --goal`, C3 turn 1) and the manager's cell (C3 turn 2) are built; the purse and the digest are specified |
 | Judiciary | engine, zero LLM | unchanged, plus the environment runner, reach policy and plan audit | environment runner built; reach policy M2 |
 
 The signed object moves up one level: from the plan to the rules for making
@@ -574,10 +574,23 @@ refused by name, and `escalate.owner` can only draft the protected ask.
 The manager may also hold a worker seat if it wants to write code. That seat
 passes the same gates as any worker.
 
-Its own cell: a jail with a rendered view of run state and evidence, `operator
-ctl`, program memory (fenced, labelled, kept across runs), and the charter's
-reach. Its model family should differ from the workers' by default. Every verb
-returns JSON, every refusal names its fix, and `ctl why` explains any refusal.
+Its own cell (built, C3 turn 2): on its operator turns the jail carries
+`operator ctl` first on the PATH and a read-only `/w/compiled/state.md` the
+engine writes before the turn -- every task with its state, seat, stage, deps,
+detail, hold and evidence mix, the mix of the tasks that passed, the ledger's
+spend, and every live escalation with its kind; the manager's own text inside
+it (a hold reason, a claim note, an escalation's ask) is fenced and labelled
+untrusted as the reviewer's pack fences it. Program memory is the seat's own
+SELF notes: at most 8 a turn, at most 2000 characters each, written from the
+report's `notes` list, read back only by the same seat's later turns and always
+fenced (`bin/memory.py`'s law: a note in a next brief is prompt-adjacent, so it
+crosses no seat). What `charter.toml` declares for `[seat.op]` is what its jail
+gets, through the same reach path as any seat's. Its model family must differ
+from every worker's by default (`run.manager_family_why`,
+`run.reviewer_law_why`'s own predicate; the arm ruling's `same-family-review`
+waiver is the one exception), and a row on the operator seat obeys
+`reviewer_law_why` like any seat's. Every verb returns JSON, every refusal
+names its fix, and `ctl why` explains any refusal.
 
 ## 7. Reserved questions and the stop law
 
@@ -1095,7 +1108,7 @@ each row by delegation.
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twins (every body emptied, every body one line of text, and on a row with an oracle the oracle bodies one line of text: a green that stays green there never read what the seal pins, so `sealed` means the check was shown to read the pinned oracle) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract); a receipt beats a note (`evidence.attach`, M4 stage C1) |
-| M4 | The manager | triage seat becomes executive | in progress, stages C1 to C3 built so far: the door and all seventeen verbs of section 6 go through `operator ctl` on the operator seat's turns alone (eight requests a turn, refusals counted), with the row guard, one row of the call log per request, twenty-six stable refusal codes (`ctl why`), and every row of the plan's abuse table green (section 6); the stop law (C2); the owner's goal, `run.py start --goal` seeding the must goal and the base commit's derivation as the run's first plan version (C3 turn 1). Open: the purse, the manager's cell, the digest, the exit programs |
+| M4 | The manager | triage seat becomes executive | in progress, stages C1 to C3 built so far: the door and all seventeen verbs of section 6 go through `operator ctl` on the operator seat's turns alone (eight requests a turn, refusals counted), with the row guard, one row of the call log per request, twenty-six stable refusal codes (`ctl why`), and every row of the plan's abuse table green (section 6); the stop law (C2); the owner's goal, `run.py start --goal` seeding the must goal and the base commit's derivation as the run's first plan version (C3 turn 1); the manager's cell (C3 turn 2): the read-only fenced `/w/compiled/state.md` view written before each operator turn, `operator ctl` first on the jail's PATH, SELF-scope program memory written from the report's `notes` list, the charter's reach over `[seat.op]` unchanged, and `[seat.op]`'s model family apart from every worker's by default. Open: the purse, the digest, the exit programs |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |
 
