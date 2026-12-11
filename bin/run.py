@@ -639,7 +639,15 @@ def _known_red(prog, parent, base_commit, rows):
 OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop", "net.allow")
 HOST_OK = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")   # a net.allow host: bare, lower case
 UNRESOLVABLE_ESC_KINDS = ("halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red")
-RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "conflict", "contract_red")
+# the situations `needs_input` used to cover with one name (M4 C2, gap 3): a
+# worker's question (needs_input), a turn that left no report (needs_report), a
+# reviewer's changes (review_changes) and a human reviewer's wait (review_wait).
+# `needs_input` stays: a file a run wrote before the split still reads as what it
+# was, and its reply is still the right answer. A perceptual row's wait for a
+# person is the fifth situation and stays the owner's; the schema cannot mark a
+# row perceptual yet, so its file is `review_wait` and the owner reads the ask.
+RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report",
+                        "review_changes", "review_wait", "conflict", "contract_red")
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
 OP_BACKOFF_MAX_S = 3600
@@ -931,6 +939,46 @@ def _has_active_budget_spent(rd, task):
         if _escalation_kind(n, body) == "budget_spent" and needle in body:
             return True
     return False
+
+
+def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pack_p=None,
+                        attempt=None, verdict_v=None):
+    """One situation of the old `needs_input` name, as its own file (M4 C2, gap 3):
+    the kind, the body and the fix are the situation's OWN, so `approvals`, the
+    manager's resolve and the operator's brief hand back the move that works for
+    that situation and no other. The five situations the charter names, in the
+    order they arise:
+
+      worker_question  a worker asks                reply the task
+      no_report        a turn leaves no report      inspect it, then retry
+      review_changes   a reviewer says changes      read reviews/ and retry
+      review_wait      a human reviewer must verdict  review.py verdict (the pack)
+      perceptual_wait  a person must look           the owner's: the ask names it
+
+    Returns the file the escalation wrote. The kind is a name the engine's lists
+    already carry, and a file an older run wrote as `needs_input` still reads as
+    what it was (the kind stays in RESOLVABLE_ESC_KINDS)."""
+    aid_s = str(aid or "-")
+    if situation == "worker_question":
+        return escalate_file(rd, "needs_input",
+                             f"attempt {aid_s} asks for input on {task}",
+                             f"run.py reply {run_name} {task} --note F")
+    if situation == "no_report":
+        return escalate_file(rd, "needs_report",
+                             f"attempt {aid_s} left no report on {task}",
+                             f"inspect it, then run.py retry {run_name} {task}")
+    if situation == "review_changes":
+        return escalate_file(rd, "review_changes",
+                             f"the reviewer verdicted {verdict_v or 'changes'} on {task}",
+                             f"read reviews/ and rework, then run.py retry "
+                             f"{run_name} {task}")
+    if situation == "review_wait":
+        return escalate_file(rd, "review_wait",
+                             f"attempt {aid_s} awaits {who}'s review verdict on {task}",
+                             f"inspect {pack_p}, then review.py verdict {run_name} "
+                             f"{task} --by {who} --green|--red|--changes --key K "
+                             f"--attempt {attempt or aid_s}")
+    raise Refused(f"no escalation situation {situation!r}")
 
 
 def _has_active_review_red(rd, task):
@@ -1917,10 +1965,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 log_event(rd, "escalate", attempt=ev_aid,
                           task=t["task"],
                           detail=f"the reviewer verdicted {v}")
-                escalate_file(rd, "review_red" if v == "red" else "needs_input",
-                              f"the reviewer verdicted {v} on {t['task']}",
-                              f"read reviews/ and rework, then run.py retry "
-                              f"{run_name} {t['task']}")
+                if v == "red":
+                    escalate_file(rd, "review_red",
+                                  f"the reviewer verdicted {v} on {t['task']}",
+                                  f"read reviews/ and rework, then run.py retry "
+                                  f"{run_name} {t['task']}")
+                else:
+                    _escalate_situation(rd, run_name, "review_changes", t["task"],
+                                        ev_aid, "", verdict_v=v)
         except (spawn_mod.Refused, spawn_mod.Void, Refused, Void,
                 contract_mod.Void, contract_mod.Finding, OSError) as e:
             w_aid = latest_attempt(rd, t["seat"], t["task"])
@@ -1985,9 +2037,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 if rep_nd and rep_nd.get("needs_input"):
                     log_event(rd, "escalate", attempt=aid, task=task,
                               detail="the turn asks for input")
-                    escalate_file(rd, "needs_input",
-                                  f"attempt {aid} asks for input on {task}",
-                                  f"run.py reply {run_name} {task} --note F")
+                    _escalate_situation(rd, run_name, "worker_question", task, aid, "")
                     continue
                 if rep_nd is not None:
                     log_event(rd, "escalate", attempt=aid, task=task,
@@ -2030,16 +2080,12 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # be good -- the operator reads the attempt and retries)
                 log_event(rd, "escalate", attempt=aid, task=task,
                           detail="the turn left no report")
-                escalate_file(rd, "needs_input",
-                              f"attempt {aid} left no report on {task}",
-                              f"inspect it, then run.py retry {run_name} {task}")
+                _escalate_situation(rd, run_name, "no_report", task, aid, "")
                 continue
             if rep.get("needs_input"):
                 log_event(rd, "escalate", attempt=aid, task=task,
                           detail="the turn asks for input")
-                escalate_file(rd, "needs_input",
-                              f"attempt {aid} asks for input on {task}",
-                              f"run.py reply {run_name} {task} --note F")
+                _escalate_situation(rd, run_name, "worker_question", task, aid, "")
                 continue
             # the locked steps run under tick's own run lock: their
             # with_run_lock wrappers would deadlock against it, so the
@@ -2089,11 +2135,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 settle(rd, prog)
                 pack_p = review_mod.pack(adir)
                 log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who)
-                escalate_file(rd, "needs_input",
-                              f"attempt {aid} awaits {who}'s review verdict on {task}",
-                              f"inspect {pack_p}, then review.py verdict {run_name} "
-                              f"{task} --by {who} --green|--red|--changes --key K "
-                              f"--attempt {adir}")
+                _escalate_situation(rd, run_name, "review_wait", task, aid, "",
+                                    who=who, pack_p=pack_p, attempt=adir)
                 drove.append({"attempt": aid, "task": task, "result": "reviewing"})
                 continue
             verdict_v = "green"
@@ -2113,10 +2156,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # at reviewing forever (the review round fired the park)
                 log_event(rd, "escalate", attempt=aid, task=task,
                           detail=f"the reviewer verdicted {verdict_v}")
-                escalate_file(rd, "review_red" if verdict_v == "red" else "needs_input",
-                              f"the reviewer verdicted {verdict_v} on {task}",
-                              f"read reviews/ and rework, then run.py retry "
-                              f"{run_name} {task}")
+                if verdict_v == "red":
+                    escalate_file(rd, "review_red",
+                                  f"the reviewer verdicted {verdict_v} on {task}",
+                                  f"read reviews/ and rework, then run.py retry "
+                                  f"{run_name} {task}")
+                else:
+                    _escalate_situation(rd, run_name, "review_changes", task, aid, "",
+                                        verdict_v=verdict_v)
                 continue
             r = spawn_mod._promote(parent, task)
             if str(r) == "promoted":
@@ -2684,6 +2731,9 @@ def cmd_approvals(as_json):
                 for t in task_states(_prog_of(rd) or os.environ.get("OPERATOR_PROG")
                                      or "", rd):
                     if t["state"] == "blocked":
+                        # a blocked task is the worker-question situation alone
+                        # (`needs_input`); the other kinds escalate, not block,
+                        # and their files carry their own fix (M4 C2)
                         rows.append({"kind": "needs-input", "task": t["task"],
                                      "what": t["detail"],
                                      "fix": f"run.py reply {name} {t['task']} --note F"})
@@ -2709,9 +2759,12 @@ def cmd_approvals(as_json):
 
 
 def cmd_reply(run_name, task, note_file, as_json, source="human"):
-    """The answer to a needs_input pause: the note lands as the NEXT attempt's
-    mail (fenced into its brief by compose's own law) and the task reads ready
-    again. One reply arms one attempt; the pending note is consumed on build."""
+    """The answer to a worker's question (the `needs_input` kind): the note lands
+    as the NEXT attempt's mail (fenced into its brief by compose's own law) and
+    the task reads ready again. One reply arms one attempt; the pending note is
+    consumed on build. A turn that left no report (`needs_report`) and a
+    reviewer's `changes` (`review_changes`) are answered by a retry, not by
+    this verb, and a human reviewer's wait (`review_wait`) by a verdict."""
     if not spawn_mod.ID_RE.fullmatch(task or ""):
         die(f"task {task!r} isn't [a-z0-9][a-z0-9._-]{{0,63}}",
             "the task names a contract row; a path is not a task", 2)
@@ -5351,6 +5404,79 @@ def selftest():
         except spawn_mod.BudgetSpent as e:
             check(e.dimension == "context" and e.ceiling == 4000,
                   f"OP9 the context dimension raises the same class: {e}")
+
+        # OP10 `needs_input` is split into its situations (M4 C2, gap 3): each
+        # situation writes its own kind, its own body and its own fix, compared
+        # whole, and an old needs_input file still reads as what it was.
+        _ns_rd = run_dir_of("op-split")
+        _ns_esc = os.path.join(_ns_rd, "escalations")
+        os.makedirs(_ns_esc, exist_ok=True)
+        open(os.path.join(_ns_rd, "ledger.tsv"), "w", encoding="utf-8").close()
+        _save_run(_ns_rd, {"state": "running", "autonomy": "attended",
+                           "program": prog, "run": "op-split", "started_at": time.time()})
+        _ns_want = {
+            "worker_question": ("needs_input",
+                                "attempt ns-a asks for input on r1",
+                                "run.py reply op-split r1 --note F"),
+            "no_report": ("needs_report",
+                          "attempt ns-a left no report on r1",
+                          "inspect it, then run.py retry op-split r1"),
+            "review_changes": ("review_changes",
+                               "the reviewer verdicted changes on r1",
+                               "read reviews/ and rework, then run.py retry op-split r1"),
+            "review_wait": ("review_wait",
+                            "attempt ns-a awaits h's review verdict on r1",
+                            "inspect /p/pack.md, then review.py verdict op-split r1 "
+                            "--by h --green|--red|--changes --key K --attempt /p/ns-a"),
+        }
+        _ns_kw = {
+            "worker_question": {},
+            "no_report": {},
+            "review_changes": {"verdict_v": "changes"},
+            "review_wait": {"who": "h", "pack_p": "/p/pack.md", "attempt": "/p/ns-a"},
+        }
+        _ns_got = {}
+        for _ns_sit, (_ns_kind, _ns_body, _ns_fix) in _ns_want.items():
+            _ns_path = _escalate_situation(_ns_rd, "op-split", _ns_sit, "r1", "ns-a", "",
+                                           **_ns_kw[_ns_sit])
+            _ns_txt = open(_ns_path, encoding="utf-8").read()
+            _ns_got[_ns_sit] = (_escalation_kind(os.path.basename(_ns_path), _ns_txt),
+                                _ns_txt.splitlines()[2] if len(_ns_txt.splitlines()) > 2 else "",
+                                next((ln[5:] for ln in _ns_txt.splitlines()
+                                      if ln.startswith("fix: ")), ""))
+            check(_ns_got[_ns_sit] == (_ns_kind, _ns_body, _ns_fix),
+                  f"OP10 {_ns_sit} is its own kind, body and fix: {_ns_got[_ns_sit]}")
+        check(len({v[0] for v in _ns_got.values()}) == 4,
+              f"OP10 the four situations never share a kind: {_ns_got}")
+        # an old `needs_input` file (a run in flight across the split) still
+        # reads as what it was, and still resolves through the manager's door
+        with open(os.path.join(_ns_esc, "20260101T000023Z-needs_input.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# escalation: needs_input\n\nattempt old-1 asks for input on r1\n")
+        check(_escalation_kind("20260101T000023Z-needs_input.md",
+                               "# escalation: needs_input\n") == "needs_input",
+              "OP10 an old needs_input file still reads as what it was")
+        _ns_res = _execute_operator_action(
+            _ns_rd, "op-split", {"verb": "resolve",
+                                 "file": "20260101T000023Z-needs_input.md"}, prog)
+        check(_ns_res.startswith("resolve") and os.path.isfile(
+            os.path.join(_ns_esc, "resolved", "20260101T000023Z-needs_input.md")),
+            f"OP10 an old needs_input file still resolves: {_ns_res}")
+        # every split kind is resolvable, and an unknown situation refuses
+        for _ns_sit, (_ns_kind, _, _) in _ns_want.items():
+            _ns_live = [n for n in os.listdir(_ns_esc)
+                        if _escalation_kind(n, open(os.path.join(_ns_esc, n),
+                                                    encoding="utf-8").read()) == _ns_kind]
+            _ns_r = _execute_operator_action(
+                _ns_rd, "op-split", {"verb": "resolve", "file": _ns_live[0]}, prog)
+            check(_ns_r.startswith("resolve"),
+                  f"OP10 {_ns_kind} is the manager's to resolve: {_ns_r}")
+        try:
+            _escalate_situation(_ns_rd, "op-split", "no_such_situation", "r1", "ns-a", "")
+            check(False, "OP10 an unknown situation refuses")
+        except Refused as e:
+            check("no escalation situation" in str(e),
+                  f"OP10 an unknown situation refuses named: {e}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
