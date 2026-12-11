@@ -5527,6 +5527,174 @@ def selftest():
             check("no escalation situation" in str(e),
                   f"OP10 an unknown situation refuses named: {e}")
 
+        # OP11 a killed or timed-out turn is COUNTED and the halt's fix works
+        # (M4 C2, gap 5): the turn reads escalated, the retry ceiling counts it
+        # beside the retry events, the halt names a move that readies the task,
+        # and that move runs. The fixture makes the two counts disagree by
+        # construction: one retry event and one timed-out attempt.
+        _gw_prog = spawn_mod._program(home, "p-gap5")
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(_gw_prog, "arm", None, k)
+            cmd_start(_gw_prog, "op-gap5", "attended")
+        _gw_rd = run_dir_of("op-gap5")
+
+        def _gw_attempt(aid, sv):
+            adir_g = os.path.join(_gw_rd, "attempts", aid)
+            os.makedirs(adir_g, exist_ok=True)
+            with open(os.path.join(adir_g, "supervisor.json"), "w") as f:
+                json.dump(sv, f)
+            with open(os.path.join(_gw_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"{aid}\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+            return adir_g
+
+        _gw_attempt("gw-001", {"rc": None, "timed_out": True, "cost": None})
+        log_event(_gw_rd, "retry", task="r1", attempt="gw-000")
+        _gw_ts = {t["task"]: t for t in task_states(_gw_prog, _gw_rd)}
+        check(_gw_ts["r1"]["state"] == "escalated" and "timed out" in _gw_ts["r1"]["detail"],
+              f"OP11 a timed-out turn reads escalated, not ready: {_gw_ts['r1']}")
+        check(_task_retries(_gw_rd, "r1") == 2,
+              f"OP11 a timed-out turn counts beside the retry event: "
+              f"{_task_retries(_gw_rd, 'r1')}")
+        # a cap of 2 is spent by the one retry and the one killed turn: the
+        # operator's retry is refused, naming the ceiling
+        _save_run(_gw_rd, {**load_run(_gw_rd), "max_retries": 2})
+        _gw_cap = _execute_operator_action(_gw_rd, "op-gap5", {"verb": "retry", "task": "r1"},
+                                            _gw_prog)
+        check("retry ceiling 2/2" in str(_gw_cap),
+              f"OP11 the retry ceiling spends the killed turn: {_gw_cap}")
+        _save_run(_gw_rd, {k: v for k, v in load_run(_gw_rd).items() if k != "max_retries"})
+        # the halt names a fix that works: a retry retires the timed-out attempt
+        # and readies the task, and the halt file is the owner's to resolve
+        _gw_fix = _halt_fix("op-gap5", _gw_rd)
+        check("run.py retry op-gap5 <task>" in _gw_fix
+              and "run.py resume op-gap5" in _gw_fix
+              and f"run.py resolve op-gap5 <file>" in _gw_fix
+              and "cancel" not in _gw_fix and "raise the retry budget" not in _gw_fix,
+              f"OP11 the halt's fix names moves that work: {_gw_fix}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_retry("op-gap5", "r1", False)
+        _gw_after = {t["task"]: t for t in task_states(_gw_prog, _gw_rd)}
+        check(_gw_after["r1"]["state"] == "ready"
+              and os.path.isdir(os.path.join(_gw_rd, "attempts", ".retired", "gw-001")),
+              f"OP11 the fix's retry readies the task and retires the stalled attempt: "
+              f"{_gw_after['r1']}")
+        _gw_halt = escalate_file(_gw_rd, "halt", "no diff and no report twice: r1",
+                                 _gw_fix)
+        _gw_run = load_run(_gw_rd)
+        _gw_run["halt"] = ["r1"]
+        _gw_run["state"] = "paused"
+        _save_run(_gw_rd, _gw_run)
+        try:
+            cmd_tick(_gw_prog, "op-gap5")
+            check(False, "OP11 a halted run refuses a tick")
+        except SystemExit as e:
+            _gw_now = run_dir_of("op-gap5")
+            check(e.code == 1, f"OP11 a halted run refuses a tick: rc={e.code}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_resolve("op-gap5", os.path.basename(_gw_halt), False)
+            cmd_resume("op-gap5")
+        check(load_run(run_dir_of("op-gap5"))["state"] == "running"
+              and os.path.isfile(os.path.join(run_dir_of("op-gap5"), "escalations",
+                                              "resolved", os.path.basename(_gw_halt))),
+              "OP11 the halt clears: the owner's resolve retires the file and resume runs")
+
+        # OP12 a blocked or reviewing task pauses, pages and counts non-clean
+        # (M4 C2, gap 6): a run whose every task sits blocked (no ready, no
+        # running) pauses through the pager and counts; a review wait pages too.
+        # The fixture's two shapes disagree by construction with a run that has
+        # one ready task, which must NOT pause.
+        _gb_prog = spawn_mod._program(
+            home, "p-gap6",
+            contract_body='schema = 2\n[[row]]\nid = "a"\nstage = "s1"\ndesc = "d"\n'
+                          'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'
+                          '[[row]]\nid = "b"\nstage = "s2"\ndesc = "d"\nkind = "run"\n'
+                          'seat = "w"\nreviewer = "r"\ncmd = "true"\ndeps = ["a"]\n',
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(_gb_prog, "arm", None, k)
+            cmd_start(_gb_prog, "op-gap6", "attended")
+        _gb_rd = run_dir_of("op-gap6")
+        _gb_oldf = os.environ.get("OPERATOR_PAGER_FILE")
+        _gb_pf = os.path.join(base, "pages-gap6.tsv")
+        os.environ["OPERATOR_PAGER_FILE"] = _gb_pf
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog, "op-gap6", _gb_rd, load_run(_gb_rd))
+            _gb_run = load_run(_gb_rd)
+            check(_gb_run["state"] == "running",
+                  f"OP12 a run with a ready task does not pause: {_gb_run['state']}")
+            # b waits on a; a is escalated by a red contract (a machine row)
+            _gb_adir = os.path.join(_gb_rd, "attempts", "gb-001")
+            os.makedirs(_gb_adir, exist_ok=True)
+            with open(os.path.join(_gb_adir, "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(_gb_adir, "contract.json"), "w") as f:
+                json.dump({"ok": False, "summary": "a=red"}, f)
+            with open(os.path.join(_gb_adir, "collected.json"), "w") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": False, "summary": "x"})}], f)
+            with open(os.path.join(_gb_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write("gb-001\tw\ta\t0.0100\tsettled\t2026-01-01T00:00:00Z\n")
+            _gb_states = {t["task"]: t["state"] for t in task_states(_gb_prog, _gb_rd)}
+            check(_gb_states == {"a": "escalated", "b": "blocked"},
+                  f"OP12 b is blocked behind a: {_gb_states}")
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog, "op-gap6", _gb_rd, load_run(_gb_rd))
+            _gb_run = load_run(_gb_rd)
+            _gb_pages = (open(_gb_pf, encoding="utf-8").read().splitlines()
+                         if os.path.isfile(_gb_pf) else [])
+            check(_gb_run["state"] == "paused" and _gb_run.get("nonclean") == 1
+                  and any("blocked" in ln and "paused" in ln for ln in _gb_pages),
+                  f"OP12 blocked and escalated pause and page: {_gb_run.get('state')} "
+                  f"nonclean={_gb_run.get('nonclean')} {_gb_pages}")
+            # a reviewing task pages the same way: a human reviewer's wait
+            _gb_prog2 = spawn_mod._program(
+                home, "p-gap6b",
+                team_body='schema = 1\nname = "tg"\nmax_parallel = 1\n'
+                          '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                          'write = ["src/**"]\n[seat.w.budget]\nusd = 6.0\n'
+                          '[seat.h]\nhuman = true\n',
+                contract_body='schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "d"\n'
+                              'kind = "run"\nseat = "w"\nreviewer = "h"\ncmd = "true"\n',
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                _rl7.sign(_gb_prog2, "arm", None, k)
+                cmd_start(_gb_prog2, "op-gap6b", "attended")
+            _gb_rd2 = run_dir_of("op-gap6b")
+            _gb_a2 = os.path.join(_gb_rd2, "attempts", "gb-101")
+            os.makedirs(_gb_a2, exist_ok=True)
+            with open(os.path.join(_gb_a2, "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(_gb_a2, "seal.out"), "w") as f:
+                f.write("sealed\n")
+            with open(os.path.join(_gb_a2, "collected.json"), "w") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": True, "summary": "x"})}], f)
+            with open(os.path.join(_gb_rd2, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write("gb-101\tw\tr1\t0.0100\tsettled\t2026-01-01T00:00:00Z\n")
+            _gb_s2 = {t["task"]: t["state"] for t in task_states(_gb_prog2, _gb_rd2)}
+            check(_gb_s2 == {"r1": "reviewing"},
+                  f"OP12 a human reviewer's wait sits reviewing: {_gb_s2}")
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog2, "op-gap6b", _gb_rd2, load_run(_gb_rd2))
+            _gb_run2 = load_run(_gb_rd2)
+            check(_gb_run2["state"] == "running",
+                  f"OP12 the review wait itself does not pause before the tick sees it: "
+                  f"{_gb_run2['state']}")
+            _gb_states2 = {t["task"]: t["state"] for t in task_states(_gb_prog2, _gb_rd2)}
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog2, "op-gap6b", _gb_rd2, load_run(_gb_rd2))
+            _gb_run2 = load_run(_gb_rd2)
+            check(all(v in ("reviewing", "escalated") for v in _gb_states2.values())
+                  and _gb_run2.get("nonclean", 0) >= 1,
+                  f"OP12 a reviewing-only run counts non-clean: {_gb_states2} "
+                  f"nonclean={_gb_run2.get('nonclean')}")
+        finally:
+            if _gb_oldf is None:
+                del os.environ["OPERATOR_PAGER_FILE"]
+            else:
+                os.environ["OPERATOR_PAGER_FILE"] = _gb_oldf
+
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
     finally:
