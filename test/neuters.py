@@ -5313,7 +5313,7 @@ NEUTERS = [
     # case 10 of G-git4
     ("SP-git-shell-noflag", SP,
      '            if at is None or at + 1 >= len(argv.elts):\n'
-     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):',
+     '                if fn.name in parent_only or fn.name not in allowed:',
      '            if at is None or at + 1 >= len(argv.elts):\n'
      '                if False:'),
     ("SP-git-shell-envvar", SP,
