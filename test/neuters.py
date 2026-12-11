@@ -1628,7 +1628,8 @@ NEUTERS = [
     ("RN-budget-spent-raise", SP,
      '            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",\n'
      '                              "usd", label, spent, budget)',
-     '            raise Refused(f"{label} budget of {budget} usd is exhausted")'),
+     '            raise Refused(f"{label} budget of {budget} usd is exhausted")',
+     "bin/run.py --selftest"),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
