@@ -7730,8 +7730,8 @@ def selftest():
 
 
 def m4_synthetic(check):
-    """FL13 (M4 C4 turn 1): the five-task synthetic, the manager milestone's exit
-    test in miniature. A real run on the stub adapters: the owner's way in
+    """FL13 (M4 C4 turns 1 and 2): the five-task synthetic, the manager milestone's
+    exit test in miniature. A real run on the stub adapters: the owner's way in
     (`start --charter charters/dev.toml --goal`), then `loop` alone. The stub
     manager decomposes the goal into four more tasks THROUGH THE DOOR
     (`operator ctl task.add`, `reply`, `task.skip` inside its jail, each call a
@@ -7739,7 +7739,8 @@ def m4_synthetic(check):
     verdicts. Five tasks by construction: the goal, two that pass, one whose
     machine check cannot go green, and one the reviewer verdicts red; the
     impossible and the red one close as the manager's non-goals, with reasons,
-    and the run ends `done` with the goal green.
+    the holds archive the questions they answered (no escalation is live and
+    nobody is paged), and the run ends `done` with the goal green.
 
     The arm asserts the exit sentence by what the ENGINE counted (task states,
     the digest's non_goals and reviews, autonomy_metrics, the call log), never
