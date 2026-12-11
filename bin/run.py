@@ -868,9 +868,12 @@ def _owner_evidence_lines(prog, run_name, rd, ct):
             f"- task {tid} [{t['state']}] seat={t['seat']}, {v_word}{det_part} -- "
             f"evidence: {_mix_line(mix)}")
     for h in skip_rows(rd)[:32]:
+        # the hold's reason is the manager's text: fenced as untrusted inside the
+        # engine's evidence block, as a claim's note is (the review's P2-2)
+        why_h = _sanitize_owner_text(str(h['reason'])).replace("\n", " ").replace("\t", " ")
         lines.append(
             f"- hold [{h['state']}] {h['task']} (by {h['actor']}, receipt={h['receipt']}): "
-            f"{_clean_ev_one_line(h['reason'])}")
+            f'<span-untrusted source="hold:{h["state"]}:{h["task"]}">{why_h}</span-untrusted>')
     if ev_claims:
         lines.append(
             f"- manager claims: {len(ev_claims)} unverified "
@@ -3792,11 +3795,16 @@ def cmd_report(prog, run_name, as_json):
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
             for hv in doc.get("holds") or []:
-                print(f"  {hv['state']}: {hv['task']} -- {hv['reason']} "
+                # the manager's reason is untrusted text: fenced here as in the pack
+                why_hv = _sanitize_owner_text(str(hv['reason'])).replace("\n", " ").replace("\t", " ")
+                print(f"  {hv['state']}: {hv['task']} -- "
+                      f'<span-untrusted source="hold:{hv["state"]}:{hv["task"]}">{why_hv}</span-untrusted> '
                       f"({hv['actor']}, {hv['ts']}, receipt {hv['receipt']})")
             for cv in doc.get("evidence_claims") or []:
                 flat_n = " / ".join(ln.strip() for ln in cv["note"].splitlines() if ln.strip())
-                print(f"  claim (unverified, by {cv['by']}): {cv['task']} -- {flat_n[:200]} "
+                note_cv = _sanitize_owner_text(flat_n)[:200]
+                print(f"  claim (unverified, by {cv['by']}): {cv['task']} -- "
+                      f'<span-untrusted source="claim:{cv["by"]}:{cv["receipt"]}">{note_cv}</span-untrusted> '
                       f"({cv['ts']}, receipt {cv['receipt']})")
             for uv in doc.get("unlogged_verbs") or []:
                 print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"

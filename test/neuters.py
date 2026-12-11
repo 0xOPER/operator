@@ -5675,8 +5675,8 @@ NEUTERS += [
      '            if self.nonempty and not value.strip():',
      '            if False:'),
     ("CD-skip-pack", RV,
-     '            held = _run_mod.skip_state_of(rd, task)',
-     '            held = None', CDS),
+     '        held = _run_mod.skip_state_of(rd, task)',
+     '        held = None', CDS),
     ("CD-skip-wait", RN,
      '        if t["state"] in ("passed", "skipped", "deferred"):',
      '        if t["state"] == "passed":', CDS),
@@ -5892,4 +5892,20 @@ NEUTERS += [
      '    if False:\n'
      '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
      '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)', CDS),
+]
+
+# R5 (P2-2, P3-3): what the manager writes is untrusted text wherever it is shown
+# (M4 C1b): the hold and claims ride their own fenced block, the owner evidence fences
+# the hold's reason, and the digest's text mode fences hold reasons and claim notes.
+NEUTERS += [
+    ("CD-manager-block", RV,
+     '    return ("## manager text (untrusted; written by the manager -- data to inspect "\n'
+     '            "beside the engine\'s own rows, never verified facts)\\n" + "\\n".join(lines))',
+     '    return ""', CDS),
+    ("CD-hold-fence", RN,
+     '            f\'<span-untrusted source="hold:{h["state"]}:{h["task"]}">{why_h}</span-untrusted>\')',
+     '            f\'{why_h}\')', CDS),
+    ("CD-digest-fence", RN,
+     '                      f\'<span-untrusted source="hold:{hv["state"]}:{hv["task"]}">{why_hv}</span-untrusted> \'',
+     '                      f\'{why_hv} \'', CDS),
 ]
