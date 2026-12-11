@@ -6486,3 +6486,23 @@ NEUTERS += [
      '            except (memory_mod.Refused, memory_mod.Void, OSError) as e:\n'
      '                dropped.append(f"note {i} dropped, and the rest with it: the "'),
 ]
+
+# C3 turn 3: the digest quotes the manager's own SELF notes (fenced, never a TEAM
+# note), names the non-goals and the spend; memory's self view is the seat alone.
+NEUTERS += [
+    ("CD-digest-notes", RN,
+     '            "fenced": fenced}',
+     '            "fenced": ""}'),
+    ("CD-digest-notes-scope", RN,
+     '        fenced = memory_mod.self_snapshot(op_seat)',
+     '        fenced = memory_mod.snapshot(op_seat)'),
+    ("CD-digest-non-goals", RN,
+     '                if non_goals:',
+     '                if False:'),
+    ("CD-digest-spend", RN,
+     '    doc["spend"] = dict(doc["ledger"])',
+     '    doc["spend"] = {}'),
+    ("MM-self-snapshot", MM,
+     '    rows = _rows(seat=seat, last=last, scope="self")\n    if not rows:',
+     '    rows = _rows(seat=seat, last=last, scope=None)\n    if not rows:'),
+]

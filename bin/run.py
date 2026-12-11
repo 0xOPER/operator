@@ -4579,6 +4579,42 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
     }
 
 
+def _digest_manager_notes(prog):
+    """What the manager noted for next time, from program memory: the operator seat's
+    SELF notes alone, fenced and labelled as its own, never facts (bin/memory.py's
+    law). A program with no operator seat has none; a missing store is no notes; a
+    refusing store is named and the digest stands (notes are not evidence)."""
+    import ctl as ctl_mod
+    import memory as memory_mod
+    try:
+        team_doc, seats, _ = spawn_mod.load_team(prog)
+    except (spawn_mod.Void, spawn_mod.Refused):
+        return None
+    op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
+    if not op_seat:
+        return None
+    tname = str(team_doc.get("name") or "")
+    had_pid = "OPERATOR_PROG_ID" in os.environ
+    if not had_pid and tname:
+        os.environ["OPERATOR_PROG_ID"] = tname
+    try:
+        fenced = memory_mod.self_snapshot(op_seat)
+    except memory_mod.Void:
+        fenced = ""
+    except memory_mod.Refused as e:
+        return {"seat": op_seat, "scope": "self", "untrusted": True,
+                "label": "the manager's own notes; untrusted, never facts",
+                "error": str(e)[:200]}
+    finally:
+        if not had_pid:
+            os.environ.pop("OPERATOR_PROG_ID", None)
+    return {"seat": op_seat, "scope": "self", "untrusted": True,
+            "label": "the manager's own notes for next time, quoted from SELF "
+                     "memory; untrusted, never facts, and the only thing kept "
+                     "between runs",
+            "fenced": fenced}
+
+
 def cmd_report(prog, run_name, as_json):
     """The run's digest. Returns the exit code: 0, or 1 when the digest counts
     nothing under a label (the program no longer closes as armed) or cannot be
@@ -4593,6 +4629,10 @@ def cmd_report(prog, run_name, as_json):
            "uncontained": run.get("state") == "done-uncontained",
            "ledger": {"attempts": len(rows), "usd_settled": round(usd_total, 4),
                       "context_tokens": int(ctx_total)}}
+    doc["spend"] = dict(doc["ledger"])
+    notes_doc = _digest_manager_notes(prog)
+    if notes_doc:
+        doc["manager_notes"] = notes_doc
     if doc["uncontained"]:
         doc["claims"] = "excluded: the run ended done-uncontained"
     else:
@@ -4719,6 +4759,12 @@ def cmd_report(prog, run_name, as_json):
                 doc["holds"] = holds
                 doc["skipped"] = [h for h in holds if h["state"] == "skipped"]
                 doc["deferred"] = [h for h in holds if h["state"] == "deferred"]
+                non_goals = [h for h in holds if h["state"] in ("skipped", "deferred")]
+                if non_goals:
+                    doc["non_goals"] = [
+                        {"task": h["task"], "state": h["state"], "why": h["reason"],
+                         "actor": h["actor"], "ts": h["ts"], "receipt": h["receipt"]}
+                        for h in non_goals]
             if attached_claims:
                 doc["evidence_claims"] = attached_claims
             unlogged_verbs = [
@@ -4763,6 +4809,16 @@ def cmd_report(prog, run_name, as_json):
         import contract as _ct_mod
         print(f"run {run_name}: {run.get('state')}")
         print(f"  {doc['claims']}")
+        print(f"  spend: ${doc['ledger']['usd_settled']:.4f} settled across "
+              f"{doc['ledger']['attempts']} attempt(s), "
+              f"{doc['ledger']['context_tokens']} context tokens")
+        mn_doc = doc.get("manager_notes") or {}
+        if mn_doc.get("error"):
+            print(f"  the manager's notes cannot be read: {mn_doc['error']}")
+        elif mn_doc.get("fenced"):
+            print("  the manager's own notes for next time (SELF memory, quoted, "
+                  "untrusted, never facts; the only thing kept between runs):")
+            print("    " + mn_doc["fenced"].replace("\n", "\n    "))
         if "done" in doc:
             # the digest: what the passed tasks close on, each task's mix, the known red
             print(f"  done: {_ct_mod.format_mix(doc['done'])}")
@@ -4771,6 +4827,9 @@ def cmd_report(prog, run_name, as_json):
                       f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
+            if doc.get("non_goals"):
+                print(f"  non-goals ({len(doc['non_goals'])}; the manager's reason, "
+                      "fenced, the record the run closes on):")
             for hv in doc.get("holds") or []:
                 # the manager's reason is untrusted text: fenced here as in the pack
                 why_hv = _sanitize_owner_text(str(hv['reason'])).replace("\n", " ").replace("\t", " ")
@@ -7448,6 +7507,90 @@ def selftest():
               and "memory store refused" in _drop_bad_store[0],
               f"C3 a note store failure is named and never raised into the turn: "
               f"{_drop_bad_store}")
+        os.unlink(_db_g)
+        os.replace(_db_g + ".bak", _db_g)
+
+        # C3 turn 3: the digest quotes the manager's own SELF notes, fenced and
+        # labelled as its own, and names the non-goals and the spend; the default
+        # charters are valid files with the purse left to the owner
+        import environment as _env_g
+        import tomllib
+        _ch_g = os.path.join(ROOT, "charters")
+        _profiles_g = {}
+        for _nm_g in ("dev", "research", "closed", "standing"):
+            with open(os.path.join(_ch_g, f"{_nm_g}.toml"), "rb") as _cf_g:
+                _cdoc_g = tomllib.load(_cf_g)
+            _profiles_g[_nm_g] = ((_cdoc_g.get("reach") or {}).get("profile"),
+                                  _env_g.charter_findings(_cdoc_g),
+                                  "purse" in _cdoc_g,
+                                  ((_cdoc_g.get("standing") or {}).get("not_after")))
+        check(_profiles_g == {
+                  "dev": ("dev", [], False, None),
+                  "research": ("research", [], False, None),
+                  "closed": ("closed", [], False, None),
+                  "standing": ("dev", [], False, "2035-01-01T00:00:00Z")},
+              f"C3 the default charters are valid, keep no purse and say what they are: "
+              f"{_profiles_g}")
+        _dg_team = (_gt_team + '[seat.op]\nrole = "roles/op.md"\nadapter = "stub"\n'
+                    '[seat.op.budget]\nusd = 6.0\n')
+        _dg = spawn_mod._program(
+            home, "p-digest", team_body=_dg_team,
+            contract_body=('schema = 2\n[[row]]\nid = "t1"\nstage = "s"\n'
+                           'desc = "the task"\nkind = "run"\nseat = "w"\nreviewer = "r"\n'
+                           'cmd = "python3 -m py_compile src/a.py"\n'))
+        for _rn_d in ("w", "r", "op"):
+            with open(os.path.join(_dg, "roles", f"{_rn_d}.md"), "w") as f:
+                f.write(f"You are seat {_rn_d}.\n")
+        _rl7.sign(_dg, "arm", None, k)
+        _mnf = os.path.join(base, "digest-note.md")
+        with open(_mnf, "w") as f:
+            f.write("DIGEST-MANAGER-MARKER for next time")
+        _mtf = os.path.join(base, "digest-team.md")
+        with open(_mtf, "w") as f:
+            f.write("DIGEST-TEAM-MARKER promoted")
+        _had_pid_d = "OPERATOR_PROG_ID" in os.environ
+        os.environ["OPERATOR_PROG_ID"] = "tgo"
+        try:
+            _mm_g.add("op", "self", _mnf, None)
+            _mm_g.add("owner", "team", _mtf, "owner@k")
+        finally:
+            if not _had_pid_d:
+                os.environ.pop("OPERATOR_PROG_ID", None)
+        _mdoc = _digest_manager_notes(_dg)
+        check(_mdoc and _mdoc.get("untrusted") is True
+              and 'source="memory:self"' in _mdoc["fenced"]
+              and "DIGEST-MANAGER-MARKER" in _mdoc["fenced"]
+              and "DIGEST-TEAM-MARKER" not in _mdoc["fenced"],
+              f"C3 the digest quotes the manager's SELF notes alone, fenced: "
+              f"{str(_mdoc)[:160]}")
+        _dg_rd = run_dir_of("dg-mgr")
+        os.makedirs(os.path.join(_dg_rd, "attempts"), exist_ok=True)
+        _save_run(_dg_rd, {"state": "done", "autonomy": "attended", "program": _dg,
+                           "run": "dg-mgr", "started_at": time.time()})
+        with open(os.path.join(_dg_rd, "ledger.tsv"), "w") as f:
+            f.write("dg-1\tw\tt1\t2.5000\tsettled\t2026-01-01T00:00:00Z\n")
+        with open(os.path.join(_dg_rd, SKIP_FILE), "w") as f:
+            f.write("skipped\top_extra\tthe owner cut it\top\t2026-01-01T00:00:00Z\tr1\n")
+            f.write("deferred\tt1\twait for the API\top\t2026-01-01T00:00:01Z\tr2\n")
+        _dbuf_g = io.StringIO()
+        with contextlib.redirect_stdout(_dbuf_g):
+            _drc_g = cmd_report(_dg, "dg-mgr", False)
+        _dout_g = _dbuf_g.getvalue()
+        _jbuf_g = io.StringIO()
+        with contextlib.redirect_stdout(_jbuf_g):
+            cmd_report(_dg, "dg-mgr", True)
+        _djson_g = json.loads(_jbuf_g.getvalue())
+        check(_drc_g == 0 and "non-goals (2;" in _dout_g
+              and "the owner cut it" in _dout_g and "wait for the API" in _dout_g
+              and "  spend: $2.5000 settled across 1 attempt(s), 0 context tokens" in _dout_g
+              and "DIGEST-MANAGER-MARKER" in _dout_g
+              and "DIGEST-TEAM-MARKER" not in _dout_g
+              and [n["why"] for n in (_djson_g.get("non_goals") or [])]
+              == ["the owner cut it", "wait for the API"]
+              and (_djson_g.get("spend") or {}).get("usd_settled") == 2.5
+              and (_djson_g.get("manager_notes") or {}).get("untrusted") is True,
+              f"C3 the digest says the non-goals, the spend and the manager's notes "
+              f"fenced: {_dout_g[:300]}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
