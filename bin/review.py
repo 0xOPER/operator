@@ -402,6 +402,21 @@ def pack(attempt):
     return p
 
 
+def _moved_ref_why(rd, task, packed, when):
+    """Why the candidate a verdict (or a review turn) certifies has moved, or None
+    when it has not: the ref is read AGAIN after the pack was read, and any
+    difference refuses the act (M4 C2, gap 4). A green whose bytes moved under it
+    is never only logged -- the record would certify what nobody read."""
+    now = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
+              f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
+    now_c = now.stdout.strip() if now.returncode == 0 else None
+    if now_c == packed:
+        return None
+    return (f"candidate for task {task!r} moved from {str(packed)[:12]} to "
+            f"{str(now_c)[:12]} {when}; no verdict is recorded -- re-pack and "
+            "review the current candidate")
+
+
 # --- the verdict -------------------------------------------------------------------------
 
 
@@ -514,18 +529,9 @@ def verdict(run_name, task, seat, verdict, note_file, key, attempt_dir):
         # refusal: it records its own provenance and the gate treats ONLY a
         # signed-green or adapter-provenanced verdict as delivery consent.
         record["signed"] = False
-    # the candidate moved underneath the verdict: refused at the act, not only
-    # logged and refused later at promote (M4 C2, gap 4). A move after the pack
-    # (or the --attempt) was read means the record certifies bytes nobody read.
-    now = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
-              f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
-    now_c = now.stdout.strip() if now.returncode == 0 else None
-    if now_c != pack_cand:
-        raise Refused(
-            f"candidate for task {task!r} moved from {str(pack_cand)[:12]} to "
-            f"{str(now_c)[:12]} while the verdict was being written; nothing is "
-            "recorded -- re-pack and review the current candidate"
-        )
+    why_moved = _moved_ref_why(rd, task, pack_cand, "while the verdict was being written")
+    if why_moved:
+        raise Refused(why_moved)
     d = os.path.join(rd, "reviews")
     os.makedirs(d, exist_ok=True)
     n = 1
@@ -995,18 +1001,9 @@ def dispatch(run_name, task, timeout_s, locked=False):
     if v not in VERDICTS:
         raise Refused(f"the review turn's report carries no verdict (got "
                       f"{v!r}); the report channel's shape is the contract")
-    # the candidate moved underneath the turn: refused at the act (M4 C2, gap
-    # 4), never merely recorded. The turn read the pack for `cand`; a ref that
-    # has moved since certifies bytes the reviewer never saw.
-    now = sh(["git", "-C", os.path.join(rd, "parent"), "rev-parse", "--verify",
-              f"refs/heads/candidate/{task}"], env=spawn_mod.engine_env())
-    now_c = now.stdout.strip() if now.returncode == 0 else None
-    if now_c != cand:
-        raise Refused(
-            f"candidate for task {task!r} moved from {cand[:12]} to "
-            f"{str(now_c)[:12]} while the review turn ran; no verdict is "
-            "recorded -- re-pack and review the current candidate"
-        )
+    why_moved = _moved_ref_why(rd, task, cand, "while the review turn ran")
+    if why_moved:
+        raise Refused(why_moved)
     record = {"schema": 1, "task": task, "run": run_name, "seat": who,
               "verdict": v, "note": str(rep.get("reason", ""))[:NOTE_CAP],
               "candidate": cand, "provenance": "adapter", "attempt": aid,
@@ -1407,6 +1404,25 @@ def selftest():
               f"H2d the record carries the pack's candidate: {_h2d_doc.get('pack_candidate')}")
         check(spawn_mod.promote(parent, "t1") == "promoted",
               "H2d the packed current candidate promotes")
+        # H2e the guard itself, both sides, by construction: the two reads
+        # disagree (a candidate that is not the ref's) and agree (the ref's own)
+        _h2e_ref = spawn_mod.egit(parent, "rev-parse",
+                                  "refs/heads/candidate/t1").strip() if \
+            spawn_mod.egit_ok(parent, "rev-parse", "--verify",
+                              "refs/heads/candidate/t1")[0] else ""
+        _h2e_why = _moved_ref_why(rd, "t1", "0" * 40, "while the verdict was being written")
+        check(_h2e_why is not None and "0" * 12 in _h2e_why
+              and "while the verdict was being written" in _h2e_why,
+              f"H2e a packed candidate that is not the ref is refused, both ends named: {_h2e_why}")
+        _h2e_now = spawn_mod.egit(parent, "rev-parse", "refs/heads/candidate/t1").strip()
+        check(_h2e_now and _moved_ref_why(rd, "t1", _h2e_now, "x") is None,
+              f"H2e the ref's own candidate is no move: {_h2e_now[:12]} {_h2e_why!r}")
+        # the adapter side's own read: a review turn whose pack's candidate is not
+        # the ref is refused (the drive arm builds the turn; here the guard is
+        # asked the same question the dispatch asks after its turn)
+        _h2e_d = _moved_ref_why(rd, "t1", "1" * 40, "while the review turn ran")
+        check(_h2e_d is not None and "while the review turn ran" in _h2e_d,
+              f"H2e the adapter side's read refuses a moved candidate too: {_h2e_d}")
         # J the round's fired proof: a HAND-WRITTEN green record --
         # "signed": true, the current candidate, a future timestamp, no key --
         # must not deliver (the sig verifies or the record certifies nothing)
