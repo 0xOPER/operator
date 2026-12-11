@@ -478,7 +478,11 @@ def task_states(prog, rd):
                         except Exception:
                             pass
             elif ast in ("timed-out",):
-                st, detail = "ready", f"attempt {latest} timed out; retry budget permitting"
+                # a killed or timed-out turn is COUNTED (M4 C2, gap 5): it reads
+                # escalated, so the retry cap and the halt see it, and the fix
+                # a retry names works on it (the attempt is settled by now)
+                st, detail = "escalated", (f"attempt {latest} timed out; "
+                                           f"a retry replaces it")
             elif ast in ("cancelled", "unknown"):
                 st, detail = "escalated", f"attempt {latest} ended {ast}; resume can't prove it safe"
             elif ast == "refused" and os.path.isfile(os.path.join(adir, "drive_failed")):
@@ -1139,8 +1143,7 @@ def _execute_operator_action(rd, run_name, act, prog):
             env_mr = os.environ.get("OPERATOR_MAX_RETRIES")
             if env_mr is not None and env_mr.isdigit():
                 max_r = int(env_mr)
-            prior_retries = sum(1 for e in read_events(rd)
-                                if e.get("kind") == "retry" and e.get("task") == task)
+            prior_retries = _task_retries(rd, task)
             if prior_retries >= max_r:
                 if not _has_active_retry_cap(rd, task):
                     escalate_file(
@@ -1821,9 +1824,7 @@ def _tick(prog, run_name, rd, run):
     if run.get("state", "running") != "running":
         fix = f"resume it: run.py resume {run_name}"
         if run.get("halt"):
-            fix = ("clear the halt: cancel the stalled attempts "
-                   f"(run.py cancel {run_name} <attempt>), raise the retry budget, "
-                   "or edit the task")
+            fix = ("clear the halt: " + _halt_fix(run_name, rd))
         die(f"the run is {run.get('state')}, not running", fix)
     rows = settle(rd, prog)
     tasks = task_states(prog, rd)
@@ -1838,6 +1839,17 @@ def _tick(prog, run_name, rd, run):
     page_pending = None
     if escalated and all(t["state"] in ("escalated", "passed") for t in tasks):
         page_pending = f"run {run_name} paused: every task escalated or passed"
+    # a task stuck at blocked or reviewing past the point where nothing else can
+    # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
+    # task, the tick has nothing left to do, and a run that never pauses on it
+    # ticks clean forever
+    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]
+    if (not page_pending and stuck
+            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")
+                    for t in tasks)
+            and not any(t["state"] in ("ready", "running") for t in tasks)):
+        page_pending = (f"run {run_name} paused: every task is escalated, blocked, "
+                        f"reviewing or passed")
     halted = _no_progress_halt(rd, tasks)
     if halted:
         page_pending = f"run {run_name} halted: no diff and no report twice"
@@ -1853,17 +1865,18 @@ def _tick(prog, run_name, rd, run):
             run["halt"] = halted
             escalate_file(rd, "halt",
                           f"no diff and no report twice: {' '.join(halted)}",
-                          f"cancel the stalled attempts (run.py cancel {run_name} "
-                          "<attempt>), raise the retry budget, or edit the task")
+                          _halt_fix(run_name, rd))
             log_event(rd, "halt", reason="no diff and no report twice", tasks=halted,
-                      fix=f"cancel the stalled attempts (run.py cancel {run_name} <attempt>), "
-                          "raise the retry budget, or edit the task")
+                      fix=_halt_fix(run_name, rd))
         elif page_pending:
             run["state"] = "paused"
     # the episode counter: non-clean is what the tick OBSERVES
-    # (escalated or halted work), not what it happens to log, so a deduped
-    # escalate still counts; a clean tick resets the episode and re-arms it
-    if halted or escalated:
+    # (escalated or halted work, and a run parked on blocked or reviewing tasks
+    # with nothing ready or running: M4 C2's gap 6), not what it happens to log,
+    # so a deduped escalate still counts; a clean tick resets the episode and
+    # re-arms it
+    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")
+                                                 for t in tasks)):
         run["nonclean"] = run.get("nonclean", 0) + 1
     else:
         run["nonclean"] = 0
@@ -2243,6 +2256,42 @@ def _page(rd, message):
     except OSError:
         return False  # an unwritable page file refuses; the tick says so
     return True
+
+
+def _task_retries(rd, task):
+    """How many tries a task's retry ceiling has already spent (M4 C2, gap 5):
+    the `retry` events it earned, plus the turns that were KILLED or TIMED OUT
+    and returned to ready with no count before this law. A timed-out attempt is
+    a try; counting only the retries let a run whose turn dies every time loop
+    at ready forever."""
+    n = sum(1 for e in read_events(rd) if e.get("kind") == "retry" and e.get("task") == task)
+    killed = 0
+    for r in read_ledger(rd):
+        if r[2] != task:
+            continue
+        adir = os.path.join(rd, "attempts", r[0])
+        if not os.path.isdir(adir):
+            continue
+        try:
+            with open(os.path.join(adir, "supervisor.json"), encoding="utf-8") as f:
+                sv = json.load(f)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if sv.get("timed_out") or (sv.get("rc") is None and sv.get("pid") and not sv.get("cost")):
+            killed += 1
+    return n + killed
+
+
+def _halt_fix(run_name, rd):
+    """The fix a halt names, and the one that WORKS (M4 C2, gap 5): the stalled
+    attempt is settled by now, so `cancel` refuses it; no verb raises the retry
+    budget; and the task needs a fresh attempt. A retry retires the stalled
+    attempt and readies the task (its own `escalated` state is what the retry
+    answers), then `resume` clears the halt; the halt FILE is the owner's, and
+    only the owner's `run.py resolve` retires it."""
+    return (f"retry the halted task (run.py retry {run_name} <task>) to retire the "
+            f"stalled attempt, then run.py resume {run_name} to clear the halt; the "
+            f"halt file is the owner's (run.py resolve {run_name} <file>)")
 
 
 def _no_progress_halt(rd, tasks):
