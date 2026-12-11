@@ -449,15 +449,18 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     """task.skip and task.defer (docs/charter.md section 6): one task closes or
     postpones with its reason. A hold erases nothing: the task's rows keep every result,
     a red verdict stays red in the receipts, the gate and the report. Never on a task
-    the contract marks must (the owner's goal), never over a red review verdict (the
-    reviewer's), and the reason is required (the door bounds it: text, at most 500)."""
+    the contract marks must (the owner's goal), never on a task that carries an
+    owner-reserved question (a ruling row or a human seat: the question is the owner's
+    and goes by escalate.owner), never over a red review verdict (the reviewer's),
+    and the reason is required (the door bounds it: text, at most 500)."""
     if verb not in SKIP_VERBS:
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
     try:
         ct = contract_mod.load(prog, run_dir=rd)
-    except (contract_mod.Finding, contract_mod.Void) as e:
-        return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
+        _team_doc, seats, _ = spawn_mod.load_team(prog)
+    except (contract_mod.Finding, contract_mod.Void, spawn_mod.Refused, spawn_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
     trows = contract_mod.task_rows_for(ct, task)
     if not trows:
         return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
@@ -465,6 +468,14 @@ def task_hold(rd, run_name, verb, task, reason, prog):
         return _op_refusal(
             "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner's); deliver it, "
                       "rework or reassign it, or ask the owner via operator ctl escalate.owner")
+    reserved = [r["id"] for r in trows
+                if r.get("kind") == "ruling"
+                or (seats.get(r.get("seat")) or {}).get("human") is True]
+    if reserved:
+        return _op_refusal(
+            "E_RESERVED", f"REFUSED {verb} {task}: the task carries the owner's reserved question "
+                          f"({', '.join(reserved)}: a ruling row or a human seat); a hold closes no "
+                          "question the owner reserves -- ask it with operator ctl escalate.owner")
     try:
         import review as _rv
         hit = _rv.latest(rd, task)

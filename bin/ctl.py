@@ -3974,6 +3974,48 @@ def selftest():
                 os.environ.pop("CALL_LOG_FILE", None)
             else:
                 os.environ["CALL_LOG_FILE"] = prev_cl_k
+
+        # review repairs of 2026-12-11 (M4 C1b)
+        # R1 a verb closes no question the owner reserves: a task carrying a ruling row or
+        # a human seat refuses task.skip and task.defer with E_RESERVED naming
+        # escalate.owner, and holds nothing; the same request on a plain task of the same
+        # run lands, so the two answers disagree on the reserved question alone
+        team_r1 = (TEAM.replace('[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n',
+                                '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+                                '[seat.own]\nhuman = true\n'))
+        ct_r1 = ('schema = 2\n'
+                 '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
+                 '[[row]]\nid = "tfree"\nstage = "s"\ndesc = "a manager subtask"\nkind = "run"\nseat = "w"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/b.py"\n'
+                 '[[row]]\nid = "rr"\nstage = "s"\ndesc = "the owner signs off"\nkind = "ruling"\nseat = "own"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\n'
+                 '[[row]]\nid = "hg"\nstage = "s2"\ndesc = "the owner looks"\nkind = "run"\nseat = "own"\n'
+                 'reviewer = "r"\ndeps = ["t1"]\ncmd = "python3 -m py_compile src/a.py"\n')
+        prog_r1 = spawn_mod._program(home, name="ctrlr1", team_body=team_r1, contract_body=ct_r1)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_r1, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_r1, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_r1 = _fixture_run(prog_r1, "r1-reserved")
+        for tid_r1, verb_r1 in (("rr", "task.skip"), ("rr", "task.defer"),
+                                 ("hg", "task.skip"), ("hg", "task.defer")):
+            ans_r1 = _ask(Door(_op_attempt(rd_r1)),
+                          {"verb": verb_r1, "task": tid_r1, "reason": "the owner will answer later"})
+            check(refused(ans_r1, "E_RESERVED") and "escalate.owner" in ans_r1["result"]
+                  and "reserved question" in ans_r1["result"]
+                  and run_mod.skip_rows(rd_r1) == [],
+                  f"R1 {verb_r1} {tid_r1} is E_RESERVED naming escalate.owner and holds nothing: "
+                  f"{_brief(ans_r1)}")
+        ans_r1 = _ask(Door(_op_attempt(rd_r1)),
+                      {"verb": "task.skip", "task": "tfree", "reason": "the feature moved to t1"})
+        sk_r1 = run_mod.skip_rows(rd_r1)
+        st_r1 = {t["task"]: t["state"] for t in run_mod.task_states(prog_r1, rd_r1)}
+        check(ran(ans_r1, "task.skip tfree: skipped") and len(sk_r1) == 1
+              and sk_r1[0]["task"] == "tfree" and sk_r1[0]["state"] == "skipped"
+              and st_r1["tfree"] == "skipped" and "hold" not in st_r1["rr"],
+              f"R1 the same skip on a plain task of the same run lands: {_brief(ans_r1)} {st_r1}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)

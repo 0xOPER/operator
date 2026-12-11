@@ -5814,3 +5814,16 @@ NEUTERS += [
      '        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)',
      '        ev_lines = ["## engine evidence (trusted; computed by the engine from run state and receipts)"]', CDS),
 ]
+
+# Review repairs of 2026-12-11 (M4 C1b). Each row kills a guard the decision
+# orders; the arms are bin/ctl.py's selftest blocks marked
+# "# review repairs of 2026-12-11 (M4 C1b)" and the run.py functions they drive.
+NEUTERS += [
+    ("CD-hold-reserved", RN,
+     '    reserved = [r["id"] for r in trows\n'
+     '                if r.get("kind") == "ruling"\n'
+     '                or (seats.get(r.get("seat")) or {}).get("human") is True]\n'
+     '    if reserved:',
+     '    reserved = ()\n'
+     '    if reserved:', CDS),
+]
