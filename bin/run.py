@@ -2550,6 +2550,59 @@ def cmd_resume(run_name):
     print(f"resumed {run_name}")
 
 
+OWNER_RESOLVE_KINDS = UNRESOLVABLE_ESC_KINDS + RESOLVABLE_ESC_KINDS
+
+
+def cmd_resolve(run_name, name, as_json):
+    """The OWNER's resolve: the one act that retires a protected escalation
+    file, and the only hand that reaches one -- no verb of the manager's door
+    retires a protected kind (_execute_operator_action refuses it before it
+    reads the file). Archives the live file under escalations/resolved/ and
+    never deletes it, logs the act, and fails closed on a kind the engine does
+    not know, which stays live for a person to name (the charter's stop law,
+    docs/charter.md section 7)."""
+    if not isinstance(name, str) or "/" in name or "\\" in name \
+            or name in ("", ".", "..") or not name.endswith(".md"):
+        die(f"no escalation {name!r}",
+            "run.py resolve <run> <escalation-file>; run.py approvals lists them", 2)
+    rd = run_dir_of(run_name)
+    load_run(rd)
+    esc_dir = os.path.join(rd, "escalations")
+    if not os.path.isdir(esc_dir) or name not in os.listdir(esc_dir):
+        die(f"no escalation {name!r} in run {run_name}",
+            f"list them: run.py approvals", 1)
+    src_f = os.path.join(esc_dir, name)
+    fd = -1
+    try:
+        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode):
+            die(f"no escalation {name!r}",
+                "a link or a directory is not an escalation; inspect it by hand", 1)
+        body = os.read(fd, 2048).decode("utf-8", "replace")
+    except OSError:
+        die(f"escalation {name!r} is unreadable", "inspect it under "
+            f"{esc_dir}/ by hand", 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    ekind = _escalation_kind(name, body)
+    if ekind not in OWNER_RESOLVE_KINDS:
+        die(f"escalation {name!r} names no kind the engine knows ({ekind!r})",
+            "leave the file live: a person reads it and names its kind", 1)
+    dst = os.path.join(esc_dir, "resolved", name)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.replace(src_f, dst)
+    log_event(rd, "owner-resolve", run=run_name, file=name, esc_kind=ekind)
+    doc = {"schema": JSON_SCHEMA, "run": run_name, "file": name, "kind": ekind,
+           "archived": dst}
+    if as_json:
+        print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
+    else:
+        print(f"resolved {name}: archived under escalations/resolved/")
+    return doc
+
+
 def cmd_approvals(as_json):
     """The approvals screen: every run's waiting-for-a-human rows -- pauses,
     escalations, blocked tasks, pending verdicts -- each with its named fix.
@@ -2586,7 +2639,10 @@ def cmd_approvals(as_json):
                         if ln.startswith("fix: "):
                             fix = ln[5:].strip()
                     rows.append({"kind": "escalation", "file": fn,
-                                 "what": head, "fix": fix})
+                                 "what": head, "fix": fix
+                                 + (f"; owner: run.py resolve {name} {fn}"
+                                    if _escalation_kind(fn, body) in UNRESOLVABLE_ESC_KINDS
+                                    else "")})
             prog = None
             try:
                 import review as review_mod
@@ -3127,7 +3183,7 @@ def cmd_report(prog, run_name, as_json):
 # --- CLI ----------------------------------------------------------------------------------
 
 
-USAGE = ("usage: run.py <start|tick|loop|status|next|stop|resume|cancel|retry|tail|sessions|report|approvals|reply|gc> <args> | --selftest | --first-level")
+USAGE = ("usage: run.py <start|tick|loop|status|next|stop|resume|resolve|cancel|retry|tail|sessions|report|approvals|reply|gc> <args> | --selftest | --first-level")
 
 
 def flag(argv, name, default=None):
@@ -3183,6 +3239,11 @@ def main(argv):
             if len(argv) < 3:
                 die("resume needs the run name", "run.py resume <run>", 2)
             cmd_resume(argv[2])
+        elif verb == "resolve":
+            if len(argv) < 4:
+                die("resolve needs the run and the escalation file",
+                    "run.py resolve <run> <escalation-file> [--json]", 2)
+            cmd_resolve(argv[2], os.path.basename(argv[3].rstrip("/")), "--json" in argv)
         elif verb == "approvals":
             return cmd_approvals("--json" in argv[2:])
         elif verb == "gc":
