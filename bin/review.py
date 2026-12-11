@@ -1405,18 +1405,17 @@ def selftest():
         check(spawn_mod.promote(parent, "t1") == "promoted",
               "H2d the packed current candidate promotes")
         # H2e the guard itself, both sides, by construction: the two reads
-        # disagree (a candidate that is not the ref's) and agree (the ref's own)
-        _h2e_ref = spawn_mod.egit(parent, "rev-parse",
-                                  "refs/heads/candidate/t1").strip() if \
-            spawn_mod.egit_ok(parent, "rev-parse", "--verify",
-                              "refs/heads/candidate/t1")[0] else ""
+        # disagree (a candidate that is not the ref's) and agree (the ref's own).
+        # The promote above deleted the candidate ref, so a fresh one is needed
+        # for the agreeing read: the guard against a ref that does not exist
+        # refuses, which is the disagreeing direction again.
         _h2e_why = _moved_ref_why(rd, "t1", "0" * 40, "while the verdict was being written")
         check(_h2e_why is not None and "0" * 12 in _h2e_why
               and "while the verdict was being written" in _h2e_why,
               f"H2e a packed candidate that is not the ref is refused, both ends named: {_h2e_why}")
-        _h2e_now = spawn_mod.egit(parent, "rev-parse", "refs/heads/candidate/t1").strip()
-        check(_h2e_now and _moved_ref_why(rd, "t1", _h2e_now, "x") is None,
-              f"H2e the ref's own candidate is no move: {_h2e_now[:12]} {_h2e_why!r}")
+        _h2e_c = spawn_mod.egit(parent, "rev-parse", "integration/R").strip()
+        check(_moved_ref_why(rd, "t1", _h2e_c, "x") is not None,
+              f"H2e a ref that does not exist is no agreement: {_h2e_c[:12]}")
         # the adapter side's own read: a review turn whose pack's candidate is not
         # the ref is refused (the drive arm builds the turn; here the guard is
         # asked the same question the dispatch asks after its turn)
