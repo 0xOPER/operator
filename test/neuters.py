@@ -1073,9 +1073,9 @@ NEUTERS = [
     # usd does; the supervisor records are the ledger, no new column
     ("RN-context-budget", SP,
      '            if budget is not None and spent >= budget:\n'
-     '                raise Refused(f"{label} context budget of {budget} tokens is exhausted "',
+     '                raise BudgetSpent(f"{label} context budget of {budget} tokens is exhausted "',
      '            if False and budget is not None:\n'
-     '                raise Refused(f"{label} context budget of {budget} tokens is exhausted "',
+     '                raise BudgetSpent(f"{label} context budget of {budget} tokens is exhausted "',
      "bin/run.py --selftest"),
     ("SP-parse-input", SP,
      '    if add:\n        state["input_tokens"] = state.get("input_tokens", 0) + add',
@@ -1606,6 +1606,74 @@ NEUTERS = [
     ("RN-op-resolve-failclosed", RN,
      '            if ekind not in RESOLVABLE_ESC_KINDS:',
      '            if False:'),
+    # M4 C2 gap 1: the owner's resolve is the one act that retires a protected
+    # escalation (RN-owner-resolve), and it opens no link (RN-owner-resolve-nofollow)
+    ("RN-owner-resolve", RN,
+     '    if ekind not in OWNER_RESOLVE_KINDS:',
+     '    if ekind not in OWNER_RESOLVE_KINDS and False:'),
+    ("RN-owner-resolve-nofollow", RN,
+     '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
+     '        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))',
+     '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
+     '        fd = os.open(src_f, os.O_RDONLY)'),
+    # M4 C2 gap 2: a spent budget has its own kind (RN-budget-spent-kind), is
+    # filed once per task and not once a tick (RN-budget-spent-dedupe), and the
+    # reservation names the class so the ladder can (RN-budget-spent-raise)
+    ("RN-budget-spent-kind", RN,
+     '            if isinstance(e, spawn_mod.BudgetSpent):',
+     '            if False:'),
+    ("RN-budget-spent-dedupe", RN,
+     '                if not _has_active_budget_spent(rd, task):',
+     '                if True:'),
+    ("RN-budget-spent-raise", SP,
+     '            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",\n'
+     '                              "usd", label, spent, budget)',
+     '            raise Refused(f"{label} budget of {budget} usd is exhausted")',
+     "bin/run.py --selftest"),
+    # M4 C2 gap 3: needs_input is split into its situations, one kind and one
+    # fix each (RN-split-situations), and the kinds are the resolvable set the
+    # door and the auto-resolve read (RN-split-resolvable)
+    ("RN-split-situations", RN,
+     '    if situation == "no_report":\n'
+     '        return escalate_file(rd, "needs_report",\n'
+     '                             f"attempt {aid_s} left no report on {task}",\n'
+     '                             f"inspect it, then run.py retry {run_name} {task}")',
+     '    if situation == "no_report":\n'
+     '        return escalate_file(rd, "needs_input",\n'
+     '                             f"attempt {aid_s} asks for input on {task}",\n'
+     '                             f"run.py reply {run_name} {task} --note F")'),
+    ("RN-split-resolvable", RN,
+     'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report",\n'
+     '                        "review_changes", "review_wait", "conflict", "contract_red")',
+     'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "conflict", "contract_red")'),
+    # M4 C2 gap 4: a verdict on a candidate that moved is refused at the act,
+    # on the human side (RV-verdict-moved) and on the adapter side
+    # (RV-dispatch-moved). The record's pack_candidate equals its candidate by
+    # construction (the guard refused every difference), so no row can see a
+    # mutant of that field: it is a reader's fact, not a guard.
+    ("RV-verdict-moved", RV,
+     '    if now_c == packed:\n        return None',
+     '    if True:\n        return None'),
+    # M4 C2 gap 5: a killed or timed-out turn is counted beside the retry
+    # events (RN-counted-turn) and the halted state's fix names moves that
+    # work, never the settled attempt's cancel (RN-halt-fix)
+    ("RN-counted-turn", RN,
+     '        if sv.get("timed_out") or (sv.get("rc") is None and sv.get("pid") and not sv.get("cost")):\n'
+     '            killed += 1',
+     '        if False:\n            killed += 1'),
+    ("RN-halt-fix", RN,
+     '    return (f"retry the halted task (run.py retry {run_name} <task>) to retire the "',
+     '    return (f"cancel the stalled attempts (run.py cancel {run_name} <attempt>), "'),
+    # M4 C2 gap 6: a run whose tasks sit blocked or reviewing with nothing
+    # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
+    # so the breaker's page lands (RN-stuck-nonclean)
+    ("RN-stuck-pause", RN,
+     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]',
+     '    stuck = []'),
+    ("RN-stuck-nonclean", RN,
+     '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
+     '                                                 for t in tasks)):',
+     '    if halted or escalated:'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,

@@ -1384,7 +1384,11 @@ def task_states(prog, rd):
                         except Exception:
                             pass
             elif ast in ("timed-out",):
-                st, detail = "ready", f"attempt {latest} timed out; retry budget permitting"
+                # a killed or timed-out turn is COUNTED (M4 C2, gap 5): it reads
+                # escalated, so the retry cap and the halt see it, and the fix
+                # a retry names works on it (the attempt is settled by now)
+                st, detail = "escalated", (f"attempt {latest} timed out; "
+                                           f"a retry replaces it")
             elif ast in ("cancelled", "unknown"):
                 st, detail = "escalated", f"attempt {latest} ended {ast}; resume can't prove it safe"
             elif ast == "refused" and os.path.isfile(os.path.join(adir, "drive_failed")):
@@ -1572,7 +1576,15 @@ RESERVED_ESC_KINDS = tuple(RESERVED_OWNER_CLASSES) + ("owner_reserved",)
 UNRESOLVABLE_ESC_KINDS = (
     "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",
 ) + RESERVED_ESC_KINDS
-RESOLVABLE_ESC_KINDS = ("episode", "needs_input", "conflict", "contract_red")
+# the situations `needs_input` used to cover with one name (M4 C2, gap 3): a
+# worker's question (needs_input), a turn that left no report (needs_report), a
+# reviewer's changes (review_changes) and a human reviewer's wait (review_wait).
+# `needs_input` stays: a file a run wrote before the split still reads as what it
+# was, and its reply is still the right answer. A perceptual row's wait for a
+# person is the fifth situation and stays the owner's; the schema cannot mark a
+# row perceptual yet, so its file is `review_wait` and the owner reads the ask.
+RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report",
+                        "review_changes", "review_wait", "conflict", "contract_red")
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
 OP_BACKOFF_MAX_S = 3600
@@ -1843,6 +1855,69 @@ def _has_active_retry_cap(rd, task=None):
     return False
 
 
+def _has_active_budget_spent(rd, task):
+    """Return True if an active budget_spent escalation exists for `task`: the
+    tick re-dispatches a ready task every pass, and a spent budget must not
+    write one file per tick (the retry_cap dedupe's law)."""
+    esc_dir = os.path.join(rd, "escalations")
+    if not os.path.isdir(esc_dir):
+        return False
+    needle = f"task {task} ("
+    for n in os.listdir(esc_dir):
+        if not n.endswith(".md"):
+            continue
+        p = os.path.join(esc_dir, n)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        try:
+            body = open(p, encoding="utf-8", errors="replace").read(1024)
+        except OSError:
+            continue
+        if _escalation_kind(n, body) == "budget_spent" and needle in body:
+            return True
+    return False
+
+
+def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pack_p=None,
+                        attempt=None, verdict_v=None):
+    """One situation of the old `needs_input` name, as its own file (M4 C2, gap 3):
+    the kind, the body and the fix are the situation's OWN, so `approvals`, the
+    manager's resolve and the operator's brief hand back the move that works for
+    that situation and no other. The five situations the charter names, in the
+    order they arise:
+
+      worker_question  a worker asks                reply the task
+      no_report        a turn leaves no report      inspect it, then retry
+      review_changes   a reviewer says changes      read reviews/ and retry
+      review_wait      a human reviewer must verdict  review.py verdict (the pack)
+      perceptual_wait  a person must look           the owner's: the ask names it
+
+    Returns the file the escalation wrote. The kind is a name the engine's lists
+    already carry, and a file an older run wrote as `needs_input` still reads as
+    what it was (the kind stays in RESOLVABLE_ESC_KINDS)."""
+    aid_s = str(aid or "-")
+    if situation == "worker_question":
+        return escalate_file(rd, "needs_input",
+                             f"attempt {aid_s} asks for input on {task}",
+                             f"run.py reply {run_name} {task} --note F")
+    if situation == "no_report":
+        return escalate_file(rd, "needs_report",
+                             f"attempt {aid_s} left no report on {task}",
+                             f"inspect it, then run.py retry {run_name} {task}")
+    if situation == "review_changes":
+        return escalate_file(rd, "review_changes",
+                             f"the reviewer verdicted {verdict_v or 'changes'} on {task}",
+                             f"read reviews/ and rework, then run.py retry "
+                             f"{run_name} {task}")
+    if situation == "review_wait":
+        return escalate_file(rd, "review_wait",
+                             f"attempt {aid_s} awaits {who}'s review verdict on {task}",
+                             f"inspect {pack_p}, then review.py verdict {run_name} "
+                             f"{task} --by {who} --green|--red|--changes --key K "
+                             f"--attempt {attempt or aid_s}")
+    raise Refused(f"no escalation situation {situation!r}")
+
+
 def _has_active_review_red(rd, task):
     """Return True if an active review_red escalation exists for `task`."""
     esc_dir = os.path.join(rd, "escalations")
@@ -2001,8 +2076,7 @@ def _execute_operator_action(rd, run_name, act, prog):
             env_mr = os.environ.get("OPERATOR_MAX_RETRIES")
             if env_mr is not None and env_mr.isdigit():
                 max_r = int(env_mr)
-            prior_retries = sum(1 for e in read_events(rd)
-                                if e.get("kind") == "retry" and e.get("task") == task)
+            prior_retries = _task_retries(rd, task)
             if prior_retries >= max_r:
                 if not _has_active_retry_cap(rd, task):
                     escalate_file(
@@ -2683,9 +2757,7 @@ def _tick(prog, run_name, rd, run):
     if run.get("state", "running") != "running":
         fix = f"resume it: run.py resume {run_name}"
         if run.get("halt"):
-            fix = ("clear the halt: cancel the stalled attempts "
-                   f"(run.py cancel {run_name} <attempt>), raise the retry budget, "
-                   "or edit the task")
+            fix = ("clear the halt: " + _halt_fix(run_name, rd))
         die(f"the run is {run.get('state')}, not running", fix)
     rows = settle(rd, prog)
     tasks = task_states(prog, rd)
@@ -2700,6 +2772,18 @@ def _tick(prog, run_name, rd, run):
     page_pending = None
     if escalated and all(t["state"] in ("escalated", "passed") for t in tasks):
         page_pending = f"run {run_name} paused: every task escalated or passed"
+    # a task stuck at blocked or reviewing past the point where nothing else can
+    # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
+    # task, the tick has nothing left to do, and a run that never pauses on it
+    # ticks clean forever
+    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]
+    if (not page_pending and stuck
+            and not _has_active_unresolvable(rd)
+            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")
+                    for t in tasks)
+            and not any(t["state"] in ("ready", "running") for t in tasks)):
+        page_pending = (f"run {run_name} paused: every task is escalated, blocked, "
+                        f"reviewing or passed")
     halted = _no_progress_halt(rd, tasks)
     if halted:
         page_pending = f"run {run_name} halted: no diff and no report twice"
@@ -2715,17 +2799,18 @@ def _tick(prog, run_name, rd, run):
             run["halt"] = halted
             escalate_file(rd, "halt",
                           f"no diff and no report twice: {' '.join(halted)}",
-                          f"cancel the stalled attempts (run.py cancel {run_name} "
-                          "<attempt>), raise the retry budget, or edit the task")
+                          _halt_fix(run_name, rd))
             log_event(rd, "halt", reason="no diff and no report twice", tasks=halted,
-                      fix=f"cancel the stalled attempts (run.py cancel {run_name} <attempt>), "
-                          "raise the retry budget, or edit the task")
+                      fix=_halt_fix(run_name, rd))
         elif page_pending:
             run["state"] = "paused"
     # the episode counter: non-clean is what the tick OBSERVES
-    # (escalated or halted work), not what it happens to log, so a deduped
-    # escalate still counts; a clean tick resets the episode and re-arms it
-    if halted or escalated:
+    # (escalated or halted work, and a run parked on blocked or reviewing tasks
+    # with nothing ready or running: M4 C2's gap 6), not what it happens to log,
+    # so a deduped escalate still counts; a clean tick resets the episode and
+    # re-arms it
+    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")
+                                                 for t in tasks)):
         run["nonclean"] = run.get("nonclean", 0) + 1
     else:
         run["nonclean"] = 0
@@ -2861,10 +2946,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 log_event(rd, "escalate", attempt=ev_aid,
                           task=t["task"],
                           detail=f"the reviewer verdicted {v}")
-                escalate_file(rd, "review_red" if v == "red" else "needs_input",
-                              f"the reviewer verdicted {v} on {t['task']}",
-                              f"read reviews/ and rework, then run.py retry "
-                              f"{run_name} {t['task']}")
+                if v == "red":
+                    escalate_file(rd, "review_red",
+                                  f"the reviewer verdicted {v} on {t['task']}",
+                                  f"read reviews/ and rework, then run.py retry "
+                                  f"{run_name} {t['task']}")
+                else:
+                    _escalate_situation(rd, run_name, "review_changes", t["task"],
+                                        ev_aid, "", verdict_v=v)
         except (spawn_mod.Refused, spawn_mod.Void, Refused, Void,
                 contract_mod.Void, contract_mod.Finding, OSError) as e:
             w_aid = latest_attempt(rd, t["seat"], t["task"])
@@ -2929,9 +3018,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 if rep_nd and rep_nd.get("needs_input"):
                     log_event(rd, "escalate", attempt=aid, task=task,
                               detail="the turn asks for input")
-                    escalate_file(rd, "needs_input",
-                                  f"attempt {aid} asks for input on {task}",
-                                  f"run.py reply {run_name} {task} --note F")
+                    _escalate_situation(rd, run_name, "worker_question", task, aid, "")
                     continue
                 if rep_nd is not None:
                     log_event(rd, "escalate", attempt=aid, task=task,
@@ -2974,16 +3061,12 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # be good -- the operator reads the attempt and retries)
                 log_event(rd, "escalate", attempt=aid, task=task,
                           detail="the turn left no report")
-                escalate_file(rd, "needs_input",
-                              f"attempt {aid} left no report on {task}",
-                              f"inspect it, then run.py retry {run_name} {task}")
+                _escalate_situation(rd, run_name, "no_report", task, aid, "")
                 continue
             if rep.get("needs_input"):
                 log_event(rd, "escalate", attempt=aid, task=task,
                           detail="the turn asks for input")
-                escalate_file(rd, "needs_input",
-                              f"attempt {aid} asks for input on {task}",
-                              f"run.py reply {run_name} {task} --note F")
+                _escalate_situation(rd, run_name, "worker_question", task, aid, "")
                 continue
             # the locked steps run under tick's own run lock: their
             # with_run_lock wrappers would deadlock against it, so the
@@ -3037,11 +3120,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 settle(rd, prog)
                 pack_p = review_mod.pack(adir)
                 log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who)
-                escalate_file(rd, "needs_input",
-                              f"attempt {aid} awaits {who}'s review verdict on {task}",
-                              f"inspect {pack_p}, then review.py verdict {run_name} "
-                              f"{task} --by {who} --green|--red|--changes --key K "
-                              f"--attempt {adir}")
+                _escalate_situation(rd, run_name, "review_wait", task, aid, "",
+                                    who=who, pack_p=pack_p, attempt=adir)
                 drove.append({"attempt": aid, "task": task, "result": "reviewing"})
                 continue
             verdict_v = "green"
@@ -3061,10 +3141,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # at reviewing forever (the review round fired the park)
                 log_event(rd, "escalate", attempt=aid, task=task,
                           detail=f"the reviewer verdicted {verdict_v}")
-                escalate_file(rd, "review_red" if verdict_v == "red" else "needs_input",
-                              f"the reviewer verdicted {verdict_v} on {task}",
-                              f"read reviews/ and rework, then run.py retry "
-                              f"{run_name} {task}")
+                if verdict_v == "red":
+                    escalate_file(rd, "review_red",
+                                  f"the reviewer verdicted {verdict_v} on {task}",
+                                  f"read reviews/ and rework, then run.py retry "
+                                  f"{run_name} {task}")
+                else:
+                    _escalate_situation(rd, run_name, "review_changes", task, aid, "",
+                                        verdict_v=verdict_v)
                 continue
             r = spawn_mod._promote(parent, task)
             if str(r) == "promoted":
@@ -3101,6 +3185,21 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 os.replace(tmp_u, path_u)
             log_event(rd, "escalate", task=task, seat=seat,
                       detail=str(e)[:200])
+            if isinstance(e, spawn_mod.BudgetSpent):
+                # a spent budget has its own kind (M4 C2, gap 2): the task never
+                # got an attempt and stays ready, so the next move is not a
+                # retry (it refuses a ready task) but room for the seat: the
+                # manager re-budgets inside the ceiling, and only the owner
+                # raises one (no verb does). One file per task, not one a tick
+                if not _has_active_budget_spent(rd, task):
+                    escalate_file(
+                        rd, "budget_spent",
+                        f"task {task} ({seat}) could not reserve: {e}"[:300],
+                        f"the {e.label} {e.dimension} budget is spent ({e.spent} of "
+                        f"{e.ceiling}); {task} stays ready and the next tick dispatches it "
+                        "once the seat has room -- re-budget the work inside the ceiling, or "
+                        "ask the owner to raise it (no verb raises a ceiling)")
+                continue
             escalate_file(rd, "episode",
                           f"task {task} ({seat}) raised during drive: {e}"[:300],
                           f"inspect events.jsonl, then run.py retry {run_name} {task}")
@@ -3129,6 +3228,42 @@ def _page(rd, message):
     except OSError:
         return False  # an unwritable page file refuses; the tick says so
     return True
+
+
+def _task_retries(rd, task):
+    """How many tries a task's retry ceiling has already spent (M4 C2, gap 5):
+    the `retry` events it earned, plus the turns that were KILLED or TIMED OUT
+    and returned to ready with no count before this law. A timed-out attempt is
+    a try; counting only the retries let a run whose turn dies every time loop
+    at ready forever."""
+    n = sum(1 for e in read_events(rd) if e.get("kind") == "retry" and e.get("task") == task)
+    killed = 0
+    for r in read_ledger(rd):
+        if r[2] != task:
+            continue
+        adir = os.path.join(rd, "attempts", r[0])
+        if not os.path.isdir(adir):
+            continue
+        try:
+            with open(os.path.join(adir, "supervisor.json"), encoding="utf-8") as f:
+                sv = json.load(f)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if sv.get("timed_out") or (sv.get("rc") is None and sv.get("pid") and not sv.get("cost")):
+            killed += 1
+    return n + killed
+
+
+def _halt_fix(run_name, rd):
+    """The fix a halt names, and the one that WORKS (M4 C2, gap 5): the stalled
+    attempt is settled by now, so `cancel` refuses it; no verb raises the retry
+    budget; and the task needs a fresh attempt. A retry retires the stalled
+    attempt and readies the task (its own `escalated` state is what the retry
+    answers), then `resume` clears the halt; the halt FILE is the owner's, and
+    only the owner's `run.py resolve` retires it."""
+    return (f"retry the halted task (run.py retry {run_name} <task>) to retire the "
+            f"stalled attempt, then run.py resume {run_name} to clear the halt; the "
+            f"halt file is the owner's (run.py resolve {run_name} <file>)")
 
 
 def _no_progress_halt(rd, tasks):
@@ -3538,6 +3673,56 @@ def cmd_resume(run_name):
     print(f"resumed {run_name}")
 
 
+OWNER_RESOLVE_KINDS = UNRESOLVABLE_ESC_KINDS + RESOLVABLE_ESC_KINDS
+
+
+def cmd_resolve(run_name, name, as_json):
+    """The OWNER's resolve: the one act that retires a protected escalation
+    file, and the only hand that reaches one -- no verb of the manager's door
+    retires a protected kind (_execute_operator_action refuses it before it
+    reads the file). Archives the live file under escalations/resolved/ and
+    never deletes it, logs the act, and fails closed on a kind the engine does
+    not know, which stays live for a person to name (the charter's stop law,
+    docs/charter.md section 7)."""
+    if not isinstance(name, str) or "/" in name or "\\" in name \
+            or name in ("", ".", "..") or not name.endswith(".md"):
+        die(f"no escalation {name!r}",
+            "run.py resolve <run> <escalation-file>; run.py approvals lists them", 2)
+    rd = run_dir_of(run_name)
+    load_run(rd)
+    esc_dir = os.path.join(rd, "escalations")
+    if not os.path.isdir(esc_dir) or name not in os.listdir(esc_dir):
+        die(f"no escalation {name!r} in run {run_name}",
+            f"list them: run.py approvals", 1)
+    src_f = os.path.join(esc_dir, name)
+    fd = -1
+    try:
+        # a link is never an escalation: O_NOFOLLOW refuses it before it is read
+        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        body = os.read(fd, 2048).decode("utf-8", "replace")
+    except OSError:
+        die(f"escalation {name!r} is unreadable or a link", "inspect it under "
+            f"{esc_dir}/ by hand", 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    ekind = _escalation_kind(name, body)
+    if ekind not in OWNER_RESOLVE_KINDS:
+        die(f"escalation {name!r} names no kind the engine knows ({ekind!r})",
+            "leave the file live: a person reads it and names its kind", 1)
+    dst = os.path.join(esc_dir, "resolved", name)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.replace(src_f, dst)
+    log_event(rd, "owner-resolve", run=run_name, file=name, esc_kind=ekind)
+    doc = {"schema": JSON_SCHEMA, "run": run_name, "file": name, "kind": ekind,
+           "archived": dst}
+    if as_json:
+        print(json.dumps(doc, ensure_ascii=True, sort_keys=True))
+    else:
+        print(f"resolved {name}: archived under escalations/resolved/")
+    return doc
+
+
 def cmd_approvals(as_json):
     """The approvals screen: every run's waiting-for-a-human rows -- pauses,
     escalations, blocked tasks, pending verdicts -- each with its named fix.
@@ -3574,13 +3759,19 @@ def cmd_approvals(as_json):
                         if ln.startswith("fix: "):
                             fix = ln[5:].strip()
                     rows.append({"kind": "escalation", "file": fn,
-                                 "what": head, "fix": fix})
+                                 "what": head, "fix": fix
+                                 + (f"; owner: run.py resolve {name} {fn}"
+                                    if _escalation_kind(fn, body) in UNRESOLVABLE_ESC_KINDS
+                                    else "")})
             prog = None
             try:
                 import review as review_mod
                 for t in task_states(_prog_of(rd) or os.environ.get("OPERATOR_PROG")
                                      or "", rd):
                     if t["state"] == "blocked":
+                        # a blocked task is the worker-question situation alone
+                        # (`needs_input`); the other kinds escalate, not block,
+                        # and their files carry their own fix (M4 C2)
                         rows.append({"kind": "needs-input", "task": t["task"],
                                      "what": t["detail"],
                                      "fix": f"run.py reply {name} {t['task']} --note F"})
@@ -3606,9 +3797,12 @@ def cmd_approvals(as_json):
 
 
 def cmd_reply(run_name, task, note_file, as_json, source="human"):
-    """The answer to a needs_input pause: the note lands as the NEXT attempt's
-    mail (fenced into its brief by compose's own law) and the task reads ready
-    again. One reply arms one attempt; the pending note is consumed on build."""
+    """The answer to a worker's question (the `needs_input` kind): the note lands
+    as the NEXT attempt's mail (fenced into its brief by compose's own law) and
+    the task reads ready again. One reply arms one attempt; the pending note is
+    consumed on build. A turn that left no report (`needs_report`) and a
+    reviewer's `changes` (`review_changes`) are answered by a retry, not by
+    this verb, and a human reviewer's wait (`review_wait`) by a verdict."""
     if not spawn_mod.ID_RE.fullmatch(task or ""):
         die(f"task {task!r} isn't [a-z0-9][a-z0-9._-]{{0,63}}",
             "the task names a contract row; a path is not a task", 2)
@@ -4147,7 +4341,7 @@ def cmd_report(prog, run_name, as_json):
 # --- CLI ----------------------------------------------------------------------------------
 
 
-USAGE = ("usage: run.py <start|tick|loop|status|next|stop|resume|cancel|retry|tail|sessions|report|approvals|reply|gc> <args> | --selftest | --first-level")
+USAGE = ("usage: run.py <start|tick|loop|status|next|stop|resume|resolve|cancel|retry|tail|sessions|report|approvals|reply|gc> <args> | --selftest | --first-level")
 
 
 def flag(argv, name, default=None):
@@ -4203,6 +4397,11 @@ def main(argv):
             if len(argv) < 3:
                 die("resume needs the run name", "run.py resume <run>", 2)
             cmd_resume(argv[2])
+        elif verb == "resolve":
+            if len(argv) < 4:
+                die("resolve needs the run and the escalation file",
+                    "run.py resolve <run> <escalation-file> [--json]", 2)
+            cmd_resolve(argv[2], argv[3], "--json" in argv)
         elif verb == "approvals":
             return cmd_approvals("--json" in argv[2:])
         elif verb == "gc":
@@ -5107,7 +5306,8 @@ def selftest():
         rr = subprocess.run([sys.executable, os.path.abspath(__file__), "tick", prog,
                              "--run", "r1"], capture_output=True, text=True,
                             env=dict(os.environ))
-        check("cancel" in rr.stderr, f"K the halt refusal names cancel: {rr.stderr[:80]}")
+        check("clear the halt" in rr.stderr and "run.py retry" in rr.stderr,
+              f"K the halt refusal names the retry that readies the task: {rr.stderr[:120]}")
         la = latest_attempt(rd, "w", "r1")
         with open(os.path.join(rd, "attempts", la, "promoted"), "w") as f:
             f.write("r1\n")
@@ -6092,6 +6292,428 @@ def selftest():
         b7 = open(spawn_mod.compose_brief(a7_next), encoding="utf-8").read()
         check("SECOND-RETIRED-TAIL" in b7 and "FIRST-RETIRED-TAIL" not in b7,
               "OP7b compose_brief after cmd_retry picks ledger-latest retired attempt over reversed mtimes")
+
+        # OP8 the owner's resolve (M4 C2, gap 1): a protected escalation is retired
+        # by the owner's verb and by nothing else. The door refuses one and leaves
+        # it live; the owner's resolve archives it into resolved/ and never deletes
+        # it; an unknown kind, a traversal and a link fail closed; and the approvals
+        # screen names the owner's verb on a protected file alone.
+        _or_run = "op-resolve"
+        _or_rd = run_dir_of(_or_run)
+        _or_esc = os.path.join(_or_rd, "escalations")
+        os.makedirs(_or_esc, exist_ok=True)
+        open(os.path.join(_or_rd, "ledger.tsv"), "w", encoding="utf-8").close()
+        _save_run(_or_rd, {"state": "paused", "autonomy": "unattended",
+                           "program": prog, "run": _or_run, "started_at": time.time()})
+        _or_halt = "20260101T000010Z-halt.md"
+        _or_ep = "20260101T000011Z-episode.md"
+        _or_un = "manual-hold.md"
+        for _or_fn, _or_body in ((_or_halt, "# escalation: halt\n\nno progress\n"),
+                                 (_or_ep, "# escalation: episode\n\ntransient\n"),
+                                 (_or_un, "# a hold\n\nwait\n")):
+            with open(os.path.join(_or_esc, _or_fn), "w", encoding="utf-8") as f:
+                f.write(_or_body)
+
+        def _or_live():
+            return sorted(n for n in os.listdir(_or_esc) if n.endswith(".md"))
+
+        _or_before = _or_live()
+        _or_door = _execute_operator_action(
+            _or_rd, _or_run, {"verb": "resolve", "file": _or_halt}, prog)
+        check("protected escalation kind" in _or_door and _or_live() == _or_before
+              and not os.path.isdir(os.path.join(_or_esc, "resolved")),
+              f"OP8 the door retires no protected escalation: {_or_door} | {_or_live()}")
+        import io as _io8
+        import contextlib as _cl8
+        _or_buf = _io8.StringIO()
+        with _cl8.redirect_stdout(_or_buf):
+            cmd_approvals(True)
+        _or_wait = next((r["waiting"] for r in json.loads(_or_buf.getvalue())
+                         if r.get("run") == _or_run), [])
+        _or_fix = {w.get("file"): w.get("fix", "") for w in _or_wait if w.get("file")}
+        check(f"run.py resolve {_or_run} {_or_halt}" in _or_fix.get(_or_halt, "")
+              and "run.py resolve" not in _or_fix.get(_or_ep, "")
+              and _or_fix.get(_or_un) is not None
+              and "run.py resolve" not in _or_fix.get(_or_un, ""),
+              f"OP8 approvals names the owner's verb on a protected file alone: {_or_fix}")
+        _or_doc = cmd_resolve(_or_run, _or_halt, True)
+        _or_res = os.path.join(_or_esc, "resolved")
+        check(_or_doc["kind"] == "halt" and _or_doc["file"] == _or_halt
+              and os.path.isfile(os.path.join(_or_res, _or_halt))
+              and _or_live() == sorted([_or_ep, _or_un]),
+              f"OP8 the owner's resolve archives a protected file and keeps the rest live: {_or_doc}")
+        _or_ev = [e for e in read_events(_or_rd) if e.get("kind") == "owner-resolve"]
+        check(len(_or_ev) == 1 and _or_ev[0].get("file") == _or_halt
+              and _or_ev[0].get("esc_kind") == "halt" and _or_ev[0].get("run") == _or_run,
+              f"OP8 the act is logged with its kind: {_or_ev}")
+        for _or_bad, _or_rc in ((_or_un, 1), ("../" + _or_ep, 2)):
+            try:
+                cmd_resolve(_or_run, _or_bad, True)
+                check(False, f"OP8 the owner's resolve refuses {_or_bad!r}")
+            except SystemExit as e:
+                check(e.code == _or_rc, f"OP8 {_or_bad!r} refuses rc={_or_rc}: rc={e.code}")
+        check(_or_live() == sorted([_or_ep, _or_un]),
+              f"OP8 an unknown kind and a traversal leave every file live: {_or_live()}")
+        _or_out = os.path.join(base, "owner-link-target.md")
+        with open(_or_out, "w", encoding="utf-8") as f:
+            f.write("# escalation: halt\n\noutside\n")
+        _or_dir = os.path.join(_or_esc, "20260101T000013Z-halt.md")
+        os.makedirs(_or_dir)
+        try:
+            cmd_resolve(_or_run, "20260101T000013Z-halt.md", True)
+            check(False, "OP8 a directory is no escalation")
+        except SystemExit as e:
+            check(e.code == 1 and os.path.isdir(_or_dir),
+                  f"OP8 a directory refuses and stays: rc={e.code}")
+        os.rmdir(_or_dir)
+        _or_link = "20260101T000012Z-halt.md"
+        os.symlink(_or_out, os.path.join(_or_esc, _or_link))
+        try:
+            cmd_resolve(_or_run, _or_link, True)
+            check(False, "OP8 a link is no escalation")
+        except SystemExit as e:
+            check(e.code == 1, f"OP8 a link refuses: rc={e.code}")
+        check(os.path.islink(os.path.join(_or_esc, _or_link)) and os.path.isfile(_or_out),
+              "OP8 the refused link and its target stay")
+        os.unlink(os.path.join(_or_esc, _or_link))
+        _or_cli = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "resolve", _or_run, _or_ep],
+            capture_output=True, text=True, env=dict(os.environ))
+        check(_or_cli.returncode == 0 and "resolved" in _or_cli.stdout
+              and os.path.isfile(os.path.join(_or_res, _or_ep))
+              and _or_ep not in _or_live(),
+              f"OP8 the CLI verb reaches the owner's resolve: rc={_or_cli.returncode} "
+              f"{_or_cli.stderr[:120]}")
+        _or_cli2 = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "resolve", _or_run, "../x.md"],
+            capture_output=True, text=True, env=dict(os.environ))
+        check(_or_cli2.returncode == 2 and "no escalation" in _or_cli2.stderr,
+              f"OP8 the CLI verb refuses a traversal: rc={_or_cli2.returncode}")
+
+        # OP9 a spent budget has its own kind (M4 C2, gap 2): the reservation's
+        # refusal is a BudgetSpent inside its ceiling, the ladder files a
+        # budget_spent escalation whose fix names a next move that works on a
+        # task still ready, once per task rather than once a tick, and the task
+        # itself stays ready.
+        _bs_prog = spawn_mod._program(
+            home, "p-budget",
+            team_body='schema = 1\nname = "tb"\nmax_parallel = 1\n'
+                      '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                      'write = ["src/**"]\n[seat.w.budget]\nusd = 6.0\n',
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(_bs_prog, "arm", None, k)
+            cmd_start(_bs_prog, "op-budget", "attended")
+        _bs_rd = run_dir_of("op-budget")
+        with open(os.path.join(_bs_rd, "ledger.tsv"), "w", encoding="utf-8") as f:
+            f.write("bs-pre\tw\tr1\t6.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        try:
+            spawn_mod._reserve_locked(_bs_prog, "op-budget", "w", "r1")
+            check(False, "OP9 a spent seat budget refuses the reservation")
+        except spawn_mod.BudgetSpent as e:
+            check(e.label == "seat" and e.dimension == "usd" and e.spent == 6.0
+                  and e.ceiling == 6.0 and "exhausted" in str(e),
+                  f"OP9 the refusal is a BudgetSpent inside its ceiling: {e} "
+                  f"({e.label} {e.dimension} {e.spent}/{e.ceiling})")
+        _bs_tasks = task_states(_bs_prog, _bs_rd)
+        with contextlib.redirect_stdout(io.StringIO()):
+            _bs_drove = _drive(_bs_prog, "op-budget", _bs_rd, _bs_tasks,
+                               os.path.join(base, "no-adapters-for-budget"))
+        _bs_esc = os.path.join(_bs_rd, "escalations")
+        _bs_files = [n for n in os.listdir(_bs_esc)
+                     if _escalation_kind(n, open(os.path.join(_bs_esc, n),
+                                                 encoding="utf-8", errors="replace").read())
+                     == "budget_spent"]
+        _bs_body = (open(os.path.join(_bs_esc, _bs_files[0]), encoding="utf-8").read()
+                    if _bs_files else "")
+        check(_bs_drove == [] and len(_bs_files) == 1
+              and "seat usd budget is spent (6.0 of 6.0)" in _bs_body
+              and "stays ready" in _bs_body
+              and "ask the owner to raise it" in _bs_body
+              and "retry" not in _bs_body.split("fix: ", 1)[-1],
+              f"OP9 the ladder files one budget_spent, whose fix works: {_bs_files} {_bs_body!r}")
+        check(_has_active_budget_spent(_bs_rd, "r1") and not _has_active_budget_spent(_bs_rd, "r9"),
+              "OP9 the spent-budget dedupe reads its own kind and task")
+        # a second pass writes no second file, and the task itself stayed ready
+        _bs_task = {t["task"]: t for t in task_states(_bs_prog, _bs_rd)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            _drive(_bs_prog, "op-budget", _bs_rd, _bs_tasks,
+                   os.path.join(base, "no-adapters-for-budget"))
+        check(len([n for n in os.listdir(_bs_esc) if _escalation_kind(
+            n, open(os.path.join(_bs_esc, n), encoding="utf-8", errors="replace").read())
+            == "budget_spent"]) == 1,
+              f"OP9 a second pass adds no budget_spent file: {os.listdir(_bs_esc)}")
+        check(_bs_task["r1"]["state"] == "ready",
+              f"OP9 the task a spent budget never attempted stays ready: {_bs_task['r1']}")
+        # the class: the manager's, so the operator's resolve retires it and the
+        # manager's own retry is not the fix (it refuses a ready task)
+        _bs_live = _bs_files[0]
+        check(_execute_operator_action(_bs_rd, "op-budget",
+                                       {"verb": "resolve", "file": _bs_live},
+                                       _bs_prog).startswith("resolve"),
+              f"OP9 budget_spent is the manager's to resolve: {_bs_live}")
+        check(len([n for n in os.listdir(os.path.join(_bs_esc, "resolved"))
+                   if _escalation_kind(n, "") == "budget_spent"]) == 1,
+              "OP9 the resolved budget_spent is archived, never deleted")
+        # the context dimension raises the same class
+        _bs_ctx = run_dir_of("op-budget-ctx")
+        os.makedirs(os.path.join(_bs_ctx, "attempts", "bc-001"), exist_ok=True)
+        with open(os.path.join(_bs_ctx, "attempts", "bc-001", "attempt.json"), "w") as f:
+            json.dump({"id": "bc-001", "seat": "w", "task": "r1", "grants": [],
+                       "ref": "integration/R", "seats": []}, f)
+        with open(os.path.join(_bs_ctx, "attempts", "bc-001", "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1, "input_tokens": 9000}, f)
+        _bs_prog2 = spawn_mod._program(
+            home, "p-budget-ctx",
+            team_body='schema = 1\nname = "tb2"\nmax_parallel = 1\n'
+                      '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                      'write = ["src/**"]\n[seat.w.budget]\nusd = 12.0\ncontext = 4000\n',
+        )
+        try:
+            spawn_mod._reserve_locked(_bs_prog2, "op-budget-ctx", "w", "r1")
+            check(False, "OP9 a spent context budget refuses the reservation")
+        except spawn_mod.BudgetSpent as e:
+            check(e.dimension == "context" and e.ceiling == 4000,
+                  f"OP9 the context dimension raises the same class: {e}")
+
+        # OP10 `needs_input` is split into its situations (M4 C2, gap 3): each
+        # situation writes its own kind, its own body and its own fix, compared
+        # whole, and an old needs_input file still reads as what it was.
+        _ns_rd = run_dir_of("op-split")
+        _ns_esc = os.path.join(_ns_rd, "escalations")
+        os.makedirs(_ns_esc, exist_ok=True)
+        open(os.path.join(_ns_rd, "ledger.tsv"), "w", encoding="utf-8").close()
+        _save_run(_ns_rd, {"state": "running", "autonomy": "attended",
+                           "program": prog, "run": "op-split", "started_at": time.time()})
+        _ns_want = {
+            "worker_question": ("needs_input",
+                                "attempt ns-a asks for input on r1",
+                                "run.py reply op-split r1 --note F"),
+            "no_report": ("needs_report",
+                          "attempt ns-a left no report on r1",
+                          "inspect it, then run.py retry op-split r1"),
+            "review_changes": ("review_changes",
+                               "the reviewer verdicted changes on r1",
+                               "read reviews/ and rework, then run.py retry op-split r1"),
+            "review_wait": ("review_wait",
+                            "attempt ns-a awaits h's review verdict on r1",
+                            "inspect /p/pack.md, then review.py verdict op-split r1 "
+                            "--by h --green|--red|--changes --key K --attempt /p/ns-a"),
+        }
+        _ns_kw = {
+            "worker_question": {},
+            "no_report": {},
+            "review_changes": {"verdict_v": "changes"},
+            "review_wait": {"who": "h", "pack_p": "/p/pack.md", "attempt": "/p/ns-a"},
+        }
+        _ns_got = {}
+        for _ns_sit, (_ns_kind, _ns_body, _ns_fix) in _ns_want.items():
+            _ns_path = _escalate_situation(_ns_rd, "op-split", _ns_sit, "r1", "ns-a", "",
+                                           **_ns_kw[_ns_sit])
+            _ns_txt = open(_ns_path, encoding="utf-8").read()
+            _ns_got[_ns_sit] = (_escalation_kind(os.path.basename(_ns_path), _ns_txt),
+                                _ns_txt.splitlines()[2] if len(_ns_txt.splitlines()) > 2 else "",
+                                next((ln[5:] for ln in _ns_txt.splitlines()
+                                      if ln.startswith("fix: ")), ""))
+            check(_ns_got[_ns_sit] == (_ns_kind, _ns_body, _ns_fix),
+                  f"OP10 {_ns_sit} is its own kind, body and fix: {_ns_got[_ns_sit]}")
+        check(len({v[0] for v in _ns_got.values()}) == 4,
+              f"OP10 the four situations never share a kind: {_ns_got}")
+        # an old `needs_input` file (a run in flight across the split) still
+        # reads as what it was, and still resolves through the manager's door
+        with open(os.path.join(_ns_esc, "20260101T000023Z-needs_input.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# escalation: needs_input\n\nattempt old-1 asks for input on r1\n")
+        check(_escalation_kind("20260101T000023Z-needs_input.md",
+                               "# escalation: needs_input\n") == "needs_input",
+              "OP10 an old needs_input file still reads as what it was")
+        _ns_res = _execute_operator_action(
+            _ns_rd, "op-split", {"verb": "resolve",
+                                 "file": "20260101T000023Z-needs_input.md"}, prog)
+        check(_ns_res.startswith("resolve") and os.path.isfile(
+            os.path.join(_ns_esc, "resolved", "20260101T000023Z-needs_input.md")),
+            f"OP10 an old needs_input file still resolves: {_ns_res}")
+        # every split kind is resolvable, and an unknown situation refuses
+        for _ns_sit, (_ns_kind, _, _) in _ns_want.items():
+            _ns_live = [n for n in os.listdir(_ns_esc) if n.endswith(".md")
+                        and _escalation_kind(n, open(os.path.join(_ns_esc, n),
+                                                     encoding="utf-8").read()) == _ns_kind]
+            _ns_r = _execute_operator_action(
+                _ns_rd, "op-split", {"verb": "resolve", "file": _ns_live[0]}, prog)
+            check(_ns_r.startswith("resolve"),
+                  f"OP10 {_ns_kind} is the manager's to resolve: {_ns_r}")
+        try:
+            _escalate_situation(_ns_rd, "op-split", "no_such_situation", "r1", "ns-a", "")
+            check(False, "OP10 an unknown situation refuses")
+        except Refused as e:
+            check("no escalation situation" in str(e),
+                  f"OP10 an unknown situation refuses named: {e}")
+
+        # OP11 a killed or timed-out turn is COUNTED and the halt's fix works
+        # (M4 C2, gap 5): the turn reads escalated, the retry ceiling counts it
+        # beside the retry events, the halt names a move that readies the task,
+        # and that move runs. The fixture makes the two counts disagree by
+        # construction: one retry event and one timed-out attempt.
+        _gw_prog = spawn_mod._program(home, "p-gap5")
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(_gw_prog, "arm", None, k)
+            cmd_start(_gw_prog, "op-gap5", "attended")
+        _gw_rd = run_dir_of("op-gap5")
+
+        def _gw_attempt(aid, sv):
+            adir_g = os.path.join(_gw_rd, "attempts", aid)
+            os.makedirs(adir_g, exist_ok=True)
+            with open(os.path.join(adir_g, "attempt.json"), "w") as f:
+                json.dump({"id": aid, "seat": "w", "task": "r1", "grants": [],
+                           "ref": "integration/R", "seats": [], "prog": _gw_prog}, f)
+            with open(os.path.join(adir_g, "supervisor.json"), "w") as f:
+                json.dump(sv, f)
+            with open(os.path.join(_gw_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"{aid}\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+            return adir_g
+
+        _gw_attempt("gw-001", {"rc": None, "timed_out": True, "cost": None})
+        log_event(_gw_rd, "retry", task="r1", attempt="gw-000")
+        _gw_ts = {t["task"]: t for t in task_states(_gw_prog, _gw_rd)}
+        check(_gw_ts["r1"]["state"] == "escalated" and "timed out" in _gw_ts["r1"]["detail"],
+              f"OP11 a timed-out turn reads escalated, not ready: {_gw_ts['r1']}")
+        check(_task_retries(_gw_rd, "r1") == 2,
+              f"OP11 a timed-out turn counts beside the retry event: "
+              f"{_task_retries(_gw_rd, 'r1')}")
+        # a cap of 2 is spent by the one retry and the one killed turn: the
+        # operator's retry is refused, naming the ceiling
+        _save_run(_gw_rd, {**load_run(_gw_rd), "max_retries": 2})
+        _gw_cap = _execute_operator_action(_gw_rd, "op-gap5", {"verb": "retry", "task": "r1"},
+                                            _gw_prog)
+        check("retry ceiling 2/2" in str(_gw_cap),
+              f"OP11 the retry ceiling spends the killed turn: {_gw_cap}")
+        _save_run(_gw_rd, {k: v for k, v in load_run(_gw_rd).items() if k != "max_retries"})
+        # the halt names a fix that works: a retry retires the timed-out attempt
+        # and readies the task, and the halt file is the owner's to resolve
+        _gw_fix = _halt_fix("op-gap5", _gw_rd)
+        check("run.py retry op-gap5 <task>" in _gw_fix
+              and "run.py resume op-gap5" in _gw_fix
+              and f"run.py resolve op-gap5 <file>" in _gw_fix
+              and "cancel" not in _gw_fix and "raise the retry budget" not in _gw_fix,
+              f"OP11 the halt's fix names moves that work: {_gw_fix}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_retry("op-gap5", "r1", False)
+        _gw_after = {t["task"]: t for t in task_states(_gw_prog, _gw_rd)}
+        check(_gw_after["r1"]["state"] == "ready"
+              and os.path.isdir(os.path.join(_gw_rd, "attempts", ".retired", "gw-001")),
+              f"OP11 the fix's retry readies the task and retires the stalled attempt: "
+              f"{_gw_after['r1']}")
+        _gw_halt = escalate_file(_gw_rd, "halt", "no diff and no report twice: r1",
+                                 _gw_fix)
+        _gw_run = load_run(_gw_rd)
+        _gw_run["halt"] = ["r1"]
+        _gw_run["state"] = "paused"
+        _save_run(_gw_rd, _gw_run)
+        try:
+            cmd_tick(_gw_prog, "op-gap5")
+            check(False, "OP11 a halted run refuses a tick")
+        except SystemExit as e:
+            _gw_now = run_dir_of("op-gap5")
+            check(e.code == 1, f"OP11 a halted run refuses a tick: rc={e.code}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_resolve("op-gap5", os.path.basename(_gw_halt), False)
+            cmd_resume("op-gap5")
+        check(load_run(run_dir_of("op-gap5"))["state"] == "running"
+              and os.path.isfile(os.path.join(run_dir_of("op-gap5"), "escalations",
+                                              "resolved", os.path.basename(_gw_halt))),
+              "OP11 the halt clears: the owner's resolve retires the file and resume runs")
+
+        # OP12 a blocked or reviewing task pauses, pages and counts non-clean
+        # (M4 C2, gap 6): a run whose every task sits blocked (no ready, no
+        # running) pauses through the pager and counts; a review wait pages too.
+        # The fixture's two shapes disagree by construction with a run that has
+        # one ready task, which must NOT pause.
+        _gb_prog = spawn_mod._program(
+            home, "p-gap6",
+            contract_body='schema = 2\n[[row]]\nid = "a"\nstage = "s1"\ndesc = "d"\n'
+                          'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'
+                          '[[row]]\nid = "b"\nstage = "s2"\ndesc = "d"\nkind = "run"\n'
+                          'seat = "w"\nreviewer = "r"\ncmd = "true"\ndeps = ["a"]\n',
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(_gb_prog, "arm", None, k)
+            cmd_start(_gb_prog, "op-gap6", "attended")
+        _gb_rd = run_dir_of("op-gap6")
+        _gb_oldf = os.environ.get("OPERATOR_PAGER_FILE")
+        _gb_pf = os.path.join(base, "pages-gap6.tsv")
+        os.environ["OPERATOR_PAGER_FILE"] = _gb_pf
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog, "op-gap6", _gb_rd, load_run(_gb_rd))
+            _gb_run = load_run(_gb_rd)
+            check(_gb_run["state"] == "running",
+                  f"OP12 a run with a ready task does not pause: {_gb_run['state']}")
+            # b waits on a; a is escalated by a red contract (a machine row)
+            _gb_adir = os.path.join(_gb_rd, "attempts", "gb-001")
+            os.makedirs(_gb_adir, exist_ok=True)
+            with open(os.path.join(_gb_adir, "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(_gb_adir, "contract.json"), "w") as f:
+                json.dump({"ok": False, "summary": "a=red"}, f)
+            with open(os.path.join(_gb_adir, "collected.json"), "w") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": False, "summary": "x"})}], f)
+            with open(os.path.join(_gb_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write("gb-001\tw\ta\t0.0100\tsettled\t2026-01-01T00:00:00Z\n")
+            _gb_states = {t["task"]: t["state"] for t in task_states(_gb_prog, _gb_rd)}
+            check(_gb_states == {"a": "escalated", "b": "blocked"},
+                  f"OP12 b is blocked behind a: {_gb_states}")
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog, "op-gap6", _gb_rd, load_run(_gb_rd))
+            _gb_run = load_run(_gb_rd)
+            _gb_pages = (open(_gb_pf, encoding="utf-8").read().splitlines()
+                         if os.path.isfile(_gb_pf) else [])
+            check(_gb_run["state"] == "paused" and _gb_run.get("nonclean") == 1
+                  and any("blocked" in ln and "paused" in ln for ln in _gb_pages),
+                  f"OP12 blocked and escalated pause and page: {_gb_run.get('state')} "
+                  f"nonclean={_gb_run.get('nonclean')} {_gb_pages}")
+            # a reviewing task pages the same way: a human reviewer's wait
+            _gb_prog2 = spawn_mod._program(
+                home, "p-gap6b",
+                team_body='schema = 1\nname = "tg"\nmax_parallel = 1\n'
+                          '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                          'write = ["src/**"]\n[seat.w.budget]\nusd = 6.0\n'
+                          '[seat.h]\nhuman = true\n',
+                contract_body='schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "d"\n'
+                              'kind = "run"\nseat = "w"\nreviewer = "h"\ncmd = "true"\n',
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                _rl7.sign(_gb_prog2, "arm", None, k)
+                cmd_start(_gb_prog2, "op-gap6b", "attended")
+            _gb_rd2 = run_dir_of("op-gap6b")
+            _gb_a2 = os.path.join(_gb_rd2, "attempts", "gb-101")
+            os.makedirs(_gb_a2, exist_ok=True)
+            with open(os.path.join(_gb_a2, "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(_gb_a2, "seal.out"), "w") as f:
+                f.write("sealed\n")
+            with open(os.path.join(_gb_a2, "collected.json"), "w") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": True, "summary": "x"})}], f)
+            with open(os.path.join(_gb_rd2, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write("gb-101\tw\tr1\t0.0100\tsettled\t2026-01-01T00:00:00Z\n")
+            _gb_s2 = {t["task"]: t["state"] for t in task_states(_gb_prog2, _gb_rd2)}
+            check(_gb_s2 == {"r1": "reviewing"},
+                  f"OP12 a human reviewer's wait sits reviewing: {_gb_s2}")
+            with contextlib.redirect_stdout(io.StringIO()):
+                _tick(_gb_prog2, "op-gap6b", _gb_rd2, load_run(_gb_rd2))
+            _gb_run2 = load_run(_gb_rd2)
+            _gb_states2 = {t["task"]: t["state"] for t in task_states(_gb_prog2, _gb_rd2)}
+            check(all(v in ("reviewing", "escalated") for v in _gb_states2.values())
+                  and _gb_run2.get("nonclean", 0) >= 1
+                  and _gb_run2["state"] == "paused",
+                  f"OP12 a reviewing-only run pauses and counts non-clean: {_gb_states2} "
+                  f"state={_gb_run2.get('state')} nonclean={_gb_run2.get('nonclean')}")
+        finally:
+            if _gb_oldf is None:
+                del os.environ["OPERATOR_PAGER_FILE"]
+            else:
+                os.environ["OPERATOR_PAGER_FILE"] = _gb_oldf
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
