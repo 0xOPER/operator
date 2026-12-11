@@ -172,8 +172,8 @@ def operator_home():
     home = os.environ.get("OPERATOR_HOME")
     if home:
         return home
-    r = subprocess.run(["bash", "-c", ". " + os.path.join(ROOT, "bin", "lib", "paths") +
-                                  ' >/dev/null 2>&1; printf %s "$OPERATOR_HOME"'],
+    r = subprocess.run(["bash", "-c", '. "$1" >/dev/null 2>&1; printf %s "$OPERATOR_HOME"',
+                        "bash", os.path.join(ROOT, "bin", "lib", "paths")],
                        capture_output=True, text=True,
                        env={k: v for k, v in os.environ.items()
                             if k in ("PATH", "HOME", "XDG_STATE_HOME")})
@@ -4118,14 +4118,55 @@ def _script_names_scanned(node, here=None):
     return False
 
 
-def _os_exec_literal_git(call):
-    """Whether an os.exec* / os.spawn* / os.posix_spawn* call names git as its
-    literal path argument: arg 0 for exec* and posix_spawn*, arg 1 for spawn*."""
+def _os_exec_literal_git(call, bindings=None):
+    """Whether an os.exec* / os.spawn* / os.posix_spawn* call runs git, as the scan
+    reads it (scanner-2 item 8, M2-F33 shape 5): the path argument (arg 0 for exec*
+    and posix_spawn*, arg 1 for spawn*, or path=/file=) names git; or it names a
+    wrapper, an interpreter or a shell, which runs what it is handed or the code in
+    its argument (`env`, `python3 -c`, `sh -c 'git ...'`); or it is a Name bound in
+    the function to a string constant naming one of those (`p = '/usr/bin/git'`).
+    `sys.executable` is read as the interpreter the subprocess branch reads it, code
+    and an unscanned script a finding. A path held in a parameter or a value the scan
+    cannot read the binding of is the program the module does not name, and stays a
+    launcher's own; an expression the scan cannot read at all (a call, a subscript, a
+    joined string) is a finding, a launcher's included."""
     idx = 1 if call.func.attr.startswith("spawn") else 0
     arg = call.args[idx] if len(call.args) > idx else next(
         (kw.value for kw in call.keywords if kw.arg in ("path", "file")), None)
-    return (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-            and os.path.basename(arg.value) == "git")
+    if isinstance(arg, ast.Name) and bindings and arg.id in bindings:
+        arg = ast.Constant(value=bindings[arg.id])
+
+    def words():
+        w = call.args[idx + 1] if len(call.args) > idx + 1 else None
+        return list(w.elts) if isinstance(w, (ast.List, ast.Tuple)) else list(call.args[idx + 1:])
+
+    if _is_sys_executable(arg):
+        # the interpreter's own roads: read its options up to the script element, as
+        # the subprocess branch reads a [sys.executable, ...] call (item 3's ruling)
+        for el in words()[1:]:
+            kind = _py_option_code(el)
+            if kind == "flag":
+                continue
+            if kind is None:
+                return not _script_names_scanned(el)
+            return True         # code (c/m, stdin) or a value-taking flag
+        return True             # nothing names a file: the interpreter reads its own
+    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+        return not isinstance(arg, (ast.Name, ast.Attribute))
+    prog = os.path.basename(arg.value)
+    if prog == "git" or prog in WRAPPER_PROGRAMS or prog in INTERPRETERS:
+        return True
+    if prog not in SHELLS:
+        return False
+    body = words()[1:]
+    for i, el in enumerate(body):
+        if isinstance(el, ast.Constant) and isinstance(el.value, str) \
+                and re.fullmatch(r"-[A-Za-z]*c", el.value):
+            cmd = body[i + 1] if i + 1 < len(body) else None
+            if not (isinstance(cmd, ast.Constant) and isinstance(cmd.value, str)):
+                return True     # a command string the scan cannot read
+            return _shell_runs_git(cmd.value)
+    return True                 # a shell with no command string runs a file unseen
 
 
 def _dynamic_import_target(call):
@@ -4143,16 +4184,25 @@ def _bypass_roads(nodes, os_calls=True):
     from-importing `subprocess` or `os`, rebinding `subprocess` as a value,
     calling `os.system` / `os.popen` / `os.exec*` / `os.spawn*`, or using
     `asyncio.create_subprocess_*` / `pty.spawn` / dynamic import of `subprocess`
-    or `os` (M2-F25). With `os_calls` false the exec and spawn family is not a
-    road unless its literal path argument names git: a launcher hands the OS a
-    program the module does not name, and `os.exec*` is that (the census shim,
-    the door's client). `os.system`, `os.popen`, aliases and the asyncio/pty/
-    dynamic-import roads hide calls from the scan, and stay findings in a
-    launcher too."""
+    or `os` (M2-F25). With `os_calls` false the exec and spawn family is read, not
+    skipped: a literal path naming git, a wrapper, an interpreter or a shell is a
+    road, a local string constant is read through, and a path expression the scan
+    cannot read is a finding; only a parameter or a runtime value stays the
+    launcher's own (scanner-2 item 8). `os.system`, `os.popen`, aliases and the
+    asyncio/pty/dynamic-import roads hide calls from the scan, and stay findings in
+    a launcher too."""
     lines = []
 
     def _walk(r):
         return r if isinstance(r, list) else ast.walk(r)
+
+    bindings = {}
+    for r in nodes:
+        for n in _walk(r):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                    and isinstance(n.targets[0], ast.Name) \
+                    and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                bindings[n.targets[0].id] = n.value.value
 
     attr_bases = {id(n.value) for r in nodes for n in _walk(r) if isinstance(n, ast.Attribute)}
     for r in nodes:
@@ -4179,7 +4229,7 @@ def _bypass_roads(nodes, os_calls=True):
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "os" \
                     and (n.func.attr in ("system", "popen")
                          or (n.func.attr.startswith(("exec", "spawn", "posix_spawn"))
-                             and (os_calls or _os_exec_literal_git(n)))):
+                             and (os_calls or _os_exec_literal_git(n, bindings)))):
                 lines.append(n.lineno)
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "asyncio" \
@@ -4384,7 +4434,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                     out.append((fn.name, call.lineno))
                 continue
             if prog in INTERPRETERS:
-                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+                if fn.name in parent_only or fn.name not in allowed:
                     out.append((fn.name, call.lineno))
                 continue
             if prog not in SHELLS:
@@ -4393,7 +4443,7 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
                        and re.fullmatch(r"-[A-Za-z]*c", e.value)), None)
             if at is None or at + 1 >= len(argv.elts):
-                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):
+                if fn.name in parent_only or fn.name not in allowed:
                     out.append((fn.name, call.lineno))
                 continue
             script = argv.elts[at + 1]
@@ -4402,11 +4452,10 @@ def git_calls_outside(source, allowed, parent_only=(), launchers=LAUNCHER_FUNCTI
             unreadable = not (isinstance(script, ast.Constant) and isinstance(script.value, str))
             if unreadable:
                 # a command string assembled here (a path joined onto it): the
-                # scan can't read its words, so it is a road to git unless the
-                # function is a launcher
-                if fn.name in parent_only and fn.name in allowed:
-                    out.append((fn.name, call.lineno))
-                if fn.name not in allowed and fn.name not in launchers:
+                # scan can't read its words, so it is a road to git in every
+                # function, a launcher included (item 8: the shell string a
+                # launcher hands out is read as everywhere)
+                if fn.name in parent_only or fn.name not in allowed:
                     out.append((fn.name, call.lineno))
                 continue
             if not _shell_runs_git(script.value):
@@ -6391,6 +6440,67 @@ def selftest():
                       "    ctypes.CDLL(None).system(b'git status')\n", set(), ())
                   == [("<module>", 1), ("supervise", 3)],
                   "G-git4 refuses a ctypes attribute call in every function, a launcher included")
+            # scanner-2 item 8 (M2-F33 shape 5; M7): a launcher's exec family is
+            # exempt only for a path that names a program which is not git, a
+            # wrapper, an interpreter or a shell. Each shape below is a whole
+            # answer, so the launcher and the plain function disagree by
+            # construction: the exec family is the launcher's alone.
+            check([
+                git_calls_outside(
+                    "import os\ndef supervise(repo):\n"
+                    "    os.execvp('env', ['env', 'git', '-C', repo, 'status'])\n",
+                    set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise():\n    p = '/usr/bin/git'\n"
+                    "    os.execv(p, [p, 'status'])\n", set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise():\n"
+                    "    os.execv('python3', ['python3', '-c', 'import os; os.system(\"git\")'])\n",
+                    set(), ()),
+                git_calls_outside(
+                    "import os, sys\ndef supervise():\n"
+                    "    os.execv(sys.executable, [sys.executable, '-c', 'x'])\n", set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise(env):\n    os.execv(env['P'], ['x'])\n",
+                    set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise(repo):\n"
+                    "    os.execv('/bin/sh', ['sh', '-c', f'git -C {repo} status'])\n", set(), ()),
+                git_calls_outside(
+                    "import os\ndef supervise():\n    os.execv('/bin/sh', ['sh', 'x.sh'])\n",
+                    set(), ()),
+            ] == [[("supervise", 3)], [("supervise", 4)], [("supervise", 3)],
+                  [("supervise", 3)], [("supervise", 3)], [("supervise", 3)],
+                  [("supervise", 3)]],
+                  "G-git4 reads a launcher's exec path: a wrapper, a local git "
+                  "binding, an interpreter, sys.executable's code, an unreadable "
+                  "expression, a built shell string and a flagless shell")
+            check(all(not git_calls_outside(src, set(), ()) for src in (
+                "import os\ndef supervise():\n    os.execv('/bin/ls', ['ls'])\n",
+                "import os\ndef supervise(target, argv):\n    os.execv(target, argv)\n",
+                "import json, os\ndef supervise(m, argv):\n"
+                "    real = json.load(m).get('real')\n    os.execv(real, [real] + argv)\n",
+                "import os, sys\ndef supervise():\n"
+                "    os.execv(sys.executable, [sys.executable, '-I', "
+                "os.path.join(ROOT, 'bin', 'run.py'), 'x'])\n",
+                "import os\ndef supervise():\n    os.execv('/bin/sh', ['sh', '-c', 'ls'])\n",
+            )), "G-git4 keeps a launcher's unnamed program, a scanned interpreter "
+                "script and a shell naming no git quiet")
+            check(all(git_calls_outside(
+                f"import subprocess\ndef supervise():\n    subprocess.run({argv!r})\n", set(), ())
+                for argv in (["python3", "-c", "x"], ["/bin/sh", "x.sh"]))
+                  and git_calls_outside(
+                      "import subprocess\ndef supervise(r):\n"
+                      "    subprocess.run(['/bin/sh', '-c', f'git -C {r} status'])\n", set(), ())
+                  and not git_calls_outside(
+                      "import subprocess\ndef supervise():\n"
+                      "    subprocess.run(['/bin/sh', '-c', 'ls'])\n", set(), ())
+                  and not git_calls_outside(
+                      "import subprocess\ndef scenario():\n"
+                      "    subprocess.run(['/bin/sh', 'x.sh'])\n", {"scenario"}, ()),
+                  "G-git4 reads a launcher's interpreter, flagless shell and built "
+                  "shell string as everywhere, while an allowed function keeps its "
+                  "flagless shell")
             check(all(git_calls_outside(
                 f"import os\ndef supervise(repo):\n    {stmt}\n", set(), ())
                 for stmt in (
