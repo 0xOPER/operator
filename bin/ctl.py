@@ -5005,6 +5005,9 @@ def first_level():
         spawn_mod.candidate(adir10, "t1")
         with open(os.path.join(adir10, "supervisor.json"), "w", encoding="utf-8") as f:
             json.dump({"rc": 0, "cost": 0.01}, f)
+        # the machine checks' record: review.request asks no verdict without it (R3)
+        with open(os.path.join(adir10, "contract.json"), "w", encoding="utf-8") as f:
+            json.dump({"ok": True, "receipts": []}, f)
         with open(os.path.join(rd10, "ledger.tsv"), "a", encoding="utf-8") as f:
             f.write("w-10\tw\tt1\t0.0100\tsettled\t2026-12-10T00:00:00Z\n")
         stubop(TURN % (
