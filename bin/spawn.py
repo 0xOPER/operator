@@ -3872,12 +3872,14 @@ SEAM_MODULES = {
                       ("sh",)),
     "bin/panel.py": (("attempt_cards",), ("attempt_cards",),
                      ("_cli", "census_view", "_verb")),
-    "bin/run.py": (("cmd_start", "task_states", "_drive", "selftest", "first_level"),
-                   ("cmd_start", "task_states", "_drive"),
+    "bin/run.py": (("cmd_start", "_verdict_escalation", "_drive", "selftest", "first_level"),
+                   ("cmd_start", "_verdict_escalation", "_drive"),
                    ("_operator_brief", "_managed_broker", "_page")),
-    # ctl.main hands the verb to the one client, Door._record logs a call-log row
-    # through env_mod.sh(argv), and census.run_shim execs the real CLI it censused
-    "bin/ctl.py": (("selftest", "first_level"), (), ("_client", "main", "_record")),
+    # ctl.main hands the verb to the one client, Door._record and the hold's and the
+    # claim's receipts (_log_hold, _log_claim) log a call-log row through
+    # env_mod.sh(argv), and census.run_shim execs the real CLI it censused
+    "bin/ctl.py": (("selftest", "first_level"), (),
+                   ("_client", "main", "_record", "_log_hold", "_log_claim")),
     "bin/census.py": (("selftest",), (), ("run_shim",)),
     "bin/compose-fence.py": ((), (), ()),
     "bin/memory.py": ((), (), ()),
