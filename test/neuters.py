@@ -5792,6 +5792,14 @@ NEUTERS = [
      '                if e.get("kind") == "ctl" and e.get("ok") is True and e.get("logged") is False]',
      '                if False]',
      CDS),
+    ("CD-report-plan", RN,
+     '            if _ct_mod.has_plan(rd):\n'
+     '                ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))\n'
+     '            else:\n'
+     '                ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))',
+     '            ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))\n'
+     '            if _ct_mod.has_plan(rd):\n'
+     '                ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))'),
     ("CD-client-timeout", CDC,
      '        if sent:\n            return None, "timeout"',
      '        if False:\n            return None, "timeout"',
@@ -6052,8 +6060,8 @@ NEUTERS += [
      '        return _op_refusal(\n'
      '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "', CDS),
     ("CD-skip-red", RN,
-     '    if verdict == "red":',
-     '    if False:', CDS),
+     '    over = "red" if hit_v and hit_v[1].get("verdict") == "red" else "-"',
+     '    over = "red"', CDS),
     ("CD-skip-state", RN,
      '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
      '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "', CDS),
@@ -6257,19 +6265,36 @@ NEUTERS += [
      '    if False:', CDS),
     ("CD-hold-masks-verdict", RN,
      '            v_earned = _verdict_escalation(rd, parent, tid)\n'
-     '            if v_earned:\n'
-     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
-     '            elif st != "passed":',
-     '            v_earned = None\n'
-     '            if v_earned:\n'
-     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
-     '            elif st != "passed":', CDS),
+     '            if v_earned and held.get("over") != "red":',
+     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            if v_earned and False:', CDS),
     ("CD-hold-consume", RN,
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
      '    for t in [x for x in tasks if x["state"] == "reviewing"\n'
      '              or (x["task"] in held_any and x["state"] not in ("passed",))]:',
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
      '    for t in [x for x in tasks if x["state"] == "reviewing"]:', CDS),
+]
+
+# M4 C4 turn 2: a hold that stands archives the task's open questions (run.py
+# _auto_resolve_on_hold): its resolvable files, its review_red only when the hold
+# answered it, and never halt, stop, security, ruling, gate_refused, retry_cap or an
+# owner-reserved kind.
+NEUTERS += [
+    ("CD-hold-archive", CD,
+     '    run_mod._auto_resolve_on_hold(rd, act["task"], receipt,\n'
+     '                                  (row or {}).get("over") == "red")',
+     '    pass', CDS),
+    ("CD-hold-archive-red", RN,
+     '        if not (ek in RESOLVABLE_ESC_KINDS or (ek == "review_red" and answered_red)):',
+     '        if not (ek in RESOLVABLE_ESC_KINDS or ek == "review_red"):', CDS),
+    ("CD-hold-archive-never", RN,
+     '        ek = _escalation_kind(fn, body)\n'
+     '        if not (ek in RESOLVABLE_ESC_KINDS or (ek == "review_red" and answered_red)):\n'
+     '            continue',
+     '        ek = _escalation_kind(fn, body)\n'
+     '        if not True:\n'
+     '            continue', CDS),
 ]
 
 # R3 (P1-1): no verdict asked for, no candidate promoted, without the machine checks'
