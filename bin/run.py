@@ -8017,8 +8017,14 @@ open("/w/out/report.json", "w").write(json.dumps(v))
         notes_f = (rep.get("manager_notes") or {}).get("fenced") or ""
         check("M4C4-NOTE" in notes_f and "M4C4-NOTE" in buf_t.getvalue(),
               f"FL13 the manager's notes are in the digest, fenced: {notes_f[:120]!r}")
-        print(f"first-level: the five-task synthetic closed in {wall - t_start:.1f}s "
-              f"({len(ctl_rows)} door request(s), {len(non_goals)} non-goal(s))")
+        print(f"first-level: the five-task synthetic closed in {wall - t_start:.1f}s: "
+              f"goal={states.get('goal')} "
+              f"sealed={(rep.get('task_evidence', {}).get('goal') or {}).get('sealed')} "
+              f"verdict={verdicts.get('goal')}; "
+              f"states={' '.join(f'{k}={v}' for k, v in sorted(states.items()))}; "
+              f"non_goals={[n.get('task') for n in non_goals]}; "
+              f"human={am.get('human_interventions')}; door={len(door_rows)} "
+              f"events={len(ctl_events)} holds={len(hold_rows)}")
     finally:
         for k_e, v_e in old_env.items():
             if v_e is None:
