@@ -1453,7 +1453,156 @@ def latest_attempt(rd, seat, task):
 # --- verbs -------------------------------------------------------------------------------
 
 
-def cmd_start(prog, run_name, autonomy, source=None):
+def _start_goal_text(goal):
+    """The owner's goal, as the one `must` row's desc: non-empty plain text. LF and
+    TAB are allowed; a control or Unicode format character (SCRUB_FORMAT's classes)
+    is refused, and so is text past the brief's own part cap: the goal rides every
+    worker's brief and the reviewer's pack, and neither can carry it otherwise."""
+    if not isinstance(goal, str) or not goal.strip():
+        die("E_ARG: --goal needs the owner's words: a non-empty goal",
+            'run.py start <program-dir> --goal "what done means"', 2)
+    if any((ord(c) < 32 and c not in "\n\t") or c == "\x7f"
+           or unicodedata.category(c) == "Cf" for c in goal):
+        die("E_ARG: the goal holds a control or format character a brief cannot carry",
+            "write the goal as plain text", 2)
+    try:
+        raw = goal.encode("utf-8")
+    except UnicodeEncodeError:
+        die("E_ARG: the goal is not valid UTF-8 text", "write the goal as plain text", 2)
+    if len(raw) > spawn_mod.PART_CAP:
+        die(f"E_ARG: the goal is past the engine's {spawn_mod.PART_CAP}-byte part cap",
+            "name the goal in a sentence; the manager decomposes the rest", 2)
+
+
+def _start_charter(prog, path):
+    """`--charter <file>` names the law this run starts under: the file must be a
+    valid charter and exactly the program's own charter.toml. The start never edits
+    a ruled program (the arm ruling closes over every file in it), so a program
+    that should carry another charter is re-signed, not rewritten here."""
+    import tomllib
+    if not isinstance(path, str) or not path:
+        die("--charter needs a file", "run.py start <program-dir> --charter <charter.toml>", 2)
+    if os.path.islink(path) or not os.path.isfile(path):
+        die(f"E_ARG: the charter {path!r} is not a regular file",
+            "pass the charter file itself", 2)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        die(f"E_ARG: the charter {path!r} doesn't read: {e}", "fix the charter file", 2)
+    import environment as env_mod
+    try:
+        bad = env_mod.charter_findings(doc, prog)
+    except env_mod.Finding as e:
+        bad = [str(e)]
+    if bad:
+        die(f"E_ARG: the charter {path!r} is not valid: {bad[0]}", "fix the charter file", 2)
+    own = os.path.join(prog, "charter.toml")
+    if os.path.islink(own) or not os.path.isfile(own):
+        die(f"E_ARG: --charter {path!r} names a charter the program does not hold: "
+            f"{own} is not a regular file",
+            "copy the charter into the program as charter.toml, sign its arm ruling, "
+            "then start", 2)
+    with open(own, "rb") as f:
+        held = f.read()
+    if held != raw:
+        die(f"E_ARG: --charter {path!r} is not the program's charter: {own} differs",
+            "start under the charter the arm ruling signed, or re-sign the program "
+            "with this one", 2)
+
+
+def _goal_pair(prog, seats):
+    """The goal task's worker and reviewer. The worker is the first seat that may
+    write (the operator seat included when it holds write grants: the manager may
+    also hold a worker seat). The reviewer is the first other seat the law allows
+    (run.reviewer_law_why: on the team, no repo-code shell, cross-family unless the
+    arm ruling waives it), a known cross-family pair preferred; a person reviews
+    only when no adapter seat can. A team that offers no pair refuses, naming it."""
+    import ruling as ruling_mod
+    import team as team_mod
+
+    def waivers():
+        hit = ruling_mod.newest(prog, "arm")
+        return (hit[1].get("waivers") or []) if hit is not None else []
+
+    workers = [s for s, d in seats.items()
+               if isinstance(d, dict) and d.get("human") is not True
+               and d.get("adapter") and (d.get("write") or [])]
+    if not workers:
+        die("E_ARG: --goal needs a worker seat that may write: add [seat.<name>] "
+            "with an adapter and write grants",
+            "edit team.toml, then sign its arm ruling", 2)
+    w = workers[0]
+    others = [s for s, d in seats.items()
+              if s != w and isinstance(d, dict) and d.get("human") is not True]
+    humans = [s for s, d in seats.items()
+              if s != w and isinstance(d, dict) and d.get("human") is True]
+    fam_w = team_mod.model_family(seats[w])
+    for r in others:
+        fam_r = team_mod.model_family(seats[r])
+        if fam_w and fam_r and fam_w != "unknown" and fam_r != "unknown" \
+                and fam_w != fam_r \
+                and reviewer_law_why(w, r, seats, waivers=lambda: ()) is None:
+            return w, r
+    for r in others:
+        if reviewer_law_why(w, r, seats, waivers=waivers) is None:
+            return w, r
+    for r in humans:
+        if reviewer_law_why(w, r, seats, waivers=waivers) is None:
+            return w, r
+    why = reviewer_law_why(w, (others or humans or [None])[0], seats, waivers=waivers)
+    die(f"E_ARG: --goal needs a reviewer seat for {w!r}: {why or 'add one'}",
+        "add a cross-family reviewer seat, or sign the arm ruling with "
+        "--waive same-family-review", 2)
+
+
+def _goal_contract_rows(parent, base_commit, goal, worker, reviewer):
+    """The owner's first rows: the goal itself (one `must` row closed by its
+    reviewer's verdict, driver=external) and the derivation's rows at the base
+    commit beside it (the sealed baseline). All share the derivation's seat, stage
+    and deps, so they form ONE task: the goal closes on the baseline's machine
+    checks green and the reviewer's verdict on the goal's own text together."""
+    import derive as _dv_mod
+    rows = [{"id": "goal", "stage": _dv_mod.STAGE, "desc": goal, "kind": "run",
+             "driver": "external", "seat": worker, "reviewer": reviewer,
+             "must": True}]
+    try:
+        _commit, files, read = _dv_mod.tree_of(parent, base_commit)
+    except _dv_mod.Void as e:
+        die(f"E_ARG: the derivation at the base commit failed: {e}",
+            "the goal needs its baseline: fix the parent's base commit, or start "
+            "without --goal", 2)
+    rows += _dv_mod.rows_of(_dv_mod.detect(files, read), worker, reviewer)
+    return rows
+
+
+def _seed_goal_plan(prog, rd, rows):
+    """The run's first plan version: the goal and its baseline, from the owner's
+    words and the repository's derivation alone, no model. Every later version is
+    the manager's, through the door, append-only against it. Returns the version."""
+    import hashlib
+    import tomllib
+    import contract as _ct_mod
+    signed_bytes = _ct_mod._read_regular_bytes(os.path.join(prog, "contract.toml"),
+                                               "signed contract.toml")
+    signed_raw = tomllib.loads(signed_bytes.decode("utf-8"))
+    cand = _ct_mod.render_plan_toml(signed_raw.get("setup"), rows)
+    try:
+        _ct_mod.load_candidate(prog, cand)
+    except _ct_mod.Finding as e:
+        die(f"E_ARG: the goal's first contract does not validate: {e}",
+            "fix the goal or the base commit's derivation, then start again", 2)
+    try:
+        ver, _chain = _ct_mod.write_plan_version(
+            prog, rd, "plan.set", 0, hashlib.sha256(signed_bytes).hexdigest(), b"", cand)
+    except (_ct_mod.Void, OSError) as e:
+        die(f"E_ARG: the goal's first plan version did not land: {e}",
+            "fix the run directory, then start again", 2)
+    return ver
+
+
+def cmd_start(prog, run_name, autonomy, source=None, charter=None, goal=None):
     if autonomy not in AUTONOMY:
         die(f"autonomy {autonomy!r} isn't one of {' '.join(AUTONOMY)}",
             "pick attended or unattended", 2)
@@ -1462,6 +1611,17 @@ def cmd_start(prog, run_name, autonomy, source=None):
     if not os.path.isdir(prog):
         die(f"no program directory {prog}", "pass the directory holding team.toml", 2)
     doc, seats, contract = spawn_mod.load_team(prog)  # refuses with the finding named
+    if charter is not None:
+        _start_charter(prog, charter)
+    if goal is not None:
+        _start_goal_text(goal)
+        if contract[0]:
+            die(f"E_ARG: one source of the run's first rows, never two: --goal writes "
+                f"the first rows, and {os.path.join(prog, 'contract.toml')} already "
+                f"holds {len(contract[0])} row(s) "
+                f"({', '.join(str(r.get('id')) for r in contract[0][:8])}"
+                f"{', ...' if len(contract[0]) > 8 else ''})",
+                "start without --goal, or from a program whose contract holds no rows", 2)
     old_cr = os.environ.get("CONTRACT_REPO")
     if source and not old_cr:
         os.environ["CONTRACT_REPO"] = source
@@ -1486,6 +1646,13 @@ def cmd_start(prog, run_name, autonomy, source=None):
                        env=spawn_mod.engine_env())
     base_commit = spawn_mod.egit(os.path.join(rd, "parent"),
                                  "rev-parse", "refs/heads/integration/R").strip()
+    seeded_rows = None
+    seed_ver = None
+    if goal is not None:
+        worker, reviewer = _goal_pair(prog, seats)
+        seeded_rows = _goal_contract_rows(os.path.join(rd, "parent"), base_commit,
+                                          goal, worker, reviewer)
+        seed_ver = _seed_goal_plan(prog, rd, seeded_rows)
     arm_hash = "-"
     try:
         import ruling as _ruling_mod
@@ -1505,12 +1672,19 @@ def cmd_start(prog, run_name, autonomy, source=None):
     # the tree, each run once at the base commit, so the digest can say which were
     # red before the work began, for the digest to name: a known red is still a red
     # at the gate, which reads results and never the baseline
-    baseline = _known_red(prog, os.path.join(rd, "parent"), base_commit, contract[0])
+    rows_now = seeded_rows if seeded_rows is not None else contract[0]
+    baseline = _known_red(prog, os.path.join(rd, "parent"), base_commit, rows_now,
+                          run_dir=rd)
     if baseline is not None:
         _save_run(rd, {**load_run(rd), **baseline})
         if baseline.get("known_red"):
             log_event(rd, "baseline", known_red=baseline["known_red"])
     print(f"started {run_name} autonomy={autonomy} seats={len(seats)}")
+    if seeded_rows is not None:
+        n_dv = len(seeded_rows) - 1
+        print(f"goal: the one must row, plan v{seed_ver:04d} (from your words, no model)")
+        print(f"baseline: {n_dv} derived row(s) sealed beside the goal"
+              if n_dv else "baseline: the derivation found no row in the base commit")
     if baseline is not None and baseline.get("known_red"):
         print(f"baseline: {' '.join(baseline['known_red'])} already red at the base "
               "(the known-red baseline: still a red at the gate until it is fixed, or the "
@@ -1532,18 +1706,19 @@ def _unmeasured_lines(baseline):
     return out
 
 
-def _known_red(prog, parent, base_commit, rows):
+def _known_red(prog, parent, base_commit, rows, run_dir=None):
     """The derived baseline at the base commit: the contract's rows that `derive`
     finds in the tree, each run through the check jail by derive.pin on the tree and
-    on its hollow twin (which files nothing). Returns what run.json holds for it --
-    the known red, and the pin's record of each row's hollow twin (derived_hollow) --
-    or None when there is no such row or the host has no jail: then nothing runs and
-    nothing is paid."""
+    on its hollow twin (which files nothing). `run_dir` reads the run's plan (a
+    `start --goal` seeds the derived rows there). Returns what run.json holds for
+    it -- the known red, and the pin's record of each row's hollow twin
+    (derived_hollow) -- or None when there is no such row or the host has no jail:
+    then nothing runs and nothing is paid."""
     import derive as _dv_mod
     if not ({r["id"] for r in rows} & _dv_mod.DERIVED_IDS) or shutil.which("bwrap") is None:
         return None
     try:
-        out = _dv_mod.pin(prog, parent, at=base_commit)
+        out = _dv_mod.pin(prog, parent, at=base_commit, run_dir=run_dir)
     except (_dv_mod.Void, OSError) as e:
         # the record is held as empty, never absent: every derived row reads as a twin
         # that did not run (the M3 review's F5)
@@ -4356,9 +4531,16 @@ def main(argv):
     verb = argv[1]
     try:
         if verb == "start":
+            for f in ("--goal", "--charter"):
+                if f in argv and flag(argv, f) is None:
+                    die(f"{f} needs its value",
+                        'run.py start <program-dir> --goal "what done means" '
+                        "[--charter <charter.toml>]", 2)
             cmd_start(argv[2], flag(argv, "--run") or "r",
                       flag(argv, "--autonomy", "attended"),
-                      flag(argv, "--from") or flag(argv, "--repo"))
+                      flag(argv, "--from") or flag(argv, "--repo"),
+                      charter=flag(argv, "--charter"),
+                      goal=flag(argv, "--goal"))
         elif verb == "tick":
             if len(argv) < 3:
                 die("tick needs the program dir", "run.py tick <program-dir> --run R", 2)
@@ -6714,6 +6896,108 @@ def selftest():
                 del os.environ["OPERATOR_PAGER_FILE"]
             else:
                 os.environ["OPERATOR_PAGER_FILE"] = _gb_oldf
+
+        # C3 turn 1: `start --goal` seeds the run's first plan version from the
+        # owner's words and the base commit's derivation -- no model writes it --
+        # and `--charter` names the law it starts under
+        import contract as _ct_g
+        def _start_out(*args, **kw):
+            err = io.StringIO()
+            code = 0
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    cmd_start(*args, **kw)
+                except SystemExit as e:
+                    code = e.code
+            return code, err.getvalue()
+
+        for _e_g in ("CONTRACT_REPO", "CONTRACT_PIN"):
+            os.environ.pop(_e_g, None)
+        _gt_team = ('schema = 1\nname = "tgo"\nmax_parallel = 1\n'
+                    '[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                    'write = ["src/**"]\n[seat.w.budget]\nusd = 6.0\n'
+                    '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n'
+                    '[seat.r.budget]\nusd = 3.0\n')
+        _gt = spawn_mod._program(home, "p-goal", team_body=_gt_team,
+                                 contract_body="schema = 2\n")
+        for _rn_g in ("w", "r"):
+            with open(os.path.join(_gt, "roles", f"{_rn_g}.md"), "w") as f:
+                f.write(f"You are seat {_rn_g}.\n")
+        _rl7.sign(_gt, "arm", None, k)
+        _code_g, _err_g = _start_out(_gt, "rgoal", "attended",
+                                     goal="ship the widget; two tests")
+        _gtrd = run_dir_of("rgoal")
+        _ct_g1 = _ct_g.load(_gt, run_dir=_gtrd)
+        _grow = _ct_g1["by_id"].get("goal") or {}
+        check(_code_g == 0 and _ct_g.has_plan(_gtrd)
+              and _ct_g.verify_plan_chain(_gt, _gtrd)[0] == 1
+              and _ct_g1["rows"][0]["id"] == "goal"
+              and _grow.get("must") is True and _grow.get("driver") == "external"
+              and _grow.get("desc") == "ship the widget; two tests"
+              and _grow.get("seat") == "w" and _grow.get("reviewer") == "r"
+              and [t["task"] for t in task_states(_gt, _gtrd)] == ["goal"],
+              f"C3 start --goal seeds the owner's one must row (v1) and nothing else: "
+              f"rc={_code_g} err={_err_g[:120]} rows={list(_ct_g1['by_id'])}")
+        _code_g2, _err_g2 = _start_out(prog, "rgoal2", "attended", goal="x")
+        check(_code_g2 == 2 and "E_ARG" in _err_g2 and "contract.toml" in _err_g2
+              and not os.path.isdir(os.path.join(run_dir_of("rgoal2"), "parent")),
+              f"C3 --goal refuses a program that already holds rows, naming both: "
+              f"{_err_g2.strip()[:160]}")
+        _code_g3, _err_g3 = _start_out(_gt, "rgoal3", "attended", goal="  ")
+        check(_code_g3 == 2 and "--goal needs the owner's words" in _err_g3,
+              f"C3 an empty goal refuses by name: {_err_g3.strip()[:160]}")
+        _src_g = os.path.join(base, "src-goal")
+        os.makedirs(os.path.join(_src_g, "tests"), exist_ok=True)
+        with open(os.path.join(_src_g, "pytest.ini"), "w") as f:
+            f.write("[pytest]\n")
+        with open(os.path.join(_src_g, "tests", "test_a.py"), "w") as f:
+            f.write("def test_a():\n    assert 1 + 1 == 2\n")
+        spawn_mod.egit(_src_g, "init", "-q")
+        spawn_mod.egit(_src_g, "add", "-A")
+        spawn_mod.egit(_src_g, "-c", "user.name=t", "-c", "user.email=t@x",
+                       "commit", "-qm", "t0")
+        _base_g = spawn_mod.egit(_src_g, "rev-parse", "HEAD").strip()
+        _rows_g = _goal_contract_rows(_src_g, _base_g, "g", "w", "r")
+        _cand_g = _ct_g.render_plan_toml({"timeout": 120}, _rows_g)
+        _ct_g2 = _ct_g.load_candidate(_gt, _cand_g)
+        check([r["id"] for r in _rows_g] == ["goal", "tests.pytest"]
+              and all(r["oracle"] for r in _rows_g[1:])
+              and list(_ct_g.tasks_of(_ct_g2).values()) == [["goal", "tests.pytest"]],
+              f"C3 the derivation's sealed rows sit in the goal's one task: "
+              f"{[r['id'] for r in _rows_g]}")
+        _gtc = spawn_mod._program(home, "p-goal-ch", team_body=_gt_team,
+                                  contract_body="schema = 2\n")
+        with open(os.path.join(_gtc, "charter.toml"), "w") as f:
+            f.write('schema = 1\nname = "gch"\n')
+        for _rn_g in ("w", "r"):
+            with open(os.path.join(_gtc, "roles", f"{_rn_g}.md"), "w") as f:
+                f.write(f"You are seat {_rn_g}.\n")
+        _rl7.sign(_gtc, "arm", None, k)
+        _code_g4, _err_g4 = _start_out(
+            _gtc, "rgoal4", "attended",
+            charter=os.path.join(_gtc, "charter.toml"), goal="g")
+        _other_ch = os.path.join(base, "other-charter.toml")
+        with open(_other_ch, "w") as f:
+            f.write('schema = 1\nname = "other"\n')
+        _code_g5, _err_g5 = _start_out(_gtc, "rgoal5", "attended",
+                                       charter=_other_ch, goal="g")
+        _code_g6, _err_g6 = _start_out(_gt, "rgoal6", "attended",
+                                       charter=os.path.join(_gtc, "charter.toml"),
+                                       goal="g")
+        check(_code_g4 == 0 and _code_g5 == 2 and "differs" in _err_g5
+              and _code_g6 == 2 and "charter.toml" in _err_g6,
+              f"C3 --charter must be the program's own: rc=({_code_g4},{_code_g5},"
+              f"{_code_g6}) {_err_g5.strip()[:80]} {_err_g6.strip()[:80]}")
+        import ctl as _ctl_g
+        _extra_row = {"id": "extra", "stage": "verify", "desc": "a second check",
+                      "kind": "run", "seat": "w", "reviewer": "r",
+                      "cmd": "python3 -m py_compile src/a.py"}
+        _res_add = _ctl_g._apply_plan_rows(_gtrd, _gt, "task.add", [_extra_row])
+        _res_drop = _ctl_g._apply_plan_rows(_gtrd, _gt, "plan.set", [_extra_row])
+        check(str(_res_add).startswith("task.add extra: v0002")
+              and getattr(_res_drop, "code", None) == "E_MUST",
+              f"C3 the door appends against the seeded goal and cannot drop it: "
+              f"{_res_add} | {_res_drop}")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1

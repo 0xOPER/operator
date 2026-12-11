@@ -5858,9 +5858,10 @@ NEUTERS = [
     ("CD-plan-reviewer-law", CD,
      '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
      '        why_rev = None'),
-    ("CD-plan-chain-write", CD,
+    ("CD-plan-chain-write", CT,
      '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
-     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")'),
+     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
+     "bin/ctl.py --selftest"),
     ("CD-task-add-append", CD,
      '    if verb == "task.add":\n'
      '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)',
@@ -6408,4 +6409,30 @@ NEUTERS += [
     ("CD-envrep-record", RN,
      '    if door_law is not None:',
      '    if False:', CDS),
+]
+
+# C3 turn 1: `start --goal` seeds the owner's first rows (the must goal and the
+# base commit's derivation) and `--charter` names the law the run starts under.
+NEUTERS += [
+    ("CD-goal-must", RN,
+     '"must": True}]',
+     '"must": False}]'),
+    ("CD-goal-driver", RN,
+     '"driver": "external", "seat": worker, "reviewer": reviewer,',
+     '"seat": worker, "reviewer": reviewer,'),
+    ("CD-goal-source", RN,
+     '        if contract[0]:\n            die(f"E_ARG: one source',
+     '        if False:\n            die(f"E_ARG: one source'),
+    ("CD-goal-empty", RN,
+     '    if not isinstance(goal, str) or not goal.strip():',
+     '    if False:'),
+    ("CD-goal-charter", RN,
+     '    if held != raw:',
+     '    if False:'),
+    ("CD-goal-baseline", RN,
+     '    rows += _dv_mod.rows_of(_dv_mod.detect(files, read), worker, reviewer)',
+     '    rows += []'),
+    ("CD-goal-door-empty", CD,
+     '        elif has_plan:\n            # a program whose first rows',
+     '        elif False:\n            # a program whose first rows', "bin/run.py --selftest"),
 ]
