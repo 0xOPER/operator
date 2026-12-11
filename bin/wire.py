@@ -527,8 +527,14 @@ def selftest():
             # planted one rides GIT_SSH_COMMAND for the no-key path to test
             os.environ["GIT_SSH_COMMAND"] = sshs
             worked, why2 = True, ""
+            # a relay of its own for this pump: each pump builds a root commit, so a
+            # second push to the first relay's outbox is no fast-forward. It passes only
+            # when both pumps land in the same second (then the two commits are one),
+            # which is a clock race and not what this arm asks
+            relay2 = os.path.join(base, "relay-env.git")
+            sh(["git", "init", "-q", "--bare", relay2])
             try:
-                out2 = pump(relay, None)
+                out2 = pump(relay2, None)
                 worked = bool(out2.get("pushed"))
             except (Void, Refused) as e:
                 worked, why2 = False, str(e)
