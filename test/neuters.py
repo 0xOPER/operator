@@ -1607,14 +1607,13 @@ NEUTERS = [
      '            if ekind not in RESOLVABLE_ESC_KINDS:',
      '            if False:'),
     # M4 C2 gap 1: the owner's resolve is the one act that retires a protected
-    # escalation (RN-owner-resolve), and the file it opens must be a regular
-    # file, never a link or a directory (RN-owner-resolve-regular)
+    # escalation (RN-owner-resolve), and it opens no link (RN-owner-resolve-nofollow)
     ("RN-owner-resolve", RN,
      '    if ekind not in OWNER_RESOLVE_KINDS:',
      '    if ekind not in OWNER_RESOLVE_KINDS and False:'),
-    ("RN-owner-resolve-regular", RN,
-     '        if not stat.S_ISREG(st_f.st_mode):',
-     '        if False:'),
+    ("RN-owner-resolve-nofollow", RN,
+     '        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))',
+     '        fd = os.open(src_f, os.O_RDONLY)'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
