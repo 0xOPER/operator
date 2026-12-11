@@ -453,22 +453,11 @@ def _append_only_why(cur, cur_raw, raw_rows, green_groups, protected):
 
 
 def _reviewer_law_why(row, seats, is_existing=False):
+    """The reviewer's law as run.reviewer_law_why states it (one function, both doors:
+    the review's P3-5), with this door's words around it: the row's id first."""
     rid, seat, reviewer = row["id"], row["seat"], row.get("reviewer")
-    if reviewer not in seats:
-        return f"row {rid}: reviewer {reviewer!r} isn't on the team"
-    if seats[reviewer].get("human") is not True:
-        for p in seats[reviewer].get("shell", []):
-            base = p.split()[0] if p != "*" else "*"
-            if (p == "*" or base in team_mod.REPO_CODE_PREFIXES
-                    or base in team_mod.INDIRECT_PREFIXES or "/" in base or base.startswith(".")):
-                return f"row {rid}: reviewer {reviewer} holds repo-code or indirected prefix {p!r}"
-        if not is_existing:
-            fam_s = team_mod.model_family(seats.get(seat))
-            fam_r = team_mod.model_family(seats.get(reviewer))
-            if fam_s and fam_r and (fam_s == "unknown" or fam_r == "unknown" or fam_s == fam_r):
-                return (f"row {rid}: seat {seat} ({fam_s}) and reviewer {reviewer} ({fam_r}) "
-                        "share a model family (or unclassified model)")
-    return None
+    why = run_mod.reviewer_law_why(seat, reviewer, seats, is_existing=is_existing)
+    return f"row {rid}: {why}" if why else None
 
 
 def _plan_lint_why(rd, cand, seats):
@@ -3314,6 +3303,26 @@ def selftest():
               and contract_mod.has_plan(rd_r10s) is False,
               f"R10 reassign onto the seat the task already holds is E_ARG and lands nothing: "
               f"{_brief(ans_r10s)}")
+
+        # R12 the reviewer's law is one function both callers use (the review's P3-5):
+        # the door's _reviewer_law_why and request_review answer the same law for the same
+        # pair -- a shell prefix and a same-family pair -- and the door's words are the
+        # shared words with "row <id>: " in front.
+        _, seats_r12, _ = team_mod.load(prog_c8)
+        row_r12 = {"id": "rx", "seat": "w", "reviewer": "r_sh"}
+        why_door_r12 = _reviewer_law_why(row_r12, seats_r12)
+        why_shared_r12 = run_mod.reviewer_law_why("w", "r_sh", seats_r12)
+        pair_r12 = {"id": "ry", "seat": "w", "reviewer": "r_oa"}
+        why_door_pair = _reviewer_law_why(pair_r12, seats_r12)
+        why_shared_pair = run_mod.reviewer_law_why("w", "r_oa", seats_r12)
+        ans_r12 = _ask(Door(_op_attempt(rd_c8a)),
+                       {"verb": "review.request", "task": "t_shell"})
+        check(why_door_r12 == f"row rx: {why_shared_r12}" and "shell prefix" in (why_shared_r12 or "")
+              and why_door_pair == f"row ry: {why_shared_pair}"
+              and "share a model family" in (why_shared_pair or "")
+              and refused(ans_r12, "E_REVIEWER") and "shell prefix" in ans_r12["result"],
+              f"R12 the reviewer's law is one function, called by the door and the request: "
+              f"{why_door_r12!r} / {why_shared_r12!r} / {why_door_pair!r} / {why_shared_pair!r}")
 
         # C9 escalate.owner (ruling 4; docs/charter.md sections 6 and 7): creates a protected
         # owner escalation for the six built-in reserved classes and signed [reserved].extra

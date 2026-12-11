@@ -701,6 +701,35 @@ def evidence_claim(rd, run_name, verb, task, note, prog):
     return f"{verb} {task}: unverified claim ready"
 
 
+def reviewer_law_why(seat, reviewer, seats, is_existing=False, waivers=None):
+    """The reviewer's law, one function for the door (ctl._reviewer_law_why) and the
+    review request (the review's P3-5): the reviewer is a seat of the team, holds no
+    repo-code or indirected shell prefix, and a new pair is cross-family unless the
+    arm ruling waives it. `is_existing` keeps an untouched signed row's existing pair;
+    `waivers` is a callable giving the arm's waiver list (None: this caller holds no
+    waiver source, and the family law applies as written). Returns the reason, or None;
+    each caller formats its own words around it."""
+    import team as team_mod
+    if reviewer not in seats:
+        return f"reviewer {reviewer!r} isn't on the team"
+    rseat = seats[reviewer]
+    if rseat.get("human") is not True:
+        for p in rseat.get("shell") or ():
+            base_p = p.split()[0] if p != "*" else "*"
+            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES
+                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):
+                return f"reviewer {reviewer!r} holds repo-code or indirected shell prefix {p!r}"
+        if not is_existing:
+            fam_a = team_mod.model_family(seats.get(seat))
+            fam_r = team_mod.model_family(rseat)
+            if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):
+                waivers = waivers() if waivers is not None else ()
+                if "same-family-review" not in waivers:
+                    return (f"seat {seat} ({fam_a}) and reviewer {reviewer} ({fam_r}) "
+                            "share a model family (or unclassified model)")
+    return None
+
+
 def request_review(rd, run_name, verb, task, prog):
     """`review.request` (docs/charter.md section 6): ask for a verdict on a task's
     current candidate under the review law, through the engine's own review functions
@@ -729,25 +758,14 @@ def request_review(rd, run_name, verb, task, prog):
     rseat = seats.get(who)
     if rseat is None:
         return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn't on the team")
-    if rseat.get("human") is not True:
-        for p in rseat.get("shell") or ():
-            base_p = p.split()[0] if p != "*" else "*"
-            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES
-                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):
-                return _op_refusal(
-                    "E_REVIEWER",
-                    f"REFUSED {verb}: reviewer {who!r} holds repo-code or indirected shell prefix {p!r}")
-        author = trows[0].get("seat")
-        fam_a = team_mod.model_family(seats.get(author))
-        fam_r = team_mod.model_family(rseat)
-        if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):
-            arm_hit = ruling_mod.newest(prog, "arm")
-            waivers = (arm_hit[1].get("waivers") or []) if arm_hit is not None else []
-            if "same-family-review" not in waivers:
-                return _op_refusal(
-                    "E_REVIEWER",
-                    f"REFUSED {verb}: task {task!r} pairs {author} ({fam_a}) and reviewer {who} ({fam_r}) "
-                    "on the same or unclassified model family")
+
+    def _arm_waivers():
+        arm_hit = ruling_mod.newest(prog, "arm")
+        return (arm_hit[1].get("waivers") or []) if arm_hit is not None else []
+
+    why_rev = reviewer_law_why(trows[0].get("seat"), who, seats, waivers=_arm_waivers)
+    if why_rev:
+        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: task {task!r}: {why_rev}")
     os.makedirs(rd, exist_ok=True)
     with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
         try:

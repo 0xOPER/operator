@@ -5779,8 +5779,8 @@ NEUTERS += [
      '                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):',
      '            if False:', CDS),
     ("CD-review-family", RN,
-     '            if "same-family-review" not in waivers:',
-     '            if False:', CDS),
+     '                if "same-family-review" not in waivers:',
+     '                if False:', CDS),
     ("CD-review-contract-red", RN,
      '            if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
      '            if False:', CDS),
@@ -5976,4 +5976,17 @@ NEUTERS += [
      '            "dispatches it)")',
      '    return (f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
      '            f"{len(open_now) + 1}/{ceiling} open)")', CDS),
+]
+
+# R12 (P3-5): the reviewer's law is one function both callers use (M4 C1b).
+NEUTERS += [
+    ("CD-reviewer-law-one", CD,
+     '    why = run_mod.reviewer_law_why(seat, reviewer, seats, is_existing=is_existing)\n'
+     '    return f"row {rid}: {why}" if why else None',
+     '    return None', CDS),
+    ("CD-reviewer-law-share", RN,
+     '            if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):\n'
+     '                waivers = waivers() if waivers is not None else ()',
+     '            if False:\n'
+     '                waivers = waivers() if waivers is not None else ()', CDS),
 ]
