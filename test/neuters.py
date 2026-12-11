@@ -6553,3 +6553,21 @@ NEUTERS += [
      '    rows = _rows(seat=seat, last=last, scope="self")\n    if not rows:',
      '    rows = _rows(seat=seat, last=last, scope=None)\n    if not rows:'),
 ]
+
+# 2026-12-11, after the first run that needed a manager under a model: the
+# worker's own words ride its question, and the manager's view names each seat
+# with what it may change. The arms are bin/run.py's selftest, OP10 and C3.
+NEUTERS += [
+    ("RN-question-words", RN,
+     '                             + (f":\\n\\n{ask}" if ask else ""),',
+     '                             + "",'),
+    ("RN-question-ask", RN,
+     '    return _escalate_situation(rd, run_name, "worker_question", task, aid, _worker_ask(rep))',
+     '    return _escalate_situation(rd, run_name, "worker_question", task, aid, "")'),
+    ("RN-question-order", RN,
+     '    for key in ("question", "summary"):',
+     '    for key in ("summary", "question"):'),
+    ("RN-view-seats", RN,
+     '                     f"writes={_view_word(s_grants) if s_grants else \'(no repo writes)\'}"',
+     '                     f"writes=-"'),
+]

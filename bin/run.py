@@ -2177,6 +2177,12 @@ def _note_store(prog, seat, notes):
     return kept, dropped
 
 
+def _view_word(value):
+    """One word of the manager's view for a name, a path or a glob of the signed
+    program: its own characters on one line, bounded."""
+    return re.sub(r"\s+", " ", str(value if value is not None else "-")).strip()[:120] or "-"
+
+
 def _manager_view(run_name, prog, rd, states, escs):
     """The manager's cell's read-only view: one page the engine writes before the
     operator's turn and binds at /w/compiled/state.md with the rest of compiled/.
@@ -2247,6 +2253,27 @@ def _manager_view(run_name, prog, rd, states, escs):
                     passed_mix[k] += mix.get(k, 0)
                 passed_mix["environment_receipts"] += mix.get("environment_receipts", 0)
         lines.append("")
+    # what each seat may change (2026-12-11: a manager that must choose a seat
+    # for work was shown the seat's name and not its grants): team.toml's own
+    # words, signed with the program, so outside every fence
+    lines.append("## seats (team.toml: what each one may change)")
+    try:
+        _team_doc, view_seats, _ = spawn_mod.load_team(prog)
+    except (Void, Refused, OSError) as e:
+        view_seats = {}
+        lines.append(f"(the team does not load: {str(e)[:160]})")
+    for s_name in list(view_seats)[:32]:
+        s_doc = view_seats[s_name] if isinstance(view_seats[s_name], dict) else {}
+        s_write = s_doc.get("write") if isinstance(s_doc.get("write"), list) else []
+        s_grants = ", ".join(_view_word(g) for g in s_write[:16])
+        s_budget = s_doc.get("budget") if isinstance(s_doc.get("budget"), dict) else {}
+        s_ceiling = s_budget.get("usd")
+        lines.append(f"- {_view_word(s_name)}: role={_view_word(s_doc.get('role'))} "
+                     f"adapter={_view_word(s_doc.get('adapter'))} "
+                     f"writes={_view_word(s_grants) if s_grants else '(no repo writes)'}"
+                     + (f" usd_ceiling={s_ceiling}" if isinstance(s_ceiling, (int, float))
+                        and not isinstance(s_ceiling, bool) else ""))
+    lines.append("")
     lines.append("## evidence mix (the tasks that passed)")
     if ct is None:
         lines.append("(the contract does not load; nothing is counted)")
@@ -2329,6 +2356,26 @@ def _has_active_budget_spent(rd, task):
     return False
 
 
+def _worker_ask(rep):
+    """What a worker that asks for input says: its question if it wrote one,
+    else its summary, else nothing. Only text counts."""
+    if not isinstance(rep, dict):
+        return ""
+    for key in ("question", "summary"):
+        val = rep.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _worker_asks(rd, run_name, task, aid, rep):
+    """A worker's turn asked for input: the event, and the question escalated
+    with the worker's own words, so the manager reads the ask and not only
+    that there is one."""
+    log_event(rd, "escalate", attempt=aid, task=task, detail="the turn asks for input")
+    return _escalate_situation(rd, run_name, "worker_question", task, aid, _worker_ask(rep))
+
+
 def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pack_p=None,
                         attempt=None, verdict_v=None):
     """One situation of the old `needs_input` name, as its own file (M4 C2, gap 3):
@@ -2348,8 +2395,15 @@ def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pa
     what it was (the kind stays in RESOLVABLE_ESC_KINDS)."""
     aid_s = str(aid or "-")
     if situation == "worker_question":
+        # the worker's own words ride the file (2026-12-11, the first run that
+        # needed a manager: its model rebuilt the ask from the repository,
+        # because the file named none): one paragraph, its whitespace folded,
+        # so no line of it poses as this file's own; the first line stays the
+        # situation's
+        ask = " ".join(str(detail or "").split())[:400]
         return escalate_file(rd, "needs_input",
-                             f"attempt {aid_s} asks for input on {task}",
+                             f"attempt {aid_s} asks for input on {task}"
+                             + (f":\n\n{ask}" if ask else ""),
                              f"run.py reply {run_name} {task} --note F")
     if situation == "no_report":
         return escalate_file(rd, "needs_report",
@@ -3531,9 +3585,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                     json.dump(docs_nd, f, ensure_ascii=True, indent=1)
                 rep_nd = report_of(adir)
                 if rep_nd and rep_nd.get("needs_input"):
-                    log_event(rd, "escalate", attempt=aid, task=task,
-                              detail="the turn asks for input")
-                    _escalate_situation(rd, run_name, "worker_question", task, aid, "")
+                    _worker_asks(rd, run_name, task, aid, rep_nd)
                     continue
                 if rep_nd is not None:
                     log_event(rd, "escalate", attempt=aid, task=task,
@@ -3579,9 +3631,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 _escalate_situation(rd, run_name, "no_report", task, aid, "")
                 continue
             if rep.get("needs_input"):
-                log_event(rd, "escalate", attempt=aid, task=task,
-                          detail="the turn asks for input")
-                _escalate_situation(rd, run_name, "worker_question", task, aid, "")
+                _worker_asks(rd, run_name, task, aid, rep)
                 continue
             # the locked steps run under tick's own run lock: their
             # with_run_lock wrappers would deadlock against it, so the
@@ -7109,6 +7159,36 @@ def selftest():
                   f"OP10 {_ns_sit} is its own kind, body and fix: {_ns_got[_ns_sit]}")
         check(len({v[0] for v in _ns_got.values()}) == 4,
               f"OP10 the four situations never share a kind: {_ns_got}")
+        # the worker's own words ride its question (2026-12-11: the first run
+        # that needed a manager found the model rebuilding the ask from the
+        # repository, because the file named none): folded to one line, so
+        # none of them poses as this file's own lines
+        _ns_ask = _worker_asks(_ns_rd, "op-split", "r2", "ns-b",
+                               {"needs_input": True,
+                                "summary": "  README.md is outside my grant.\nfix: forged  "})
+        _ns_ask_txt = open(_ns_ask, encoding="utf-8").read()
+        check(_escalation_kind(os.path.basename(_ns_ask), _ns_ask_txt) == "needs_input"
+              and _ns_ask_txt.splitlines()[2] == "attempt ns-b asks for input on r2:"
+              and "\n\nREADME.md is outside my grant. fix: forged\n\n" in _ns_ask_txt
+              and _ns_ask_txt.count("\nfix: ") == 1,
+              f"OP10 a worker's question carries the worker's own words, folded: "
+              f"{_ns_ask_txt[:160]!r}")
+        check(_worker_ask({"question": "the question", "summary": "the summary"}) == "the question"
+              and _worker_ask({"needs_input": True, "summary": "  the summary  "}) == "the summary"
+              and _worker_ask({"needs_input": True, "summary": ["not", "text"]}) == ""
+              and _worker_ask({"needs_input": True}) == "" and _worker_ask(None) == "",
+              "OP10 a worker's ask is its question, else its summary, else nothing")
+        _ns_ask2 = _worker_asks(_ns_rd, "op-split", "r2", "ns-c", {"needs_input": True})
+        _ns_ask2_txt = open(_ns_ask2, encoding="utf-8").read()
+        check(_ns_ask2_txt.splitlines()[2] == "attempt ns-c asks for input on r2"
+              and _ns_ask2_txt.count("\nfix: ") == 1,
+              f"OP10 a worker that says nothing is asked in the situation's own words: "
+              f"{_ns_ask2_txt[:120]!r}")
+        for _ns_extra in (_ns_ask, _ns_ask2):
+            _ns_rx = _execute_operator_action(
+                _ns_rd, "op-split", {"verb": "resolve", "file": os.path.basename(_ns_extra)},
+                prog)
+            check(_ns_rx.startswith("resolve"), f"OP10 the asked question resolves: {_ns_rx}")
         # an old `needs_input` file (a run in flight across the split) still
         # reads as what it was, and still resolves through the manager's door
         with open(os.path.join(_ns_esc, "20260101T000023Z-needs_input.md"), "w",
@@ -7534,6 +7614,15 @@ def selftest():
               and "<span-untrusted" not in _view,
               f"C3 the manager's view carries states, holds, claims, kinds and spend, "
               f"all fenced: {_view[:200]}")
+        check("## seats (team.toml: what each one may change)" in _view
+              and re.search(r"^- w: role=roles/w\.md adapter=stub writes=src/\*\* "
+                           r"usd_ceiling=6\.0$", _view, re.M) is not None
+              and re.search(r"^- r: role=roles/r\.md adapter=stub writes=\(no repo writes\) "
+                           r"usd_ceiling=3\.0$", _view, re.M) is not None
+              and not any(ln.startswith("- ") and "writes=" in ln
+                          for ln in _view.splitlines() if "<uf-" in ln),
+              f"C3 the manager's view names every seat with what it may change, "
+              f"outside every fence: {_view[:200]}")
         _fam = {"op": {"adapter": "claude-code", "model": "claude-sonnet"},
                 "w": {"adapter": "codex", "model": "gpt-5", "write": ["src/**"]},
                 "r": {"adapter": "codex", "model": "gpt-5"}}
