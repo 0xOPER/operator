@@ -3732,7 +3732,13 @@ def selftest():
                             f.write("not a socket\n")
                         _c10_rec_text(os.path.join(room, "s.sock") + "\n")
                     elif shape10 == "outside":
-                        out = os.path.join(op7, "outside", "op-envd-evil")
+                        # a room's shape whose parent is no room root. It sits in the
+                        # short directory like a real room does: a socket's path is
+                        # capped at 108 bytes, and under the mutation driver the
+                        # attempt's own tree is already past it
+                        holder = tempfile.mkdtemp(prefix="op-outside-", dir=env_mod.short_dir())
+                        rooms10.append(holder)
+                        out = os.path.join(holder, "op-envd-evil")
                         os.makedirs(out, exist_ok=True)
                         s10 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                         try:
