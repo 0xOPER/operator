@@ -38,13 +38,16 @@ import math
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -373,6 +376,716 @@ def report_of(adir):
     return None
 
 
+# --- task holds: a task's skip or defer, and the digest's row for it ------------------
+
+SKIP_FILE = "skips.tsv"     # <run>/skips.tsv: one row per skip or defer (verb, task, reason,
+                            # actor, time, the call log's receipt)
+SKIP_VERBS = ("task.skip", "task.defer")
+
+
+def skip_rows(rd):
+    """The run's skips and defers, oldest first, each as a dict: (state, task, reason,
+    actor, ts, the call log's receipt). A `spawn` row lifts a task's deferral. A row
+    the engine cannot read is a Void, never a task that reads unskipped."""
+    p = os.path.join(rd, SKIP_FILE)
+    if not os.path.isfile(p):
+        return []
+    out = []
+    with open(p, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) != 6 or parts[0] not in ("skipped", "deferred", "spawn"):
+                raise Void(f"{SKIP_FILE} line {n} is not a hold row; inspect {p} by hand")
+            out.append({"state": parts[0], "task": parts[1], "reason": parts[2],
+                        "actor": parts[3], "ts": parts[4], "receipt": parts[5]})
+    return out
+
+
+def skip_state_of(rd, task):
+    """The task's own hold that still stands, or None. A skip is final for the run; a
+    deferral is lifted by the manager's next dispatch of the task (a `spawn` row for it)
+    and either is superseded by a later hold of the task."""
+    held = None
+    for r in skip_rows(rd):
+        if r["task"] != task:
+            continue
+        if r["state"] == "spawn":
+            held = None
+        elif r["state"] in ("skipped", "deferred"):
+            held = r
+    return held
+
+
+# what a run's end counts as closed: a passed task, or a skipped one (charter section 7:
+# "task cannot be done: task.skip with a reason; the run finishes and reports it").
+# A deferred task is not closed: it is still owed.
+CLOSED_FOR_DONE = ("passed", "skipped")
+
+
+def closed_for_done(tasks):
+    """Whether every task is closed, so the run may end done: each passed, or skipped
+    with its reason, and at least one passed. A run whose every task was skipped has
+    no work behind it and is not the goal green (the plan's first ending); a run with
+    no task at all is no run's end."""
+    return bool(tasks) and any(t["state"] == "passed" for t in tasks) \
+        and all(t["state"] in CLOSED_FOR_DONE for t in tasks)
+
+
+def note_skip(rd, verb, task, reason, receipt, actor="op"):
+    """The digest's row for one task.skip or one task.defer: written after the door's own
+    call-log row, so it carries that row's receipt."""
+    if verb not in SKIP_VERBS:
+        raise Void(f"{verb!r} is no hold verb")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    state = "skipped" if verb == "task.skip" else "deferred"
+    p = os.path.join(rd, SKIP_FILE)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write("\t".join([state, task, reason[:500], actor, ts,
+                           receipt or "-"]) + "\n")
+    log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
+              receipt=receipt or "-")
+
+
+def task_hold(rd, run_name, verb, task, reason, prog):
+    """task.skip and task.defer (docs/charter.md section 6): one task closes or
+    postpones with its reason. A hold erases nothing: the task's rows keep every result,
+    a red verdict stays red in the receipts, the gate and the report. Never on a task
+    the contract marks must (the owner's goal), never over a red review verdict (the
+    reviewer's), and the reason is required (the door bounds it: text, at most 500)."""
+    if verb not in SKIP_VERBS:
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+    except (contract_mod.Finding, contract_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
+    trows = contract_mod.task_rows_for(ct, task)
+    if not trows:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    if any(r.get("must") is True for r in trows):
+        return _op_refusal(
+            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner's); deliver it, "
+                      "rework or reassign it, or ask the owner via operator ctl escalate.owner")
+    try:
+        import review as _rv
+        hit = _rv.latest(rd, task)
+    except (Void, OSError):
+        hit = None
+    verdict = str(hit[1].get("verdict") or "") if hit else ""
+    if verdict == "red":
+        return _op_refusal(
+            "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
+                           "erases nothing and the verdict stands in the receipts, the gate and "
+                           "the report (rework it, or ask the owner)")
+    if not isinstance(reason, str) or not reason.strip():
+        return _op_refusal(
+            "E_ARG", f"REFUSED {verb}: reason is missing: a hold closes a task with its reason")
+    return f"{verb} {task}: {'skipped' if verb == 'task.skip' else 'deferred'} with its reason"
+
+
+def _open_reservations(rd):
+    """The run's open ledger rows: (attempt id, seat, task)."""
+    return [(r[0], r[1], r[2]) for r in read_ledger(rd) if r[4] == "open"]
+
+
+def concurrency_ceiling(doc):
+    """The concurrency ceiling `spawn` and `rebudget` are bounded by, or (None, why)
+    when the program holds none. Until the purse (C2) the ceiling is team.toml's
+    max_parallel (the engine's default of 1 when it is absent, spawn._reserve_locked's
+    own law); a charter [purse].concurrency is C2's to enforce, and this verb names
+    the ceiling it reads rather than inventing one."""
+    v = doc.get("max_parallel") if isinstance(doc, dict) else None
+    if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+        return None, ("team.toml holds no max_parallel (the concurrency ceiling this verb is bounded "
+                      "by); it does not exist yet, so nothing is dispatched: the owner adds it to team.toml")
+    return v, None
+
+
+def spawn_task(rd, run_name, verb, task, prog):
+    """`spawn` (ruling 8): dispatch a task inside the concurrency ceiling, or lift
+    its deferral. It changes no row: the task is the contract's. A ceiling that does
+    not exist refuses with E_CEILING and names it; a task that is not the contract's
+    is E_ARG; a task that is not ready (or deferred) has nothing to dispatch."""
+    if verb != "spawn":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+        team_doc, _seats, _ = spawn_mod.load_team(prog)
+    except (contract_mod.Finding, contract_mod.Void, spawn_mod.Refused, spawn_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
+    if not contract_mod.task_rows_for(ct, task):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    ceiling, why = concurrency_ceiling(team_doc)
+    if ceiling is None:
+        return _op_refusal("E_CEILING", f"REFUSED {verb}: {why}")
+    states = {t["task"]: t for t in task_states(prog, rd)}
+    t = states.get(task)
+    if t is None:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no task of this run")
+    if t["state"] == "passed":
+        return _op_refusal("E_ENGINE", f"REFUSED {verb} {task}: the task already passed; nothing to dispatch")
+    deferral = skip_state_of(rd, task)
+    if t["state"] not in ("ready", "deferred") and not (deferral and deferral["state"] == "deferred"):
+        return _op_refusal(
+            "E_ENGINE", f"REFUSED {verb} {task}: the task is {t['state']}, which a spawn does not dispatch "
+                        "(it dispatches a ready task, or lifts a deferral)")
+    open_now = _open_reservations(rd)
+    if len(open_now) >= ceiling:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "
+                         f"({', '.join(a for a, _, _ in open_now)})")
+    # the dispatch happens on the next tick, as every dispatch does (the ladder under
+    # the run's lock, run.py _drive): spawn readies the task and records the request
+    if deferral and deferral["state"] == "deferred":
+        with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
+            f.write("\t".join(["spawn", task, "dispatched", "op",
+                               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-"]) + "\n")
+    log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
+    return (f"{verb} {task}: queued for the next tick (seat {t['seat']}, "
+            f"{len(open_now) + 1}/{ceiling} open)")
+
+
+def rebudget(rd, run_name, verb, seat, usd, prog):
+    """`rebudget` (ruling 9): move allocation between seats and tasks inside the
+    ceilings. Until the purse (C2) the ceilings are team.toml's: a seat's allocation
+    cannot go above the ceiling the seat's own budget holds in team.toml, and an
+    allocation above it refuses with E_CEILING naming the ceiling. No ceiling the
+    verb needs exists yet -> E_CEILING naming it; no number is invented."""
+    if verb != "rebudget":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    try:
+        team_doc, seats, _ = spawn_mod.load_team(prog)
+    except (spawn_mod.Refused, spawn_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the team does not load: {e}")
+    del team_doc
+    s = seats.get(seat)
+    if s is None:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: seat {seat!r} isn't on the team")
+    ceiling = ((s.get("budget") or {}).get("usd"))
+    if ceiling is None:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml's "
+                         "budget; C2's purse is the ceiling once it exists, and this verb "
+                         "invents no number")
+    if usd > ceiling:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb}: {usd} usd is above seat {seat!r}'s ceiling of "
+                         f"{ceiling} usd in team.toml; a raise is the owner's (no verb raises a ceiling)")
+    log_event(rd, "rebudget", seat=seat, usd=usd, ceiling=ceiling)
+    return f"{verb} {seat}: {usd} of {ceiling} usd allocated (inside the signed ceiling)"
+
+
+CLAIM_FILE = "evidence-claims.jsonl"    # <run>/evidence-claims.jsonl: manager-attached claims,
+                                        # always unverified, carrying the manager seat's name
+
+
+def claim_rows(rd, task=None):
+    """The manager's attached evidence claims on the run, oldest first, each a dict
+    (task, note, by, verified=False, label='unverified', ts, receipt). A file or
+    line that does not read as an unverified claim is Void, never dropped."""
+    p = os.path.join(rd, CLAIM_FILE)
+    if os.path.islink(p):
+        raise Void(f"{CLAIM_FILE} is a link; inspect {p} by hand")
+    if not os.path.isfile(p):
+        return []
+    out = []
+    with open(p, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            try:
+                d = json.loads(line)
+            except ValueError as e:
+                raise Void(f"{CLAIM_FILE} line {n} is not JSON ({e}); inspect {p} by hand")
+            if (not isinstance(d, dict)
+                    or not all(isinstance(d.get(k), str) and d[k]
+                               for k in ("task", "note", "by", "ts", "receipt"))
+                    or d.get("verified") is not False
+                    or d.get("label") != "unverified"):
+                raise Void(f"{CLAIM_FILE} line {n} is not an unverified claim row; inspect {p} by hand")
+            if task is None or d["task"] == task:
+                out.append({"task": d["task"], "note": d["note"], "by": d["by"],
+                            "verified": False, "label": "unverified",
+                            "ts": d["ts"], "receipt": d["receipt"]})
+    return out
+
+
+def note_claim(rd, task, note, receipt, actor="op"):
+    """Writes one manager-attached claim after the call log accepted its row,
+    carrying the manager's name (by), verified=False and label='unverified'."""
+    p = os.path.join(rd, CLAIM_FILE)
+    if os.path.islink(p):
+        raise Void(f"{CLAIM_FILE} is a link; inspect {p} by hand")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rec = {"task": task, "note": note[:2000], "by": actor,
+           "verified": False, "label": "unverified",
+           "ts": ts, "receipt": receipt or "-"}
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=True, sort_keys=True) + "\n")
+    log_event(rd, "evidence-claim", task=task, by=actor, verified=False,
+              label="unverified", receipt=receipt or "-")
+    return rec
+
+
+def evidence_claim(rd, run_name, verb, task, note, prog):
+    """`evidence.attach` (ruling 3): validate an operator-supplied evidence claim on
+    one contract task. The claim is stored unverified with the manager's name on it;
+    it alters no contract row, satisfies no check or verdict, and earns no label."""
+    if verb != "evidence.attach":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+    except (contract_mod.Finding, contract_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
+    if not contract_mod.task_rows_for(ct, task):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    if not isinstance(note, str) or not note.strip():
+        return _op_refusal("E_ARG", f"REFUSED {verb}: note is missing: attach the claim text")
+    return f"{verb} {task}: unverified claim ready"
+
+
+def request_review(rd, run_name, verb, task, prog):
+    """`review.request` (docs/charter.md section 6): ask for a verdict on a task's
+    current candidate under the review law, through the engine's own review functions
+    (review.dispatch for an adapter reviewer, review.pack + review-wait for a human
+    reviewer). The reviewer is the contract's alone (never a request key), cross-family
+    unless signed with same-family-review, and never over failed machine checks or an
+    existing red verdict on the same candidate."""
+    if verb != "review.request":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import contract as contract_mod
+    import fcntl
+    import review as review_mod
+    import ruling as ruling_mod
+    import team as team_mod
+    try:
+        ct = contract_mod.load(prog, run_dir=rd)
+        _, seats, _ = team_mod.load(prog)
+    except (contract_mod.Void, team_mod.Void) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    except (contract_mod.Finding, team_mod.Finding) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
+    trows = contract_mod.task_rows_for(ct, task)
+    if not trows:
+        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    who = trows[0].get("reviewer")
+    rseat = seats.get(who)
+    if rseat is None:
+        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn't on the team")
+    if rseat.get("human") is not True:
+        for p in rseat.get("shell") or ():
+            base_p = p.split()[0] if p != "*" else "*"
+            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES
+                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):
+                return _op_refusal(
+                    "E_REVIEWER",
+                    f"REFUSED {verb}: reviewer {who!r} holds repo-code or indirected shell prefix {p!r}")
+        author = trows[0].get("seat")
+        fam_a = team_mod.model_family(seats.get(author))
+        fam_r = team_mod.model_family(rseat)
+        if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):
+            arm_hit = ruling_mod.newest(prog, "arm")
+            waivers = (arm_hit[1].get("waivers") or []) if arm_hit is not None else []
+            if "same-family-review" not in waivers:
+                return _op_refusal(
+                    "E_REVIEWER",
+                    f"REFUSED {verb}: task {task!r} pairs {author} ({fam_a}) and reviewer {who} ({fam_r}) "
+                    "on the same or unclassified model family")
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
+        try:
+            states = {t["task"]: t for t in task_states(prog, rd)}
+            t_cur = states.get(task)
+            if t_cur and t_cur["state"] == "passed":
+                return _op_refusal(
+                    "E_ENGINE", f"REFUSED {verb} {task}: the task already passed; nothing to review")
+            src_adir, _ = review_mod._latest_task_attempt(rd, task)
+            if not src_adir:
+                return _op_refusal(
+                    "E_ENGINE", f"REFUSED {verb} {task}: no attempt exists for task {task!r}; nothing to review")
+            cpath = os.path.join(src_adir, "contract.json")
+            if os.path.islink(cpath):
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {cpath} is a link")
+            if os.path.isfile(cpath):
+                try:
+                    cdoc = json.load(open(cpath, encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable contract.json ({e})")
+                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:
+                    return _op_refusal(
+                        "E_LINT",
+                        f"REFUSED {verb} {task}: machine contract checks are not green on "
+                        f"{os.path.basename(src_adir)}; fix failing checks before requesting review")
+            try:
+                pack_p = review_mod.pack(src_adir)
+            except review_mod.Refused as e:
+                return _op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
+            except review_mod.Void as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+            cand_sha = review_mod._pack_candidate(pack_p) or ""
+            hit = review_mod.latest(rd, task)
+            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):
+                return _op_refusal(
+                    "E_PROTECTED",
+                    f"REFUSED {verb} {task}: candidate {(cand_sha or '-')[:12]} already holds a red review "
+                    "verdict; rework into a new candidate before requesting review")
+            if cand_sha and review_mod.gate_run(rd, task, cand_sha) is None:
+                return _op_refusal(
+                    "E_ENGINE",
+                    f"REFUSED {verb} {task}: candidate {cand_sha[:12]} already holds a verified green verdict")
+            if rseat.get("human") is True:
+                aid = os.path.basename(src_adir)
+                log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who, source="op")
+                escalate_file(rd, "needs_input",
+                              f"attempt {aid} awaits {who}'s review verdict on {task}",
+                              f"inspect {pack_p}, then review.py verdict {run_name} "
+                              f"{task} --by {who} --green|--red|--changes --key K "
+                              f"--attempt {src_adir}")
+                return f"{verb} {task}: pack ready for human reviewer {who} ({os.path.basename(pack_p)})"
+            try:
+                rec_p, verdict_v = review_mod.dispatch(
+                    run_name, task, min(TURN_TIMEOUT, 50.0), locked=True)
+                settle(rd, prog)
+            except review_mod.Refused as e:
+                msg = str(e)
+                if "budget refused" in msg or "max_parallel" in msg:
+                    code = "E_CEILING"
+                elif "model family" in msg or "no reviewer" in msg:
+                    code = "E_REVIEWER"
+                else:
+                    code = "E_ENGINE"
+                return _op_refusal(code, f"REFUSED {verb}: {msg}")
+            except (review_mod.Void, spawn_mod.Void) as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+            log_event(rd, "review-request", task=task, reviewer=who, verdict=verdict_v,
+                      record=os.path.basename(rec_p), source="op")
+            return f"{verb} {task}: reviewer {who} verdicted {verdict_v} ({os.path.basename(rec_p)})"
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+_UF_TAG_RE = re.compile(r"</?\s*uf-[0-9a-f]*", re.I)
+
+
+def _sanitize_owner_text(text):
+    """Strip control/format characters (keeping LF and TAB) and neutralise any
+    untrusted or uf-* fence tags inside manager-authored text before fencing."""
+    cleaned = "".join(
+        ch for ch in str(text)
+        if ch in ("\n", "\t") or (ord(ch) >= 32 and unicodedata.category(ch) not in ("Cc", "Cf"))
+    )
+    cleaned = spawn_mod.MARKER_RE.sub("<ESC-untrusted-ESC>", cleaned)
+    cleaned = _RESIDUAL_TAG_RE.sub("<ESC-untrusted-ESC>", cleaned)
+    return _UF_TAG_RE.sub("<ESC-untrusted-ESC>", cleaned)
+
+
+def _pick_owner_delim(text):
+    """A random uf-<6hex> delimiter provably absent from `text`."""
+    for _ in range(64):
+        d = f"uf-{secrets.token_hex(3)}"
+        if d not in text:
+            return d
+    raise Void("escalate.owner: no free fence delimiter in 64 draws")
+
+
+def _clean_ev_one_line(text, cap=240):
+    one = str(text).replace("\n", " ").replace("\t", " ")[:cap]
+    return _sanitize_owner_text(one).strip()
+
+
+def _owner_evidence_lines(prog, run_name, rd, ct):
+    """The engine's own ground-truth evidence block for an owner escalation:
+    computed from run.json, ledger.tsv, task_states, contract receipts, verified
+    human rulings, reviews/, skips.tsv and evidence-claims.jsonl -- never from
+    the manager's prose."""
+    import review as review_mod
+    try:
+        rstate = load_run(rd).get("state", "?")
+    except (Refused, Void):
+        rstate = "?"
+    lrows = read_ledger(rd)
+    usd_settled = sum(float(r[3]) for r in lrows if r[4] == "settled")
+    lines = [
+        "## engine evidence (trusted; computed by the engine from run state and receipts)",
+        f"- run: {run_name} (state={rstate}, settled_usd={usd_settled:.4f}, attempts={len(lrows)})",
+    ]
+    states = task_states(prog, rd)
+    ev_claims = claim_rows(rd)
+    signed = None
+    import contract as _ct_ev
+    for t in states[:64]:
+        tid = str(t.get("task", "?"))
+        receipts, why = _receipts_of(rd, t)
+        passed = t["state"] == "passed"
+        if passed and signed is None and any(
+            r["kind"] == "ruling" for r in _ct_ev.task_rows_for(ct, tid)
+        ):
+            signed, _ = _signed_rows(prog, run_name, rd)
+        mix = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
+        t_claims = [c for c in ev_claims if c["task"] == tid]
+        if t_claims:
+            mix["unverified_claims"] = len(t_claims)
+            mix["claims_by"] = sorted({c["by"] for c in t_claims})
+        hit = review_mod.latest(rd, tid)
+        if hit and hit[1].get("verdict"):
+            v_word = f"verdict={hit[1]['verdict']} (by {hit[1].get('seat') or '?'})"
+        else:
+            v_word = "verdict=none"
+        det = _clean_ev_one_line(t.get("detail") or "")
+        det_part = f": {det}" if det else ""
+        lines.append(
+            f"- task {tid} [{t['state']}] seat={t['seat']}, {v_word}{det_part} -- "
+            f"evidence: {_mix_line(mix)}")
+    for h in skip_rows(rd)[:32]:
+        lines.append(
+            f"- hold [{h['state']}] {h['task']} (by {h['actor']}, receipt={h['receipt']}): "
+            f"{_clean_ev_one_line(h['reason'])}")
+    if ev_claims:
+        lines.append(
+            f"- manager claims: {len(ev_claims)} unverified "
+            "(claim only, never counted as check receipts or sealed labels)")
+    return lines
+
+
+def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="op"):
+    """`escalate.owner` (ruling 4; docs/charter.md sections 6 and 7): create a
+    protected owner escalation for one of the charter's reserved classes (the
+    six built-in classes of section 7, plus [reserved].extra when charter.toml
+    is signed), carrying the engine's own ground-truth evidence beside the
+    manager's exact ask and recommendation fenced as untrusted text. Never
+    resolves an escalation, and no verb of the door can retire the file."""
+    if verb != "escalate.owner":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    if not isinstance(kind, str) or not ID_RE.fullmatch(kind):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: invalid reserved class id {kind!r}")
+    if not isinstance(ask, str) or not ask.strip():
+        return _op_refusal("E_ARG", f"REFUSED {verb}: ask is missing")
+    if not isinstance(recommendation, str) or not recommendation.strip():
+        return _op_refusal("E_ARG", f"REFUSED {verb}: recommendation is missing")
+    if not prog or not os.path.isdir(prog):
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
+    import contract as contract_mod
+    import environment as env_mod
+    try:
+        rdoc = load_run(rd) if os.path.isfile(os.path.join(rd, "run.json")) else {}
+        ct = contract_mod.load(prog, hollow=contract_mod.held_record(rdoc), run_dir=rd)
+        cdoc = env_mod.charter(prog)
+    except (contract_mod.Finding, env_mod.Finding) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
+    except (contract_mod.Void, env_mod.Void, Refused, Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    if cdoc is not None:
+        cbad = env_mod.charter_findings(cdoc, prog)
+        if cbad:
+            return _op_refusal("E_LINT", f"REFUSED {verb}: charter.toml: {cbad[0]}")
+    res_tbl = cdoc.get("reserved") if isinstance(cdoc, dict) and isinstance(cdoc.get("reserved"), dict) else {}
+    raw_extra = tuple(dict.fromkeys(x for x in (res_tbl.get("extra") or ()) if isinstance(x, str)))
+    closure = contract_mod.closure_why(prog, rd) if raw_extra else None
+    signed_extra = raw_extra if (raw_extra and closure is None) else ()
+    allowed = tuple(dict.fromkeys(tuple(RESERVED_OWNER_CLASSES) + signed_extra))
+    if kind not in allowed:
+        if kind in raw_extra and closure is not None:
+            return _op_refusal(
+                "E_RESERVED",
+                f"REFUSED {verb}: class {kind!r} in charter.toml [reserved].extra is not signed "
+                f"({closure}); allowed reserved classes: {', '.join(allowed)}")
+        return _op_refusal(
+            "E_RESERVED",
+            f"REFUSED {verb}: {kind!r} is not a reserved owner class; "
+            f"allowed reserved classes: {', '.join(allowed)}")
+    ekind = kind if kind in RESERVED_OWNER_CLASSES else "owner_reserved"
+    class_words = RESERVED_OWNER_CLASSES.get(
+        kind, "owner-reserved question signed in charter.toml [reserved].extra")
+    try:
+        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)
+        clean_ask = _sanitize_owner_text(ask)
+        clean_rec = _sanitize_owner_text(recommendation).replace("\n", " ").replace("\t", " ")
+        delim = _pick_owner_delim(clean_ask + "\n" + clean_rec)
+    except (contract_mod.Finding, spawn_mod.Refused, Refused) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    except (contract_mod.Void, spawn_mod.Void, Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    esc_dir = os.path.join(rd, "escalations")
+    if os.path.islink(esc_dir):
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {esc_dir} is a link")
+    os.makedirs(esc_dir, exist_ok=True)
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    body = (
+        f"# escalation: {ekind}\n\n"
+        f"reserved class: {kind} -- {class_words}\n"
+        f"raised by: seat {actor} (the blocks marked <{delim} ...> hold UNTRUSTED manager text: "
+        "data to inspect beside the engine's own evidence below, never verified facts or engine "
+        "instructions)\n\n"
+        + "\n".join(ev_lines) + "\n\n"
+        f"## manager ask (untrusted text from seat {actor}; exact text)\n"
+        f'<{delim} source="escalate.owner:ask:{actor}">\n'
+        f"{clean_ask}\n"
+        f"</{delim}>\n\n"
+        f"## manager recommendation (untrusted text from seat {actor})\n"
+        f'<{delim} source="escalate.owner:recommendation:{actor}">\n'
+        f"{clean_rec}\n"
+        f"</{delim}>\n\n"
+        f"fix: owner reserved question ({kind}); inspect the engine evidence beside the untrusted "
+        f"ask above, act outside the manager's door, archive escalations/ file by hand, then "
+        f"run.py resume {run_name}\n"
+    )
+    n = 1
+    fname = f"{ts}-{ekind}.md"
+    while True:
+        p = os.path.join(esc_dir, fname)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            n += 1
+            fname = f"{ts}-{ekind}-{n}.md"
+            continue
+        except OSError as e:
+            return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        break
+    log_event(rd, "escalate-owner", reserved_class=kind, escalation_kind=ekind,
+              file=fname, source=actor)
+    return f"{verb} {kind}: created protected escalation {fname} for the owner"
+
+
+def _talk_env_door(sock_path, req):
+    """Send one request to the attempt's live environment door socket
+    (bin/environment.py:Door), returning the decoded JSON dict, or None when
+    no live listener is serving sock_path."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sent = False
+    try:
+        s.settimeout(90000)
+        s.connect(sock_path)
+        s.sendall(json.dumps(req).encode("utf-8"))
+        sent = True
+        s.shutdown(socket.SHUT_WR)
+        chunks, total = [], 0
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 2 * 1024 * 1024:
+                break
+        data = b"".join(chunks)
+    except OSError as e:
+        if not sent:
+            return None
+        return {"rc": None, "void": f"the environment door didn't answer: {e}"}
+    finally:
+        s.close()
+    try:
+        ans = json.loads(data.decode("utf-8") or "null")
+    except (ValueError, UnicodeDecodeError):
+        return {"rc": None, "void": "the environment door answered nothing readable"}
+    return ans if isinstance(ans, dict) else {"rc": None, "void": "the environment door answered nothing readable"}
+
+
+def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
+            abort=None, env_door_box=None):
+    """`env.run` (ruling 5; docs/charter.md sections 4 and 6): run `cmd` in a signed
+    environment through the engine's one container door (`bin/environment.py:Door`),
+    and only when today's ruled `team.toml` grants `env_name` to `seat` and the
+    signed `charter.toml` declares `[[environment.<env_name>]]`. Widens nothing,
+    prints nothing, and files the engine's own `env:<env_name>` call-log receipt."""
+    if verb != "env.run":
+        return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    if not isinstance(env_name, str) or not ID_RE.fullmatch(env_name):
+        return _op_refusal("E_ARG", f"REFUSED {verb}: invalid environment id {env_name!r}")
+    if not prog or not os.path.isdir(prog):
+        return _op_refusal("E_ENGINE", f"REFUSED {verb}: attempt names no program")
+    import environment as env_mod
+    try:
+        declared = env_mod.specs(prog)
+    except env_mod.Finding as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    except (env_mod.Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    if env_name not in declared:
+        return _op_refusal(
+            "E_GRANT",
+            f"REFUSED {verb}: environment {env_name!r} isn't declared in charter.toml "
+            f"(declared: {', '.join(sorted(declared)) or 'none'})")
+    import team as team_mod
+    try:
+        _, seats_doc, _ = team_mod.load(prog)
+    except team_mod.Finding as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: {e}")
+    except (team_mod.Void, OSError) as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    seat_doc = seats_doc.get(seat) or {}
+    grants = [g for g in (seat_doc.get("env") or ()) if isinstance(g, str)]
+    attempt_dir = attempt or os.path.join(rd, "attempts", f"{seat}-1")
+    aid = os.path.basename(os.path.abspath(attempt_dir))
+    ruled_meta = {"id": aid, "seat": seat, "prog": prog, "env": grants,
+                  "network": [h for h in (seat_doc.get("network") or ()) if isinstance(h, str)]}
+    try:
+        spawn_mod.env_rule_of_two(attempt_dir, ruled_meta)
+    except spawn_mod.Refused as e:
+        return _op_refusal("E_GRANT", f"REFUSED {verb}: {e}")
+    except spawn_mod.Void as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    ans = None
+    sock_rec = os.path.join(attempt_dir, "envd", "sock")
+    if env_name in grants and os.path.isfile(sock_rec) and not os.path.islink(sock_rec):
+        try:
+            sock_p = open(sock_rec, encoding="utf-8").read().strip()
+        except OSError:
+            sock_p = ""
+        if sock_p and os.path.exists(sock_p):
+            ans = _talk_env_door(sock_p, {"env": env_name, "argv": cmd})
+    if ans is None:
+        mins = (seat_doc.get("budget") or {}).get("env_minutes")
+        budget = (float(mins) * 60
+                  if isinstance(mins, (int, float)) and not isinstance(mins, bool) else None)
+        if env_door_box is not None and env_door_box[0] is not None:
+            edoor = env_door_box[0]
+            edoor.grants = sorted(set(grants))
+            edoor.budget_secs = budget
+        else:
+            edoor = env_mod.Door(attempt_dir, prog, grants, budget_secs=budget)
+            if abort is not None:
+                edoor.abort = abort
+            if env_door_box is not None:
+                env_door_box[0] = edoor
+        if env_name in grants:
+            os.makedirs(edoor.work, mode=0o700, exist_ok=True)
+        ans = edoor._handle({"env": env_name, "argv": cmd})
+    if "refused" in ans:
+        msg_r = str(ans["refused"])
+        if ("isn't granted" in msg_r or "no environment " in msg_r
+                or "no arm ruling" in msg_r or "is not signed" in msg_r or ": mount " in msg_r):
+            code = "E_GRANT"
+        elif "environment budget is spent" in msg_r:
+            code = "E_CEILING"
+        elif "argv must be" in msg_r or "a command is required" in msg_r:
+            code = "E_ARG"
+        elif msg_r.startswith(env_mod.CHARTER):
+            code = "E_LINT"
+        else:
+            code = "E_ENGINE"
+        return _op_refusal(code, f"REFUSED {verb}: {msg_r}")
+    if "void" in ans or ans.get("rc") is None:
+        vmsg = str(ans.get("void") or "no exit code came back")
+        if "call log is locked" in vmsg or "call log refused" in vmsg:
+            return _op_refusal("E_UNLOGGED", f"REFUSED {verb}: {vmsg}")
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {vmsg}")
+    log_event(rd, "env-run", run=run_name, env=env_name, rc=ans["rc"], secs=ans["secs"],
+              image=ans["image"], receipt=ans["receipt"], attempt=aid, source=seat)
+    out_tail = str(ans.get("out") or "").strip()[:360]
+    head = (f"{verb} {env_name}: rc={ans['rc']} secs={ans['secs']} "
+            f"image={ans['image']} receipt={ans['receipt']}")
+    return f"{head}\n{out_tail}" if out_tail else head
+
+
 # --- task states (computed, never stored) ----------------------------------------------
 
 
@@ -492,6 +1205,16 @@ def task_states(prog, rd):
                 st, detail = "passed", f"attempt {latest} promoted"
         rec_t = {"task": tid, "seat": seat, "stage": stage, "deps": list(deps),
                  "state": st, "detail": detail}
+        held = skip_state_of(rd, tid)
+        if held is not None:
+            # the task's own hold (task.skip or task.defer, section 6): its state is its
+            # own, the reason rides it, and nothing it holds is erased -- a passed task
+            # keeps passed (a skip of finished work erases nothing and changes no gate)
+            if st != "passed":
+                rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
+                                                                 f"receipt {held['receipt']})")
+            rec_t["hold"] = {"state": held["state"], "reason": held["reason"],
+                             "ts": held["ts"], "receipt": held["receipt"]}
         out.append(rec_t)
         for tr in trows:
             if tr.get("id"):
@@ -500,10 +1223,10 @@ def task_states(prog, rd):
     # are not ALL passed is blocked -- the dispatcher and `next` read the
     # same states, so nothing dispatches ahead of its deps
     for t in out:
-        if t["state"] == "passed":
-            continue
+        if t["state"] in ("passed", "skipped", "deferred"):
+            continue    # a skipped or deferred task's state is its own, and it is no wait
         unmet = [d for d in t["deps"] if by_id.get(d) is not t
-                 and by_id.get(d, {}).get("state") != "passed"]
+                 and by_id.get(d, {}).get("state") not in ("passed", "skipped")]
         if unmet:
             t["state"] = "blocked"
             t["detail"] = (f"waits on {' '.join(unmet)}"
@@ -638,7 +1361,19 @@ def _known_red(prog, parent, base_commit, rows):
 
 OPERATOR_VERBS = ("retry", "reply", "resolve", "cancel", "stop", "net.allow")
 HOST_OK = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")   # a net.allow host: bare, lower case
-UNRESOLVABLE_ESC_KINDS = ("halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red")
+RESERVED_OWNER_CLASSES = {
+    "widen_charter": "widening the charter: more reach, more purse, more power",
+    "irreversible_act": ("irreversible acts outside the workspace: rewriting shared history, "
+                         "deleting a shared branch or release, publishing"),
+    "external_act": "external acts: sending, paying, submitting, registering",
+    "sign_environment": "signing a new environment spec: once per environment",
+    "perceptual_accept": "perceptual acceptance, where a task needs a person to look",
+    "resume_security": "resuming after a stop; clearing a security escalation",
+}
+RESERVED_ESC_KINDS = tuple(RESERVED_OWNER_CLASSES) + ("owner_reserved",)
+UNRESOLVABLE_ESC_KINDS = (
+    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",
+) + RESERVED_ESC_KINDS
 RESOLVABLE_ESC_KINDS = ("episode", "needs_input", "conflict", "contract_red")
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
@@ -1679,7 +2414,7 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
             if st == "done-uncontained":
                 print("loop: terminal state=done-uncontained")
                 return 1
-            if st == "running" and tasks_now and all(t["state"] == "passed" for t in tasks_now):
+            if st == "running" and closed_for_done(tasks_now):
                 def _mark_done():
                     r_cur = load_run(rd)
                     if r_cur.get("state") == "running" and not os.path.exists(os.path.join(rd, "STOP")):
@@ -1817,7 +2552,7 @@ def _tick(prog, run_name, rd, run):
     drove = _drive(prog, run_name, rd, tasks, adapters)
     rows = settle(rd, prog)  # the books close over what this tick drove
     tasks_after = task_states(prog, rd)
-    if tasks_after and all(t["state"] == "passed" for t in tasks_after):
+    if tasks_after and closed_for_done(tasks_after):
         run["state"] = "done"
         run["finished_at"] = time.time()
         _save_run(rd, run)
@@ -2044,11 +2779,15 @@ def _drive(prog, run_name, rd, tasks, adapters):
             arm_h = rdoc_now.get("arm_hash") or "-"
             ok_c, receipts_c, summary_c = _gate(prog, parent, cand_sha, pin_sha, arm_h, task,
                                                 rd, rdoc_now)
+            cdoc_out = {"ok": ok_c, "candidate": cand_sha, "pin": pin_sha,
+                        "arm": arm_h, "receipts": receipts_c,
+                        "summary": summary_c}
+            c_claims = claim_rows(rd, task)
+            if c_claims:
+                cdoc_out["unverified_claims"] = c_claims
             with open(os.path.join(adir, "contract.json"), "w",
                       encoding="utf-8") as f:
-                json.dump({"ok": ok_c, "candidate": cand_sha, "pin": pin_sha,
-                           "arm": arm_h, "receipts": receipts_c,
-                           "summary": summary_c}, f, ensure_ascii=True, indent=1)
+                json.dump(cdoc_out, f, ensure_ascii=True, indent=1)
             log_event(rd, "contract", attempt=aid, task=task, ok=ok_c,
                       summary=summary_c[:200])
             if not ok_c:
@@ -2306,6 +3045,10 @@ def _mix_line(mix):
     line = _ct_mod.format_mix(mix)
     if mix.get("reviewed_only_only"):
         line += "; closes on reviewed-only evidence only"
+    if mix.get("unverified_claims"):
+        n_cl = mix["unverified_claims"]
+        who_cl = ", ".join(mix.get("claims_by") or ("op",))
+        line += f"; {n_cl} unverified claim" + ("" if n_cl == 1 else "s") + f" by {who_cl}"
     return line
 
 
@@ -2377,6 +3120,7 @@ def cmd_next(prog, run_name, as_json):
     if _ct_mod.has_plan(rd):
         ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(load_run(rd)))
     signed = None
+    all_claims = claim_rows(rd)
     for t in tasks:
         # each task's line reports the evidence it closes on: by its receipts when
         # it ran, by its rows' shape until then; a ruling row of a task that passed
@@ -2386,8 +3130,20 @@ def cmd_next(prog, run_name, as_json):
         if passed and signed is None and any(r["kind"] == "ruling" for r in _ct_mod.task_rows_for(ct, t["task"])):
             signed, _unverified = _signed_rows(prog, run_name, rd)
         t["evidence"] = _task_mix(ct, t, receipts, passed=passed, signed=signed if passed else None, missing=why)
-    if all(t["state"] == "passed" for t in tasks) and tasks:
-        action, reason = "done", "every task passed"
+        t_claims = [c for c in all_claims if c["task"] == t["task"]]
+        if t_claims:
+            t["evidence"]["unverified_claims"] = len(t_claims)
+            t["evidence"]["claims_by"] = sorted({c["by"] for c in t_claims})
+            t["unverified_claims"] = t_claims
+    if closed_for_done(tasks):
+        n_skipped = sum(1 for t in tasks if t["state"] == "skipped")
+        action, reason = "done", ("every task passed" if not n_skipped else
+                                  f"every task is closed ({n_skipped} skipped with its reason)")
+    elif tasks and all(t["state"] in CLOSED_FOR_DONE for t in tasks):
+        # every task closed and none passed: the goal is not green (the plan's first
+        # ending), and no task is left to dispatch -- the owner's look, named
+        action, reason = "wait", ("every task is closed and none is passed: a run ends "
+                                  "done only when the goal is green")
     elif any(t["state"] == "escalated" for t in tasks):
         action, reason = "escalate", next(t["detail"] for t in tasks if t["state"] == "escalated")
     elif any(t["state"] in ("running",) for t in tasks):
@@ -2970,6 +3726,7 @@ def cmd_report(prog, run_name, as_json):
             # is verified here, once per report, and what does not verify is dropped
             closure = _ct_mod.closure_why(prog, rd)
             signed, unverified = _signed_rows(prog, run_name, rd)
+            attached_claims = claim_rows(rd)
             for t in ts:
                 # what the results earned, read from the engine's own receipts; a task
                 # that passed counts by its receipts alone (contract.task_mix)
@@ -3015,6 +3772,11 @@ def cmd_report(prog, run_name, as_json):
                 done_mix = {k: 0 for k in _ct_mod.LABEL_ORDER}
                 done_mix["environment_receipts"] = 0
                 done_mix["not_counted"] = closure
+            for t in ts:
+                t_cl = [c for c in attached_claims if c["task"] == t["task"]]
+                if t_cl:
+                    task_mixes[t["task"]]["unverified_claims"] = len(t_cl)
+                    task_mixes[t["task"]]["claims_by"] = sorted({c["by"] for c in t_cl})
             known_red = run.get("known_red") or []
             ev_counts = {"sealed": 0, "author-reachable": 0, "human": 0,
                          "expect_base_fail": 0, "control": 0}
@@ -3061,6 +3823,15 @@ def cmd_report(prog, run_name, as_json):
             if run.get("known_red_error"):
                 doc["known_red_error"] = run["known_red_error"]
             doc["autonomy_metrics"] = _compute_autonomy_metrics(prog, rd, run, rows, ct, ts)
+            holds = skip_rows(rd)
+            if holds:
+                # every skip and defer is a row of the digest (charter section 6): the verb,
+                # the task, the reason, the actor, the time and the call-log id
+                doc["holds"] = holds
+                doc["skipped"] = [h for h in holds if h["state"] == "skipped"]
+                doc["deferred"] = [h for h in holds if h["state"] == "deferred"]
+            if attached_claims:
+                doc["evidence_claims"] = attached_claims
             unlogged_verbs = [
                 {"attempt": e.get("attempt"), "verb": e.get("verb"), "void": e.get("void")}
                 for e in read_events(rd)
@@ -3078,6 +3849,11 @@ def cmd_report(prog, run_name, as_json):
                 + (f"; a verb ran unlogged ({len(unlogged_verbs)}: "
                    f"{' '.join(str(u.get('verb') or '-') for u in unlogged_verbs)})"
                    if unlogged_verbs else "")
+                + (f"; skipped {len(doc.get('skipped') or [])} with a reason (the run closes on them)"
+                   if doc.get("skipped") else "")
+                + (f"; unverified_claims={len(attached_claims)} "
+                   f"(by {', '.join(sorted({c['by'] for c in attached_claims}))})"
+                   if attached_claims else "")
                 + (f"; not counted: {closure}" if closure else ""))
         except (_ct_mod.Finding, _ct_mod.Void) as e:
             # a refused contract is not "none yet" (the M3 review's F6): the digest
@@ -3106,6 +3882,13 @@ def cmd_report(prog, run_name, as_json):
                       f"{_mix_line(doc['task_evidence'].get(t['task']) or {})}")
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
+            for hv in doc.get("holds") or []:
+                print(f"  {hv['state']}: {hv['task']} -- {hv['reason']} "
+                      f"({hv['actor']}, {hv['ts']}, receipt {hv['receipt']})")
+            for cv in doc.get("evidence_claims") or []:
+                flat_n = " / ".join(ln.strip() for ln in cv["note"].splitlines() if ln.strip())
+                print(f"  claim (unverified, by {cv['by']}): {cv['task']} -- {flat_n[:200]} "
+                      f"({cv['ts']}, receipt {cv['receipt']})")
             for uv in doc.get("unlogged_verbs") or []:
                 print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"
                       + (f" ({uv['void']})" if uv.get("void") else ""))

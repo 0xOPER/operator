@@ -1581,7 +1581,7 @@ NEUTERS = [
      '        if False:\n'
      '            streak = int(r.get("op_fail_streak") or 0) + 1'),
     ("RN-done-state", RN,
-     '    if tasks_after and all(t["state"] == "passed" for t in tasks_after):',
+     '    if tasks_after and closed_for_done(tasks_after):',
      '    if False:', "bin/run.py --first-level"),
     ("SP-bats-budget", SP,
      '        if b_items:\n'
@@ -5788,7 +5788,7 @@ NEUTERS = [
      '        if old_r is not None and row.get("reviewer") != old_r.get("reviewer"):',
      '        if False:'),
     ("CD-plan-reviewer-law", CD,
-     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))',
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
      '        why_rev = None'),
     ("CD-plan-chain-write", CD,
      '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
@@ -5938,4 +5938,220 @@ NEUTERS = [
     ("SP-git-cwd-all-functions", SP,
      '                (kw.arg == "cwd" or (kw.arg == "env" and not _safe_parent_env(kw.value)))\n',
      '                (kw.arg == "env" and not _safe_parent_env(kw.value))\n'),
+    ("CD-door-gpu", CD,
+     '        if bool(row.get("gpu")) != want_gpu:',
+     '        if False:'),
+    ("CD-door-env", CD,
+     '        if row.get("env") != want_env:',
+     '        if False:'),
+    ("CD-door-abs-ro", CD,
+     '        if srow is None or row["ro"] != srow["ro"]:',
+     '        if False:'),
+    ("CD-door-oracle", CD,
+     '        if row["oracle"] != want_oracle or row.get("oracle_from") != want_of:',
+     '        if False:'),
+    ("CD-door-evidence", CD,
+     '        if raw_r.get("evidence") != want_ev:',
+     '        if False:'),
+    ("CD-door-ruling", CD,
+     '        if (row["kind"] == "ruling") != want_ruling:',
+     '        if False:'),
+    ("CD-door-human-seat", CD,
+     '        if got_human_seat != want_human_seat:',
+     '        if False:'),
+    ("CD-door-timeout", CD,
+     '        if row["timeout"] > timeout_cap:',
+     '        if False:'),
+]
+
+# Turn 2, part 1: task.skip and task.defer (M4 C1b, ruling 7). Each row kills a guard
+# whose arm is bin/ctl.py's C4 (a run.py or review.py needle drives through the door, so
+# the row runs the ctl selftest) or, for the door's own text bound, the ctl selftest itself.
+NEUTERS += [
+    ("CD-skip-must", RN,
+     '    if any(r.get("must") is True for r in trows):\n'
+     '        return _op_refusal(\n'
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "', CDS),
+    ("CD-skip-red", RN,
+     '    if verdict == "red":',
+     '    if False:', CDS),
+    ("CD-skip-state", RN,
+     '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
+     '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "', CDS),
+    ("CD-skip-digest", RN,
+     '            holds = skip_rows(rd)',
+     '            holds = []', CDS),
+    ("CD-skip-reason", CD,
+     '            if self.nonempty and not value.strip():',
+     '            if False:'),
+    ("CD-skip-pack", RV,
+     '            held = _run_mod.skip_state_of(rd, task)',
+     '            held = None', CDS),
+    ("CD-skip-wait", RN,
+     '        if t["state"] in ("passed", "skipped", "deferred"):',
+     '        if t["state"] == "passed":', CDS),
+]
+
+# Turn 2, part 2: spawn, reassign and rebudget (M4 C1b, rulings 8 and 9). The arms are
+# bin/ctl.py's selftest C5 and C6, which drive these guards through the door.
+NEUTERS += [
+    ("CD-spawn-ceiling", RN,
+     '    if len(open_now) >= ceiling:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "', CDS),
+    ("CD-spawn-noceiling", RN,
+     '    ceiling, why = concurrency_ceiling(team_doc)\n'
+     '    if ceiling is None:\n'
+     '        return _op_refusal("E_CEILING", f"REFUSED {verb}: {why}")',
+     '    ceiling, why = concurrency_ceiling(team_doc)\n'
+     '    if ceiling is None:\n'
+     '        ceiling = 1', CDS),
+    ("CD-reassign-pair", CD,
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))', CDS),
+    ("CD-reassign-noseat", CD,
+     '    if all(old_seats.get(rid) == seat for rid in ids):\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")',
+     '    if False:\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")', CDS),
+    ("CD-rebudget-raise", RN,
+     '    if usd > ceiling:',
+     '    if False:', CDS),
+    ("CD-rebudget-noceiling", RN,
+     '    if ceiling is None:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "', CDS),
+]
+
+# Turn 2, the review's repair A1 (M4 C1b): a skipped task is closed for done and for
+# next's advice (charter section 7: "task.skip with a reason; the run finishes and
+# reports it"), and a deferred one is still owed. The arm is bin/ctl.py's C4b.
+NEUTERS += [
+    ("CD-skip-done", RN,
+     '    return bool(tasks) and any(t["state"] == "passed" for t in tasks) \\\n'
+     '        and all(t["state"] in CLOSED_FOR_DONE for t in tasks)',
+     '    return bool(tasks) and all(t["state"] == "passed" for t in tasks)', CDS),
+]
+
+# Turn 2, the review's repair A2 (M4 C1b): only a row whose seat changed obeys the
+# cross-family law a new row's pair does; untouched signed rows keep existing-row judgement.
+NEUTERS += [
+    ("CD-reassign-scope", CD,
+     '        pair_new = old_r is not None and row["seat"] != old_r["seat"]',
+     '        pair_new = True', CDS),
+]
+
+# Turn 3, verb 1: evidence.attach (M4 C1b, ruling 3): stored under the manager's name,
+# always unverified, and shown as unverified across receipts (cmd_next), pack, and report.
+NEUTERS += [
+    ("CD-claim-task", RN,
+     '    if not contract_mod.task_rows_for(ct, task):\n'
+     '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
+     '    if not isinstance(note, str)',
+     '    if False:\n'
+     '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
+     '    if not isinstance(note, str)', CDS),
+    ("CD-claim-unverified", RN,
+     '                    or d.get("verified") is not False\n'
+     '                    or d.get("label") != "unverified"):',
+     '                    or False):', CDS),
+    ("CD-claim-next", RN,
+     '    all_claims = claim_rows(rd)',
+     '    all_claims = []', CDS),
+    ("CD-claim-pack", RV,
+     '        claims_pk = _run_cl.claim_rows(rd, task)',
+     '        claims_pk = []', CDS),
+    ("CD-claim-report", RN,
+     '            attached_claims = claim_rows(rd)',
+     '            attached_claims = []', CDS),
+]
+
+# Turn 3, verb 2: review.request (M4 C1b): reviewer seat, shell-prefix and cross-family
+# review law, contract-first green machine gate, and red-verdict re-sampling protection.
+NEUTERS += [
+    ("CD-review-noseat", RN,
+     '    if rseat is None:\n'
+     '        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn\'t on the team")',
+     '    if False:\n'
+     '        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn\'t on the team")', CDS),
+    ("CD-review-shell", RN,
+     '            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES\n'
+     '                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):',
+     '            if False:', CDS),
+    ("CD-review-family", RN,
+     '            if "same-family-review" not in waivers:',
+     '            if False:', CDS),
+    ("CD-review-contract-red", RN,
+     '                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
+     '                if False:', CDS),
+    ("CD-review-red", RN,
+     '            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):',
+     '            if False:', CDS),
+]
+
+# Turn 3, verb 3: escalate.owner (M4 C1b, ruling 4): reserved owner classes only (the six
+# of docs/charter.md section 7 plus signed [reserved].extra), protected from resolve, and
+# drafted with the engine's own evidence beside the fenced untrusted ask and recommendation.
+NEUTERS += [
+    ("CD-esc-reserved", RN,
+     '    if kind not in allowed:',
+     '    if False:', CDS),
+    ("CD-esc-extra", RN,
+     '    raw_extra = tuple(dict.fromkeys(x for x in (res_tbl.get("extra") or ()) if isinstance(x, str)))',
+     '    raw_extra = ()', CDS),
+    ("CD-esc-closure", RN,
+     '    signed_extra = raw_extra if (raw_extra and closure is None) else ()',
+     '    signed_extra = raw_extra', CDS),
+    ("CD-esc-protected", RN,
+     'UNRESOLVABLE_ESC_KINDS = (\n'
+     '    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",\n'
+     ') + RESERVED_ESC_KINDS',
+     'UNRESOLVABLE_ESC_KINDS = (\n'
+     '    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",\n'
+     ')', CDS),
+    ("CD-esc-fence", RN,
+     '        clean_ask = _sanitize_owner_text(ask)',
+     '        clean_ask = str(ask)', CDS),
+    ("CD-esc-evidence", RN,
+     '        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)',
+     '        ev_lines = ["## engine evidence (trusted; computed by the engine from run state and receipts)"]', CDS),
+]
+
+# Turn 3, verb 4: env.run (M4 C1b, ruling 5): runs argv through bin/environment.py:Door
+# only when charter.toml declares the environment and today's ruled team.toml grants it
+# to the seat, enforcing rule-of-two, env_minutes budget, E_GRANT mapping, and door context.
+NEUTERS += [
+    ("CD-env-declared", RN,
+     '    if env_name not in declared:',
+     '    if False:', CDS),
+    ("CD-env-grant", RN,
+     '    grants = [g for g in (seat_doc.get("env") or ()) if isinstance(g, str)]',
+     '    grants = list(declared)', CDS),
+    ("CD-env-rule-of-two", RN,
+     '        spawn_mod.env_rule_of_two(attempt_dir, ruled_meta)',
+     '        None', CDS),
+    ("CD-env-budget", RN,
+     '        budget = (float(mins) * 60\n'
+     '                  if isinstance(mins, (int, float)) and not isinstance(mins, bool) else None)',
+     '        budget = None', CDS),
+    ("CD-env-grant-code", RN,
+     '        if ("isn\'t granted" in msg_r or "no environment " in msg_r\n'
+     '                or "no arm ruling" in msg_r or "is not signed" in msg_r or ": mount " in msg_r):\n'
+     '            code = "E_GRANT"',
+     '        if False:\n'
+     '            code = "E_GRANT"', CDS),
+    ("CD-env-door-ctx", CD,
+     '                kw = {"door": self} if verb == "env.run" else {}',
+     '                kw = {}', CDS),
 ]
