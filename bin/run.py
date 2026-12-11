@@ -3235,12 +3235,16 @@ def _task_retries(rd, task):
     the `retry` events it earned, plus the turns that were KILLED or TIMED OUT
     and returned to ready with no count before this law. A timed-out attempt is
     a try; counting only the retries let a run whose turn dies every time loop
-    at ready forever."""
+    at ready forever. An attempt whose ledger row still says `open` is running,
+    not killed: spawn.run_prog's dispatch-time supervisor record (pid set, rc
+    None, no cost) matches the killed shape for the attempt's whole life."""
     n = sum(1 for e in read_events(rd) if e.get("kind") == "retry" and e.get("task") == task)
     killed = 0
     for r in read_ledger(rd):
         if r[2] != task:
             continue
+        if r[4] == "open":
+            continue  # still holds its reservation: a live attempt, not a killed turn
         adir = os.path.join(rd, "attempts", r[0])
         if not os.path.isdir(adir):
             continue
@@ -6580,6 +6584,60 @@ def selftest():
         check(_task_retries(_gw_rd, "r1") == 2,
               f"OP11 a timed-out turn counts beside the retry event: "
               f"{_task_retries(_gw_rd, 'r1')}")
+        # the review's P1-1: a LIVE attempt does not count. spawn.run_prog dumps
+        # a dispatch-time supervisor record (pid set, rc None, no cost) at the
+        # start and keeps it for the attempt's whole life, so the exclusion keys
+        # on the ledger row's state: an `open` row still holds its reservation.
+        # Two attempts carry the same record and differ in that state alone, and
+        # the whole count says which one counted.
+        _gw_live_sv = {"pid": os.getpid(),
+                       "pid_ns": os.readlink(f"/proc/{os.getpid()}/ns/pid"),
+                       "starttime": int(open(f"/proc/{os.getpid()}/stat", encoding="utf-8")
+                                        .read().rsplit(")", 1)[1].split()[19]),
+                       "rc": None, "timed_out": False, "disk_stopped": False,
+                       "cost": None, "session": None}
+        for _lv_aid, _lv_state in (("gw-live-1", "open"), ("gw-live-2", "settled")):
+            _lv_dir = os.path.join(_gw_rd, "attempts", _lv_aid)
+            os.makedirs(_lv_dir, exist_ok=True)
+            with open(os.path.join(_lv_dir, "supervisor.json"), "w") as f:
+                json.dump(_gw_live_sv, f)
+            with open(os.path.join(_gw_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"{_lv_aid}\tw\trq\t1.0000\t{_lv_state}\t2026-01-01T00:00:00Z\n")
+        check(_task_retries(_gw_rd, "rq") == 1,
+              f"OP11 a live attempt (open row) is not a killed turn; its settled "
+              f"twin is: {_task_retries(_gw_rd, 'rq')}")
+        # through the door: a task that merely has an attempt running is not at
+        # the ceiling. With max_retries equal to the count the live attempt
+        # would have made, the retry reaches cmd_retry's own refusal of a
+        # running task -- no E_RETRY_CAP, no retry_cap file, no page.
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_start(_gw_prog, "op-live", "attended")
+        _lv_rd = run_dir_of("op-live")
+        _lv_dir = os.path.join(_lv_rd, "attempts", "lv-001")
+        os.makedirs(_lv_dir, exist_ok=True)
+        with open(os.path.join(_lv_dir, "attempt.json"), "w") as f:
+            json.dump({"id": "lv-001", "seat": "w", "task": "r1", "grants": [],
+                       "ref": "integration/R", "seats": [], "prog": _gw_prog}, f)
+        with open(os.path.join(_lv_dir, "supervisor.json"), "w") as f:
+            json.dump(_gw_live_sv, f)
+        with open(os.path.join(_lv_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("lv-001\tw\tr1\t1.0000\topen\t2026-01-01T00:00:00Z\n")
+        _save_run(_lv_rd, {**load_run(_lv_rd), "max_retries": 1})
+        _lv_err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(_lv_err):
+                _lv_res = _execute_operator_action(
+                    _lv_rd, "op-live", {"verb": "retry", "task": "r1"}, _gw_prog)
+        except SystemExit as e:
+            _lv_res = f"exit {e.code}: {_lv_err.getvalue().strip()}"
+        _lv_esc = os.path.join(_lv_rd, "escalations")
+        _lv_files = os.listdir(_lv_esc) if os.path.isdir(_lv_esc) else []
+        check(getattr(_lv_res, "code", "") != "E_RETRY_CAP"
+              and "is running, not escalated" in _lv_err.getvalue()
+              and not any("retry_cap" in n for n in _lv_files)
+              and not os.path.isfile(os.path.join(_lv_rd, "pages.tsv")),
+              f"OP11 a running task is not at its ceiling (P1-1): {_lv_res} "
+              f"{_lv_err.getvalue().strip()} {_lv_files}")
         # a cap of 2 is spent by the one retry and the one killed turn: the
         # operator's retry is refused, naming the ceiling
         _save_run(_gw_rd, {**load_run(_gw_rd), "max_retries": 2})

@@ -1661,6 +1661,13 @@ NEUTERS = [
      '        if sv.get("timed_out") or (sv.get("rc") is None and sv.get("pid") and not sv.get("cost")):\n'
      '            killed += 1',
      '        if False:\n            killed += 1'),
+    # a live attempt is not a killed turn: spawn.run_prog's dispatch-time
+    # record matches the killed shape for the attempt's whole life, so the
+    # count keys on the ledger row's state (the review's P1-1)
+    ("RN-live-turn", RN,
+     '        if r[4] == "open":\n'
+     '            continue  # still holds its reservation: a live attempt, not a killed turn',
+     '        if False:\n            continue  # a live attempt counts like a killed turn'),
     ("RN-halt-fix", RN,
      '    return (f"retry the halted task (run.py retry {run_name} <task>) to retire the "',
      '    return (f"cancel the stalled attempts (run.py cancel {run_name} <attempt>), "'),
