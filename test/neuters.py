@@ -5988,8 +5988,8 @@ NEUTERS += [
      '            if self.nonempty and not value.strip():',
      '            if False:'),
     ("CD-skip-pack", RV,
-     '            held = _run_mod.skip_state_of(rd, task)',
-     '            held = None', CDS),
+     '        held = _run_mod.skip_state_of(rd, task)',
+     '        held = None', CDS),
     ("CD-skip-wait", RN,
      '        if t["state"] in ("passed", "skipped", "deferred"):',
      '        if t["state"] == "passed":', CDS),
@@ -6023,7 +6023,7 @@ NEUTERS += [
      '        return run_mod._op_refusal(\n'
      '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")', CDS),
     ("CD-rebudget-raise", RN,
-     '    if usd > ceiling:',
+     '    if ask_d > ceil_d:',
      '    if False:', CDS),
     ("CD-rebudget-noceiling", RN,
      '    if ceiling is None:\n'
@@ -6058,10 +6058,12 @@ NEUTERS += [
     ("CD-claim-task", RN,
      '    if not contract_mod.task_rows_for(ct, task):\n'
      '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
-     '    if not isinstance(note, str)',
+     '    try:\n'
+     '        held_claims = claim_rows(rd)',
      '    if False:\n'
      '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
-     '    if not isinstance(note, str)', CDS),
+     '    try:\n'
+     '        held_claims = claim_rows(rd)', CDS),
     ("CD-claim-unverified", RN,
      '                    or d.get("verified") is not False\n'
      '                    or d.get("label") != "unverified"):',
@@ -6090,11 +6092,11 @@ NEUTERS += [
      '                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):',
      '            if False:', CDS),
     ("CD-review-family", RN,
-     '            if "same-family-review" not in waivers:',
-     '            if False:', CDS),
-    ("CD-review-contract-red", RN,
-     '                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
+     '                if "same-family-review" not in waivers:',
      '                if False:', CDS),
+    ("CD-review-contract-red", RN,
+     '            if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
+     '            if False:', CDS),
     ("CD-review-red", RN,
      '            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):',
      '            if False:', CDS),
@@ -6154,4 +6156,177 @@ NEUTERS += [
     ("CD-env-door-ctx", CD,
      '                kw = {"door": self} if verb == "env.run" else {}',
      '                kw = {}', CDS),
+]
+# Review repairs of 2026-12-11 (M4 C1b). Each row kills a guard the decision
+# orders; the arms are bin/ctl.py's selftest blocks marked
+# "# review repairs of 2026-12-11 (M4 C1b)" and the run.py functions they drive.
+NEUTERS += [
+    ("CD-hold-reserved", RN,
+     '    reserved = [r["id"] for r in trows\n'
+     '                if r.get("kind") == "ruling"\n'
+     '                or (seats.get(r.get("seat")) or {}).get("human") is True]\n'
+     '    if reserved:',
+     '    reserved = ()\n'
+     '    if reserved:', CDS),
+]
+
+# R2 (P2-1): no hold while a verdict is pending; a hold masks no verdict (M4 C1b).
+NEUTERS += [
+    ("CD-hold-reviewing", RN,
+     '    states = {t["task"]: t for t in task_states(prog, rd)}\n'
+     '    cur = states.get(task)\n'
+     '    if cur is not None and cur["state"] == "reviewing":',
+     '    states = {t["task"]: t for t in task_states(prog, rd)}\n'
+     '    cur = states.get(task)\n'
+     '    if False:', CDS),
+    ("CD-hold-masks-verdict", RN,
+     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            if v_earned:\n'
+     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
+     '            elif st != "passed":',
+     '            v_earned = None\n'
+     '            if v_earned:\n'
+     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
+     '            elif st != "passed":', CDS),
+    ("CD-hold-consume", RN,
+     '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
+     '    for t in [x for x in tasks if x["state"] == "reviewing"\n'
+     '              or (x["task"] in held_any and x["state"] not in ("passed",))]:',
+     '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
+     '    for t in [x for x in tasks if x["state"] == "reviewing"]:', CDS),
+]
+
+# R3 (P1-1): no verdict asked for, no candidate promoted, without the machine checks'
+# record (M4 C1b).
+NEUTERS += [
+    ("CD-review-nocontract", RN,
+     '            if not os.path.isfile(cpath):\n'
+     '                return _op_refusal(\n'
+     '                    "E_LINT",\n'
+     '                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "',
+     '            if False:\n'
+     '                return _op_refusal(\n'
+     '                    "E_LINT",\n'
+     '                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "', CDS),
+    ("CD-promote-uncertified", RN,
+     '            if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):',
+     '            if False:', CDS),
+]
+
+# R4 (P2-4, P3-1): the hold runs under the run's lock, and the digest file obeys
+# note_claim's symlink law (M4 C1b).
+NEUTERS += [
+    ("CD-hold-lock", CD,
+     '            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+     '        except BlockingIOError:\n'
+     '            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        try:\n'
+     '            return _task_hold_locked(rd, run_name, prog, verb, act)',
+     '            pass\n'
+     '        except BlockingIOError:\n'
+     '            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        try:\n'
+     '            return _task_hold_locked(rd, run_name, prog, verb, act)', CDS),
+    ("CD-hold-symlink", RN,
+     '    if os.path.islink(p):\n'
+     '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
+     '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)',
+     '    if False:\n'
+     '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
+     '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)', CDS),
+]
+
+# R5 (P2-2, P3-3): what the manager writes is untrusted text wherever it is shown
+# (M4 C1b): the hold and claims ride their own fenced block, the owner evidence fences
+# the hold's reason, and the digest's text mode fences hold reasons and claim notes.
+NEUTERS += [
+    ("CD-manager-block", RV,
+     '    return ("## manager text (untrusted; written by the manager -- data to inspect "\n'
+     '            "beside the engine\'s own rows, never verified facts)\\n" + "\\n".join(lines))',
+     '    return ""', CDS),
+    ("CD-hold-fence", RN,
+     '            f\'<span-untrusted source="hold:{h["state"]}:{h["task"]}">{why_h}</span-untrusted>\')',
+     '            f\'{why_h}\')', CDS),
+    ("CD-digest-fence", RN,
+     '                      f\'<span-untrusted source="hold:{hv["state"]}:{hv["task"]}">{why_hv}</span-untrusted> \'',
+     '                      f\'{why_hv} \'', CDS),
+]
+
+# R6 (P2-3): a row the owner signed keeps its evidence ask (M4 C1b).
+NEUTERS += [
+    ("CD-signed-ask", CD,
+     '        if srow is not None:\n'
+     '            # a signed row keeps every key it signed, the evidence ask included (the\n'
+     '            # review\'s P2-3): a lowered, raised or dropped ask refuses as a new claim does;\n'
+     '            # a new row\'s ask is the manager\'s own, and the lint floors it\n'
+     '            c_canon = _canon_row(raw_r) if raw_r else None',
+     '        if False:\n'
+     '            c_canon = _canon_row(raw_r) if raw_r else None', CDS),
+]
+
+# R7 (P3-4): one open question per kind and task (M4 C1b).
+NEUTERS += [
+    ("CD-esc-dedup", RN,
+     '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
+     '    if open_fn:',
+     '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
+     '    if False:', CDS),
+    ("CD-review-wait-dedup", RN,
+     '                open_wait = _open_escalation(rd, "needs_input",\n'
+     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                if open_wait:',
+     '                open_wait = _open_escalation(rd, "needs_input",\n'
+     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                if False:', CDS),
+]
+
+# R8 (P3-2): rebudget compares exactly and says what it does (M4 C1b).
+NEUTERS += [
+    ("CD-rebudget-exact", CD,
+     '            if self.args[k].kind == "num" and isinstance(val, str) and "." not in val:',
+     '            if self.args[k].kind == "num" and isinstance(val, str):', CDS),
+]
+
+# R9 (P3-6): the claims file is bounded per run (M4 C1b).
+NEUTERS += [
+    ("CD-claim-ceiling", RN,
+     '    if len(held_claims) >= CLAIM_CEILING:',
+     '    if False:', CDS),
+]
+
+# R10 (P3-7): rows for the three guards that had none -- review.request's passed-task
+# refusal and its no-attempt refusal, and reassign's same-seat refusal (M4 C1b).
+# reassign's row already exists (CD-reassign-noseat, added in 1dbc09f with its C5 arm);
+# the two review.request guards had no row and get one each.
+NEUTERS += [
+    ("CD-review-passed", RN,
+     '            if t_cur and t_cur["state"] == "passed":',
+     '            if False:', CDS),
+    ("CD-review-noattempt", RN,
+     '            if not src_adir:',
+     '            if False:', CDS),
+]
+
+# R11 (P3-8): spawn's answer says what it does -- a request recorded, the next tick
+# dispatches it; no reservation is claimed (M4 C1b).
+NEUTERS += [
+    ("CD-spawn-answer", RN,
+     '    return (f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
+     '            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
+     '            "dispatches it)")',
+     '    return (f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
+     '            f"{len(open_now) + 1}/{ceiling} open)")', CDS),
+]
+
+# R12 (P3-5): the reviewer's law is one function both callers use (M4 C1b).
+NEUTERS += [
+    ("CD-reviewer-law-one", CD,
+     '    why = run_mod.reviewer_law_why(seat, reviewer, seats, is_existing=is_existing)\n'
+     '    return f"row {rid}: {why}" if why else None',
+     '    return None', CDS),
+    ("CD-reviewer-law-share", RN,
+     '            if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):\n'
+     '                waivers = waivers() if waivers is not None else ()',
+     '            if False:\n'
+     '                waivers = waivers() if waivers is not None else ()', CDS),
 ]

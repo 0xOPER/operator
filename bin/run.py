@@ -433,13 +433,17 @@ def closed_for_done(tasks):
 
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
-    call-log row, so it carries that row's receipt."""
+    call-log row, so it carries that row's receipt. The file law is note_claim's: a
+    symlink refuses, the write never follows a link, and the file is 0o600."""
     if verb not in SKIP_VERBS:
         raise Void(f"{verb!r} is no hold verb")
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     state = "skipped" if verb == "task.skip" else "deferred"
     p = os.path.join(rd, SKIP_FILE)
-    with open(p, "a", encoding="utf-8") as f:
+    if os.path.islink(p):
+        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\t".join([state, task, reason[:500], actor, ts,
                            receipt or "-"]) + "\n")
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
@@ -450,15 +454,18 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     """task.skip and task.defer (docs/charter.md section 6): one task closes or
     postpones with its reason. A hold erases nothing: the task's rows keep every result,
     a red verdict stays red in the receipts, the gate and the report. Never on a task
-    the contract marks must (the owner's goal), never over a red review verdict (the
-    reviewer's), and the reason is required (the door bounds it: text, at most 500)."""
+    the contract marks must (the owner's goal), never on a task that carries an
+    owner-reserved question (a ruling row or a human seat: the question is the owner's
+    and goes by escalate.owner), never over a red review verdict (the reviewer's),
+    and the reason is required (the door bounds it: text, at most 500)."""
     if verb not in SKIP_VERBS:
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
     try:
         ct = contract_mod.load(prog, run_dir=rd)
-    except (contract_mod.Finding, contract_mod.Void) as e:
-        return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
+        _team_doc, seats, _ = spawn_mod.load_team(prog)
+    except (contract_mod.Finding, contract_mod.Void, spawn_mod.Refused, spawn_mod.Void) as e:
+        return _op_refusal("E_LINT", f"REFUSED {verb}: the program does not load: {e}")
     trows = contract_mod.task_rows_for(ct, task)
     if not trows:
         return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
@@ -466,6 +473,14 @@ def task_hold(rd, run_name, verb, task, reason, prog):
         return _op_refusal(
             "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner's); deliver it, "
                       "rework or reassign it, or ask the owner via operator ctl escalate.owner")
+    reserved = [r["id"] for r in trows
+                if r.get("kind") == "ruling"
+                or (seats.get(r.get("seat")) or {}).get("human") is True]
+    if reserved:
+        return _op_refusal(
+            "E_RESERVED", f"REFUSED {verb} {task}: the task carries the owner's reserved question "
+                          f"({', '.join(reserved)}: a ruling row or a human seat); a hold closes no "
+                          "question the owner reserves -- ask it with operator ctl escalate.owner")
     try:
         import review as _rv
         hit = _rv.latest(rd, task)
@@ -477,6 +492,13 @@ def task_hold(rd, run_name, verb, task, reason, prog):
             "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
                            "erases nothing and the verdict stands in the receipts, the gate and "
                            "the report (rework it, or ask the owner)")
+    states = {t["task"]: t for t in task_states(prog, rd)}
+    cur = states.get(task)
+    if cur is not None and cur["state"] == "reviewing":
+        return _op_refusal(
+            "E_PROTECTED", f"REFUSED {verb} {task}: the task awaits a verdict (reviewing); the "
+                           "reviewer's answer is owed first -- a hold is placed once the verdict "
+                           "is in (then rework, retry or ask the owner)")
     if not isinstance(reason, str) or not reason.strip():
         return _op_refusal(
             "E_ARG", f"REFUSED {verb}: reason is missing: a hold closes a task with its reason")
@@ -536,24 +558,33 @@ def spawn_task(rd, run_name, verb, task, prog):
             "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "
                          f"({', '.join(a for a, _, _ in open_now)})")
     # the dispatch happens on the next tick, as every dispatch does (the ladder under
-    # the run's lock, run.py _drive): spawn readies the task and records the request
+    # the run's lock, run.py _drive): spawn readies the task and records the request.
+    # No reservation is claimed here (the next tick's _reserve_locked claims one), so
+    # the answer says what it does and never that a slot has been taken.
     if deferral and deferral["state"] == "deferred":
         with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
             f.write("\t".join(["spawn", task, "dispatched", "op",
                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-"]) + "\n")
     log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
-    return (f"{verb} {task}: queued for the next tick (seat {t['seat']}, "
-            f"{len(open_now) + 1}/{ceiling} open)")
+    return (f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
+            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
+            "dispatches it)")
 
 
 def rebudget(rd, run_name, verb, seat, usd, prog):
     """`rebudget` (ruling 9): move allocation between seats and tasks inside the
     ceilings. Until the purse (C2) the ceilings are team.toml's: a seat's allocation
     cannot go above the ceiling the seat's own budget holds in team.toml, and an
-    allocation above it refuses with E_CEILING naming the ceiling. No ceiling the
-    verb needs exists yet -> E_CEILING naming it; no number is invented."""
+    allocation above it refuses with E_CEILING naming the ceiling. The comparison is
+    exact (decimal.Decimal from the argument's own text where the door passed text:
+    no float rounding lets a value above the ceiling compare at or below it -- the
+    review's P3-2). The answer says what happened: recorded, inside the ceiling; the
+    purse that enforces an allocation is the next stage's, and nothing enforces it
+    yet. No ceiling the verb needs exists -> E_CEILING naming it; no number is
+    invented."""
     if verb != "rebudget":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import decimal
     try:
         team_doc, seats, _ = spawn_mod.load_team(prog)
     except (spawn_mod.Refused, spawn_mod.Void) as e:
@@ -568,12 +599,23 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
             "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml's "
                          "budget; C2's purse is the ceiling once it exists, and this verb "
                          "invents no number")
-    if usd > ceiling:
+    # exact: a decimal word (the door passes it as its own text) is compared as
+    # Decimal; a float ceiling is its own shortest repr (what team.toml holds),
+    # never a rounded binary guess
+    try:
+        ask_d = decimal.Decimal(str(usd)) if isinstance(usd, str) else decimal.Decimal(repr(usd))
+        ceil_d = (decimal.Decimal(repr(ceiling)) if isinstance(ceiling, (int, float))
+                  else decimal.Decimal(str(ceiling)))
+    except (decimal.InvalidOperation, ValueError, TypeError):
+        return _op_refusal(
+            "E_ARG", f"REFUSED {verb}: usd {usd!r} is no number this verb can compare exactly")
+    if ask_d > ceil_d:
         return _op_refusal(
             "E_CEILING", f"REFUSED {verb}: {usd} usd is above seat {seat!r}'s ceiling of "
                          f"{ceiling} usd in team.toml; a raise is the owner's (no verb raises a ceiling)")
-    log_event(rd, "rebudget", seat=seat, usd=usd, ceiling=ceiling)
-    return f"{verb} {seat}: {usd} of {ceiling} usd allocated (inside the signed ceiling)"
+    log_event(rd, "rebudget", seat=seat, usd=str(usd), ceiling=ceiling)
+    return (f"{verb} {seat}: {usd} of {ceiling} usd recorded, inside the ceiling "
+            "(the purse that enforces an allocation is the next stage's)")
 
 
 CLAIM_FILE = "evidence-claims.jsonl"    # <run>/evidence-claims.jsonl: manager-attached claims,
@@ -627,10 +669,16 @@ def note_claim(rd, task, note, receipt, actor="op"):
     return rec
 
 
+CLAIM_CEILING = 64        # <run>/evidence-claims.jsonl holds at most this many claims: an
+                          # engine resource bound (as the plan's 256 rows); past it the verb
+                          # refuses with E_CEILING naming the bound (the review's P3-6)
+
+
 def evidence_claim(rd, run_name, verb, task, note, prog):
     """`evidence.attach` (ruling 3): validate an operator-supplied evidence claim on
     one contract task. The claim is stored unverified with the manager's name on it;
-    it alters no contract row, satisfies no check or verdict, and earns no label."""
+    it alters no contract row, satisfies no check or verdict, and earns no label.
+    The claims file is bounded per run: past CLAIM_CEILING claims the verb refuses."""
     if verb != "evidence.attach":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
@@ -640,9 +688,47 @@ def evidence_claim(rd, run_name, verb, task, note, prog):
         return _op_refusal("E_LINT", f"REFUSED {verb}: the contract does not load: {e}")
     if not contract_mod.task_rows_for(ct, task):
         return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")
+    try:
+        held_claims = claim_rows(rd)
+    except Void as e:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+    if len(held_claims) >= CLAIM_CEILING:
+        return _op_refusal(
+            "E_CEILING", f"REFUSED {verb} {task}: the run holds {len(held_claims)} claims, "
+                         f"the ceiling is {CLAIM_CEILING} per run; no claim past the bound "
+                         "lands (attach evidence with the result, or ask the owner)")
     if not isinstance(note, str) or not note.strip():
         return _op_refusal("E_ARG", f"REFUSED {verb}: note is missing: attach the claim text")
     return f"{verb} {task}: unverified claim ready"
+
+
+def reviewer_law_why(seat, reviewer, seats, is_existing=False, waivers=None):
+    """The reviewer's law, one function for the door (ctl._reviewer_law_why) and the
+    review request (the review's P3-5): the reviewer is a seat of the team, holds no
+    repo-code or indirected shell prefix, and a new pair is cross-family unless the
+    arm ruling waives it. `is_existing` keeps an untouched signed row's existing pair;
+    `waivers` is a callable giving the arm's waiver list (None: this caller holds no
+    waiver source, and the family law applies as written). Returns the reason, or None;
+    each caller formats its own words around it."""
+    import team as team_mod
+    if reviewer not in seats:
+        return f"reviewer {reviewer!r} isn't on the team"
+    rseat = seats[reviewer]
+    if rseat.get("human") is not True:
+        for p in rseat.get("shell") or ():
+            base_p = p.split()[0] if p != "*" else "*"
+            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES
+                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):
+                return f"reviewer {reviewer!r} holds repo-code or indirected shell prefix {p!r}"
+        if not is_existing:
+            fam_a = team_mod.model_family(seats.get(seat))
+            fam_r = team_mod.model_family(rseat)
+            if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):
+                waivers = waivers() if waivers is not None else ()
+                if "same-family-review" not in waivers:
+                    return (f"seat {seat} ({fam_a}) and reviewer {reviewer} ({fam_r}) "
+                            "share a model family (or unclassified model)")
+    return None
 
 
 def request_review(rd, run_name, verb, task, prog):
@@ -673,25 +759,14 @@ def request_review(rd, run_name, verb, task, prog):
     rseat = seats.get(who)
     if rseat is None:
         return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn't on the team")
-    if rseat.get("human") is not True:
-        for p in rseat.get("shell") or ():
-            base_p = p.split()[0] if p != "*" else "*"
-            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES
-                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):
-                return _op_refusal(
-                    "E_REVIEWER",
-                    f"REFUSED {verb}: reviewer {who!r} holds repo-code or indirected shell prefix {p!r}")
-        author = trows[0].get("seat")
-        fam_a = team_mod.model_family(seats.get(author))
-        fam_r = team_mod.model_family(rseat)
-        if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):
-            arm_hit = ruling_mod.newest(prog, "arm")
-            waivers = (arm_hit[1].get("waivers") or []) if arm_hit is not None else []
-            if "same-family-review" not in waivers:
-                return _op_refusal(
-                    "E_REVIEWER",
-                    f"REFUSED {verb}: task {task!r} pairs {author} ({fam_a}) and reviewer {who} ({fam_r}) "
-                    "on the same or unclassified model family")
+
+    def _arm_waivers():
+        arm_hit = ruling_mod.newest(prog, "arm")
+        return (arm_hit[1].get("waivers") or []) if arm_hit is not None else []
+
+    why_rev = reviewer_law_why(trows[0].get("seat"), who, seats, waivers=_arm_waivers)
+    if why_rev:
+        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: task {task!r}: {why_rev}")
     os.makedirs(rd, exist_ok=True)
     with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
         try:
@@ -711,16 +786,21 @@ def request_review(rd, run_name, verb, task, prog):
             cpath = os.path.join(src_adir, "contract.json")
             if os.path.islink(cpath):
                 return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {cpath} is a link")
-            if os.path.isfile(cpath):
-                try:
-                    cdoc = json.load(open(cpath, encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable contract.json ({e})")
-                if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:
-                    return _op_refusal(
-                        "E_LINT",
-                        f"REFUSED {verb} {task}: machine contract checks are not green on "
-                        f"{os.path.basename(src_adir)}; fix failing checks before requesting review")
+            if not os.path.isfile(cpath):
+                return _op_refusal(
+                    "E_LINT",
+                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "
+                    f"{os.path.basename(src_adir)} (no contract.json); nothing is certified, so "
+                    "no verdict is asked for on it -- re-drive the checks, then ask again")
+            try:
+                cdoc = json.load(open(cpath, encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable contract.json ({e})")
+            if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:
+                return _op_refusal(
+                    "E_LINT",
+                    f"REFUSED {verb} {task}: machine contract checks are not green on "
+                    f"{os.path.basename(src_adir)}; fix failing checks before requesting review")
             try:
                 pack_p = review_mod.pack(src_adir)
             except review_mod.Refused as e:
@@ -740,6 +820,11 @@ def request_review(rd, run_name, verb, task, prog):
                     f"REFUSED {verb} {task}: candidate {cand_sha[:12]} already holds a verified green verdict")
             if rseat.get("human") is True:
                 aid = os.path.basename(src_adir)
+                open_wait = _open_escalation(rd, "needs_input",
+                                             f"awaits {who}'s review verdict on {task}")
+                if open_wait:
+                    return (f"{verb} {task}: a human review wait is already open: {open_wait} "
+                            "(nothing new written; the reviewer's verdict closes it)")
                 log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who, source="op")
                 escalate_file(rd, "needs_input",
                               f"attempt {aid} awaits {who}'s review verdict on {task}",
@@ -842,14 +927,36 @@ def _owner_evidence_lines(prog, run_name, rd, ct):
             f"- task {tid} [{t['state']}] seat={t['seat']}, {v_word}{det_part} -- "
             f"evidence: {_mix_line(mix)}")
     for h in skip_rows(rd)[:32]:
+        # the hold's reason is the manager's text: fenced as untrusted inside the
+        # engine's evidence block, as a claim's note is (the review's P2-2)
+        why_h = _sanitize_owner_text(str(h['reason'])).replace("\n", " ").replace("\t", " ")
         lines.append(
             f"- hold [{h['state']}] {h['task']} (by {h['actor']}, receipt={h['receipt']}): "
-            f"{_clean_ev_one_line(h['reason'])}")
+            f'<span-untrusted source="hold:{h["state"]}:{h["task"]}">{why_h}</span-untrusted>')
     if ev_claims:
         lines.append(
             f"- manager claims: {len(ev_claims)} unverified "
             "(claim only, never counted as check receipts or sealed labels)")
     return lines
+
+
+def _open_escalation(rd, kind, needle):
+    """The name of an open escalation of `kind` whose body names `needle`, or None:
+    one open question per kind and task (the review's P3-4)."""
+    esc_dir = os.path.join(rd, "escalations")
+    if not os.path.isdir(esc_dir):
+        return None
+    for n in sorted(os.listdir(esc_dir)):
+        p_esc = os.path.join(esc_dir, n)
+        if not n.endswith(".md") or os.path.islink(p_esc) or not os.path.isfile(p_esc):
+            continue
+        try:
+            body_esc = open(p_esc, encoding="utf-8", errors="replace").read(4096)
+        except OSError:
+            continue
+        if _escalation_kind(n, body_esc) == kind and needle in body_esc:
+            return n
+    return None
 
 
 def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="op"):
@@ -901,6 +1008,12 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
     ekind = kind if kind in RESERVED_OWNER_CLASSES else "owner_reserved"
     class_words = RESERVED_OWNER_CLASSES.get(
         kind, "owner-reserved question signed in charter.toml [reserved].extra")
+    # one open question per kind (the review's P3-4): the reserved class rides the
+    # body's own line, so a signed extra never collapses into another one
+    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")
+    if open_fn:
+        return (f"{verb} {kind}: an open question of this class already waits: {open_fn} "
+                "(nothing new written; the owner answers the open one)")
     try:
         ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)
         clean_ask = _sanitize_owner_text(ask)
@@ -1089,6 +1202,32 @@ def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
 # --- task states (computed, never stored) ----------------------------------------------
 
 
+def _verdict_escalation(rd, parent, task):
+    """The detail of the escalated state a red or changes verdict earns for `task`,
+    or None: the verdict must be the adapter reviewer's own turn (a rev- attempt) or
+    a human record that verifies against the current candidate. task_states and the
+    hold guard both read the verdict through this one function, so a hold masks
+    none of it (the review's P2-1)."""
+    import review as review_mod
+    hit = review_mod.latest(rd, task)
+    if not hit or hit[1].get("verdict") not in ("red", "changes"):
+        return None
+    is_rev = str(hit[1].get("attempt") or "").startswith("rev-")
+    cur_ok, cur_c = (spawn_mod.egit_ok(
+        parent, "rev-parse", "--verify",
+        f"refs/heads/candidate/{task}")
+        if not is_rev else (False, ""))
+    is_hum = (not is_rev
+              and hit[1].get("signed") is True
+              and cur_ok
+              and hit[1].get("candidate") == cur_c.strip()
+              and review_mod.verify_record(hit[1], rd) is None)
+    if not (is_rev or is_hum):
+        return None
+    return (f"the reviewer verdicted {hit[1]['verdict']}: "
+            f"{str(hit[1].get('note'))[:120]}")
+
+
 def task_states(prog, rd):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
     task rule), each with the state the ledger and the parent's refs compute."""
@@ -1170,24 +1309,10 @@ def task_states(prog, rd):
                                       f"{str(cdoc.get('summary') or '')[:120]}")
                     if not contract_red:
                         try:
-                            import review as _rm
-                            _h = _rm.latest(rd, tid)
-                            _is_rev = bool(_h and str(_h[1].get("attempt") or "").startswith("rev-"))
-                            _cur_ok, _cur_c = (spawn_mod.egit_ok(
-                                parent, "rev-parse", "--verify",
-                                f"refs/heads/candidate/{tid}")
-                                if _h and not _is_rev else (False, ""))
-                            _is_hum = (bool(_h) and not _is_rev
-                                       and _h[1].get("signed") is True
-                                       and _cur_ok
-                                       and _h[1].get("candidate") == _cur_c.strip()
-                                       and _rm.verify_record(_h[1], rd) is None)
-                            if _h and _h[1].get("verdict") in ("red", "changes") \
-                                    and (_is_rev or _is_hum):
+                            v_earned = _verdict_escalation(rd, parent, tid)
+                            if v_earned:
                                 st = "escalated"
-                                detail = (f"the reviewer verdicted "
-                                          f"{_h[1]['verdict']}: "
-                                          f"{str(_h[1].get('note'))[:120]}")
+                                detail = v_earned
                         except Exception:
                             pass
             elif ast in ("timed-out",):
@@ -1209,8 +1334,13 @@ def task_states(prog, rd):
         if held is not None:
             # the task's own hold (task.skip or task.defer, section 6): its state is its
             # own, the reason rides it, and nothing it holds is erased -- a passed task
-            # keeps passed (a skip of finished work erases nothing and changes no gate)
-            if st != "passed":
+            # keeps passed (a skip of finished work erases nothing and changes no gate),
+            # and a hold never masks the state a red or changes verdict earned (the
+            # review's P2-1: the verdict is the reviewer's, and it wins over the hold)
+            v_earned = _verdict_escalation(rd, parent, tid)
+            if v_earned:
+                rec_t["state"], rec_t["detail"] = "escalated", v_earned
+            elif st != "passed":
                 rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
                                                                  f"receipt {held['receipt']})")
             rec_t["hold"] = {"state": held["state"], "reason": held["reason"],
@@ -2587,8 +2717,11 @@ def _drive(prog, run_name, rd, tasks, adapters):
     # green promotes through the gate's own currency check, red/changes
     # escalates with the verdict's words (F4's law, the orphaned-review
     # edition -- a live run parked at reviewing with a CHANGES verdict and
-    # nothing to read it)
-    for t in [x for x in tasks if x["state"] == "reviewing"]:
+    # nothing to read it). A HELD task is read as any other (the review's
+    # P2-1): a hold never keeps a verdict from being consumed.
+    held_any = {t["task"] for t in tasks if t.get("hold") is not None}
+    for t in [x for x in tasks if x["state"] == "reviewing"
+              or (x["task"] in held_any and x["state"] not in ("passed",))]:
         hit = review_mod.latest(rd, t["task"])
         if not hit or not hit[1].get("verdict"):
             continue
@@ -2605,8 +2738,39 @@ def _drive(prog, run_name, rd, tasks, adapters):
         if not (is_adapter or is_human):
             continue
         v = hit[1]["verdict"]
+        if t["task"] in held_any and t["state"] != "reviewing" and v != "green":
+            # a held task whose red/changes verdict already wrote its escalation is
+            # consumed once, not once a tick: the state stays escalated behind the
+            # hold, so the event is the record that the verdict was read
+            if any(e.get("kind") == "escalate" and e.get("task") == t["task"]
+                   and e.get("detail") == f"the reviewer verdicted {v}"
+                   for e in read_events(rd)):
+                continue
+        w_aid = latest_attempt(rd, t["seat"], t["task"])
+        if v == "green":
+            # the engine promotes nothing its own checks have not certified (the
+            # review's P1-1): the worker attempt must hold the machine checks'
+            # record, whatever the verdict says. The task stays unpromoted and its
+            # detail names why; it is escalated so a retry can re-drive the checks.
+            cpath = os.path.join(rd, "attempts", w_aid, "contract.json") if w_aid else None
+            if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):
+                msg = (f"the engine did not promote {t['task']}: attempt {w_aid or '-'} holds no "
+                       "contract.json -- the machine checks have not run on it, whatever the "
+                       "verdict says; re-drive the checks, then review and promote again")
+                w_dir = os.path.join(rd, "attempts", w_aid) if w_aid else None
+                if w_dir and os.path.isdir(w_dir):
+                    try:
+                        with open(os.path.join(w_dir, "drive_failed"), "w",
+                                  encoding="utf-8") as f:
+                            f.write(msg[:200] + "\n")
+                    except OSError:
+                        pass
+                log_event(rd, "escalate", attempt=w_aid, task=t["task"], detail=msg[:200])
+                escalate_file(rd, "episode", msg[:300],
+                              f"inspect the attempt's machine checks for {t['task']}, then "
+                              f"run.py retry {run_name} {t['task']}")
+                continue
         try:
-            w_aid = latest_attempt(rd, t["seat"], t["task"])
             ev_aid = hit[1].get("attempt") or w_aid
             if v == "green":
                 r = spawn_mod._promote(parent, t["task"])
@@ -3883,11 +4047,16 @@ def cmd_report(prog, run_name, as_json):
             for ru in doc.get("rulings_unverified") or []:
                 print(f"  ruling not verified: {ru['ruling']}: {ru['why']}")
             for hv in doc.get("holds") or []:
-                print(f"  {hv['state']}: {hv['task']} -- {hv['reason']} "
+                # the manager's reason is untrusted text: fenced here as in the pack
+                why_hv = _sanitize_owner_text(str(hv['reason'])).replace("\n", " ").replace("\t", " ")
+                print(f"  {hv['state']}: {hv['task']} -- "
+                      f'<span-untrusted source="hold:{hv["state"]}:{hv["task"]}">{why_hv}</span-untrusted> '
                       f"({hv['actor']}, {hv['ts']}, receipt {hv['receipt']})")
             for cv in doc.get("evidence_claims") or []:
                 flat_n = " / ".join(ln.strip() for ln in cv["note"].splitlines() if ln.strip())
-                print(f"  claim (unverified, by {cv['by']}): {cv['task']} -- {flat_n[:200]} "
+                note_cv = _sanitize_owner_text(flat_n)[:200]
+                print(f"  claim (unverified, by {cv['by']}): {cv['task']} -- "
+                      f'<span-untrusted source="claim:{cv["by"]}:{cv["receipt"]}">{note_cv}</span-untrusted> '
                       f"({cv['ts']}, receipt {cv['receipt']})")
             for uv in doc.get("unlogged_verbs") or []:
                 print(f"  a verb ran unlogged: {uv.get('verb')} in {uv.get('attempt')}"
