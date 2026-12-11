@@ -1616,6 +1616,19 @@ NEUTERS = [
      '        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))',
      '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
      '        fd = os.open(src_f, os.O_RDONLY)'),
+    # M4 C2 gap 2: a spent budget has its own kind (RN-budget-spent-kind), is
+    # filed once per task and not once a tick (RN-budget-spent-dedupe), and the
+    # reservation names the class so the ladder can (RN-budget-spent-raise)
+    ("RN-budget-spent-kind", RN,
+     '            if isinstance(e, spawn_mod.BudgetSpent):',
+     '            if False:'),
+    ("RN-budget-spent-dedupe", RN,
+     '                if not _has_active_budget_spent(rd, task):',
+     '                if True:'),
+    ("RN-budget-spent-raise", SP,
+     '            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",\n'
+     '                              "usd", label, spent, budget)',
+     '            raise Refused(f"{label} budget of {budget} usd is exhausted")'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
