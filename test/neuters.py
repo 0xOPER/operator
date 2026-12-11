@@ -1668,14 +1668,8 @@ NEUTERS = [
     # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
     # so the breaker's page lands (RN-stuck-nonclean)
     ("RN-stuck-pause", RN,
-     '    if (not page_pending and stuck\n'
-     '            and not _has_active_unresolvable(rd)\n'
-     '            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")\n'
-     '                    for t in tasks)',
-     '    if False:\n'
-     '            and not _has_active_unresolvable(rd)\n'
-     '            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")\n'
-     '                    for t in tasks)'),
+     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]',
+     '    stuck = []'),
     ("RN-stuck-nonclean", RN,
      '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
      '                                                 for t in tasks)):',
