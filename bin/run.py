@@ -1067,6 +1067,67 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
     return f"{verb} {kind}: created protected escalation {fname} for the owner"
 
 
+DOOR_NOT_UP = ("the seat's environment door is not up or is not the engine's: "
+               "it starts with the turn")
+
+
+def _env_door_sock(attempt_dir):
+    """The socket the attempt's environment door record names: `(sock, None)`;
+    `(None, None)` when the record is absent, the one shape the box's door is
+    for; `(None, DOOR_NOT_UP)` when a record exists and is not the engine's own.
+    The engine's own is exactly what environment.Door.start writes: one line and
+    its newline naming an existing socket file `s.sock` in an `op-envd-*` room
+    that is a direct child of one of the engine's room roots (room_roots). The
+    read is O_NOFOLLOW and at most 4096 bytes (the door's review, P3-4); a record
+    that is a link, blank, long, several lines, a non-socket, aimed outside the
+    rooms or naming a socket that is gone refuses, and no door opens (decision
+    E1: the record of a run that ran is never a second, uncharged door)."""
+    import environment as env_mod
+    rec = os.path.join(attempt_dir, "envd", "sock")
+    try:
+        st = os.lstat(rec)
+    except FileNotFoundError:
+        return None, None             # absent: the box's door is for this alone
+    except OSError:
+        return None, DOOR_NOT_UP      # there or not, it can't be read
+    if not stat.S_ISREG(st.st_mode):
+        return None, DOOR_NOT_UP      # a link, a directory, a fifo: not the record
+    try:
+        fd = os.open(rec, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(4097)
+    except OSError:
+        return None, DOOR_NOT_UP
+    if len(data) > 4096:
+        return None, DOOR_NOT_UP      # the room path is under 108 bytes: this is no record
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, DOOR_NOT_UP
+    if not text.endswith("\n"):
+        return None, DOOR_NOT_UP      # Door.start writes the line and its newline
+    sock = text[:-1]
+    if not sock or any(ord(c) < 32 for c in sock):
+        return None, DOOR_NOT_UP      # blank, several lines, or no path a socket has
+    room = os.path.dirname(sock)
+    if not os.path.isabs(sock) or os.path.basename(sock) != "s.sock" \
+            or not os.path.basename(room).startswith("op-envd-"):
+        return None, DOOR_NOT_UP      # not the shape Door.start writes
+    roots = set()
+    for r in env_mod.room_roots():
+        roots.add(os.path.normpath(r))
+        roots.add(os.path.realpath(r))
+    parent = os.path.dirname(room)
+    if os.path.normpath(parent) not in roots and os.path.realpath(parent) not in roots:
+        return None, DOOR_NOT_UP      # elsewhere: not the engine's own room
+    try:
+        if not stat.S_ISDIR(os.lstat(room).st_mode) or not stat.S_ISSOCK(os.lstat(sock).st_mode):
+            return None, DOOR_NOT_UP  # a link is no room, a non-socket is no socket
+    except OSError:
+        return None, DOOR_NOT_UP      # the socket named is gone
+    return sock, None
+
+
 def _talk_env_door(sock_path, req):
     """Send one request to the attempt's live environment door socket
     (bin/environment.py:Door), returning the decoded JSON dict, or None when
@@ -1147,15 +1208,22 @@ def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
     except spawn_mod.Void as e:
         return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
     ans = None
-    sock_rec = os.path.join(attempt_dir, "envd", "sock")
-    if env_name in grants and os.path.isfile(sock_rec) and not os.path.islink(sock_rec):
-        try:
-            sock_p = open(sock_rec, encoding="utf-8").read().strip()
-        except OSError:
-            sock_p = ""
-        if sock_p and os.path.exists(sock_p):
-            ans = _talk_env_door(sock_p, {"env": env_name, "argv": cmd})
+    if env_name not in grants:
+        # the grant is the first law, the record's door the second: an ungranted
+        # environment never reaches a socket, the engine's or any other's
+        return _op_refusal(
+            "E_GRANT",
+            f"REFUSED {verb}: environment {env_name!r} isn't granted to this seat. "
+            f"granted here: {', '.join(sorted(set(grants))) or 'none'}; a grant is the "
+            "seat's env in team.toml, which the owner signs")
+    sock_p, door_law = _env_door_sock(attempt_dir)
+    if door_law is not None:
+        return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {door_law}")
+    if sock_p:
+        ans = _talk_env_door(sock_p, {"env": env_name, "argv": cmd})
     if ans is None:
+        if sock_p:  # the record stands and its door didn't answer: no second door
+            return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {DOOR_NOT_UP}")
         mins = (seat_doc.get("budget") or {}).get("env_minutes")
         budget = (float(mins) * 60
                   if isinstance(mins, (int, float)) and not isinstance(mins, bool) else None)

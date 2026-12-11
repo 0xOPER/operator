@@ -187,9 +187,9 @@ class Arg:
 
     def _check_compound(self, value):
         if self.kind == "argv":
-            if not isinstance(value, list) or not (1 <= len(value) <= 256) \
+            if not isinstance(value, list) or not (1 <= len(value) <= 64) \
                     or not all(isinstance(x, str) and env_mod._intext(x) and env_mod._utf8_ok(x) for x in value):
-                return "must be a non-empty list of up to 256 command strings with no control characters"
+                return "must be a non-empty list of up to 64 command strings with no control characters"
             return None
         if self.kind == "plan":
             if not isinstance(value, list) or not (1 <= len(value) <= 256) \
@@ -1960,10 +1960,10 @@ def selftest():
               "B nothing of the boundary's refusals reached a verb")
         # B2 compound argument shapes (argv, plan, row), text control/format classes, advisory tag, and reply row check
         a_argv, a_plan, a_row = Arg("argv"), Arg("plan"), Arg("row")
-        check(a_argv.check(["sh", "-c", "true"]) is None
+        check(a_argv.check(["sh", "-c", "true"]) is None and a_argv.check(["x"] * 64) is None
               and a_argv.check([]) is not None and a_argv.check("sh") is not None
-              and a_argv.check(["a\nb"]) is not None and a_argv.check(["x"] * 257) is not None,
-              "B2 Arg('argv') accepts bounded command string lists and refuses empty, non-list, control or >256")
+              and a_argv.check(["a\nb"]) is not None and a_argv.check(["x"] * 65) is not None,
+              "B2 Arg('argv') accepts bounded command string lists and refuses empty, non-list, control or >64")
         check(a_plan.check([{"id": "t1", "cmd": "true"}]) is None
               and a_plan.check([]) is not None and a_plan.check(["not-a-dict"]) is not None
               and a_plan.check([{"id": "t1\u202e"}]) is not None and a_plan.check([{"id": "x"}] * 257) is not None,
@@ -3668,6 +3668,130 @@ def selftest():
                   and len(ev_ok) == 1 and ev_ok[0]["receipt"] == erec_id and ev_ok[0]["attempt"] == "op-turn7",
                   f"C10 granted seat runs through environment.Door with engine env:tests receipt: {ans_c10_ok}")
 
+            # the record law (decision E1; the review's P0-1/P1-1): a record that exists must
+            # be the engine's own -- one line naming an existing socket s.sock in an op-envd-*
+            # room under the engine's room roots -- else E_VOID and no door opens; an absent
+            # record alone reaches the box's door, and the engine's own record runs live
+            rec10 = os.path.join(op7, "envd", "sock")
+            rooms10 = []
+
+            def _c10_room():
+                room = tempfile.mkdtemp(prefix="op-envd-", dir=env_mod.short_dir())
+                rooms10.append(room)
+                return room
+
+            def _c10_rec_text(text):
+                with open(rec10, "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            def _c10_rec_unlink():
+                if os.path.lexists(rec10):
+                    os.unlink(rec10)
+
+            req10_rec = {"verb": "env.run", "env": "tests",
+                         "argv": ["/bin/sh", "-c", "echo should-not-run"]}
+            n_er10 = len(_c10_env_rows())
+
+            def _c10_refuse(label):
+                _c10_clear_fake()
+                d10_rec = Door(op7)
+                ans10 = _ask(d10_rec, req10_rec)
+                check(ans10.get("ok") is False and ans10.get("code") == "E_VOID"
+                      and ans10.get("rc") == 2 and ans10.get("logged") is True
+                      and run_mod.DOOR_NOT_UP in str(ans10.get("result"))
+                      and d10_rec._env_door_box[0] is None and _c10_fake_runs() == []
+                      and len(_c10_env_rows()) == n_er10,
+                      f"C10 env.run refuses a record that is {label} as E_VOID and opens no "
+                      f"door: {_brief(ans10)}")
+
+            try:
+                for lbl10_r, shape10 in (
+                        ("a link", "link"),
+                        ("blank", "blank"),
+                        ("longer than 4096 bytes", "long"),
+                        ("several lines", "lines"),
+                        ("a non-socket", "nonsocket"),
+                        ("aimed outside the rooms", "outside"),
+                        ("naming a socket that is gone", "gone")):
+                    _c10_rec_unlink()
+                    if shape10 == "link":
+                        target = os.path.join(op7, "envd", "work", "target.txt")
+                        with open(target, "w", encoding="utf-8") as f:
+                            f.write("x\n")
+                        os.symlink(target, rec10)
+                    elif shape10 == "blank":
+                        _c10_rec_text("")
+                    elif shape10 == "long":
+                        _c10_rec_text("a" * 4097)
+                    elif shape10 == "lines":
+                        _c10_rec_text("/tmp/x\n/tmp/y\n")
+                    elif shape10 == "nonsocket":
+                        room = _c10_room()
+                        with open(os.path.join(room, "s.sock"), "w", encoding="utf-8") as f:
+                            f.write("not a socket\n")
+                        _c10_rec_text(os.path.join(room, "s.sock") + "\n")
+                    elif shape10 == "outside":
+                        out = os.path.join(op7, "outside", "op-envd-evil")
+                        os.makedirs(out, exist_ok=True)
+                        s10 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        try:
+                            s10.bind(os.path.join(out, "s.sock"))
+                        finally:
+                            s10.close()
+                        _c10_rec_text(os.path.join(out, "s.sock") + "\n")
+                    elif shape10 == "gone":
+                        room = _c10_room()
+                        s10 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        try:
+                            s10.bind(os.path.join(room, "s.sock"))
+                        finally:
+                            s10.close()
+                        os.unlink(os.path.join(room, "s.sock"))
+                        _c10_rec_text(os.path.join(room, "s.sock") + "\n")
+                    _c10_refuse(lbl10_r)
+
+                # an absent record is the one shape the box's door is for
+                _c10_rec_unlink()
+                _c10_clear_fake()
+                d10_abs = Door(op7)
+                ans10_abs = _ask(d10_abs, req10_rec)
+                check(ran(ans10_abs, "should-not-run") and d10_abs._env_door_box[0] is not None
+                      and len(_c10_fake_runs()) == 1 and _c10_env_rows()[-1]["_label"] == "env:tests",
+                      f"C10 an absent record still opens the box's door: {_brief(ans10_abs)}")
+
+                # the grant is the first law, the record's door the second: an ungranted
+                # environment refuses E_GRANT before the record is judged (never talked to)
+                _c10_clear_fake()
+                _c10_rec_text(os.path.join(op7, "envd", "plain-file") + "\n")
+                d10_ord = Door(op7)
+                ans10_ord = _ask(d10_ord, {"verb": "env.run", "env": "other",
+                                           "argv": ["/bin/sh", "-c", "true"]})
+                check(refused(ans10_ord, "E_GRANT") and d10_ord._env_door_box[0] is None
+                      and _c10_fake_runs() == [],
+                      f"C10 the grant is the first law: an ungranted env refuses E_GRANT before "
+                      f"the record is judged: {_brief(ans10_ord)}")
+
+                # the engine's own record, as Door.start writes it, runs through its live door
+                _c10_rec_unlink()
+                ed10 = env_mod.Door(op7, prog_c10_ok, ["tests"]).start()
+                try:
+                    _c10_clear_fake()
+                    d10_live = Door(op7)
+                    ans10_live = _ask(d10_live, {"verb": "env.run", "env": "tests",
+                                                 "argv": ["/bin/sh", "-c", "echo live-record"]})
+                    check(ran(ans10_live, "live-record") and d10_live._env_door_box[0] is None
+                          and len(_c10_fake_runs()) == 1
+                          and _c10_env_rows()[-1]["_label"] == "env:tests",
+                          f"C10 the engine's own record runs through its live door: "
+                          f"{_brief(ans10_live)}")
+                finally:
+                    ed10.close()
+            finally:
+                _c10_rec_unlink()
+                shutil.rmtree(os.path.join(op7, "outside"), ignore_errors=True)
+                for room in rooms10:
+                    shutil.rmtree(room, ignore_errors=True)
+
             # undeclared environment in charter.toml (even if team.toml names it), ungranted second
             # declared environment, unsigned program, and post-signature tampered charter -> E_GRANT
             team_c10_und = TEAM.replace(
@@ -3772,7 +3896,7 @@ def selftest():
                     ({"verb": "env.run", "env": "tests", "argv": ["bad\nline"]},
                      "E_ARG", "no control characters"),
                     ({"verb": "env.run", "env": "tests", "argv": ["x"] * 65},
-                     "E_ARG", "at most 64 arguments")):
+                     "E_ARG", "up to 64 command strings")):
                 ans_10r = _ask(Door(_op_attempt(rd_c10_ok)), req_10r)
                 check(refused(ans_10r, code_10r) and ndl_10r in ans_10r["result"] and _c10_fake_runs() == [],
                       f"C10 env.run refuses {ndl_10r} as {code_10r}: {_brief(ans_10r)}")
