@@ -273,8 +273,11 @@ class Verb:
             if bad:
                 return None, f"{k} {bad}"
             val = req[k]
-            if self.args[k].kind == "num" and isinstance(val, str):
-                val = float(val) if "." in val else int(val)
+            if self.args[k].kind == "num" and isinstance(val, str) and "." not in val:
+                # the client sends key=value words as strings: an integer word is an
+                # int, and a decimal word stays its own text so the verb compares it
+                # exactly (the review's P3-2: no float rounding past a ceiling)
+                val = int(val)
             act[k] = val
         for k, a in self.args.items():
             if k not in act and not a.optional:
@@ -2955,7 +2958,8 @@ def selftest():
         rd_c6 = _fixture_run(prog, "c6-rebudget")
         d_c6 = Door(_op_attempt(rd_c6))
         ans = _ask(d_c6, {"verb": "rebudget", "seat": OP_SEAT, "usd": "4.5"})
-        check(ran(ans, f"rebudget {OP_SEAT}: 4.5 of 6.0 usd allocated")
+        check(ran(ans, f"rebudget {OP_SEAT}: 4.5 of 6.0 usd recorded, inside the ceiling")
+              and "(the purse that enforces an allocation is the next stage's)" in ans["result"]
               and any(e["kind"] == "rebudget" and e.get("seat") == OP_SEAT for e in events(rd_c6)),
               f"C6 rebudget inside the ceiling lands and is an event: {_brief(ans)}")
         for req, needle in (({"verb": "rebudget", "seat": OP_SEAT, "usd": "6.5"},
@@ -2972,6 +2976,28 @@ def selftest():
         ans = _ask(d_c6, {"verb": "rebudget", "seat": "ghost", "usd": "1"})
         check(refused(ans, "E_ARG") and "isn't on the team" in ans["result"],
               f"C6 rebudget of a seat not on the team is E_ARG: {_brief(ans)}")
+        # R8 the comparison is exact: 1000000000.000000001 rounds to 1000000000.0 as a
+        # float and would pass a float ceiling of 1000000000; as Decimal it refuses.
+        team_r8 = TEAM.replace("usd = 6.0", "usd = 1000000000")
+        prog_r8 = spawn_mod._program(home, "ctrlr8", team_body=team_r8, contract_body=CONTRACT)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(prog_r8, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(prog_r8, "charter.toml"), "w") as f:
+            f.write(CHARTER)
+        rd_r8 = _fixture_run(prog_r8, "c8-rebudget")
+        d_r8 = Door(_op_attempt(rd_r8))
+        ans_r8 = _ask(d_r8, {"verb": "rebudget", "seat": OP_SEAT,
+                             "usd": "1000000000.000000001"})
+        ans_r8e = _ask(d_r8, {"verb": "rebudget", "seat": OP_SEAT, "usd": "999999999.999999999"})
+        ans_r8c = _ask(d_r8, {"verb": "rebudget", "seat": OP_SEAT, "usd": "1000000000"})
+        ev_r8 = [e for e in events(rd_r8) if e.get("kind") == "rebudget"]
+        check(refused(ans_r8, "E_CEILING") and "above seat" in ans_r8["result"]
+              and ran(ans_r8e, "recorded, inside the ceiling")
+              and ran(ans_r8c, "recorded, inside the ceiling")
+              and [e.get("usd") for e in ev_r8] == ["999999999.999999999", "1000000000"],
+              f"R8 rebudget compares exactly (no float rounding past the ceiling) and says "
+              f"recorded, inside the ceiling: {_brief(ans_r8)} / {_brief(ans_r8e)} / {_brief(ans_r8c)}")
         for bad_usd in ("6.5e1", "-1", "lots", "1.2.3"):
             ans = _ask(Door(_op_attempt(rd_c6)), {"verb": "rebudget", "seat": OP_SEAT, "usd": bad_usd})
             check(refused(ans, "E_ARG") and "must be a number" in ans["result"],

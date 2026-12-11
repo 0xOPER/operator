@@ -571,10 +571,16 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
     """`rebudget` (ruling 9): move allocation between seats and tasks inside the
     ceilings. Until the purse (C2) the ceilings are team.toml's: a seat's allocation
     cannot go above the ceiling the seat's own budget holds in team.toml, and an
-    allocation above it refuses with E_CEILING naming the ceiling. No ceiling the
-    verb needs exists yet -> E_CEILING naming it; no number is invented."""
+    allocation above it refuses with E_CEILING naming the ceiling. The comparison is
+    exact (decimal.Decimal from the argument's own text where the door passed text:
+    no float rounding lets a value above the ceiling compare at or below it -- the
+    review's P3-2). The answer says what happened: recorded, inside the ceiling; the
+    purse that enforces an allocation is the next stage's, and nothing enforces it
+    yet. No ceiling the verb needs exists -> E_CEILING naming it; no number is
+    invented."""
     if verb != "rebudget":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    import decimal
     try:
         team_doc, seats, _ = spawn_mod.load_team(prog)
     except (spawn_mod.Refused, spawn_mod.Void) as e:
@@ -589,12 +595,23 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
             "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml's "
                          "budget; C2's purse is the ceiling once it exists, and this verb "
                          "invents no number")
-    if usd > ceiling:
+    # exact: a decimal word (the door passes it as its own text) is compared as
+    # Decimal; a float ceiling is its own shortest repr (what team.toml holds),
+    # never a rounded binary guess
+    try:
+        ask_d = decimal.Decimal(str(usd)) if isinstance(usd, str) else decimal.Decimal(repr(usd))
+        ceil_d = (decimal.Decimal(repr(ceiling)) if isinstance(ceiling, (int, float))
+                  else decimal.Decimal(str(ceiling)))
+    except (decimal.InvalidOperation, ValueError, TypeError):
+        return _op_refusal(
+            "E_ARG", f"REFUSED {verb}: usd {usd!r} is no number this verb can compare exactly")
+    if ask_d > ceil_d:
         return _op_refusal(
             "E_CEILING", f"REFUSED {verb}: {usd} usd is above seat {seat!r}'s ceiling of "
                          f"{ceiling} usd in team.toml; a raise is the owner's (no verb raises a ceiling)")
-    log_event(rd, "rebudget", seat=seat, usd=usd, ceiling=ceiling)
-    return f"{verb} {seat}: {usd} of {ceiling} usd allocated (inside the signed ceiling)"
+    log_event(rd, "rebudget", seat=seat, usd=str(usd), ceiling=ceiling)
+    return (f"{verb} {seat}: {usd} of {ceiling} usd recorded, inside the ceiling "
+            "(the purse that enforces an allocation is the next stage's)")
 
 
 CLAIM_FILE = "evidence-claims.jsonl"    # <run>/evidence-claims.jsonl: manager-attached claims,

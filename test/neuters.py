@@ -5710,7 +5710,7 @@ NEUTERS += [
      '        return run_mod._op_refusal(\n'
      '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")', CDS),
     ("CD-rebudget-raise", RN,
-     '    if usd > ceiling:',
+     '    if ask_d > ceil_d:',
      '    if False:', CDS),
     ("CD-rebudget-noceiling", RN,
      '    if ceiling is None:\n'
@@ -5936,4 +5936,11 @@ NEUTERS += [
      '                open_wait = _open_escalation(rd, "needs_input",\n'
      '                                             f"awaits {who}\'s review verdict on {task}")\n'
      '                if False:', CDS),
+]
+
+# R8 (P3-2): rebudget compares exactly and says what it does (M4 C1b).
+NEUTERS += [
+    ("CD-rebudget-exact", CD,
+     '            if self.args[k].kind == "num" and isinstance(val, str) and "." not in val:',
+     '            if self.args[k].kind == "num" and isinstance(val, str):', CDS),
 ]
