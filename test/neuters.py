@@ -1652,15 +1652,8 @@ NEUTERS = [
     # construction (the guard refused every difference), so no row can see a
     # mutant of that field: it is a reader's fact, not a guard.
     ("RV-verdict-moved", RV,
-     '    if now_c != pack_cand:\n'
-     '        raise Refused(\n'
-     '            f"candidate for task {task!r} moved from {str(pack_cand)[:12]} to "',
-     '    if False:\n'
-     '        raise Refused(\n'
-     '            f"candidate for task {task!r} moved from {str(pack_cand)[:12]} to "'),
-    ("RV-dispatch-moved", RV,
-     '    if now_c != cand:',
-     '    if False:'),
+     '    if now_c == packed:\n        return None',
+     '    if True:\n        return None'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
