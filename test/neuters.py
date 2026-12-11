@@ -5757,7 +5757,7 @@ NEUTERS = [
      '        if False:'),
     ("CD-arg-argv", CD,
      '        if self.kind == "argv":\n'
-     '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\\n'
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 64) \\\n'
      '                    or not all(isinstance(x, str) and env_mod._intext(x) and env_mod._utf8_ok(x) for x in value):',
      '        if self.kind == "argv":\n'
      '            if False:'),
