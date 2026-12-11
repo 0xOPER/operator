@@ -5134,6 +5134,94 @@ def selftest():
         check("SECOND-RETIRED-TAIL" in b7 and "FIRST-RETIRED-TAIL" not in b7,
               "OP7b compose_brief after cmd_retry picks ledger-latest retired attempt over reversed mtimes")
 
+        # OP8 the owner's resolve (M4 C2, gap 1): a protected escalation is retired
+        # by the owner's verb and by nothing else. The door refuses one and leaves
+        # it live; the owner's resolve archives it into resolved/ and never deletes
+        # it; an unknown kind, a traversal and a link fail closed; and the approvals
+        # screen names the owner's verb on a protected file alone.
+        _or_run = "op-resolve"
+        _or_rd = run_dir_of(_or_run)
+        _or_esc = os.path.join(_or_rd, "escalations")
+        os.makedirs(_or_esc, exist_ok=True)
+        open(os.path.join(_or_rd, "ledger.tsv"), "w", encoding="utf-8").close()
+        _save_run(_or_rd, {"state": "paused", "autonomy": "unattended",
+                           "program": prog, "run": _or_run, "started_at": time.time()})
+        _or_halt = "20260101T000010Z-halt.md"
+        _or_ep = "20260101T000011Z-episode.md"
+        _or_un = "manual-hold.md"
+        for _or_fn, _or_body in ((_or_halt, "# escalation: halt\n\nno progress\n"),
+                                 (_or_ep, "# escalation: episode\n\ntransient\n"),
+                                 (_or_un, "# a hold\n\nwait\n")):
+            with open(os.path.join(_or_esc, _or_fn), "w", encoding="utf-8") as f:
+                f.write(_or_body)
+
+        def _or_live():
+            return sorted(n for n in os.listdir(_or_esc) if n.endswith(".md"))
+
+        _or_before = _or_live()
+        _or_door = _execute_operator_action(
+            _or_rd, _or_run, {"verb": "resolve", "file": _or_halt}, prog)
+        check("protected escalation kind" in _or_door and _or_live() == _or_before
+              and not os.path.isdir(os.path.join(_or_esc, "resolved")),
+              f"OP8 the door retires no protected escalation: {_or_door} | {_or_live()}")
+        import io as _io8
+        import contextlib as _cl8
+        _or_buf = _io8.StringIO()
+        with _cl8.redirect_stdout(_or_buf):
+            cmd_approvals(True)
+        _or_wait = next((r["waiting"] for r in json.loads(_or_buf.getvalue())
+                         if r.get("run") == _or_run), [])
+        _or_fix = {w.get("file"): w.get("fix", "") for w in _or_wait if w.get("file")}
+        check(f"run.py resolve {_or_run} {_or_halt}" in _or_fix.get(_or_halt, "")
+              and "run.py resolve" not in _or_fix.get(_or_ep, "")
+              and _or_fix.get(_or_un) is not None
+              and "run.py resolve" not in _or_fix.get(_or_un, ""),
+              f"OP8 approvals names the owner's verb on a protected file alone: {_or_fix}")
+        _or_doc = cmd_resolve(_or_run, _or_halt, True)
+        _or_res = os.path.join(_or_esc, "resolved")
+        check(_or_doc["kind"] == "halt" and _or_doc["file"] == _or_halt
+              and os.path.isfile(os.path.join(_or_res, _or_halt))
+              and _or_live() == sorted([_or_ep, _or_un]),
+              f"OP8 the owner's resolve archives a protected file and keeps the rest live: {_or_doc}")
+        _or_ev = [e for e in read_events(_or_rd) if e.get("kind") == "owner-resolve"]
+        check(len(_or_ev) == 1 and _or_ev[0].get("file") == _or_halt
+              and _or_ev[0].get("esc_kind") == "halt" and _or_ev[0].get("run") == _or_run,
+              f"OP8 the act is logged with its kind: {_or_ev}")
+        for _or_bad, _or_rc in ((_or_un, 1), ("../" + _or_ep, 2)):
+            try:
+                cmd_resolve(_or_run, _or_bad, True)
+                check(False, f"OP8 the owner's resolve refuses {_or_bad!r}")
+            except SystemExit as e:
+                check(e.code == _or_rc, f"OP8 {_or_bad!r} refuses rc={_or_rc}: rc={e.code}")
+        check(_or_live() == sorted([_or_ep, _or_un]),
+              f"OP8 an unknown kind and a traversal leave every file live: {_or_live()}")
+        _or_out = os.path.join(base, "owner-link-target.md")
+        with open(_or_out, "w", encoding="utf-8") as f:
+            f.write("# escalation: halt\n\noutside\n")
+        _or_link = "20260101T000012Z-halt.md"
+        os.symlink(_or_out, os.path.join(_or_esc, _or_link))
+        try:
+            cmd_resolve(_or_run, _or_link, True)
+            check(False, "OP8 a link is no escalation")
+        except SystemExit as e:
+            check(e.code == 1, f"OP8 a link refuses: rc={e.code}")
+        check(os.path.islink(os.path.join(_or_esc, _or_link)) and os.path.isfile(_or_out),
+              "OP8 the refused link and its target stay")
+        os.unlink(os.path.join(_or_esc, _or_link))
+        _or_cli = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "resolve", _or_run, _or_ep],
+            capture_output=True, text=True, env=dict(os.environ))
+        check(_or_cli.returncode == 0 and "resolved" in _or_cli.stdout
+              and os.path.isfile(os.path.join(_or_res, _or_ep))
+              and _or_ep not in _or_live(),
+              f"OP8 the CLI verb reaches the owner's resolve: rc={_or_cli.returncode} "
+              f"{_or_cli.stderr[:120]}")
+        _or_cli2 = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "resolve", _or_run, "../x.md"],
+            capture_output=True, text=True, env=dict(os.environ))
+        check(_or_cli2.returncode == 2 and "no escalation" in _or_cli2.stderr,
+              f"OP8 the CLI verb refuses a traversal: rc={_or_cli2.returncode}")
+
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1
     finally:
