@@ -820,7 +820,22 @@ def _ctl_task_defer(rd, run_name, act, prog):
 
 def _task_hold(rd, run_name, prog, verb, act):
     """The engine's own task_hold (run.py, one law for the digest, the states and the
-    pack), then the digest's row carrying this request's call-log receipt."""
+    pack), then the digest's row carrying this request's call-log receipt. The run's
+    lock is held around validate, the call-log row and the digest row, as every
+    state-changing verb does (the review's P2-4): a hold and a tick never interleave."""
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
+        try:
+            return _task_hold_locked(rd, run_name, prog, verb, act)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _task_hold_locked(rd, run_name, prog, verb, act):
     res = run_mod.task_hold(rd, run_name, verb, act["task"], act["reason"], prog)
     if not (isinstance(res, str) and res.startswith(verb + " ")):
         return res    # a refusal: the engine's words, its code
@@ -830,7 +845,7 @@ def _task_hold(rd, run_name, prog, verb, act):
             "E_UNLOGGED", f"REFUSED {verb}: the call log refused the row; the task is not held")
     try:
         run_mod.note_skip(rd, verb, act["task"], act["reason"], receipt)
-    except OSError as e:
+    except (run_mod.Void, OSError) as e:
         return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID skips.tsv can't be written ({e})")
     state = "skipped" if verb == "task.skip" else "deferred"
     return f"{verb} {act['task']}: {state} (reason recorded, receipt {receipt})"
@@ -4187,6 +4202,41 @@ def selftest():
               f"R3 a green verdict on an attempt with no machine checks is never promoted and "
               f"the task names why: uncertified={st_r3_no['tfree']} certified={st_r3_ye['tfree']} "
               f"run={run_r3_no.get('state')}")
+
+        # R4 the hold runs under the run's lock, and the digest file obeys note_claim's
+        # file law: (a) a held run lock refuses the hold with E_ENGINE and writes nothing;
+        # (b) a skips.tsv symlink refuses the hold with E_VOID and the link's target
+        # keeps its bytes. The twin run has no lock and no link, and lands.
+        rd_r4_lk = _fixture_run(prog_sk, "r4-locked")
+        with open(os.path.join(rd_r4_lk, ".lock"), "a", encoding="utf-8") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                ans_r4 = _ask(Door(_op_attempt(rd_r4_lk)),
+                              {"verb": "task.skip", "task": "tfree", "reason": "closing it"})
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+        check(refused(ans_r4, "E_ENGINE") and "holds this run's lock" in ans_r4["result"]
+              and run_mod.skip_rows(rd_r4_lk) == [],
+              f"R4 a hold under a held run lock is E_ENGINE and writes nothing: {_brief(ans_r4)}")
+        rd_r4_ln = _fixture_run(prog_sk, "r4-link")
+        victim_r4 = os.path.join(base, "r4-victim.tsv")
+        with open(victim_r4, "w", encoding="utf-8") as f:
+            f.write("")
+        os.symlink(victim_r4, os.path.join(rd_r4_ln, run_mod.SKIP_FILE))
+        ans_r4 = _ask(Door(_op_attempt(rd_r4_ln)),
+                      {"verb": "task.skip", "task": "tfree", "reason": "closing it"})
+        check(ans_r4.get("ok") is False and ans_r4.get("code") == "E_VOID"
+              and ans_r4.get("rc") == 2 and run_mod.SKIP_FILE in ans_r4["result"]
+              and open(victim_r4, encoding="utf-8").read() == "",
+              f"R4 a skips.tsv symlink refuses the hold and the target keeps its bytes: {_brief(ans_r4)}")
+        rd_r4_ok = _fixture_run(prog_sk, "r4-plain")
+        ans_r4 = _ask(Door(_op_attempt(rd_r4_ok)),
+                      {"verb": "task.skip", "task": "tfree", "reason": "closing it"})
+        sk_r4 = run_mod.skip_rows(rd_r4_ok)
+        check(ran(ans_r4, "task.skip tfree: skipped") and len(sk_r4) == 1
+              and sk_r4[0]["task"] == "tfree"
+              and oct(os.stat(os.path.join(rd_r4_ok, run_mod.SKIP_FILE)).st_mode & 0o777) == "0o600",
+              f"R4 the same hold lands without a lock or a link and its file is 0o600: {_brief(ans_r4)}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)

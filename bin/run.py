@@ -432,13 +432,17 @@ def closed_for_done(tasks):
 
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
-    call-log row, so it carries that row's receipt."""
+    call-log row, so it carries that row's receipt. The file law is note_claim's: a
+    symlink refuses, the write never follows a link, and the file is 0o600."""
     if verb not in SKIP_VERBS:
         raise Void(f"{verb!r} is no hold verb")
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     state = "skipped" if verb == "task.skip" else "deferred"
     p = os.path.join(rd, SKIP_FILE)
-    with open(p, "a", encoding="utf-8") as f:
+    if os.path.islink(p):
+        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\t".join([state, task, reason[:500], actor, ts,
                            receipt or "-"]) + "\n")
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,

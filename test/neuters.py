@@ -5870,3 +5870,26 @@ NEUTERS += [
      '            if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):',
      '            if False:', CDS),
 ]
+
+# R4 (P2-4, P3-1): the hold runs under the run's lock, and the digest file obeys
+# note_claim's symlink law (M4 C1b).
+NEUTERS += [
+    ("CD-hold-lock", CD,
+     '            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+     '        except BlockingIOError:\n'
+     '            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        try:\n'
+     '            return _task_hold_locked(rd, run_name, prog, verb, act)',
+     '            pass\n'
+     '        except BlockingIOError:\n'
+     '            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        try:\n'
+     '            return _task_hold_locked(rd, run_name, prog, verb, act)', CDS),
+    ("CD-hold-symlink", RN,
+     '    if os.path.islink(p):\n'
+     '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
+     '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)',
+     '    if False:\n'
+     '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
+     '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)', CDS),
+]
