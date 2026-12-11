@@ -5792,6 +5792,14 @@ NEUTERS = [
      '                if e.get("kind") == "ctl" and e.get("ok") is True and e.get("logged") is False]',
      '                if False]',
      CDS),
+    ("CD-report-plan", RN,
+     '            if _ct_mod.has_plan(rd):\n'
+     '                ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))\n'
+     '            else:\n'
+     '                ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))',
+     '            ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))\n'
+     '            if _ct_mod.has_plan(rd):\n'
+     '                ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))'),
     ("CD-client-timeout", CDC,
      '        if sent:\n            return None, "timeout"',
      '        if False:\n            return None, "timeout"',

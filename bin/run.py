@@ -4651,10 +4651,15 @@ def cmd_report(prog, run_name, as_json):
             import team as _tm_mod
             import review as _rv_mod
             _, seats, _ = spawn_mod.load_team(prog)
-            # with the pin's record of the derived rows' hollow twins (see cmd_next)
-            ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
+            # with the pin's record of the derived rows' hollow twins (see cmd_next).
+            # A run whose first rows the owner's `start --goal` seeded holds none in
+            # the signed contract.toml (its v0001 is the run's plan): the plan is the
+            # contract the digest reads -- loaded unconditionally, the signed empty
+            # table refused the digest of every goal-started run
             if _ct_mod.has_plan(rd):
                 ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))
+            else:
+                ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
             # the evidence mix (docs/charter.md section 8): the label each row's
@@ -7349,6 +7354,18 @@ def selftest():
               and [t["task"] for t in task_states(_gt, _gtrd)] == ["goal"],
               f"C3 start --goal seeds the owner's one must row (v1) and nothing else: "
               f"rc={_code_g} err={_err_g[:120]} rows={list(_ct_g1['by_id'])}")
+        # the digest of a goal-started run reads the run's plan: the signed
+        # contract.toml holds no rows by design, and loading it first refused
+        # the digest of every run the owner started with --goal
+        _gjbuf_g = io.StringIO()
+        with contextlib.redirect_stdout(_gjbuf_g):
+            _grc_g = cmd_report(_gt, "rgoal", True)
+        _grep_g = json.loads(_gjbuf_g.getvalue())
+        check((_grep_g.get("tasks") or {}).get("total") == 1
+              and [t["task"] for t in (_grep_g.get("tasks") or {}).get("states", [])] == ["goal"]
+              and "contract no longer loads" not in str(_grep_g.get("claims")),
+              f"C3 the digest of a goal-started run reads the run's plan, not the signed "
+              f"empty contract: claims={_grep_g.get('claims')!r}")
         _code_g2, _err_g2 = _start_out(prog, "rgoal2", "attended", goal="x")
         check(_code_g2 == 2 and "E_ARG" in _err_g2 and "contract.toml" in _err_g2
               and not os.path.isdir(os.path.join(run_dir_of("rgoal2"), "parent")),
