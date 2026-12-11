@@ -2043,7 +2043,7 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
     lines.append("## escalations (live; resolved history sits under resolved/)")
     for name, body in escs[:32]:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))[:80]
-        f_body = _fence_op_slice(body, 600)
+        f_body = _fence_op_slice(body, 1600)
         lines.append(f"### {safe_name}")
         lines.append(f'<span-untrusted source="escalation:{safe_name}">'
                      f"{f_body}</span-untrusted>")
@@ -2306,7 +2306,7 @@ def _manager_view(run_name, prog, rd, states, escs):
         kind = _escalation_kind(name, body)
         lines.append(f"### {safe_name} kind={kind}")
         lines.append(f'<span-untrusted source="escalation:{safe_name}">'
-                     f"{_fence_op_slice(body, 600)}</span-untrusted>")
+                     f"{_fence_op_slice(body, 1600)}</span-untrusted>")
         lines.append("")
     return _compose_fenced("\n".join(lines) + "\n", "the manager's state view")
 
@@ -2400,7 +2400,7 @@ def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pa
         # because the file named none): one paragraph, its whitespace folded,
         # so no line of it poses as this file's own; the first line stays the
         # situation's
-        ask = " ".join(str(detail or "").split())[:400]
+        ask = " ".join(str(detail or "").split())[:1000]
         return escalate_file(rd, "needs_input",
                              f"attempt {aid_s} asks for input on {task}"
                              + (f":\n\n{ask}" if ask else ""),
@@ -7178,13 +7178,21 @@ def selftest():
               and _worker_ask({"needs_input": True, "summary": ["not", "text"]}) == ""
               and _worker_ask({"needs_input": True}) == "" and _worker_ask(None) == "",
               "OP10 a worker's ask is its question, else its summary, else nothing")
+        _ns_long = ("the ask is long " * 70 + "AND THIS IS ITS END")
+        _ns_askl = _worker_asks(_ns_rd, "op-split", "r3", "ns-l",
+                                {"needs_input": True, "summary": _ns_long})
+        _ns_askl_txt = open(_ns_askl, encoding="utf-8").read()
+        check(_ns_long[:1000] in _ns_askl_txt and "AND THIS IS ITS END" not in _ns_askl_txt
+              and len(_ns_askl_txt.split("\n\n", 2)[2].split("\n\nfix: ")[0]) == 1000,
+              f"OP10 a worker's words are bounded at 1000 characters: "
+              f"{len(_ns_askl_txt.split(chr(10) + chr(10), 2)[2].split(chr(10) + chr(10) + 'fix: ')[0])}")
         _ns_ask2 = _worker_asks(_ns_rd, "op-split", "r2", "ns-c", {"needs_input": True})
         _ns_ask2_txt = open(_ns_ask2, encoding="utf-8").read()
         check(_ns_ask2_txt.splitlines()[2] == "attempt ns-c asks for input on r2"
               and _ns_ask2_txt.count("\nfix: ") == 1,
               f"OP10 a worker that says nothing is asked in the situation's own words: "
               f"{_ns_ask2_txt[:120]!r}")
-        for _ns_extra in (_ns_ask, _ns_ask2):
+        for _ns_extra in (_ns_ask, _ns_askl, _ns_ask2):
             _ns_rx = _execute_operator_action(
                 _ns_rd, "op-split", {"verb": "resolve", "file": os.path.basename(_ns_extra)},
                 prog)
@@ -7595,10 +7603,14 @@ def selftest():
         with open(os.path.join(_gtrd, "ledger.tsv"), "a", encoding="utf-8") as f:
             f.write("mv-1\tw\tgoal\t0.2500\tsettled\t2026-01-01T00:00:00Z\n")
             f.write("mv-2\tw\tgoal\t0.1000\topen\t2026-01-01T00:00:00Z\n")
+        _ask_tail = ("a worker's long question " * 40 + "THE QUESTION'S LAST WORDS")
         _view = _manager_view(
             "rgoal", _gt, _gtrd, _v_states,
             [("20260101T000000Z-worker_question.md",
-              "# escalation: worker_question\n\nASK-MARKER must stay data")])
+              "# escalation: worker_question\n\nASK-MARKER must stay data"),
+             ("20260101T000001Z-needs_input.md",
+              "# escalation: needs_input\n\nattempt long-1 asks for input on goal:\n\n"
+              + _ask_tail + "\n\nfix: run.py reply rgoal goal --note F")])
 
         def _in_fence(src, marker, text):
             return re.search(r'<uf-[0-9a-f]{6} source="' + re.escape(src)
@@ -7614,6 +7626,14 @@ def selftest():
               and "<span-untrusted" not in _view,
               f"C3 the manager's view carries states, holds, claims, kinds and spend, "
               f"all fenced: {_view[:200]}")
+        # a long question shows whole, fenced, with the fix after it (2026-12-11: the
+        # manager went looking for "the full, untruncated escalation text")
+        _blk_l = re.search(r'<uf-[0-9a-f]{6} source="escalation:20260101T000001Z-needs_input\.md">'
+                           r'(.*?)</uf-[0-9a-f]{6}>', _view, re.S)
+        check(_blk_l is not None and len(_ask_tail) > 900
+              and "THE QUESTION'S LAST WORDS" in _blk_l.group(1)
+              and "fix: run.py reply rgoal goal --note F" in _blk_l.group(1),
+              "C3 the manager's view shows a long question whole, fenced, with its fix after it")
         check("## seats (team.toml: what each one may change)" in _view
               and re.search(r"^- w: role=roles/w\.md adapter=stub writes=src/\*\* "
                            r"usd_ceiling=6\.0$", _view, re.M) is not None

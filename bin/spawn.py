@@ -5727,6 +5727,16 @@ def selftest():
             check(oc_doc.get("permission", {}).get("external_directory") == "allow",
                   "H3 opencode's config answers its external-directory question "
                   "(the jail bounds a seat's reach; an unanswered ask parks the run)")
+            # ...and its question about a file named *.env: opencode asks a person
+            # for those by default (its own config reads "*.env" and "*.env.*" as
+            # "ask"), `run` has nobody to ask, rejects, and the rejection ends the
+            # session with no report (2026-12-11: two manager turns died on the
+            # engine's own /w/compiled/adapter.env). A seat reads the same bytes
+            # through its shell, so the ask guarded nothing.
+            check(oc_doc.get("permission", {}).get("read")
+                  == {"*.env": "allow", "*.env.*": "allow"},
+                  "H3 opencode's config answers its env-file question (an unanswered "
+                  "ask ends the turn with no report)")
             # claude's per-attempt settings: the audit hook, the sandbox
             # floor, and the seat's grants compiled to permission rules
             planted_cc = adapter_prepare(aw8, m_cc, BROKER)

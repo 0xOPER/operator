@@ -471,9 +471,13 @@ def _must_keep_why(signed, cand):
             return f"must row {rid!r} cannot be dropped"
         if crow.get("must") is not True:
             return f"must row {rid!r} cannot clear must = true"
+        # everything but the worker and the added deps stays: `reassign` moves a
+        # task to the seat that can do it, and the owner's task is no exception
+        # (2026-12-11, the second program: the door refused the move its own
+        # E_MUST fix names)
         if any(d not in crow["deps"] for d in srow["deps"]) or (
-            {k: v for k, v in crow.items() if k != "deps"}
-            != {k: v for k, v in srow.items() if k != "deps"}
+            {k: v for k, v in crow.items() if k not in ("deps", "seat")}
+            != {k: v for k, v in srow.items() if k not in ("deps", "seat")}
         ):
             return f"must row {rid!r} is the owner's and cannot be weakened or altered"
         stack = [rid]
@@ -2205,6 +2209,16 @@ def selftest():
             ans_ms = _ask(Door(_op_attempt(rd_ms)), {"verb": "plan.set", "plan": bad_m})
             check(refused(ans_ms, "E_MUST") and not contract_mod.has_plan(rd_ms),
                   f"C2 plan.set refuses {why_lbl} as E_MUST: {_brief(ans_ms)}")
+        # ...and the one key `reassign` exists to change may change: the owner's task
+        # moves to another worker seat with its must flag, its reviewer and its check
+        # (2026-12-11, the second program: the door refused the move its own fix names)
+        ans_rm = _ask(Door(_op_attempt(rd_ms)), {"verb": "reassign", "task": "t1", "seat": "w_oa"})
+        cur_rm = contract_mod.load(prog_ps, run_dir=rd_ms)["by_id"]
+        check(ran(ans_rm, "reassign: v0001") and contract_mod.has_plan(rd_ms)
+              and cur_rm["t1"].get("must") is True and cur_rm["t1"]["seat"] == "w_oa"
+              and cur_rm["t1"]["reviewer"] == "r" and cur_rm["t1"]["cmd"] == r_t1["cmd"],
+              f"C2 reassign moves a must task to another worker seat, everything else "
+              f"kept: {_brief(ans_rm)}")
         # E_APPEND_ONLY on a non-must task (t2) that holds a provenanced green review
         cand_t2 = "b" * 40
         rev_t2 = os.path.join(rd_ps, "attempts", "rev-t2")

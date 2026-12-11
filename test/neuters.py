@@ -2960,8 +2960,9 @@ NEUTERS = [
     # headless opencode rejects a path outside its project, and the jail, not the
     # CLI, bounds what a seat reaches (the read cell at the 1.19.5 pin)
     ('SP-oc-external', 'config/adapters/opencode.toml',
-     '  "permission": { "external_directory": "allow" },\n',
-     '',
+     '  "permission": { "external_directory": "allow",\n'
+     '                  "read": { "*.env": "allow", "*.env.*": "allow" } },\n',
+     '  "permission": { "read": { "*.env": "allow", "*.env.*": "allow" } },\n',
      'bin/spawn.py --selftest'),
 
     # --- the delivery walk plants every vector and proves each live (M2-F11):
@@ -6570,4 +6571,27 @@ NEUTERS += [
     ("RN-view-seats", RN,
      '                     f"writes={_view_word(s_grants) if s_grants else \'(no repo writes)\'}"',
      '                     f"writes=-"'),
+]
+
+# 2026-12-11, after the second program's second attempt: the manager moved the
+# owner's task to the seat that could do it and the door refused the move its
+# own fix names; the view cut a worker's question mid-sentence; and two manager
+# turns died on a refused read of the engine's own adapter.env.
+NEUTERS += [
+    ("CD-must-keep-seat", CD,
+     '            {k: v for k, v in crow.items() if k not in ("deps", "seat")}\n'
+     '            != {k: v for k, v in srow.items() if k not in ("deps", "seat")}',
+     '            {k: v for k, v in crow.items() if k != "deps"}\n'
+     '            != {k: v for k, v in srow.items() if k != "deps"}', CDS),
+    ("RN-question-cap", RN,
+     '        ask = " ".join(str(detail or "").split())[:1000]',
+     '        ask = " ".join(str(detail or "").split())[:40]'),
+    ("RN-view-ask-whole", RN,
+     '                     f"{_fence_op_slice(body, 1600)}</span-untrusted>")',
+     '                     f"{_fence_op_slice(body, 600)}</span-untrusted>")'),
+    ("SP-oc-env-read", "config/adapters/opencode.toml",
+     '  "permission": { "external_directory": "allow",\n'
+     '                  "read": { "*.env": "allow", "*.env.*": "allow" } },\n',
+     '  "permission": { "external_directory": "allow" },\n',
+     'bin/spawn.py --selftest'),
 ]

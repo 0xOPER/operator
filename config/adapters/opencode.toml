@@ -27,10 +27,16 @@ argv = [
 # answered once here. What a seat reaches outside its tree is still what the
 # charter lists and the jail binds: test/conformance.sh read-allowed proves
 # the twins outside a read root stay unreachable through this allowance.
+# A file named *.env is its other question (the CLI's own defaults read
+# "*.env" and "*.env.*" as "ask"), and in `run` the rejection ends the session
+# with no report (2026-12-11: two manager turns died on the engine's own
+# /w/compiled/adapter.env). A seat reads the same bytes through its shell, so
+# the answer is once here as well.
 repo_config = "opencode.json"
 repo_config_body = '''
 { "model": "operator/{MODEL}",
-  "permission": { "external_directory": "allow" },
+  "permission": { "external_directory": "allow",
+                  "read": { "*.env": "allow", "*.env.*": "allow" } },
   "provider": { "operator": {
       "npm": "@ai-sdk/anthropic",
       "options": { "baseURL": "{BROKER_V1}" },
