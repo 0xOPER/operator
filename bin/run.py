@@ -7451,6 +7451,10 @@ def first_level():
              "rf1", "impl", "--by", "hrev", "--green", "--key", k],
             capture_output=True, text=True, env=dict(os.environ))
         check(r_f1_v.returncode == 0, f"FL10c human verdict signs against rendered pack: {r_f1_v.stderr[:120]}")
+        # the idle tick above saw a reviewing-only run and M4 C2's stop law (gap 6)
+        # paused it through the pager, so the verdict's tick starts from the owner's
+        # resume (cmd_resume refuses any run that is not paused, so this also pins it)
+        cmd_resume("rf1")
         out_f1_2 = cmd_tick(prog_f1, "rf1")
         escs_f1_after = [fn for fn in os.listdir(os.path.join(rd_f1, "escalations"))
                          if fn.endswith(".md")]
