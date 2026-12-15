@@ -6453,35 +6453,47 @@ def selftest():
         # a task the manager closed as a non-goal is closed for the pause as it is for done:
         # one skip beside one refused task left the run running, its manager called turn
         # after turn (the live campaign of 2026-12-12, p3e-1)
-        prog_sk = spawn_mod._program(
-            home, "psk",
-            contract_body=('schema = 2\n'
-                           '[[row]]\nid = "t1"\nstage = "s"\ndesc = "first"\n'
-                           'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'
-                           '[[row]]\nid = "t2"\nstage = "s2"\ndesc = "second"\n'
-                           'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'))
-        rd_sk = run_dir_of("skcb")
-        os.makedirs(os.path.join(rd_sk, "attempts", "skcb-001"), exist_ok=True)
-        os.makedirs(os.path.join(rd_sk, "escalations"), exist_ok=True)
-        _save_run(rd_sk, {"state": "running", "autonomy": "unattended",
-                          "program": prog_sk, "run": "skcb", "started_at": time.time()})
-        with open(os.path.join(rd_sk, "ledger.tsv"), "w") as f:
-            f.write("skcb-001\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
-        with open(os.path.join(rd_sk, "attempts", "skcb-001", "supervisor.json"), "w") as f:
-            json.dump({"rc": 0, "cost": 0.1}, f)
-        with open(os.path.join(rd_sk, "attempts", "skcb-001", "drive_failed"), "w") as f:
-            f.write("the import gate refused: REFUSED out-of-grant\n")
-        with open(os.path.join(rd_sk, SKIP_FILE), "w") as f:
-            f.write("\t".join(["skipped", "t2", "cannot be done", "op",
-                                "2026-01-01T00:00:00Z", "r-1"]) + "\n")
-        escalate_file(rd_sk, "retry_cap", "task t1 reached retry ceiling (3/3)",
-                      "human review required")
-        sk_ts = {t["task"]: t["state"] for t in task_states(prog_sk, rd_sk)}
-        rc_sk = cmd_loop(prog_sk, "skcb", interval=0.05, max_ticks=3)
-        check(sk_ts == {"t1": "escalated", "t2": "skipped"} and rc_sk == 1
-              and load_run(rd_sk)["state"] == "paused",
-              f"OP2 a skip beside an escalated task pauses the run: {sk_ts} rc={rc_sk} "
-              f"state={load_run(rd_sk)['state']}")
+        sk_row = ('[[row]]\nid = "{i}"\nstage = "{s}"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                  'reviewer = "r"\ncmd = "true"\n{d}')
+        sk_got = {}
+        for case, rows_k, unresolvable in (
+                ("a", (("t1", "s", ""), ("t2", "s2", "")), True),
+                ("b", (("t1", "s", ""), ("t2", "s", 'deps = ["t1"]\n'), ("t3", "s3", "")), True),
+                ("c", (("t1", "s", ""), ("t2", "s", 'deps = ["t1"]\n'), ("t3", "s3", "")), False)):
+            prog_sk = spawn_mod._program(home, f"psk{case}", contract_body="schema = 2\n" + "".join(
+                sk_row.format(i=i, s=st, d=dp) for i, st, dp in rows_k))
+            rn_sk = f"skcb{case}"
+            rd_sk = run_dir_of(rn_sk)
+            os.makedirs(os.path.join(rd_sk, "attempts", f"{rn_sk}-001"), exist_ok=True)
+            os.makedirs(os.path.join(rd_sk, "escalations"), exist_ok=True)
+            _save_run(rd_sk, {"state": "running", "autonomy": "unattended",
+                              "program": prog_sk, "run": rn_sk, "started_at": time.time()})
+            with open(os.path.join(rd_sk, "ledger.tsv"), "w") as f:
+                f.write(f"{rn_sk}-001\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+            with open(os.path.join(rd_sk, "attempts", f"{rn_sk}-001", "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.1}, f)
+            with open(os.path.join(rd_sk, "attempts", f"{rn_sk}-001", "drive_failed"), "w") as f:
+                f.write("the import gate refused: REFUSED out-of-grant\n")
+            with open(os.path.join(rd_sk, SKIP_FILE), "w") as f:
+                f.write("\t".join(["skipped", rows_k[-1][0], "cannot be done", "op",
+                                    "2026-01-01T00:00:00Z", "r-1"]) + "\n")
+            if unresolvable:
+                escalate_file(rd_sk, "retry_cap", "task t1 reached retry ceiling (3/3)",
+                              "human review required")
+            states_k = "".join(t["state"][0] for t in task_states(prog_sk, rd_sk))
+            rc_k = cmd_loop(prog_sk, rn_sk, interval=0.05, max_ticks=3)
+            try:
+                pages_k = open(os.path.join(rd_sk, "pages.tsv"), encoding="utf-8").read()
+            except OSError:
+                pages_k = ""
+            sk_got[case] = (states_k, rc_k, load_run(rd_sk)["state"],
+                            "every task escalated or closed" in pages_k,
+                            "every task is escalated, blocked" in pages_k,
+                            any(e.get("kind") == "loop-circuit-breaker" for e in read_events(rd_sk)))
+        check(sk_got == {"a": ("es", 1, "paused", True, False, False),
+                         "b": ("ebs", 1, "paused", False, False, True),
+                         "c": ("ebs", 1, "paused", False, True, False)},
+              f"OP2 a skipped task is closed for the pause, the breaker and the stuck page: {sk_got}")
         # _try_lock_retry shares the exact .lock file with with_lock
         lock_probe = []
         with_lock(rd_dag, lambda: lock_probe.append(
