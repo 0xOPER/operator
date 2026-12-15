@@ -519,10 +519,10 @@ def _open_reservations(rd):
 
 def concurrency_ceiling(doc):
     """The concurrency ceiling `spawn` and `rebudget` are bounded by, or (None, why)
-    when the program holds none. Until the purse (C2) the ceiling is team.toml's
-    max_parallel (the engine's default of 1 when it is absent, spawn._reserve_locked's
-    own law); a charter [purse].concurrency is C2's to enforce, and this verb names
-    the ceiling it reads rather than inventing one."""
+    when the program holds none: team.toml's max_parallel (the engine's default of 1
+    when it is absent, spawn._reserve_locked's own law). A charter's
+    [purse].concurrency narrows it at the reservation itself, where the next tick
+    waits for a slot; this verb names the ceiling it reads rather than inventing one."""
     v = doc.get("max_parallel") if isinstance(doc, dict) else None
     if not isinstance(v, int) or isinstance(v, bool) or v < 1:
         return None, ("team.toml holds no max_parallel (the concurrency ceiling this verb is bounded "
@@ -559,7 +559,9 @@ def spawn_task(rd, run_name, verb, task, prog):
         return _op_refusal(
             "E_ENGINE", f"REFUSED {verb} {task}: the task is {t['state']}, which a spawn does not dispatch "
                         "(it dispatches a ready task, or lifts a deferral)")
-    open_now = _open_reservations(rd)
+    # the asking manager's own turn holds a row; it settles before the next tick
+    # dispatches, so it never takes the slot it is asking for (finding of 2026-12-11)
+    open_now = [o for o in _open_reservations(rd) if o[2] != "operate"]
     if len(open_now) >= ceiling:
         return _op_refusal(
             "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "
@@ -3429,6 +3431,13 @@ def _tick(prog, run_name, rd, run):
             and not any(t["state"] in ("ready", "running") for t in tasks)):
         page_pending = (f"run {run_name} paused: every task is escalated, blocked, "
                         f"reviewing or passed")
+    # the charter's purse spent is one clean pause and one exact ask, the owner's
+    # (charter section 7: "charter ceiling hit"); no verb raises a ceiling
+    purse_hit = spawn_mod.purse_spent(prog, rd)
+    purse_page = None
+    if purse_hit and not page_pending:
+        page_pending = purse_page = (f"run {run_name} paused: the charter's purse is spent "
+                                     f"({purse_hit[0]} {purse_hit[1]} of {purse_hit[2]})")
     halted = _no_progress_halt(rd, tasks)
     if halted:
         page_pending = f"run {run_name} halted: no diff and no report twice"
@@ -3449,6 +3458,15 @@ def _tick(prog, run_name, rd, run):
                       fix=_halt_fix(run_name, rd))
         elif page_pending:
             run["state"] = "paused"
+            if page_pending == purse_page:
+                escalate_file(rd, "widen_charter",
+                              f"the charter's [purse] {purse_hit[0]} ceiling of {purse_hit[2]} is spent "
+                              f"({purse_hit[1]}); the run is paused and nothing more is dispatched",
+                              f"raise [purse].{purse_hit[0]} in charter.toml and re-sign the program, "
+                              f"then run.py resolve {run_name} <this file> and run.py resume {run_name}; "
+                              "or leave the run where it stands")
+                log_event(rd, "purse-pause", dimension=purse_hit[0], spent=purse_hit[1],
+                          ceiling=purse_hit[2])
     # the episode counter: non-clean is what the tick OBSERVES
     # (escalated or halted work, and a run parked on blocked or reviewing tasks
     # with nothing ready or running: M4 C2's gap 6), not what it happens to log,
@@ -3510,6 +3528,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
     doc, seats, _ = spawn_mod.load_team(prog)
     parent = os.path.join(rd, "parent")
     drove = []
+    waited = []
     # a verdict recorded but never consumed (the inline review's tick died,
     # or the dispatch door ran it out-of-band): consume it here, ONCE --
     # green promotes through the gate's own currency check, red/changes
@@ -3805,6 +3824,19 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 review_mod.Refused, review_mod.Void,
                 contract_mod.Void, contract_mod.Finding,
                 OSError, ValueError) as e:
+            spend = _spend_refusal(e)
+            if isinstance(spend, spawn_mod.AtCapacity):
+                # the concurrency ceiling is the stop table's AUTO class: the task
+                # stays ready and the next tick with a free slot dispatches it, so
+                # nothing is escalated (the live campaign's finding 2)
+                log_event(rd, "wait", task=task, seat=seat, detail=str(e)[:200])
+                waited.append(task)
+                continue
+            if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter":
+                # the charter's purse is run-wide: no other task can reserve either,
+                # and the next tick pauses the run with the owner's one ask
+                log_event(rd, "purse-spent", task=task, seat=seat, detail=str(e)[:200])
+                break
             adir_eff = adir or (os.path.join(rd, "attempts", aid) if aid else None)
             if adir_eff and os.path.isdir(adir_eff):
                 try:
@@ -3844,7 +3876,52 @@ def _drive(prog, run_name, rd, tasks, adapters):
             escalate_file(rd, "episode",
                           f"task {task} ({seat}) raised during drive: {e}"[:300],
                           f"inspect events.jsonl, then run.py retry {run_name} {task}")
+    _note_cap_wait(rd, run_name, waited)
     return drove
+
+
+CAP_WAIT_MAX_S = 2 * float(os.environ.get("OPERATOR_TURN_TIMEOUT", "900"))
+
+
+def _spend_refusal(e):
+    """The spawn refusal behind a drive error: the reviewer's turn wraps its own
+    reservation's refusal in review.Refused, and a full slot or a spent purse is
+    the same AUTO wait or owner's ask on that turn as on a worker's."""
+    import review as review_mod
+    if isinstance(e, review_mod.Refused) and isinstance(e.__context__, spawn_mod.Refused):
+        return e.__context__
+    return e
+
+
+def _note_cap_wait(rd, run_name, waited):
+    """A full slot is a wait, and a wait has an end: a reservation no settle
+    closes (its worker died before its record, or a release lost its lock) holds
+    the slot for good, and the run would wait in silence. A pass that waited
+    keeps the time the waiting began in <run>/cap-wait.json; a pass that did not
+    clears it; past CAP_WAIT_MAX_S (two turn timeouts) one episode names the open
+    reservations and the cancel that frees a dead one."""
+    p = os.path.join(rd, "cap-wait.json")
+    if not waited:
+        if os.path.exists(p):
+            os.unlink(p)
+        return
+    try:
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+        since, filed = float(doc["since"]), doc.get("filed") is True
+    except (OSError, ValueError, KeyError, TypeError):
+        since, filed = time.time(), False
+    if time.time() - since >= CAP_WAIT_MAX_S and not filed:
+        held = ", ".join(o[0] for o in _open_reservations(rd))[:300] or "-"
+        escalate_file(rd, "episode",
+                      f"{', '.join(sorted(set(waited)))[:200]} waited for a free slot "
+                      f"{int(time.time() - since)} s: the open reservations are {held}",
+                      f"a reservation whose worker died holds its slot: run.py cancel "
+                      f"{run_name} <attempt> frees it; a live worker frees it when its turn ends")
+        log_event(rd, "wait-long", tasks=sorted(set(waited)), held=held)
+        filed = True
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"since": since, "filed": filed}, f)
 
 
 def _page(rd, message):
@@ -6494,6 +6571,112 @@ def selftest():
                          "b": ("ebs", 1, "paused", False, False, True),
                          "c": ("ebs", 1, "paused", False, True, False)},
               f"OP2 a skipped task is closed for the pause, the breaker and the stuck page: {sk_got}")
+        # the charter's purse: run-wide ceilings every reservation meets, and a spent one is
+        # one pause and one owner's ask (charter section 7, "charter ceiling hit")
+        prog_pu = spawn_mod._program(home, "ppu", team_body=(
+            'schema = 1\nname = "t"\nmax_parallel = 2\n[seat.w]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\nwrite = ["src/**"]\n[seat.w.budget]\nusd = 12.0\n'))
+        with open(os.path.join(prog_pu, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 1\nname = "pu"\n[purse]\nusd = 1.0\nconcurrency = 1\n')
+        rd_pu = run_dir_of("pu")
+        os.makedirs(os.path.join(rd_pu, "attempts"), exist_ok=True)
+        _save_run(rd_pu, {"state": "running", "autonomy": "unattended", "program": prog_pu,
+                          "run": "pu", "started_at": time.time()})
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-001\tw\tr1\t0.4000\tsettled\t2026-01-01T00:00:00Z\n")
+        _aid_pu, amt_pu = spawn_mod._reserve_locked(prog_pu, "pu", "w", "r1")
+        with open(os.path.join(prog_pu, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 1\nname = "pu"\n[purse]\nusd = 5.0\nconcurrency = 1\n')
+        try:
+            spawn_mod._reserve_locked(prog_pu, "pu", "w", "r1")
+            cap_pu = "reserved past the purse's concurrency"
+        except spawn_mod.AtCapacity as e:
+            cap_pu = str(e)
+        with open(os.path.join(prog_pu, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 1\nname = "pu"\n[purse]\nusd = 1.0\nconcurrency = 1\n')
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-002\tw\tr1\t0.9000\trefused\t2026-01-01T00:00:00Z\n")
+            f.write("pu-001\tw\tr1\t0.9950\tsettled\t2026-01-01T00:00:00Z\n")
+        floor_pu = spawn_mod.purse_spent(prog_pu, rd_pu)
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-002\tw\tr1\t0.9000\trefused\t2026-01-01T00:00:00Z\n")
+            f.write("pu-001\tw\tr1\t0.5000\tsettled\t2026-01-01T00:00:00Z\n")
+        refused_pu = spawn_mod.purse_spent(prog_pu, rd_pu)
+        check(floor_pu == ("usd", 0.995, 1.0) and refused_pu is None,
+              f"OP2 the purse is spent with less than a cent left, and a refused row spent "
+              f"nothing: {floor_pu} {refused_pu}")
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-001\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        try:
+            spawn_mod._reserve_locked(prog_pu, "pu", "w", "r1")
+            spent_pu = None
+        except spawn_mod.BudgetSpent as e:
+            spent_pu = (e.dimension, e.label, e.ceiling)
+        check(abs(amt_pu - 0.6) < 1e-9 and "[purse] concurrency 1" in cap_pu
+              and spent_pu == ("usd", "charter", 1.0),
+              f"OP2 every reservation meets the charter's purse: cap={amt_pu} conc={cap_pu} spent={spent_pu}")
+        n_led_pu = len(read_ledger(rd_pu))
+        try:
+            cmd_tick(prog_pu, "pu")
+        except SystemExit:
+            pass
+        try:
+            cmd_tick(prog_pu, "pu")
+        except SystemExit:
+            pass
+        esc_pu = [n for n in os.listdir(os.path.join(rd_pu, "escalations")) if n.endswith(".md")]
+        pages_pu = open(os.path.join(rd_pu, "pages.tsv"), encoding="utf-8").read()
+        check(load_run(rd_pu)["state"] == "paused" and len(read_ledger(rd_pu)) == n_led_pu
+              and [_escalation_kind(n) for n in esc_pu] == ["widen_charter"]
+              and "the charter's purse is spent (usd 1.0 of 1.0)" in pages_pu,
+              f"OP2 a spent purse pauses the run once, with one owner's ask, and reserves nothing: "
+              f"state={load_run(rd_pu)['state']} esc={esc_pu}")
+        # a full concurrency ceiling is the stop table's AUTO class: the ladder waits, and
+        # escalates nothing; the asking manager's own row never takes the slot it asks for
+        prog_cap = spawn_mod._program(home, "pcap", contract_body=(
+            'schema = 2\n[[row]]\nid = "t1"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ncmd = "true"\n'))
+        rd_cap = run_dir_of("capw")
+        os.makedirs(os.path.join(rd_cap, "attempts"), exist_ok=True)
+        _save_run(rd_cap, {"state": "running", "autonomy": "attended", "program": prog_cap,
+                           "run": "capw", "started_at": time.time()})
+        with open(os.path.join(rd_cap, "ledger.tsv"), "w") as f:
+            f.write("op-1\top\toperate\t0.5000\topen\t2026-01-01T00:00:00Z\n")
+        res_cap = spawn_task(rd_cap, "capw", "spawn", "t1", prog_cap)
+        drove_cap = _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                           os.path.join(ROOT, "config", "adapters"))
+        esc_cap = os.listdir(os.path.join(rd_cap, "escalations")) \
+            if os.path.isdir(os.path.join(rd_cap, "escalations")) else []
+        check(not res_cap.startswith("REFUSED") and drove_cap == [] and esc_cap == []
+              and any(e.get("kind") == "wait" and e.get("task") == "t1" for e in read_events(rd_cap)),
+              f"OP2 a full slot waits without an escalation, and spawn does not count the manager's row: "
+              f"{res_cap[:60]} esc={esc_cap}")
+        with open(os.path.join(rd_cap, "cap-wait.json"), "w", encoding="utf-8") as f:
+            json.dump({"since": time.time() - CAP_WAIT_MAX_S - 1, "filed": False}, f)
+        for _ in range(2):
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+        esc_cw = [n for n in os.listdir(os.path.join(rd_cap, "escalations")) if n.endswith(".md")]
+        body_cw = open(os.path.join(rd_cap, "escalations", esc_cw[0]), encoding="utf-8").read() if esc_cw else ""
+        check(len(esc_cw) == 1 and _escalation_kind(esc_cw[0], body_cw) == "episode"
+              and "op-1" in body_cw and "run.py cancel capw <attempt>" in body_cw,
+              f"OP2 a slot held past two turn timeouts files one episode naming the cancel: {esc_cw}")
+        os.unlink(os.path.join(rd_cap, "ledger.tsv"))
+        _drive(prog_cap, "capw", rd_cap, [], os.path.join(ROOT, "config", "adapters"))
+        check(not os.path.exists(os.path.join(rd_cap, "cap-wait.json")),
+              "OP2 a pass that waits for nothing clears the wait's record")
+        # the reviewer's turn wraps its reservation's refusal: the drive reads the spawn one
+        import review as _rv_sp
+        try:
+            try:
+                raise spawn_mod.BudgetSpent("spent", "usd", "charter", 1.0, 1.0)
+            except spawn_mod.Refused as _e_in:
+                raise _rv_sp.Refused(f"the reviewer seat's budget refused the turn: {_e_in}")
+        except _rv_sp.Refused as _e_out:
+            _sp = _spend_refusal(_e_out)
+        check(isinstance(_sp, spawn_mod.BudgetSpent) and _sp.label == "charter"
+              and _spend_refusal(Refused("x")).__class__ is Refused,
+              f"OP2 a purse refusal on the reviewer's turn reaches the drive as itself: {_sp!r}")
         # _try_lock_retry shares the exact .lock file with with_lock
         lock_probe = []
         with_lock(rd_dag, lambda: lock_probe.append(

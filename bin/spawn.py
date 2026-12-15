@@ -133,6 +133,70 @@ class BudgetSpent(Refused):
         self.spent, self.ceiling = spent, ceiling
 
 
+class AtCapacity(Refused):
+    """A reservation refused because the concurrency ceiling is full: the stop
+    table's AUTO class. The task stays ready and the next tick with a free slot
+    dispatches it, so the ladder escalates nothing (the live campaign of
+    2026-12-12, finding 2: a spurious episode after every turn that left its row
+    open on a max_parallel = 1 team)."""
+
+
+def purse_of(prog):
+    """The signed charter's [purse] (charter section 3): ceilings only, over the
+    whole run. {} for a program with no charter or no [purse] (the degenerate
+    charter: team.toml's budgets are the only ceilings)."""
+    import environment as env_mod
+    try:
+        doc = env_mod.charter(prog)
+    except (env_mod.Finding, env_mod.Void) as e:
+        raise Refused(f"the charter does not read, so its purse cannot bound this reservation: {e}")
+    purse = (doc or {}).get("purse")
+    return purse if isinstance(purse, dict) else {}
+
+
+def _purse_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+
+
+PURSE_USD_FLOOR = 0.01  # a purse with less than a cent left is spent: no turn is free
+
+
+def _purse_used(rows):
+    """What the purse has paid or holds: settled and open rows. A refused row was
+    never a turn, and a released one is zero."""
+    return sum(float(r[3]) for r in rows if r[4] in ("open", "settled"))
+
+
+def purse_spent(prog, rd, purse=None):
+    """The first of the purse's run-wide ceilings that is spent, as
+    (dimension, spent, ceiling), or None. usd is every settled and open row of
+    the ledger, and it is spent with less than PURSE_USD_FLOOR left: a turn that
+    reports no cost settles at a fraction of its hold, so the remainder would
+    shrink forever and never reach the ceiling. A turn's settled cost may pass
+    its hold: the ceiling bounds what is reserved, not what one turn bills.
+    minutes is the run's wall time, context every input token the run's turns
+    saw. Raising a ceiling is the owner's (a reserved question, widen_charter);
+    no verb does."""
+    purse = purse_of(prog) if purse is None else purse
+    if not purse:
+        return None
+    rows, _ = read_ledger(rd)
+    try:
+        with open(os.path.join(rd, "run.json"), encoding="utf-8") as f:
+            started = float(json.load(f).get("started_at") or time.time())
+    except (OSError, ValueError, TypeError, AttributeError):
+        started = time.time()
+    for dim, spent, floor in (("usd", lambda: _purse_used(rows), PURSE_USD_FLOOR),
+                              ("minutes", lambda: (time.time() - started) / 60, 0),
+                              ("context", lambda: _context_spent(rd), 0)):
+        ceiling = purse.get(dim)
+        if _purse_number(ceiling):
+            now = spent()
+            if now >= ceiling - floor:
+                return dim, round(now, 4), ceiling
+    return None
+
+
 def _assert_no_symlink_under(root, target):
     """Refuse if any existing path component from root to target is a symlink.
     Prevents a worker from planting a symlink inside a worker-writable dir
@@ -481,7 +545,16 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
     if len(open_now) >= max_parallel:
         # the concurrency ceiling is the AUTO class of the stop table, not a spent
         # budget: the next tick retries it when a slot settles
-        raise Refused(f"max_parallel {max_parallel} reached with {len(open_now)} open")
+        raise AtCapacity(f"max_parallel {max_parallel} reached with {len(open_now)} open")
+    purse = purse_of(prog)
+    p_conc = purse.get("concurrency")
+    if type(p_conc) is int and len(open_now) >= p_conc:
+        raise AtCapacity(f"the charter's [purse] concurrency {p_conc} reached with {len(open_now)} open")
+    spent_p = purse_spent(prog, rd, purse)
+    if spent_p is not None:
+        dim, now, ceiling = spent_p
+        raise BudgetSpent(f"the charter's [purse] {dim} ceiling of {ceiling} is spent ({now}); "
+                          "raising it is the owner's", dim, "charter", now, ceiling)
     for label, minutes in (("seat", seat_minutes), ("team", team_minutes)):
         if minutes is not None and (time.time() - run["started_at"]) / 60 >= minutes:
             raise BudgetSpent(f"{label} wall-time budget of {minutes} minutes reached",
@@ -512,6 +585,8 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
         caps.append(max(0.0, team_usd - team_spent))
     if isinstance(seat_usd, (int, float)):
         caps.append(seat_usd / (MAX_REWORK + 1))
+    if _purse_number(purse.get("usd")):
+        caps.append(max(0.0, purse["usd"] - _purse_used(rows)))
     if isinstance(hint_cap, (int, float)) and hint_cap > 0:
         caps.append(float(hint_cap))
     amount = min(caps) if caps else 0.0
