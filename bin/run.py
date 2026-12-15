@@ -6689,11 +6689,14 @@ def selftest():
             cmd_tick(prog_pu, "pu")
         except SystemExit:
             pass
+        # the ladder meets the spent purse too: it stops at the first refusal and files nothing
+        _drive(prog_pu, "pu", rd_pu, task_states(prog_pu, rd_pu), os.path.join(ROOT, "config", "adapters"))
         esc_pu = [n for n in os.listdir(os.path.join(rd_pu, "escalations")) if n.endswith(".md")]
         pages_pu = open(os.path.join(rd_pu, "pages.tsv"), encoding="utf-8").read()
         check(load_run(rd_pu)["state"] == "paused" and len(read_ledger(rd_pu)) == n_led_pu
               and [_escalation_kind(n) for n in esc_pu] == ["widen_charter"]
-              and "the charter's purse is spent (usd 1.0 of 1.0)" in pages_pu,
+              and "the charter's purse is spent (usd 1.0 of 1.0)" in pages_pu
+              and any(e.get("kind") == "purse-spent" for e in read_events(rd_pu)),
               f"OP2 a spent purse pauses the run once, with one owner's ask, and reserves nothing: "
               f"state={load_run(rd_pu)['state']} esc={esc_pu}")
         # a full concurrency ceiling is the stop table's AUTO class: the ladder waits, and
