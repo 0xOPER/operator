@@ -732,6 +732,27 @@ def load(prog, hollow=None, run_dir=None):
     return _validate_loaded(prog, doc, hashlib.sha256(raw).hexdigest()[:16], hollow)
 
 
+def raw_rows(prog, run_dir=None):
+    """The rows as the plan (or contract.toml) holds them, by id, before load
+    validates them: load fills engine keys into each row (mutation_floor, a
+    derived row's pin_twin, a derived evidence class) that the door's plan.set
+    and task.add refuse, so what a manager is shown to copy is this. {} when the
+    file does not read; a row the engine derived is in no file and not here."""
+    try:
+        src = (verify_plan_chain(prog, run_dir)[2] if has_plan(run_dir)
+               else os.path.join(prog, "contract.toml"))
+        with open(src, "rb") as f:
+            doc = tomllib.loads(f.read().decode("utf-8"))
+    except (Finding, Void, OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    rows = doc.get("row") if isinstance(doc, dict) else None
+    return {r["id"]: r for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("id"), str)}
+
+
+ENGINE_ROW_KEYS = ("mutation_floor", "pin_twin", "evidence")   # load writes these; no door verb takes them
+
+
 def load_candidate(prog, toml_bytes):
     """Validate engine-rendered candidate TOML bytes in memory against `prog` before any plan lands."""
     try:

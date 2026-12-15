@@ -2233,17 +2233,22 @@ VIEW_ROW_CAP = 1200          # one row's JSON in the view; a longer one is marke
 VIEW_FACTS_BUDGET = 96 * 1024  # every task's facts together, well under BRIEF_CAP
 
 
-def _view_task_facts(rd, ct, t, tid):
+def _view_task_facts(rd, ct, t, tid, raw=None):
     """What a manager needs to decide on one task (the live campaign of 2026-12-12,
     finding 3: a red reached it as a row name and an exit code, and an attempt's
-    report and a row's format not at all): each row as the JSON `task.add` takes,
-    and for a task not passed, its latest attempt's red checks with their tails and
+    report and a row's format not at all): each row as the JSON `task.add` takes --
+    the plan's own row (`raw`, contract.raw_rows), never the loaded one, whose engine
+    keys the door refuses (Gemini's review of 2026-12-15) -- and for a task not passed, its latest attempt's red checks with their tails and
     the worker's report. Every piece is fenced: a tail and a report are a worker's
     output, and a row may be the manager's own."""
     out = []
     if ct is not None:
         import contract as _ct_mod
         for row in _ct_mod.task_rows_for(ct, t["task"])[:8]:
+            if isinstance(raw, dict) and row.get("id") in raw:
+                row = raw[row["id"]]
+            else:   # a row the engine derived: shown without the keys load filled in
+                row = {k: v for k, v in row.items() if k not in _ct_mod.ENGINE_ROW_KEYS}
             body = json.dumps(row, sort_keys=True, default=str)
             if len(body) > VIEW_ROW_CAP:
                 body = body[:VIEW_ROW_CAP] + " ...(truncated: the plan holds the whole row)"
@@ -2297,6 +2302,7 @@ def _manager_view(run_name, prog, rd, states, escs):
         ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run), run_dir=rd)
     except (_ct_mod.Void, _ct_mod.Finding):
         ct = None
+    raw = _ct_mod.raw_rows(prog, rd) if ct is not None else {}
     signed, _unverified = _signed_rows(prog, run_name, rd) if ct is not None else ({}, [])
     lines = [
         f"# run state: {run_name}",
@@ -2321,7 +2327,7 @@ def _manager_view(run_name, prog, rd, states, escs):
         if detail:
             lines.append(f'  detail: <span-untrusted source="task-detail:{tid}">'
                          f"{_fence_op_slice(detail, 200)}</span-untrusted>")
-        facts = _view_task_facts(rd, ct, t, tid)
+        facts = _view_task_facts(rd, ct, t, tid, raw=raw)
         facts_used += sum(len(x) + 1 for x in facts)
         if facts_used <= VIEW_FACTS_BUDGET:
             lines.extend(facts)
@@ -8089,6 +8095,28 @@ def selftest():
               and json.loads(_row_blk.group(1)).get("id") == "goal",
               f"C3 the manager's view names a red check's reason, the worker's report and each "
               f"row as task.add takes it, fenced: {_view[:400]}")
+        # the row shown is the plan's own, not the loaded one: load fills in keys the
+        # door refuses (mutation_floor, pin_twin, a derived evidence class), so a row
+        # copied from the view into task.add must be the row as written
+        import contract as _ctm_v
+        _row_shown = json.loads(_row_blk.group(1)) if _row_blk is not None else {}
+        _row_raw = _ctm_v.raw_rows(_gt, _gtrd).get("goal")
+        check(_row_raw is not None and _row_shown == json.loads(json.dumps(_row_raw, default=str))
+              and not any(k in _row_shown for k in ("mutation_floor", "pin_twin"))
+              and ("evidence" in _row_shown) == ("evidence" in _row_raw),
+              f"C3 the view's row is the plan's own, without the keys load fills in: {_row_shown}")
+        # a row in no file (the engine derived it) is shown without those keys too
+        _raw_was = _ctm_v.raw_rows
+        _ctm_v.raw_rows = lambda *a, **k: {}
+        try:
+            _view_d = _manager_view("rgoal", _gt, _gtrd, _v_states, [])
+        finally:
+            _ctm_v.raw_rows = _raw_was
+        _row_d = re.search(r'<uf-[0-9a-f]{6} source="row:goal">\s*(\{.*?\})\s*</uf-', _view_d, re.S)
+        _row_dj = json.loads(_row_d.group(1)) if _row_d is not None else {"mutation_floor": "absent"}
+        check(_row_dj.get("id") == "goal"
+              and not any(k in _row_dj for k in ("mutation_floor", "pin_twin", "evidence")),
+              f"C3 a derived row is shown without the keys load fills in: {_row_dj}")
         # a retry retires the newest attempt: the one before it is history, never the present
         with open(os.path.join(_gtrd, "ledger.tsv"), "a", encoding="utf-8") as f:
             f.write("mv-3\tw\tgoal\t0.1000\tsettled\t2026-01-01T00:00:00Z\n")
