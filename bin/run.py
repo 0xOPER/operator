@@ -1802,6 +1802,9 @@ RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report"
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
 OP_BACKOFF_MAX_S = 3600
+OP_QUIET_MAX = 3                          # operator turns in a row that move nothing, then the owner's halt
+QUIET_VERBS = ("reply", "evidence.attach", "env.run")  # they ride or probe a task; nothing moves
+MANAGER_HALT = "@manager"                 # run.json halt's mark for a quiet manager: no task id matches it
 _RESIDUAL_TAG_RE = re.compile(r"</?\s*(?:span[-_\s]*)?un[-_\s]*trusted", re.I)
 
 
@@ -1874,6 +1877,45 @@ def _record_op_backoff(rd, failed):
             r["op_next_allowed_at"] = 0
         _save_run(rd, r)
     _try_lock_retry(rd, _upd)
+
+
+def _record_op_quiet(rd, run_name, moved):
+    """A manager that will not decide is the owner's (the live campaign of
+    2026-12-12, finding 7). A turn that moved nothing -- it failed, or ran only
+    verbs that ride a task without moving it (QUIET_VERBS) -- counts; a turn
+    that moved anything resets the count. At OP_QUIET_MAX in a row the run
+    pauses with a halt the owner clears, so an unattended run never spends on a
+    manager that answers nothing: the backoff only spaces those turns out."""
+    hit = []
+
+    def _upd():
+        try:
+            r = load_run(rd)
+        except (Refused, Void):
+            return
+        n = 0 if moved else int(r.get("op_quiet_streak") or 0) + 1
+        r["op_quiet_streak"] = n
+        if n >= OP_QUIET_MAX and r.get("state") in ("running", "paused") and not r.get("halt"):
+            r["state"] = "paused"
+            r["halt"] = [MANAGER_HALT]
+            hit.append(n)
+        _save_run(rd, r)
+    _try_lock_retry(rd, _upd)
+    if not hit:
+        return
+    esc_dir = os.path.join(rd, "escalations")
+    live = sorted(n for n in (os.listdir(esc_dir) if os.path.isdir(esc_dir) else [])
+                  if n.endswith(".md"))
+    # the body never says "operator turn": cmd_tick reads that phrase as a failed turn's file
+    escalate_file(rd, "halt",
+                  f"the manager made no move in {hit[0]} of its turns in a row while "
+                  f"escalations stand: {', '.join(live)[:600] or '-'}",
+                  f"answer the escalations above (run.py resolve {run_name} <file>, or retry the "
+                  f"task), retire this halt file (run.py resolve {run_name} <its name>), then "
+                  f"run.py resume {run_name}")
+    paged = _page(rd, f"run {run_name} halted: the manager made no move in {hit[0]} of its "
+                      f"turns in a row")
+    log_event(rd, "operate-quiet-halt", turns=hit[0], escalations=len(live), paged=paged)
 
 
 def _fence_op_slice(text, cap):
@@ -2602,6 +2644,10 @@ def _execute_operator_action(rd, run_name, act, prog):
     verb = act.get("verb")
     if verb not in OPERATOR_VERBS:
         return f"REFUSED unknown verb {verb!r}"
+    if verb != "stop" and os.path.exists(os.path.join(rd, "STOP")):
+        # STOP is one-way: a turn that began before it, or slipped in beside
+        # it, changes nothing a later resume would inherit
+        return _op_refusal("E_STOPPED", f"REFUSED {verb}: the run holds a STOP sentinel")
     try:
         if verb == "retry":
             task = act.get("task")
@@ -2731,6 +2777,19 @@ def _ctl_turn(adir):
     return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0
 
 
+def _ctl_moved(adir):
+    """Whether the manager's door ran, this turn, a verb that moves the run:
+    any verb but the QUIET_VERBS, which ride a task and leave it where it is."""
+    tally_p = os.path.join(adir, "ctld", "tally.json")
+    try:
+        with open(tally_p, encoding="utf-8") as f:
+            tally = json.load(f)
+    except (OSError, ValueError):
+        return False
+    verbs = tally.get("verbs") if isinstance(tally, dict) and isinstance(tally.get("verbs"), dict) else {}
+    return any(v not in QUIET_VERBS and isinstance(n, int) and n > 0 for v, n in verbs.items())
+
+
 def _turn_failed(rc, ctl_stop):
     """Whether an operator turn's own exit is a failure. A stop through the
     manager's door ends the jail that asked, so that turn's exit -- killed, or
@@ -2750,6 +2809,9 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     prog = _prog_of(rd)
     if not prog:
         raise Refused(f"no run at {rd}")
+    stop_path = os.path.join(rd, "STOP")
+    if os.path.exists(stop_path):
+        raise Refused(f"the run holds a STOP sentinel; no operator turn (run.py resume {run_name} is the owner's)")
     import ctl as ctl_mod
     doc, seats, _ = spawn_mod.load_team(prog)
     op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
@@ -2807,6 +2869,8 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
                   encoding="utf-8") as f:
             f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd), prog=prog,
                                     op_seat=op_seat))
+        if os.path.exists(stop_path):   # placed while this turn was being built
+            raise Refused("the run took a STOP sentinel before the operator turn started")
         log_event(rd, "dispatch", attempt=aid, task="operate", seat=op_seat)
         state = spawn_mod.cmd_adapter(adir, timeout_s or TURN_TIMEOUT)
     except BaseException:
@@ -2831,6 +2895,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         escalate_file(rd, "episode",
                       f"the operator turn exited {rc}",
                       f"inspect {aid}; the next operate backs off exponentially")
+        _record_op_quiet(rd, run_name, _ctl_moved(adir))
         raise Refused(f"the operator turn exited {rc}; escalations stand")
     docs = spawn_mod.collect(adir)
     rep = None
@@ -2849,6 +2914,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
             escalate_file(rd, "episode",
                           f"the operator turn {aid} left no valid actions list",
                           f"inspect {aid}; the next operate backs off exponentially")
+            _record_op_quiet(rd, run_name, False)
             raise Refused("the operator's report carries no actions list; the "
                           "report channel's shape is the contract")
     out = []
@@ -2865,12 +2931,15 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         note_drops = note_drops + store_drops
     for why_n in note_drops:
         log_event(rd, "operate-note-dropped", attempt=aid, detail=str(why_n)[:200])
+    moved = _ctl_moved(adir)
     for act in rep["actions"][:8]:
         if not isinstance(act, dict):
             out.append("REFUSED non-object action")
             continue
         res = _execute_operator_action(rd, run_name, act, prog)
         out.append(res)
+        if not res.startswith("REFUSED") and act.get("verb") not in QUIET_VERBS:
+            moved = True
         log_event(rd, "operate", attempt=aid, verb=str(act.get("verb")),
                   detail=res[:200])
         if act.get("verb") == "stop" and not res.startswith("REFUSED"):
@@ -2882,6 +2951,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         _record_op_backoff(rd, failed=True)
         log_event(rd, "operate-sterile", attempt=aid,
                   detail=f"0 productive actions (total={len(out)}); backing off")
+    _record_op_quiet(rd, run_name, moved)
     print("\n".join(out))
     return 0
 
@@ -3286,7 +3356,7 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
             # Terminal circuit breaker on multi-task DAGs where blocked
             # dependents sit behind an escalated task with an active unresolvable escalation.
             no_active = tasks_now and all(
-                t["state"] in ("escalated", "blocked", "passed") for t in tasks_now)
+                t["state"] in ("escalated", "blocked") + CLOSED_FOR_DONE for t in tasks_now)
             if st == "running" and no_active and _has_active_unresolvable(rd):
                 def _trip_breaker():
                     r_cur = load_run(rd)
@@ -3325,7 +3395,10 @@ def _tick(prog, run_name, rd, run):
                 "state": "done"}
     if run.get("state", "running") != "running":
         fix = f"resume it: run.py resume {run_name}"
-        if run.get("halt"):
+        if run.get("halt") == [MANAGER_HALT]:
+            fix = (f"the manager made no move: answer the run's escalations, retire the "
+                   f"halt file (run.py resolve {run_name} <file>), then run.py resume {run_name}")
+        elif run.get("halt"):
             fix = ("clear the halt: " + _halt_fix(run_name, rd))
         die(f"the run is {run.get('state')}, not running", fix)
     rows = settle(rd, prog)
@@ -3339,8 +3412,11 @@ def _tick(prog, run_name, rd, run):
     # a pause is a transition: it lands only through the pager, and a backend
     # that refuses leaves the run running to re-send on the next tick
     page_pending = None
-    if escalated and all(t["state"] in ("escalated", "passed") for t in tasks):
-        page_pending = f"run {run_name} paused: every task escalated or passed"
+    # a task the manager closed as a non-goal is closed here as it is for done:
+    # counting only `passed` left a run with one skip and one refused review
+    # running, its manager called turn after turn (the live campaign, p3e-1)
+    if escalated and all(t["state"] in ("escalated",) + CLOSED_FOR_DONE for t in tasks):
+        page_pending = f"run {run_name} paused: every task escalated or closed"
     # a task stuck at blocked or reviewing past the point where nothing else can
     # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
     # task, the tick has nothing left to do, and a run that never pauses on it
@@ -3348,7 +3424,7 @@ def _tick(prog, run_name, rd, run):
     stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]
     if (not page_pending and stuck
             and not _has_active_unresolvable(rd)
-            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")
+            and all(t["state"] in ("escalated", "blocked", "reviewing") + CLOSED_FOR_DONE
                     for t in tasks)
             and not any(t["state"] in ("ready", "running") for t in tasks)):
         page_pending = (f"run {run_name} paused: every task is escalated, blocked, "
@@ -4110,9 +4186,17 @@ def cmd_stop(run_name, all_runs):
     run = load_run(rd)
     stopped = []
     refusals = []
-    for adir in attempt_dirs(rd):
-        if attempt_state(adir, rd) != "started":
-            continue
+    live = [adir for adir in attempt_dirs(rd) if attempt_state(adir, rd) == "started"]
+    # the sentinel lands BEFORE the first kill: a tick waiting on a turn this
+    # stop kills reads STOP when that turn ends, and dispatches nothing under it
+    # (the live campaign of 2026-12-12 saw one manager turn slip in between)
+    if live or all_runs:
+        open(os.path.join(rd, "STOP"), "a").close()
+        # a dispatch that passed its own STOP check before the sentinel landed may
+        # have started since the first listing: list again, now that none can start
+        live += [adir for adir in attempt_dirs(rd)
+                 if adir not in live and attempt_state(adir, rd) == "started"]
+    for adir in live:
         sup = os.path.join(adir, "supervisor.json")
         with open(sup, encoding="utf-8") as f:
             try:
@@ -4130,9 +4214,8 @@ def cmd_stop(run_name, all_runs):
             continue
         stopped.append({"attempt": os.path.basename(adir), "pid": pid, "killed": killed})
         log_event(rd, "stop", attempt=os.path.basename(adir), pid=pid, killed=killed)
-    if stopped or all_runs:
-        open(os.path.join(rd, "STOP"), "w").close()
-    run["state"] = "stopped" if (stopped or all_runs) else run.get("state")
+    run = load_run(rd)
+    run["state"] = "stopped" if (live or all_runs) else run.get("state")
     _save_run(rd, run)
     doc = {"schema": JSON_SCHEMA, "run": run_name, "stopped": stopped,
            "refused": refusals,
@@ -4237,6 +4320,7 @@ def cmd_resume(run_name):
         os.unlink(stop)
     run["state"] = "running"
     run.pop("halt", None)
+    run.pop("op_quiet_streak", None)  # the owner's resume starts the manager's count afresh
     _save_run(rd, run)
     log_event(rd, "resume", run=run_name)
     print(f"resumed {run_name}")
@@ -5649,14 +5733,29 @@ def selftest():
         fake_attempt("r1-005", {"pid": child.pid, "rc": None, "cost": None,
                                 "pid_ns": os.readlink(f"/proc/{child.pid}/ns/pid")})
         ledger_row("r1-005")
+        seen_stop = []
+        _orig_sweep = _stop_namespace
+
+        def _spy_sweep(pid, ns, starttime=None):
+            seen_stop.append(os.path.exists(os.path.join(rd, "STOP")))
+            return _orig_sweep(pid, ns, starttime)
+        globals()["_stop_namespace"] = _spy_sweep
         try:
             cmd_stop("r1", False)
             check(False, "G a host-ns record refuses the stop")
         except SystemExit as e:
             check(e.code == 1, f"G a refused record exits named: {e.code}")
+        finally:
+            globals()["_stop_namespace"] = _orig_sweep
+        check(seen_stop == [True], f"G the sentinel lands before the first sweep: {seen_stop}")
+        alive = child.poll() is None
         os.kill(child.pid, signal.SIGKILL)
         child.wait()
-        check(load_run(rd)["state"] != "stopped", "G a refused stop stops nothing")
+        # a refused sweep kills nothing, and the run holds STOP all the same:
+        # the sentinel lands before any sweep, so nothing new is dispatched
+        check(alive and load_run(rd)["state"] == "stopped"
+              and os.path.exists(os.path.join(rd, "STOP")),
+              "G a refused stop kills nothing and the run holds STOP")
         # a forged namespace on a host-ns pid is exactly the stale-record shape:
         # it must refuse too, never fall through to the bare pid
         child_forge = subprocess.Popen(["sleep", "60"])
@@ -6242,6 +6341,9 @@ def selftest():
         check(res_stp.startswith("stop:") and load_run(_op_rd)["state"] == "stopped"
               and "budget guard" in open(os.path.join(_op_rd, "STOP")).read(),
               f"OP2 op stop calls cmd_stop and seals reason: {res_stp}")
+        res_ust = _execute_operator_action(_op_rd, _op_run, {"verb": "reply", "task": "r1", "note": "x"}, prog)
+        check(res_ust.startswith("REFUSED") and getattr(res_ust, "code", "") == "E_STOPPED",
+              f"OP2 under STOP every operator verb but stop refuses E_STOPPED: {res_ust}")
         # exponential backoff increases and resets cleanly
         _record_op_backoff(_op_rd, failed=True)
         b1 = load_run(_op_rd)
@@ -6254,6 +6356,45 @@ def selftest():
         b3 = load_run(_op_rd)
         check(b3["op_fail_streak"] == 0 and b3["op_next_allowed_at"] == 0,
               "OP2 productive op turn resets backoff")
+        # a manager that moves nothing is the owner's: OP_QUIET_MAX quiet turns in a row
+        # pause the run with a halt the owner clears, and a turn that moved resets the count
+        rd_q = run_dir_of("opquiet")
+        os.makedirs(os.path.join(rd_q, "escalations"), exist_ok=True)
+        _save_run(rd_q, {"state": "running", "autonomy": "unattended", "program": prog,
+                         "run": "opquiet", "started_at": time.time()})
+        escalate_file(rd_q, "review_red", "t1: the reviewer refused the candidate", "")
+        for _ in range(OP_QUIET_MAX - 1):
+            _record_op_quiet(rd_q, "opquiet", False)
+        _record_op_quiet(rd_q, "opquiet", True)
+        q1 = load_run(rd_q)
+        for _ in range(OP_QUIET_MAX):
+            _record_op_quiet(rd_q, "opquiet", False)
+        q2 = load_run(rd_q)
+        _record_op_quiet(rd_q, "opquiet", False)
+        q_halts = [n for n in os.listdir(os.path.join(rd_q, "escalations")) if n.endswith("-halt.md")]
+        q_body = open(os.path.join(rd_q, "escalations", q_halts[0]), encoding="utf-8").read() if q_halts else ""
+        check(q1["op_quiet_streak"] == 0 and q1["state"] == "running"
+              and q2["state"] == "paused" and q2.get("halt") == [MANAGER_HALT]
+              and len(q_halts) == 1 and "review_red" in q_body and "no move" in q_body
+              and _escalation_kind(q_halts[0], q_body) in UNRESOLVABLE_ESC_KINDS
+              and sum(e.get("kind") == "operate-quiet-halt" for e in read_events(rd_q)) == 1
+              and "operator turn" not in q_body and "run.py resolve opquiet <its name>" in q_body
+              and "run opquiet halted: the manager made no move"
+              in open(os.path.join(rd_q, "pages.tsv"), encoding="utf-8").read(),
+              f"OP2 a quiet manager halts the run for the owner once, and pages: {q1} {q2} {q_halts}")
+        cmd_resume("opquiet")
+        _record_op_quiet(rd_q, "opquiet", False)
+        q3 = load_run(rd_q)
+        check(q3["state"] == "running" and q3["op_quiet_streak"] == 1,
+              f"OP2 the owner's resume starts the manager's count afresh: {q3}")
+        _tq = os.path.join(rd_q, "attempts", "op-q", "ctld")
+        os.makedirs(_tq, exist_ok=True)
+        moved_q = []
+        for verbs_q in ({"reply": 2, "evidence.attach": 1, "env.run": 1}, {"reply": 1, "reassign": 1}):
+            with open(os.path.join(_tq, "tally.json"), "w", encoding="utf-8") as f:
+                json.dump({"requests": 3, "ran": 3, "refused": 0, "verbs": verbs_q}, f)
+            moved_q.append(_ctl_moved(os.path.dirname(_tq)))
+        check(moved_q == [False, True], f"OP2 a reply, a claim or a probe moves nothing; a reassign does: {moved_q}")
         # cmd_loop validates interval / max_ticks, exits 1 on STOP and 0 on done,
         # and cmd_tick never invokes operate after done
         for bad_iv, bad_mt in ((float("nan"), 1), (0.05, -1)):
@@ -6309,6 +6450,38 @@ def selftest():
         check(rc_cb == 1 and load_run(rd_dag)["state"] == "paused"
               and any(e.get("kind") == "loop-circuit-breaker" for e in read_events(rd_dag)),
               f"OP2 cmd_loop trips circuit breaker on blocked DAG with retry_cap: rc={rc_cb}")
+        # a task the manager closed as a non-goal is closed for the pause as it is for done:
+        # one skip beside one refused task left the run running, its manager called turn
+        # after turn (the live campaign of 2026-12-12, p3e-1)
+        prog_sk = spawn_mod._program(
+            home, "psk",
+            contract_body=('schema = 2\n'
+                           '[[row]]\nid = "t1"\nstage = "s"\ndesc = "first"\n'
+                           'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'
+                           '[[row]]\nid = "t2"\nstage = "s2"\ndesc = "second"\n'
+                           'kind = "run"\nseat = "w"\nreviewer = "r"\ncmd = "true"\n'))
+        rd_sk = run_dir_of("skcb")
+        os.makedirs(os.path.join(rd_sk, "attempts", "skcb-001"), exist_ok=True)
+        os.makedirs(os.path.join(rd_sk, "escalations"), exist_ok=True)
+        _save_run(rd_sk, {"state": "running", "autonomy": "unattended",
+                          "program": prog_sk, "run": "skcb", "started_at": time.time()})
+        with open(os.path.join(rd_sk, "ledger.tsv"), "w") as f:
+            f.write("skcb-001\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        with open(os.path.join(rd_sk, "attempts", "skcb-001", "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1}, f)
+        with open(os.path.join(rd_sk, "attempts", "skcb-001", "drive_failed"), "w") as f:
+            f.write("the import gate refused: REFUSED out-of-grant\n")
+        with open(os.path.join(rd_sk, SKIP_FILE), "w") as f:
+            f.write("\t".join(["skipped", "t2", "cannot be done", "op",
+                                "2026-01-01T00:00:00Z", "r-1"]) + "\n")
+        escalate_file(rd_sk, "retry_cap", "task t1 reached retry ceiling (3/3)",
+                      "human review required")
+        sk_ts = {t["task"]: t["state"] for t in task_states(prog_sk, rd_sk)}
+        rc_sk = cmd_loop(prog_sk, "skcb", interval=0.05, max_ticks=3)
+        check(sk_ts == {"t1": "escalated", "t2": "skipped"} and rc_sk == 1
+              and load_run(rd_sk)["state"] == "paused",
+              f"OP2 a skip beside an escalated task pauses the run: {sk_ts} rc={rc_sk} "
+              f"state={load_run(rd_sk)['state']}")
         # _try_lock_retry shares the exact .lock file with with_lock
         lock_probe = []
         with_lock(rd_dag, lambda: lock_probe.append(
@@ -8777,6 +8950,43 @@ def first_level():
                                 r'FL6-NOTE-MARKER', brief2) is not None,
                   f"FL6b failing op settles honestly, backs off, and the next "
                   f"brief carries the note fenced: {op_rows2[-1]} {ro_after}")
+        # FL6d STOP holds against the manager: a run that holds the sentinel opens no
+        # operator turn, and a sentinel placed while the turn is built dispatches none
+        # (its reservation released); a failed turn counts as one that moved nothing
+        stop_o = os.path.join(rd_o, "STOP")
+        quiet_o = load_run(rd_o).get("op_quiet_streak")
+        n_disp_o = sum(e["kind"] == "dispatch" for e in read_events(rd_o))
+        n_rows_o = len(read_ledger(rd_o))
+        open(stop_o, "w").close()
+        try:
+            cmd_operate("ro", 90)
+            early_o = "no refusal"
+        except Refused as e:
+            early_o = str(e)
+        os.unlink(stop_o)
+        early_rows_o = len(read_ledger(rd_o)) - n_rows_o
+        _orig_brief_o = _operator_brief
+
+        def _brief_then_stop(*a, **kw):
+            open(stop_o, "w").close()
+            return _orig_brief_o(*a, **kw)
+        globals()["_operator_brief"] = _brief_then_stop
+        try:
+            cmd_operate("ro", 90)
+            late_o = "no refusal"
+        except Refused as e:
+            late_o = str(e)
+        finally:
+            globals()["_operator_brief"] = _orig_brief_o
+            if os.path.exists(stop_o):
+                os.unlink(stop_o)
+        op_rows3 = [r for r in read_ledger(rd_o) if r[1] == "op"]
+        check(quiet_o == 1 and "no operator turn" in early_o and early_rows_o == 0
+              and "before the operator turn started" in late_o
+              and op_rows3[-1][4] == "refused"
+              and sum(e["kind"] == "dispatch" for e in read_events(rd_o)) == n_disp_o,
+              f"FL6d no operator turn under STOP: quiet={quiet_o} early={early_o[:60]} "
+              f"late={late_o[:60]} last={op_rows3[-1:]}")
         # FL7 Ruling 1 Contract-First Fast-Fail + promote dual-gate: a candidate
         # whose code fails its machine-checkable contract row escalates
         # contract_red WITHOUT invoking the reviewer (0 review turns/spend),

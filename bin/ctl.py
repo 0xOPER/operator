@@ -1136,6 +1136,9 @@ CODES = {
     "E_UNLOGGED": ("a verb runs only when the call log can take its row",
                    "one row per request, through bin/call-log.sh",
                    "make the call log writable and unlocked (CALL_LOG_FILE, its directory), then ask again"),
+    "E_STOPPED": ("STOP is one-way for every model: no verb but stop acts on a stopped run",
+                  "the run's STOP sentinel, placed before any live jail is killed",
+                  "end the turn: nothing acts until the owner resumes (run.py resume <run>)"),
     "E_CLOSED": ("the door is open only for the seat's turn",
                  "the turn", "ask again in the seat's next turn: the door opens with it"),
     "E_NOSOCKET": ("only the seat that holds the operator role has a door",
@@ -1427,6 +1430,12 @@ class Door:
         if bad:
             return self._finish(None, {"ok": False, "code": bad, "result": _why_not(bad, data)}, args=data)
         verb = req.get("verb")
+        if verb != "stop" and os.path.exists(os.path.join(self.rd, "STOP")):
+            # STOP is one-way: a turn that started before the sentinel, or beside
+            # it, acts on nothing; its requests are rows, and refused
+            return self._finish(_name(verb), {"ok": False, "code": "E_STOPPED",
+                                              "result": f"REFUSED {_name(verb) or 'request'}: the run holds a STOP sentinel"},
+                                args=data)
         entry = VERBS.get(verb) if isinstance(verb, str) else None
         if entry is None:
             return self._finish(_name(verb), {"ok": False, "code": "E_VERB",
@@ -2088,6 +2097,21 @@ def selftest():
               and len([e for e in events(rd) if e["kind"] == EVENT_KIND]) == n_stop
               and run_mod.load_run(rd)["state"] == "stopped",
               f"C an ok stop closes the door that asked: nothing more is served, logged or run: {after}")
+        # a turn already open when another hand placed STOP acts on nothing: every verb but stop
+        # is a row, refused E_STOPPED, and the run is left as the stop left it
+        rd = _fixture_run(prog, "c-stopped", retries=1)
+        d = Door(_op_attempt(rd))
+        open(os.path.join(rd, "STOP"), "w").close()
+        n_ev = len(run_mod.read_events(rd))
+        ans = _ask(d, {"verb": "retry", "task": "t1"})
+        ans2 = _ask(d, {"verb": "reassign", "task": "t1", "seat": "w"})
+        check(refused(ans, "E_STOPPED") and ans.get("logged") is True and ans.get("rc") == 1
+              and refused(ans2, "E_STOPPED")
+              and not any(e.get("kind") == "retry" for e in run_mod.read_events(rd)[n_ev:])
+              and not os.path.isdir(os.path.join(rd, "plan")),
+              f"C a turn open under STOP: every verb but stop is refused E_STOPPED and logged: {_brief(ans)}")
+        check(ran(_ask(d, {"verb": "stop", "reason": "again"}), "stop: live jails stopped and sentinel placed"),
+              "C stop still runs under STOP")
         rd = _fixture_run(prog, "c-stop2")
         d = Door(_op_attempt(rd))
         check(ran(_ask(d, {"verb": "stop"})) and "operator stop" in open(os.path.join(rd, "STOP"), encoding="utf-8").read(),
