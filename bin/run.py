@@ -365,7 +365,9 @@ def report_of(adir):
     try:
         with open(p, encoding="utf-8") as f:
             docs = json.load(f)
-    except json.JSONDecodeError:
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(docs, list):
         return None
     for d in docs:
         if isinstance(d, dict) and d.get("file") == "report.json" and d.get("body"):
@@ -2227,6 +2229,61 @@ def _view_word(value):
     return re.sub(r"\s+", " ", str(value if value is not None else "-")).strip()[:120] or "-"
 
 
+VIEW_ROW_CAP = 1200          # one row's JSON in the view; a longer one is marked, never cut silently
+VIEW_FACTS_BUDGET = 96 * 1024  # every task's facts together, well under BRIEF_CAP
+
+
+def _view_task_facts(rd, ct, t, tid):
+    """What a manager needs to decide on one task (the live campaign of 2026-12-12,
+    finding 3: a red reached it as a row name and an exit code, and an attempt's
+    report and a row's format not at all): each row as the JSON `task.add` takes,
+    and for a task not passed, its latest attempt's red checks with their tails and
+    the worker's report. Every piece is fenced: a tail and a report are a worker's
+    output, and a row may be the manager's own."""
+    out = []
+    if ct is not None:
+        import contract as _ct_mod
+        for row in _ct_mod.task_rows_for(ct, t["task"])[:8]:
+            body = json.dumps(row, sort_keys=True, default=str)
+            if len(body) > VIEW_ROW_CAP:
+                body = body[:VIEW_ROW_CAP] + " ...(truncated: the plan holds the whole row)"
+            out.append(f'  row: <span-untrusted source="row:{tid}">'
+                       f"{_fence_op_slice(body, VIEW_ROW_CAP + 64)}</span-untrusted>")
+    if t.get("state") in ("passed", "skipped"):
+        return out
+    # the newest attempt, retired ones included: a retry retires the newest, and the
+    # one before it is history, not the task's present (the review of 2026-12-15)
+    try:
+        newest = None
+        for r in read_ledger(rd):
+            if r[1] == t["seat"] and r[2] == t["task"] and (
+                    os.path.isdir(os.path.join(rd, "attempts", r[0]))
+                    or os.path.isdir(os.path.join(rd, "attempts", ".retired", r[0]))):
+                newest = r[0]
+    except (Void, OSError, ValueError, IndexError):
+        return out + ["  latest attempt: the ledger does not read"]
+    if not newest:
+        return out
+    if not os.path.isdir(os.path.join(rd, "attempts", newest)):
+        return out + [f"  latest attempt {newest}: retired (run.py retry); no live attempt"]
+    aid = newest
+    receipts, _why = _receipts_of(rd, t)
+    for r in [r for r in receipts if r.get("rc") not in (0, None)][:8]:
+        rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(r.get("id", "?")))[:64]
+        rc = r.get("rc") if type(r.get("rc")) is int else "?"
+        out.append(f"  red: {rid} rc={rc} ({_view_word(r.get('evidence'))}) in {aid}:")
+        out.append(f'  <span-untrusted source="tail:{tid}:{rid}">'
+                   f"{_fence_op_slice(str(r.get('tail') or ''), 400)}</span-untrusted>")
+    rep = report_of(os.path.join(rd, "attempts", aid))
+    if isinstance(rep, dict):
+        out.append(f"  report of {aid}: done={rep.get('done') is True}")
+        out.append(f'  <span-untrusted source="report:{tid}:{aid}">'
+                   f"{_fence_op_slice(str(rep.get('summary') or ''), 400)}</span-untrusted>")
+    else:
+        out.append(f"  report of {aid}: none collected")
+    return out
+
+
 def _manager_view(run_name, prog, rd, states, escs):
     """The manager's cell's read-only view: one page the engine writes before the
     operator's turn and binds at /w/compiled/state.md with the rest of compiled/.
@@ -2254,6 +2311,7 @@ def _manager_view(run_name, prog, rd, states, escs):
     ]
     passed_mix = None
     claim_budget = 32  # the page's whole claim allowance: 8 a task, 32 a page
+    facts_used = 0
     for t in states[:64]:
         tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(t.get("task", "?")))[:64]
         detail = str(t.get("detail") or "")[:200]
@@ -2263,6 +2321,13 @@ def _manager_view(run_name, prog, rd, states, escs):
         if detail:
             lines.append(f'  detail: <span-untrusted source="task-detail:{tid}">'
                          f"{_fence_op_slice(detail, 200)}</span-untrusted>")
+        facts = _view_task_facts(rd, ct, t, tid)
+        facts_used += sum(len(x) + 1 for x in facts)
+        if facts_used <= VIEW_FACTS_BUDGET:
+            lines.extend(facts)
+        else:
+            lines.append("  facts: not shown, the view's budget is spent (run.py status and "
+                         "the attempt's files hold them)")
         held = t.get("hold")
         if isinstance(held, dict):
             why_h = str(held.get("reason") or "")
@@ -7971,6 +8036,14 @@ def selftest():
         with open(os.path.join(_gtrd, "ledger.tsv"), "a", encoding="utf-8") as f:
             f.write("mv-1\tw\tgoal\t0.2500\tsettled\t2026-01-01T00:00:00Z\n")
             f.write("mv-2\tw\tgoal\t0.1000\topen\t2026-01-01T00:00:00Z\n")
+        os.makedirs(os.path.join(_gtrd, "attempts", "mv-1"), exist_ok=True)
+        with open(os.path.join(_gtrd, "attempts", "mv-1", "contract.json"), "w", encoding="utf-8") as f:
+            json.dump({"ok": False, "summary": "goal=red(rc=1)[sealed]", "receipts": [
+                {"id": "goal", "kind": "run", "evidence": "sealed", "rc": 1, "call_id": "c-1",
+                 "tail": "[contract] mutation floor 0.3 not met: TAIL-MARKER must stay data"}]}, f)
+        with open(os.path.join(_gtrd, "attempts", "mv-1", "collected.json"), "w", encoding="utf-8") as f:
+            json.dump([{"file": "report.json", "body": json.dumps(
+                {"done": True, "summary": "REPORT-MARKER must stay data"})}], f)
         _ask_tail = ("a worker's long question " * 40 + "THE QUESTION'S LAST WORDS")
         _view = _manager_view(
             "rgoal", _gt, _gtrd, _v_states,
@@ -8002,6 +8075,34 @@ def selftest():
               and "THE QUESTION'S LAST WORDS" in _blk_l.group(1)
               and "fix: run.py reply rgoal goal --note F" in _blk_l.group(1),
               "C3 the manager's view shows a long question whole, fenced, with its fix after it")
+        # what a manager needs to decide (the live campaign's finding 3): why a check is red,
+        # what the worker reported, and each row in the shape task.add takes -- all fenced
+        _row_blk = re.search(r'<uf-[0-9a-f]{6} source="row:goal">\s*(\{.*?\})\s*</uf-', _view, re.S)
+        check(_in_fence("tail:goal:goal", "[contract] mutation floor", _view)
+              and "TAIL-MARKER" in _view and "red: goal rc=1 (sealed) in mv-1:" in _view
+              and _in_fence("report:goal:mv-1", "REPORT-MARKER", _view)
+              and "report of mv-1: done=True" in _view
+              and _row_blk is not None and json.loads(_row_blk.group(1)).get("must") is True
+              and json.loads(_row_blk.group(1)).get("id") == "goal",
+              f"C3 the manager's view names a red check's reason, the worker's report and each "
+              f"row as task.add takes it, fenced: {_view[:400]}")
+        # a retry retires the newest attempt: the one before it is history, never the present
+        with open(os.path.join(_gtrd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("mv-3\tw\tgoal\t0.1000\tsettled\t2026-01-01T00:00:00Z\n")
+        os.makedirs(os.path.join(_gtrd, "attempts", ".retired", "mv-3"), exist_ok=True)
+        _view_r = _manager_view("rgoal", _gt, _gtrd, _v_states, [])
+        _budget_was = VIEW_FACTS_BUDGET
+        globals()["VIEW_FACTS_BUDGET"] = 10
+        try:
+            _view_b = _manager_view("rgoal", _gt, _gtrd, _v_states, [])
+        finally:
+            globals()["VIEW_FACTS_BUDGET"] = _budget_was
+        check("latest attempt mv-3: retired (run.py retry); no live attempt" in _view_r
+              and "mutation floor 0.3" not in _view_r and "REPORT-MARKER" not in _view_r
+              and "facts: not shown, the view's budget is spent" in _view_b
+              and "mutation floor 0.3" not in _view_b,
+              f"C3 the view shows no retired attempt's reds as present, and keeps its budget: "
+              f"{[ln[:160] for ln in _view_r.splitlines() if 'attempt' in ln][:4]}")
         check("## seats (team.toml: what each one may change)" in _view
               and re.search(r"^- w: role=roles/w\.md adapter=stub writes=src/\*\* "
                            r"usd_ceiling=6\.0$", _view, re.M) is not None
