@@ -2789,6 +2789,12 @@ NEUTERS = [
     ("PX-secret-shape", EP,
      '    if SECRET_SHAPE.search(head):',
      '    if False and SECRET_SHAPE.search(head):'),
+    ("PX-secret-bot-token", EP,
+     r'    rb"|\b\d{8,10}:[A-Za-z0-9_-]{35}"',
+     r'    rb""'),
+    ("PX-secret-jwt", EP,
+     r'    rb"|eyJ[A-Za-z0-9_-]{20,}\.eyJ)")',
+     r'    rb")")'),
 
     # --- derive (M3): a baseline found in the tree, its rows pinned to what they read,
     # and a pin that reports the known red without filing it ---
