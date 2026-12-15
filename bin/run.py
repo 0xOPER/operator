@@ -1423,6 +1423,9 @@ def task_states(prog, rd):
                                 detail = v_earned
                         except Exception:
                             pass
+                    if st == "reviewing" and os.path.isfile(os.path.join(adir, REVIEW_WAIT)):
+                        detail = (f"attempt {latest}'s review waits for its reviewer's slot or "
+                                  "budget; a later tick dispatches it")
             elif ast in ("timed-out",):
                 # a killed or timed-out turn is COUNTED (M4 C2, gap 5): it reads
                 # escalated, so the retry cap and the halt see it, and the fix
@@ -3494,7 +3497,10 @@ def _tick(prog, run_name, rd, run):
     # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
     # task, the tick has nothing left to do, and a run that never pauses on it
     # ticks clean forever
-    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]
+    # (a review that waits for its reviewer's slot or budget is not stuck: the
+    # reviewing pass dispatches it again, and a budget wait has its own file)
+    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")
+             and not (t["state"] == "reviewing" and _review_waits(rd, t) is not None)]
     if (not page_pending and stuck
             and not _has_active_unresolvable(rd)
             and all(t["state"] in ("escalated", "blocked", "reviewing") + CLOSED_FOR_DONE
@@ -3610,6 +3616,44 @@ def _drive(prog, run_name, rd, tasks, adapters):
     held_any = {t["task"] for t in tasks if t.get("hold") is not None}
     for t in [x for x in tasks if x["state"] == "reviewing"
               or (x["task"] in held_any and x["state"] not in ("passed",))]:
+        if (t["state"] == "reviewing" and _review_waits(rd, t) is not None
+                and not os.path.exists(os.path.join(rd, "STOP"))):
+            # a review whose reviewer's reservation refused (a full slot, a spent
+            # budget) is dispatched again here, once a tick, under the same waits
+            # as the first: no other road gives it a reviewer (Gemini's review)
+            w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
+            try:
+                os.unlink(os.path.join(w_dir, REVIEW_WAIT))
+            except OSError:
+                pass
+            try:
+                settle(rd, prog)
+                review_mod.dispatch(run_name, t["task"], TURN_TIMEOUT, locked=True)
+                settle(rd, prog)
+            except (spawn_mod.Refused, spawn_mod.Void, review_mod.Refused, review_mod.Void,
+                    OSError, ValueError) as e:
+                spend = _spend_refusal(e)
+                if isinstance(spend, (spawn_mod.AtCapacity, spawn_mod.BudgetSpent)):
+                    _mark_review_wait(w_dir, spend)
+                    if isinstance(spend, spawn_mod.AtCapacity):
+                        log_event(rd, "wait", task=t["task"], seat=t["seat"], detail=str(e)[:200])
+                        waited.append(t["task"])
+                    elif spend.label == "charter":
+                        log_event(rd, "purse-spent", task=t["task"], seat=t["seat"],
+                                  detail=str(e)[:200])
+                    else:
+                        _file_budget_spent(rd, t["task"], t["seat"], spend, True)
+                    continue
+                try:
+                    with open(os.path.join(w_dir, "drive_failed"), "w", encoding="utf-8") as f:
+                        f.write(str(e)[:200] + "\n")
+                except OSError:
+                    pass
+                log_event(rd, "escalate", task=t["task"], seat=t["seat"], detail=str(e)[:200])
+                escalate_file(rd, "episode",
+                              f"task {t['task']} ({t['seat']}) raised during its review: {e}"[:300],
+                              f"inspect events.jsonl, then run.py retry {run_name} {t['task']}")
+                continue
         hit = review_mod.latest(rd, t["task"])
         if not hit or not hit[1].get("verdict"):
             continue
@@ -3896,6 +3940,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 contract_mod.Void, contract_mod.Finding,
                 OSError, ValueError) as e:
             spend = _spend_refusal(e)
+            # the reviewer's reservation refused after the worker's green turn: the
+            # worker attempt is whole and stays so (no drive_failed on it); it is
+            # marked, and the reviewing pass dispatches its review again once the
+            # slot or the budget is there (Gemini's review of 2026-12-15)
+            review_wait = (spend is not e and adir is not None
+                           and isinstance(spend, (spawn_mod.AtCapacity, spawn_mod.BudgetSpent)))
+            if review_wait:
+                _mark_review_wait(adir, spend)
             if isinstance(spend, spawn_mod.AtCapacity):
                 # the concurrency ceiling is the stop table's AUTO class: the task
                 # stays ready and the next tick with a free slot dispatches it, so
@@ -3909,7 +3961,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 log_event(rd, "purse-spent", task=task, seat=seat, detail=str(e)[:200])
                 break
             adir_eff = adir or (os.path.join(rd, "attempts", aid) if aid else None)
-            if adir_eff and os.path.isdir(adir_eff):
+            if adir_eff and os.path.isdir(adir_eff) and not review_wait:
                 try:
                     with open(os.path.join(adir_eff, "drive_failed"), "w", encoding="utf-8") as f:
                         f.write(str(e)[:200] + "\n")
@@ -3929,20 +3981,15 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 os.replace(tmp_u, path_u)
             log_event(rd, "escalate", task=task, seat=seat,
                       detail=str(e)[:200])
-            if isinstance(e, spawn_mod.BudgetSpent):
+            if isinstance(spend, spawn_mod.BudgetSpent):
                 # a spent budget has its own kind (M4 C2, gap 2): the task never
                 # got an attempt and stays ready, so the next move is not a
                 # retry (it refuses a ready task) but room for the seat: the
                 # manager re-budgets inside the ceiling, and only the owner
-                # raises one (no verb does). One file per task, not one a tick
-                if not _has_active_budget_spent(rd, task):
-                    escalate_file(
-                        rd, "budget_spent",
-                        f"task {task} ({seat}) could not reserve: {e}"[:300],
-                        f"the {e.label} {e.dimension} budget is spent ({e.spent} of "
-                        f"{e.ceiling}); {task} stays ready and the next tick dispatches it "
-                        "once the seat has room -- re-budget the work inside the ceiling, or "
-                        "ask the owner to raise it (no verb raises a ceiling)")
+                # raises one (no verb does). One file per task, not one a tick.
+                # The reviewer's refusal arrives wrapped (review.Refused): its
+                # own budget is what is spent, and the task's review waits
+                _file_budget_spent(rd, task, seat, spend, review_wait)
                 continue
             escalate_file(rd, "episode",
                           f"task {task} ({seat}) raised during drive: {e}"[:300],
@@ -3952,6 +3999,48 @@ def _drive(prog, run_name, rd, tasks, adapters):
 
 
 CAP_WAIT_MAX_S = 2 * float(os.environ.get("OPERATOR_TURN_TIMEOUT", "900"))
+
+
+REVIEW_WAIT = "review-wait"   # <attempt>/review-wait: its reviewer's reservation refused; the review waits
+
+
+def _mark_review_wait(adir, spend):
+    """Mark a green worker attempt whose reviewer's reservation refused (a full
+    slot, a spent budget): the reviewing pass of a later tick dispatches its
+    review again, once. Best-effort: a mark that cannot be written leaves the
+    task reviewing, as before."""
+    try:
+        with open(os.path.join(adir, REVIEW_WAIT), "w", encoding="utf-8") as f:
+            f.write(str(spend)[:200] + "\n")
+    except OSError:
+        pass
+
+
+def _review_waits(rd, t):
+    """The reason a task's review waits for its reviewer's slot or budget, or None."""
+    aid = latest_attempt(rd, t.get("seat"), t.get("task"))
+    p = os.path.join(rd, "attempts", aid, REVIEW_WAIT) if aid else None
+    if not p or os.path.islink(p) or not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read(200).strip() or "the reviewer's reservation refused"
+    except OSError:
+        return None
+
+
+def _file_budget_spent(rd, task, seat, spend, review_wait=False):
+    """One budget_spent escalation a task (gap 2's file), naming whose budget."""
+    if _has_active_budget_spent(rd, task):
+        return
+    what = (f"{task}'s review waits and the next tick dispatches it" if review_wait
+            else f"{task} stays ready and the next tick dispatches it")
+    escalate_file(
+        rd, "budget_spent",
+        f"task {task} ({seat}) could not reserve: {spend}"[:300],
+        f"the {spend.label} {spend.dimension} budget is spent ({spend.spent} of "
+        f"{spend.ceiling}); {what} once the seat has room -- re-budget the work inside "
+        "the ceiling, or ask the owner to raise it (no verb raises a ceiling)")
 
 
 def _spend_refusal(e):
@@ -6751,6 +6840,69 @@ def selftest():
         check(isinstance(_sp, spawn_mod.BudgetSpent) and _sp.label == "charter"
               and _spend_refusal(Refused("x")).__class__ is Refused,
               f"OP2 a purse refusal on the reviewer's turn reaches the drive as itself: {_sp!r}")
+        # a review that waits for its reviewer's slot or budget (Gemini's review of
+        # 2026-12-15: the task stood at reviewing for good): the reviewing pass
+        # dispatches it again, under the same waits as the first; the worker attempt
+        # is a green one made here (the first-level arm FL2r drives the whole road)
+        _w_rw = "capw-009"
+        _a_rw = os.path.join(rd_cap, "attempts", _w_rw)
+        os.makedirs(_a_rw, exist_ok=True)
+        with open(os.path.join(rd_cap, "ledger.tsv"), "w") as f:
+            f.write(f"{_w_rw}\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        with open(os.path.join(_a_rw, "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1}, f)
+        with open(os.path.join(_a_rw, "collected.json"), "w") as f:
+            json.dump([{"file": "report.json", "body": json.dumps({"done": True, "summary": "s"})}], f)
+        with open(os.path.join(_a_rw, "contract.json"), "w") as f:
+            json.dump({"ok": True}, f)
+        _rv_calls = []
+        _rv_raise = [None]
+
+        def _rv_fake(run_name_f, task_f, timeout_f, locked=False):
+            _rv_calls.append(task_f)
+            if _rv_raise[0] is not None:
+                try:
+                    raise _rv_raise[0]
+                except spawn_mod.Refused as _e_in2:
+                    raise _rv_sp.Refused(f"the reviewer seat's budget refused the turn: {_e_in2}")
+            return None, "pending"
+        _rv_was = _rv_sp.dispatch
+        _rv_sp.dispatch = _rv_fake
+        try:
+            _st0 = {t["task"]: t for t in task_states(prog_cap, rd_cap)}.get("t1") or {}
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _calls_0 = list(_rv_calls)   # no mark: the pass dispatches nothing
+            _mark_review_wait(_a_rw, "x")
+            _st1 = {t["task"]: t for t in task_states(prog_cap, rd_cap)}.get("t1") or {}
+            _rv_raise[0] = spawn_mod.AtCapacity("max_parallel 1 reached")
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _esc_0 = [n for n in os.listdir(os.path.join(rd_cap, "escalations")) if n.endswith(".md")]
+            _wait_1 = (_rv_calls == ["t1"] and os.path.exists(os.path.join(_a_rw, REVIEW_WAIT))
+                       and not os.path.exists(os.path.join(_a_rw, "drive_failed"))
+                       and any(e.get("kind") == "wait" and e.get("task") == "t1"
+                               and "max_parallel 1 reached" in str(e.get("detail"))
+                               for e in read_events(rd_cap)))
+            _rv_raise[0] = spawn_mod.BudgetSpent("spent", "usd", "seat r", 4.0, 4.0)
+            for _ in range(2):
+                _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                       os.path.join(ROOT, "config", "adapters"))
+            _esc_rb = [n for n in os.listdir(os.path.join(rd_cap, "escalations")) if n.endswith(".md")
+                       and n not in _esc_0]
+            _wait_2 = ([_escalation_kind(n) for n in _esc_rb] == ["budget_spent"]
+                       and _rv_calls == ["t1"] * 3 and os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)))
+            _rv_raise[0] = None
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _wait_3 = (_rv_calls == ["t1"] * 4 and not os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)))
+        finally:
+            _rv_sp.dispatch = _rv_was
+        check(_st0.get("state") == "reviewing" and _calls_0 == []
+              and "review waits for its reviewer's slot or budget" in str(_st1.get("detail"))
+              and _wait_1 and _wait_2 and _wait_3,
+              f"OP2 a review that waits is dispatched again, under the same waits: {_st0.get('state')} "
+              f"{_calls_0} {str(_st1.get('detail'))[:80]} {_wait_1} {_wait_2} {_wait_3} calls={_rv_calls}")
         # _try_lock_retry shares the exact .lock file with with_lock
         lock_probe = []
         with_lock(rd_dag, lambda: lock_probe.append(
@@ -8899,6 +9051,39 @@ def first_level():
         check(out_l2["dispatched"] == [] and
               all(t["state"] == "passed" for t in out_l2["tasks"]),
               f"FL2 the passed task drives nothing more: {out_l2['tasks']}")
+        # FL2r the reviewer's own budget spent after a green worker turn (Gemini's review
+        # of 2026-12-15): the task waits at reviewing on the whole worker attempt, with
+        # one budget_spent file, and once the seat has room a later tick reviews and promotes
+        cmd_start(prog_l, "rl2", "attended")
+        rd_l2 = run_dir_of("rl2")
+        with open(os.path.join(rd_l2, "ledger.tsv"), "a") as f:
+            f.write("rx-1\tr\timpl\t3.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        try:
+            cmd_tick(prog_l, "rl2")
+        except SystemExit as e:
+            check(False, f"FL2r the first tick exited {e.code}")
+        st_r2 = {t["task"]: t for t in task_states(prog_l, rd_l2)}.get("impl") or {}
+        w_r2 = latest_attempt(rd_l2, "w", "impl")
+        esc_r2 = [n for n in os.listdir(os.path.join(rd_l2, "escalations")) if n.endswith(".md")] \
+            if os.path.isdir(os.path.join(rd_l2, "escalations")) else []
+        check(st_r2.get("state") == "reviewing" and _review_waits(rd_l2, st_r2) is not None
+              and w_r2 is not None
+              and not os.path.exists(os.path.join(rd_l2, "attempts", w_r2, "drive_failed"))
+              and [_escalation_kind(n) for n in esc_r2] == ["budget_spent"]
+              and load_run(rd_l2).get("state") == "running",
+              f"FL2r a spent reviewer budget leaves the task waiting at reviewing, whole: "
+              f"{st_r2} esc={esc_r2}")
+        rows_r2 = [r_ for r_ in read_ledger(rd_l2) if r_[0] != "rx-1"]
+        with open(os.path.join(rd_l2, "ledger.tsv"), "w") as f:
+            f.write("".join("\t".join(r_) + "\n" for r_ in rows_r2))
+        try:
+            cmd_tick(prog_l, "rl2")
+        except SystemExit as e:
+            check(False, f"FL2r the second tick exited {e.code}")
+        check(load_run(rd_l2).get("state") == "done"
+              and all(t["state"] == "passed" for t in task_states(prog_l, rd_l2)),
+              f"FL2r with room, the waiting review runs and the task promotes: "
+              f"{load_run(rd_l2).get('state')} {task_states(prog_l, rd_l2)}")
         # FL2b the derived baseline at start (docs/charter.md section 8): the rows
         # `derive` finds in the tree run once at the base commit through the check
         # jail. A suite already red there is the known-red baseline, held in run.json

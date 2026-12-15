@@ -1057,13 +1057,9 @@ NEUTERS = [
      '    try:\n'
      '        import run as _run_mod\n'
      '        spawn_mod._reserve_locked(prog, run_name, who, task, aid=aid,\n'
-     '                                  hint_cap=_run_mod.JUDGMENT_TURN_CAP_USD)\n'
-     '    except spawn_mod.Refused as e:\n'
-     '        raise Refused(f"the reviewer seat\'s budget refused the turn: {e}")',
+     '                                  hint_cap=_run_mod.JUDGMENT_TURN_CAP_USD)\n',
      '    try:\n'
-     '        pass  # the reviewer rides unmetered\n'
-     '    except spawn_mod.Refused as e:\n'
-     '        raise Refused(f"the reviewer seat\'s budget refused the turn: {e}")',
+     '        pass  # the reviewer rides unmetered\n',
      "bin/review.py --first-level"),
     ("SP-broker-alt", SP,
      '    benv = manifest.get("broker_sock_env") or "OPERATOR_BROKER"',
@@ -1239,8 +1235,27 @@ NEUTERS = [
      '            if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter":',
      '            if False:'),
     ("RN-wait-capacity", RN,
+     '                _mark_review_wait(adir, spend)\n'
      '            if isinstance(spend, spawn_mod.AtCapacity):',
+     '                _mark_review_wait(adir, spend)\n'
      '            if False:'),
+    ("RN-review-wait-mark", RN,
+     '            if review_wait:\n'
+     '                _mark_review_wait(adir, spend)',
+     '            if False:\n'
+     '                _mark_review_wait(adir, spend)',
+     "bin/run.py --first-level"),
+    ("RN-review-wait-whole", RN,
+     '            if adir_eff and os.path.isdir(adir_eff) and not review_wait:',
+     '            if adir_eff and os.path.isdir(adir_eff):',
+     "bin/run.py --first-level"),
+    ("RN-review-redispatch", RN,
+     '        if (t["state"] == "reviewing" and _review_waits(rd, t) is not None',
+     '        if (False',
+     "bin/run.py --first-level"),
+    ("RN-review-wait-again", RN,
+     '                    _mark_review_wait(w_dir, spend)',
+     '                    pass'),
     ("RN-spawn-own-row", RN,
      '    open_now = [o for o in _open_reservations(rd) if o[2] != "operate"]',
      '    open_now = _open_reservations(rd)'),
@@ -1742,11 +1757,13 @@ NEUTERS = [
     # filed once per task and not once a tick (RN-budget-spent-dedupe), and the
     # reservation names the class so the ladder can (RN-budget-spent-raise)
     ("RN-budget-spent-kind", RN,
-     '            if isinstance(e, spawn_mod.BudgetSpent):',
+     '            if isinstance(spend, spawn_mod.BudgetSpent):',
      '            if False:'),
     ("RN-budget-spent-dedupe", RN,
-     '                if not _has_active_budget_spent(rd, task):',
-     '                if True:'),
+     '    if _has_active_budget_spent(rd, task):\n'
+     '        return',
+     '    if False:\n'
+     '        return'),
     ("RN-budget-spent-raise", SP,
      '            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",\n'
      '                              "usd", label, spent, budget)',
@@ -1797,8 +1814,8 @@ NEUTERS = [
     # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
     # so the breaker's page lands (RN-stuck-nonclean)
     ("RN-stuck-pause", RN,
-     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]',
-     '    stuck = []'),
+     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")\n',
+     '    stuck = [t for t in tasks if False\n'),
     ("RN-stuck-nonclean", RN,
      '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
      '                                                 for t in tasks)):',

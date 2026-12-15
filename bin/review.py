@@ -1012,6 +1012,10 @@ def dispatch(run_name, task, timeout_s, locked=False):
         spawn_mod._reserve_locked(prog, run_name, who, task, aid=aid,
                                   hint_cap=_run_mod.JUDGMENT_TURN_CAP_USD)
     except spawn_mod.Refused as e:
+        # the attempt was built for a turn that never got its reservation: it goes,
+        # so a refused reviewer leaves no directory without a ledger row behind
+        import shutil as _sh_rm
+        _sh_rm.rmtree(adir, ignore_errors=True)
         raise Refused(f"the reviewer seat's budget refused the turn: {e}")
     old_env = {k: os.environ.get(k) for k in
                ("OPERATOR_ADAPTERS", "OPERATOR_CREDENTIAL", "OPERATOR_BROKER",
