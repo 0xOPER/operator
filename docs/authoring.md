@@ -132,7 +132,7 @@ the jail, and the door closes with it, so nothing more is served in that turn.
 | `stop [reason=<text>]` | `reason` (optional) | the whole run: every live jail dies and the STOP sentinel holds | resume: STOP is one-way for every model (the owner resumes) |
 | `net.allow seat=<id> host=<host>` | `seat`, `host` | the declared rule: one host on 443, for a seat that holds a network grant, inside declared_max for declared_ttl | touch the deny classes, or open a grant a seat does not hold |
 
-A refusal names its fix, and one code names one rule (twenty-six codes in all);
+A refusal names its fix, and one code names one rule (twenty-seven codes in all);
 `operator ctl why <code>` prints the rule, the bound and the fix:
 
 | Code | Rule | Bound | Fix |
@@ -158,6 +158,7 @@ A refusal names its fix, and one code names one rule (twenty-six codes in all);
 | `E_REACH` | net.allow is the declared rule's verb | one host on 443, for a seat that holds a network grant, inside `declared_max` for `declared_ttl`, never a denied host | the engine's words in `result` name this refusal's fix; a host beyond the rule is the owner's (the charter's `[reach]`), so reply to the task |
 | `E_ENGINE` | the verb's own function refused | the verb's law (the operator seat, above) | the engine's own words are in `result` and `detail`: they say what to do |
 | `E_UNLOGGED` | a verb runs only when the call log can take its row | one row per request, through `bin/call-log.sh` | make the call log writable and unlocked (`CALL_LOG_FILE`, its directory), then ask again |
+| `E_STOPPED` | STOP is one-way for every model: no verb but `stop` acts on a stopped run | the run's STOP sentinel, placed before any live jail is killed | end the turn: nothing acts until the owner resumes (`run.py resume <run>`) |
 | `E_CLOSED` | the door is open only for the seat's turn | the turn | ask again in the seat's next turn: the door opens with it |
 | `E_NOSOCKET` | only the seat that holds the operator role has a door | `[seat.op]` with an adapter in `team.toml` | the owner adds the seat (the operator seat, above) |
 | `E_VOID` | the door did not answer in time, or could not record its answer | 60 s client wait, one answer per request | read the run's events and the call log before asking again: the request may still run |
@@ -331,9 +332,9 @@ waits on the approvals screen until it does.
   it, priced from `broker.py`'s built-in rate table), `minutes` (wall-clock
   ceiling), `context` (input-token budget that gates the next reservation), and
   `env_minutes` (what one turn may spend inside its environments: it is per
-  turn, and every attempt's door starts with it whole; a per-seat ceiling
-  belongs to the purse, which is not built: `bin/spawn.py --selftest`, arm
-  S-env).
+  turn, and every attempt's door starts with it whole; a ceiling across a
+  seat's turns is not built -- the charter's purse bounds the run, not one
+  seat's environment minutes: `bin/spawn.py --selftest`, arm S-env).
   Spawn reserves `min(seat, team, usd/(max_rework+1))`.
 - **env** -- the environments this seat may call in its jail, each one declared
   in `charter.toml` (see the door below).
