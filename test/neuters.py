@@ -997,6 +997,12 @@ NEUTERS = [
     ("SP-report-allow", SP,
      '                          + mount_rules',
      '                          + []  # the report channel never allowed'),
+    ("SP-report-edit", SP,
+     '            mount_rules.append("Edit(//w/repo/report-out.json)")',
+     '            pass'),
+    ("SP-report-edit-absent", SP,
+     '        if report_mount == "/w/repo/report-out.json":',
+     '        if True:'),
     # C8e: the manifest's permission_mode rides EVERY adapter turn's argv --
     # three live runs left 0/3+0/3 reports (claude 2.1.322's sandbox denied
     # the mounted report file until acceptEdits named itself); the jail and

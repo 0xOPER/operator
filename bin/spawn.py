@@ -2485,6 +2485,10 @@ def adapter_prepare(attempt, manifest, broker):
                          "/" + report_mount.lstrip("/"),
                          "//" + report_mount.lstrip("/"))]
                        if report_mount else [])
+        # Claude Code checks Edit even for Write on the pre-created report
+        # mount. Match only that file, with the filesystem-absolute spelling.
+        if report_mount == "/w/repo/report-out.json":
+            mount_rules.append("Edit(//w/repo/report-out.json)")
         review_rules = []
         if meta_r.get("review_turn"):
             # the review channel rides INSIDE the git root at review-out/
@@ -5780,6 +5784,15 @@ def selftest():
             check("Write(/w/out/report.json)" in allow_cc and
                   any("report-out.json" in a for a in allow_cc),
                   "H3b the settings allow the report channel and its mount")
+            check({a for a in allow_cc if a.startswith("Edit(")} == {
+                      "Edit(src/**)", "Edit(/w/repo/src/**)", "Edit(//w/repo/report-out.json)"}
+                  and "--permission-mode" not in argv_cc,
+                  "H3c the worker may edit only its grants and the existing report file")
+            adapter_prepare(aw8, dict(m_cc, report_mount=""), BROKER)
+            with open(os.path.join(aw8, "compiled", "adapter-settings.json")) as f:
+                without_mount = json.load(f)["permissions"]["allow"]
+            check(not any("report-out.json" in a for a in without_mount),
+                  "H3c an absent report mount grants no file in the work tree")
             try:
                 with contextlib_redirect():
                     real_brief = compose_brief(aw8)
