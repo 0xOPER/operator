@@ -2055,8 +2055,9 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         f"Run {run_name}. You are the OPERATOR: the run's escalations are "
         "yours to answer with ACTIONS, not words.",
         "",
-        "Your ONLY deliverable is a FILE: /w/repo/report-out.json (the one "
-        "file the engine mounted into your session) containing:",
+        "Use operator ctl to act now. A report is optional after a successful "
+        "call. Do not repeat completed calls in the report. To submit actions "
+        "by file, write /w/repo/report-out.json in this form:",
         '{"actions": [{"verb": "retry", "task": "<task-id>"},',
         '              {"verb": "reply", "task": "<task-id>", "note": "<one line to the worker>"},',
         '              {"verb": "resolve", "file": "<escalation filename>"},',
@@ -2064,7 +2065,7 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         '              {"verb": "stop", "reason": "<one line>"},',
         '              {"verb": "net.allow", "seat": "<seat>", "host": "<host>"}]}',
         "",
-        "THE LAW: only these verbs; only this run; retry answers an escalated "
+        "THE REPORT takes only these verbs on this run. Retry answers an escalated "
         "task with a fresh attempt (subject to the engine's per-task retry "
         "ceiling); resolve marks an escalation file whose cause is FIXED AND "
         "FOLDED (a bug already repaired, a duplicate) -- never resolve a live "
@@ -2091,10 +2092,9 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         "NOW, inside this turn. Every call answers in JSON: what ran, or a "
         "refusal with its code and its fix (`operator ctl why <code>` explains "
         "any code; `operator ctl help` lists the verbs and what each takes). "
-        "The same verbs, the same law, as the report above: "
+        "The full list of door commands includes the six report verbs. "
         f"{'; '.join(ctl_mod.VERBS[v].usage() for v in ctl_mod.VERBS)}. "
-        "A `stop` ends this turn with the run. A turn that acted through the "
-        "door may leave the report empty or write no report.",
+        "A stop through the door ends the turn and cancels any report actions.",
         "",
         "STATE VIEW: the engine wrote this run's state and evidence to "
         "/w/compiled/state.md before this turn (read-only). Its task details, "
@@ -2895,20 +2895,19 @@ def _execute_operator_action(rd, run_name, act, prog):
 
 
 def _ctl_turn(adir):
-    """What the manager's door served in one operator turn, from the tally its
-    close wrote (bin/ctl.py Door.close): (a verb ran through it, one of them
-    was stop). (False, False) for a turn that opened no door: such a turn is
-    judged as it always was."""
+    """Return whether a door call ran, whether it stopped the turn, and the
+    digests of successful calls that can also arrive in the report."""
     try:
         with open(os.path.join(adir, "ctld", "tally.json"), encoding="utf-8") as f:
             tally = json.load(f)
     except (OSError, ValueError):
-        return False, False
+        return False, False, []
     if not isinstance(tally, dict):
-        return False, False
+        return False, False, []
     verbs = tally.get("verbs") if isinstance(tally.get("verbs"), dict) else {}
     ran = isinstance(tally.get("ran"), int) and tally["ran"] > 0
-    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0
+    served = tally.get("served") if isinstance(tally.get("served"), list) else []
+    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0, served
 
 
 def _ctl_progress(adir):
@@ -2927,6 +2926,11 @@ def _ctl_progress(adir):
     acted = {v for v, n in verbs.items() if isinstance(n, int)
              and n > (still.get(v) if isinstance(still.get(v), int) else 0)}
     return bool(acted.difference(QUIET_VERBS)), bool(acted - {"rebudget"})
+
+
+def _report_actions(actions, ctl_stop):
+    """A stop through the door ends this turn, including any queued report."""
+    return [] if ctl_stop else actions[:8]
 
 
 def _turn_failed(rc, ctl_stop):
@@ -3028,7 +3032,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     # through it is judged on that too: its stop ends the jail that asked, so
     # the turn's own exit is no failure, and the report file is the other
     # transport, not a duty. A turn that opened no door reads as it always did.
-    ctl_ran, ctl_stop = _ctl_turn(adir)
+    ctl_ran, ctl_stop, served = _ctl_turn(adir)
     moved, productive = _ctl_progress(adir)
     if _turn_failed(rc, ctl_stop):
         _record_op_backoff(rd, failed=True)
@@ -3071,9 +3075,12 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         note_drops = note_drops + store_drops
     for why_n in note_drops:
         log_event(rd, "operate-note-dropped", attempt=aid, detail=str(why_n)[:200])
-    for act in rep["actions"][:8]:
+    for act in _report_actions(rep["actions"], ctl_stop):
         if not isinstance(act, dict):
             out.append("REFUSED non-object action")
+            continue
+        if served and ctl_mod.action_digest(act) in served:
+            log_event(rd, "operate-duplicate", attempt=aid, verb=act["verb"])
             continue
         res = _execute_operator_action(rd, run_name, act, prog)
         out.append(res)
@@ -3346,19 +3353,30 @@ def _managed_broker(rd):
 _managed_broker = contextlib.contextmanager(_managed_broker)
 
 
-def cmd_tick(prog, run_name):
-    rd = run_dir_of(run_name)
-    if os.path.exists(os.path.join(rd, "STOP")):
+def _pause_on_stop(rd, run_name):
+    # The owner can resume between the tick's first sight of STOP and this
+    # update. Observe the sentinel and commit the pause under the same lock
+    # that resume holds while removing it.
+    with _run_writer(rd):
+        if not os.path.exists(os.path.join(rd, "STOP")):
+            return
         run = load_run(rd)
         was_running = run.get("state") == "running"
         if was_running:
             run["state"] = "paused"
-            _save_run(rd, run)
+            _write_run(rd, run)
         log_event(rd, "stop", run=run_name, reason="STOP sentinel")
         if was_running:  # the transition alone writes; a held pause re-ticks quiet
             escalate_file(rd, "stop", "the run holds a STOP sentinel",
                           f"clear it: run.py resume {run_name}")
         die("the run holds a STOP sentinel", f"clear it: run.py resume {run_name}", 1)
+
+
+def cmd_tick(prog, run_name):
+    rd = run_dir_of(run_name)
+    load_run(rd)  # refuse an absent run before opening the broker or a lock
+    if os.path.exists(os.path.join(rd, "STOP")):
+        _pause_on_stop(rd, run_name)
     with _managed_broker(rd):
         result = with_lock(rd, lambda: _tick(prog, run_name, rd, load_run(rd)))
         # THE AUTONOMY LAYER, OUTSIDE the tick's lock: an unattended run with
@@ -4751,6 +4769,7 @@ def _stop_namespace(pid, ns, starttime=None):
 
 def cmd_resume(run_name):
     rd = run_dir_of(run_name)
+    load_run(rd)
     return with_lock(rd, lambda: _resume_locked(rd, run_name))
 
 
@@ -4766,6 +4785,7 @@ def _resume_locked(rd, run_name):
             die(f"attempt {os.path.basename(adir)} is unknown",
                 "inspect its transcripts, then settle it by hand in the ledger", 1)
     with _run_writer(rd):
+        run = load_run(rd)
         stop = os.path.join(rd, "STOP")
         if os.path.exists(stop):
             os.unlink(stop)
@@ -6561,7 +6581,8 @@ def selftest():
                                [("f.md", "the reviewer verdicted changes")], [])
         check("OPERATOR" in b_op and '"verb": "retry"' in b_op
               and "the reviewer verdicted changes" in b_op
-              and "only these verbs" in b_op
+              and "only these verbs" in b_op and "A report is optional" in b_op
+              and "Do not repeat completed calls" in b_op and "ONLY deliverable" not in b_op
               and "<uf-" in b_op and "<span-untrusted" not in b_op
               and "task-detail:t" in b_op and "ESC-untrusted-ESC" in b_op,
               "OP the brief carries the states, the escalation, nonce fences, and the law")
@@ -6579,9 +6600,12 @@ def selftest():
         check(not _turn_failed(1, True) and not _turn_failed(None, True) and not _turn_failed(0, True)
               and _turn_failed(1, False) and _turn_failed(None, False) and not _turn_failed(0, False),
               "OP a turn the door stopped is no failure, whatever its own exit; any other exit is")
-        check(_ctl_turn(base) == (False, False)
-              and _ctl_turn(os.path.join(base, "no-such-dir")) == (False, False),
+        check(_ctl_turn(base) == (False, False, [])
+              and _ctl_turn(os.path.join(base, "no-such-dir")) == (False, False, []),
               "OP a turn that opened no door reads as it always did")
+        queued = [{"verb": "stop", "reason": "earlier report"}] * 9
+        check(_report_actions(queued, True) == [] and _report_actions(queued, False) == queued[:8],
+              "OP a door stop cancels every queued report action, otherwise the report keeps its cap")
         # OP1b net.allow is the declared rule's verb: the charter bounds it
         # here exactly as at the door, and a refusal names the fix
         import reach as _reach_mod
@@ -7216,6 +7240,12 @@ def selftest():
         # A stop during adapter preparation leaves no process to sweep. The
         # reservation and the reply must both be available after resume.
         cmd_resume("stopd")
+        try:
+            _pause_on_stop(rd_sd, "stopd")  # a tick that saw STOP just before resume
+        except SystemExit:
+            pass
+        check(load_run(rd_sd)["state"] == "running" and not _open_escalation(
+            rd_sd, "stop", "STOP sentinel"), "OP2 a stale STOP observation cannot undo a resume")
         os.makedirs(os.path.join(rd_sd, "pending-notes"), exist_ok=True)
         saved_build = spawn_mod.build_attempt, spawn_mod.compose_brief, spawn_mod.cmd_adapter
 

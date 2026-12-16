@@ -620,6 +620,12 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
     added = f" {raw_rows[0]['id']}" if verb == "task.add" and isinstance(raw_rows[0].get("id"), str) else ""
     if verb == "task.add":
         raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)
+    elif verb == "reassign":
+        # Derive the edit from the same locked version the new snapshot extends.
+        move = raw_rows[0]
+        raw_rows = _reassigned_rows(cur, cur_raw, seats, move["id"], move["seat"])
+        if isinstance(raw_rows, run_mod.OpRefusal):
+            return raw_rows
     if len(raw_rows) > 256:
         return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")
     green_groups, protected = _green_protected(rd, cur)
@@ -729,40 +735,23 @@ def _ctl_reassign(rd, run_name, act, prog):
 
 
 def _reassign(rd, prog, task, seat):
-    if not prog:
-        return run_mod._op_refusal("E_ENGINE", "REFUSED reassign: attempt names no program")
-    try:
-        if contract_mod.has_plan(rd):
-            _, _, cur_path = contract_mod.verify_plan_chain(prog, rd)
-            cur_bytes = contract_mod._read_regular_bytes(cur_path, "active plan contract.toml")
-        else:
-            cur_bytes = contract_mod._read_regular_bytes(
-                os.path.join(prog, "contract.toml"), "signed contract.toml")
-        cur_raw = tomllib.loads(cur_bytes.decode("utf-8"))
-        cur = contract_mod.load(prog, run_dir=rd)
-        _, seats, _ = team_mod.load(prog)
-    except (contract_mod.Void, team_mod.Void, OSError) as e:
-        return run_mod._op_refusal("E_VOID", f"REFUSED reassign: VOID {e}")
-    except (contract_mod.Finding, team_mod.Finding, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        return run_mod._op_refusal("E_ENGINE", f"REFUSED reassign: {e}")
+    return _apply_plan_rows(rd, prog, "reassign", [{"id": task, "seat": seat}])
+
+
+def _reassigned_rows(cur, cur_raw, seats, task, seat):
     trows = contract_mod.task_rows_for(cur, task)
     if not trows:
         return run_mod._op_refusal("E_ARG", f"REFUSED reassign: task {task!r} is no row of the contract")
-    seat_doc = seats.get(seat)
-    if seat_doc is None:
+    if seat not in seats:
         return run_mod._op_refusal("E_ARG", f"REFUSED reassign: seat {seat!r} isn't on the team")
     # a human seat is refused by the pipeline's own law (the door's grant guard: a new
     # pair on a human seat is E_LINT), so no second check lives here
     ids = {t["id"] for t in trows}
     old_seats = {rid: (cur["by_id"].get(rid) or {}).get("seat") for rid in ids}
-    raw_rows = [{**r, "seat": seat} if isinstance(r, dict) and r.get("id") in ids else r
-                for r in cur_raw.get("row", [])]
     if all(old_seats.get(rid) == seat for rid in ids):
         return run_mod._op_refusal(
             "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")
-    # the pipeline's other guards run as plan.set's; only the moved rows (whose seat
-    # changed) have their new seat/reviewer pair judged by the new-row cross-family law
-    return _apply_plan_rows(rd, prog, "reassign", raw_rows)
+    return [{**r, "seat": seat} if r["id"] in ids else r for r in cur_raw["row"]]
 
 
 def _ctl_task_skip(rd, run_name, act, prog):
@@ -1274,6 +1263,20 @@ def _normalize(res):
     return {"ok": True, "code": "OK", "result": text}
 
 
+def action_digest(req):
+    """Match the six report verbs by their effective arguments. Keep only
+    the digest in the turn tally, never a worker's mail or a stop reason."""
+    verb = req.get("verb")
+    if verb not in run_mod.OPERATOR_VERBS:
+        return None
+    args = {k: req[k] for k in VERBS[verb].args if k in req}
+    if not all(isinstance(v, str) for v in args.values()):
+        return None
+    if verb == "reply":
+        args["note"] = args.get("note", "")[:2000]
+    return hashlib.sha256(json.dumps([verb, args], sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _die_fix(err):
     """The fix a CLI verb's die() printed (run.py prints `run: <what>; <fix>`)."""
     m = re.search(r"^run: .*; (.+)$", err, re.M)
@@ -1461,6 +1464,8 @@ class Door:
         res, detail = self._apply(verb, act)
         doc = self._finish(verb, _normalize(res), detail=detail,
                            fix=_die_fix((detail or {}).get("err", "")), args=json.dumps(act, sort_keys=True).encode("utf-8"))
+        if entry.legacy and doc["ok"]:
+            self.tally.setdefault("served", []).append(action_digest(req))
         if verb == "stop" and doc["ok"]:
             self.abort.set()   # a stop ends the turn that asked: the door closes with it, and answers nothing more
         return doc
@@ -2999,6 +3004,31 @@ def selftest():
               and after["seat"] == "w2" and after["reviewer"] == before["reviewer"] == "r"
               and {k: v for k, v in after.items() if k != "seat"} == {k: v for k, v in before.items() if k != "seat"},
               f"C5 reassign moves the seat and nothing else, keeping the reviewer: {_brief(ans)}")
+        # Interleave a second writer exactly when reassign selects the task.
+        # An unlocked read lets task.add succeed and then loses its new row.
+        extra_c5 = {**r_ta1, "id": "tlate", "stage": "s2"}
+        added_c5 = _apply_plan_rows(rd_c5, prog_c5, "task.add", [extra_c5])
+        competing_c5 = []
+        lookup_c5 = contract_mod.task_rows_for
+
+        def _competing_add(cur, task):
+            contract_mod.task_rows_for = lookup_c5
+            competing_c5.append(_apply_plan_rows(rd_c5, prog_c5, "task.add",
+                                                 [{**extra_c5, "id": "tconcurrent"}]))
+            return lookup_c5(cur, task)
+
+        contract_mod.task_rows_for = _competing_add
+        try:
+            moved_c5 = _reassign(rd_c5, prog_c5, "tmove", "w3")
+        finally:
+            contract_mod.task_rows_for = lookup_c5
+        rows_c5 = contract_mod.load(prog_c5, run_dir=rd_c5)["by_id"]
+        check(added_c5.startswith("task.add tlate: v0002") and moved_c5.startswith("reassign: v0003")
+              and len(competing_c5) == 1 and getattr(competing_c5[0], "code", None) == "E_ENGINE"
+              and "holds this run's lock" in competing_c5[0]
+              and rows_c5["tmove"]["seat"] == "w3" and "tlate" in rows_c5 and "tconcurrent" not in rows_c5,
+              f"C5 reassign locks before reading and preserves the last addition: {added_c5} "
+              f"{competing_c5} {moved_c5} {list(rows_c5)}")
         # a row on a task that holds a green review cannot be moved (E_APPEND_ONLY)
         rd_c5g = _fixture_run(prog_c5, "c5-green", green_review=True)
         ans = _ask(Door(_op_attempt(rd_c5g)), {"verb": "reassign", "task": "t1", "seat": "w2"})
@@ -5257,7 +5287,9 @@ def first_level():
         check([r["code"] for r in got] == ["OK", "E_ENGINE", "E_REACH", "E_REVIEWER", "E_ARG"]
               and all(r["run"] == "flctl" and r["seat"] == OP_SEAT and r["attempt"] == "fl-ctl-op1" for r in got),
               f"FL1 one row per request, each naming the door's own run, seat and attempt: {[(r['verb'], r['code']) for r in got]}")
-        check(gone(a_op) and tally(a_op) == {"requests": 5, "ran": 1, "refused": 4, "verbs": {"reply": 1}},
+        reply_hash = action_digest({"verb": "reply", "task": "t1", "note": "focus on tests"})
+        check(gone(a_op) and tally(a_op) == {"requests": 5, "ran": 1, "refused": 4, "verbs": {"reply": 1},
+                                             "served": [reply_hash]},
               f"FL1 the turn's end took the socket away, and the tally is what the door served: {tally(a_op)}")
         check(sum(1 for e in run_mod.read_events(rd) if e["kind"] == EVENT_KIND) == 5,
               "FL1 the run keeps an event per request")
@@ -5363,8 +5395,11 @@ def first_level():
         check(len(got) == 7 and all(r["attempt"] == op_aid for r in got)
               and [r["result"] for r in got] == ["ok", "ok", "refused", "ok", "refused", "refused", "refused"],
               f"FL3 one row per request of the turn: {[(r['verb'], r['code']) for r in got]}")
+        served = [reply_hash, action_digest({"verb": "retry", "task": "t1"}),
+                  action_digest({"verb": "resolve", "file": FOSSIL})]
         check(gone(a_turn) and tally(a_turn) == {"requests": 7, "ran": 3, "refused": 4,
-                                                 "verbs": {"reply": 1, "retry": 1, "resolve": 1}},
+                                                 "verbs": {"reply": 1, "retry": 1, "resolve": 1},
+                                                 "served": served},
               f"FL3 the door closed with the turn: {tally(a_turn)}")
         check(not [e for e in run_mod.read_events(rd) if e["kind"] == "operate"],
               "FL3 nothing rode the report directive")
@@ -5412,6 +5447,22 @@ def first_level():
         check(out_json(os.path.join(rd5, "attempts", op_aid5), "door.json")["sock"] is True
               and not [e for e in run_mod.read_events(rd5) if e["kind"] == EVENT_KIND],
               "FL5 the door was up in that turn, and nothing was asked of it")
+
+        # FL5b a report echoes a door reply and adds a distinct follow-up.
+        rd_mix, _, _ = spawn_mod._world(home, "flmixed", {"src/a.py": "v=1\n"})
+        runs.append(rd_mix)
+        _seed(rd_mix, prog, "flmixed")
+        mixed = json.dumps({"actions": [{"task": "t1", "note": "first", "verb": "reply"},
+                                        {"verb": "reply", "task": "t1", "note": "second"}]})
+        stubop(TURN % ('out["reply"] = ctl("reply", "task=t1", "note=first")\n'
+                       "open('/w/repo/report-out.json', 'w').write(%r)" % mixed))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run_mod.cmd_operate("flmixed", 90)
+        mix_events = run_mod.read_events(rd_mix)
+        check(rc == 0 and sum(e["kind"] == "reply" for e in mix_events) == 2
+              and sum(e["kind"] == "operate-duplicate" for e in mix_events) == 1
+              and "second" in text(rd_mix, "pending-notes/t1.md"),
+              "FL5b a repeated door reply runs once and a different report reply still runs")
 
         # FL7 plan.set through the operator's real bwrap jail: refused lint leaves no
         # plan directory; allowed plan lands hash-chained v0001 and reaches task_states
