@@ -2907,7 +2907,8 @@ def _ctl_turn(adir):
     verbs = tally.get("verbs") if isinstance(tally.get("verbs"), dict) else {}
     ran = isinstance(tally.get("ran"), int) and tally["ran"] > 0
     served = tally.get("served") if isinstance(tally.get("served"), list) else []
-    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0, served
+    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0, [
+        item for item in served if isinstance(item, str)]
 
 
 def _ctl_progress(adir):
