@@ -1428,8 +1428,13 @@ def task_states(prog, rd):
                         except Exception:
                             pass
                     if st == "reviewing" and os.path.isfile(os.path.join(adir, REVIEW_WAIT)):
-                        detail = (f"attempt {latest}'s review waits for its reviewer's slot or "
-                                  "budget; a later tick dispatches it")
+                        if (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0] == "budget":
+                            detail = (f"attempt {latest}'s review is held on its reviewer's spent "
+                                      "budget: once the seat has room, resolve the task's "
+                                      "budget_spent and a later tick dispatches it")
+                        else:
+                            detail = (f"attempt {latest}'s review waits for its reviewer's slot or "
+                                      "budget; a later tick dispatches it")
             elif ast in ("timed-out",):
                 # a killed or timed-out turn is COUNTED (M4 C2, gap 5): it reads
                 # escalated, so the retry cap and the halt see it, and the fix
@@ -4164,14 +4169,23 @@ def _file_budget_spent(rd, task, seat, spend, review_wait=False):
     """One budget_spent escalation a task (gap 2's file), naming whose budget."""
     if _has_active_budget_spent(rd, task):
         return
-    what = (f"{task}'s review waits and the next tick dispatches it" if review_wait
-            else f"{task} stays ready and the next tick dispatches it")
+    if review_wait:
+        # the review is held while this file stands (each try builds and packs an
+        # attempt, and nothing frees a budget by itself): resolving it is the release
+        run_name = os.path.basename(os.path.normpath(rd))
+        fix = (f"the {spend.label} {spend.dimension} budget is spent ({spend.spent} of "
+               f"{spend.ceiling}); {task}'s review is held while this file stands. Once the "
+               f"seat has room (the owner raises its ceiling: no verb raises one), resolve this "
+               f"file (run.py resolve {run_name} <this file>), then run.py resume {run_name} "
+               "if the run paused; the next tick dispatches the review")
+    else:
+        fix = (f"the {spend.label} {spend.dimension} budget is spent ({spend.spent} of "
+               f"{spend.ceiling}); {task} stays ready and the next tick dispatches it once the "
+               "seat has room -- re-budget the work inside the ceiling, or ask the owner to "
+               "raise it (no verb raises a ceiling)")
     escalate_file(
         rd, "budget_spent",
-        f"task {task} ({seat}) could not reserve: {spend}"[:300],
-        f"the {spend.label} {spend.dimension} budget is spent ({spend.spent} of "
-        f"{spend.ceiling}); {what} once the seat has room -- re-budget the work inside "
-        "the ceiling, or ask the owner to raise it (no verb raises a ceiling)")
+        f"task {task} ({seat}) could not reserve: {spend}"[:300], fix)
 
 
 def _spend_refusal(e):
@@ -9356,6 +9370,14 @@ def first_level():
         w_r2 = latest_attempt(rd_l2, "w", "impl")
         esc_r2 = [n for n in os.listdir(os.path.join(rd_l2, "escalations")) if n.endswith(".md")] \
             if os.path.isdir(os.path.join(rd_l2, "escalations")) else []
+        _bs_body_r2 = "".join(open(os.path.join(rd_l2, "escalations", n_), encoding="utf-8").read()
+                              for n_ in (os.listdir(os.path.join(rd_l2, "escalations"))
+                                         if os.path.isdir(os.path.join(rd_l2, "escalations")) else [])
+                              if n_.endswith(".md"))
+        check("review is held on its reviewer's spent budget" in str(st_r2.get("detail"))
+              and "run.py resolve rl2 <this file>" in _bs_body_r2 and "held while this file stands" in _bs_body_r2,
+              f"FL2r the held review and its budget_spent name the resolve that releases it: "
+              f"{st_r2.get('detail')!r} {_bs_body_r2[-300:]!r}")
         check(st_r2.get("state") == "reviewing" and _review_waits(rd_l2, st_r2) is not None
               and w_r2 is not None
               and not os.path.exists(os.path.join(rd_l2, "attempts", w_r2, "drive_failed"))

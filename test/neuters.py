@@ -1309,6 +1309,16 @@ NEUTERS = [
      '            else "budget" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")',
      '            else "capacity" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")',
      "bin/run.py --first-level"),
+    ("RN-review-held-detail", RN,
+     '                        if (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0] == "budget":',
+     '                        if False:',
+     "bin/run.py --first-level"),
+    ("RN-budget-held-fix", RN,
+     '    if review_wait:\n'
+     '        # the review is held while this file stands',
+     '    if False:\n'
+     '        # the review is held while this file stands',
+     "bin/run.py --first-level"),
     ("RN-stuck-budget", RN,
      '                      and (_review_wait_doc(rd, t) or ("",))[0] in ("capacity", "stop"))]',
      '                      and (_review_wait_doc(rd, t) or ("",))[0] in ("capacity", "stop", "budget"))]',
