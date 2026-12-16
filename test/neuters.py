@@ -863,6 +863,15 @@ NEUTERS = [
      '            if False:', "bin/contract.py --first-level"),
     # a blockquote's marker verifies every line of its block: the per-line verbatim
     # check is the block law's deciding line (WP-P, the second review's M3-F20)
+    ("RT-quote-groups", RP,
+     '        for end, n in markers[:-1]:',
+     '        for end, n in ():', "test/citation-seal-check.sh"),
+    ("RT-quote-empty", RP,
+     '        if not any(line_quote(ln) for ln in block):',
+     '        if False:', "test/citation-seal-check.sh"),
+    ("RT-quote-multiple", RP,
+     '            elif len(CITE_RE.findall(ln)) > 1:',
+     '            elif False:', "test/citation-seal-check.sh"),
     ("RT-quote-block", RP,
      "        for ln in block:\n            q = line_quote(ln)",
      "        for ln in ():\n            q = None", "bin/contract.py --first-level"),
