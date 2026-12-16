@@ -1035,10 +1035,12 @@ def dispatch(run_name, task, timeout_s, locked=False):
             os.path.join(spawn_mod.ROOT, "config", "adapters")
         state = spawn_mod.cmd_adapter(adir, timeout_s)
     except BaseException as launch_error:
-        # the turn never recorded (no supervisor file): release the row so a
-        # dead reservation can't hold max_parallel hostage forever
+        # A report can be refused after the adapter ran. Leave recorded
+        # turns for settle() and release only a reservation that never ran.
         try:
             def _flip():
+                if os.path.exists(os.path.join(adir, "supervisor.json")):
+                    return
                 rows_v, path_v = spawn_mod.read_ledger(rd)
                 tmp_v = path_v + ".tmp"
                 with open(tmp_v, "w", encoding="utf-8") as f:
@@ -1757,6 +1759,25 @@ def selftest():
                 seen_turns.append((os.path.basename(adir_r), "attempt r-1000 seat w " in f.read()))
             return 0 if isinstance(rc_r, dict) else rc_r
 
+        # An adapter can refuse a report after the supervisor has already
+        # recorded a billable turn. Only a refusal before launch is free.
+        for ran in (False, True):
+            def refuse_channel(adir_r, timeout):
+                if ran:
+                    with open(os.path.join(adir_r, "supervisor.json"), "w") as f:
+                        json.dump({"rc": 0, "cost": 0.2}, f)
+                raise spawn_mod.Refused("report rejected" if ran else "adapter unavailable")
+
+            with patch.object(spawn_mod, "cmd_adapter", refuse_channel):
+                try:
+                    run_mod._dispatch_review(rd, prog_lat, "w1", "lat", 90)
+                    check(False, "N14j a refused adapter cannot supply a verdict")
+                except spawn_mod.Refused:
+                    pass
+            row_r = run_mod.read_ledger(rd)[-1]
+            check(row_r[4] == ("settled" if ran else "released")
+                  and (float(row_r[3]) > 0) == ran and not latest(rd, "lat"),
+                  f"N14j a reviewer refused after launch still settles: ran={ran} row={row_r}")
         early_red = {"body": '{"verdict":"red"}'}
         cases = ((1, {}, "failed"),
                  (-15, early_red, "stopped"),

@@ -3562,7 +3562,7 @@ def _breaker_pending(rd, tasks_now):
     return (bool(tasks_now)
             and all(
                 t["state"] in ("escalated", "blocked") + CLOSED_FOR_DONE
-                or (t["state"] == "reviewing" and not _review_can_retry(rd, t, _review_wait_doc(rd, t), None))
+                or (t["state"] == "reviewing" and not _review_can_progress(rd, t, None))
                 for t in tasks_now)
             and not os.path.exists(os.path.join(rd, "STOP"))
             and _has_active_unresolvable(rd))
@@ -3742,11 +3742,10 @@ def _tick(prog, run_name, rd, run):
     # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
     # task, the tick has nothing left to do, and a run that never pauses on it
     # ticks clean forever
-    # A review that can retry is active work for the entire graph, including
-    # any dependents blocked on its verdict.
+    # A review that can retry or already has a verified green is active work
+    # for the entire graph, including any dependents blocked on its verdict.
     purse_hit = spawn_mod.purse_spent(prog, rd)
-    retrying = any(t["state"] == "reviewing"
-                   and _review_can_retry(rd, t, _review_wait_doc(rd, t), purse_hit)
+    retrying = any(t["state"] == "reviewing" and _review_can_progress(rd, t, purse_hit)
                    for t in tasks)
     # A deferred prerequisite can also leave all its dependents blocked.
     deferred_page = None
@@ -3853,7 +3852,10 @@ def _tick(prog, run_name, rd, run):
         # review of 2026-12-15), as cmd_loop's own done does
         # (a pause this tick wrote ends in done all the same: its last review closed)
         run = load_run(rd)
-        if run.get("state") in ("running", "paused"):
+        # A final promotion can close the graph before cmd_loop checks it.
+        # The owner's question or halt still takes precedence over completion.
+        if (run.get("state") in ("running", "paused")
+                and not run.get("halt") and not _has_active_unresolvable(rd)):
             run["state"] = "done"
             run["finished_at"] = time.time()
             if _save_run(rd, run):
@@ -4437,6 +4439,34 @@ def _review_can_retry(rd, task, wait_doc, purse_hit):
     if wait_doc[0] == "failed":
         return False
     return wait_doc[0] != "budget" or not _has_active_budget_spent(rd, task["task"])
+
+
+def _review_can_progress(rd, t, purse_hit):
+    """A verdict saved just before STOP or between ticks needs no new turn.
+    Only a verified green for this checked worker counts as pending progress.
+    Promotion still rechecks both gates under the run lock."""
+    if _review_can_retry(rd, t, _review_wait_doc(rd, t), purse_hit):
+        return True
+    import contract as contract_mod
+    import review as review_mod
+    task = t["task"]
+    hit = review_mod.latest(rd, task)
+    if not hit or not isinstance(hit[1], dict) or hit[1].get("verdict") != "green":
+        return False
+    aid = latest_attempt(rd, t["seat"], task)
+    path = os.path.join(rd, "attempts", aid, "contract.json") if aid else None
+    if not path or os.path.islink(path) or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        current = review_mod._ref_now(rd, task)
+        return (bool(current) and isinstance(doc, dict) and doc.get("ok") is True
+                and doc.get("candidate") == current
+                and review_mod.gate_run(rd, task, current) is None)
+    except (OSError, ValueError, spawn_mod.Refused, spawn_mod.Void, contract_mod.Finding,
+            contract_mod.Void, review_mod.Refused, review_mod.Void):
+        return False
 
 
 def _review_waits(rd, t):
@@ -7721,6 +7751,45 @@ def selftest():
                       and os.path.isfile(os.path.join(ws, REVIEW_RETRY))
                       and not os.path.exists(os.path.join(ws, "drive_failed")),
                       "OP2 an interrupted review retry can resume without a new worker")
+        # The last promotion can close the graph inside _tick, before the
+        # loop's post-manager completion check. The same owner questions win.
+        for final_case in ("cap", "halt"):
+            final_name = "lastpromo" + final_case
+            final_rd = run_dir_of(final_name)
+            final_worker = os.path.join(final_rd, "attempts", _w_rw)
+            shutil.copytree(_a_rw, final_worker)
+            shutil.copy(os.path.join(rd_cap, "ledger.tsv"), final_rd)
+            _save_run(final_rd, {"state": "running", "autonomy": "unattended", "program": prog_dag,
+                                 "run": final_name, "started_at": time.time()})
+            if final_case == "cap":
+                cap_final = escalate_file(final_rd, "retry_cap", "task t2 reached its cap", "ask owner")
+            note_skip(final_rd, "task.skip", "t2", "outside scope", "r-final")
+            _auto_resolve_on_hold(final_rd, "t2", "r-final", False)
+            os.makedirs(os.path.join(final_rd, "reviews"))
+            with open(os.path.join(final_rd, "reviews", "t1-001.json"), "w") as f:
+                json.dump({"attempt": "rev-t1-1", "task": "t1", "run": final_name,
+                           "verdict": "green", "candidate": "b" * 40}, f)
+
+            def _last_promotion(parent, task):
+                if final_case == "halt":
+                    # The file was resolved but the owner has yet to resume.
+                    _save_run(final_rd, dict(load_run(final_rd), state="paused", halt=[MANAGER_HALT]))
+                return "promoted"
+
+            with patch.object(spawn_mod, "_promote", _last_promotion):
+                rc_final = cmd_loop(prog_dag, final_name, interval=0.05, max_ticks=1)
+            final_run = load_run(final_rd)
+            check(rc_final == 1 and final_run["state"] == "paused" and "finished_at" not in final_run
+                  and not any(e["kind"] == "done" for e in read_events(final_rd))
+                  and [t["state"] for t in task_states(prog_dag, final_rd)] == ["passed", "skipped"],
+                  f"OP2 the last promotion respects {final_case}: rc={rc_final} state={final_run['state']}")
+            if final_run["state"] == "paused":
+                if final_case == "cap":
+                    cmd_resolve(final_name, os.path.basename(cap_final), False)
+                cmd_resume(final_name)
+                cmd_tick(prog_dag, final_name)
+                check(load_run(final_rd)["state"] == "done",
+                      f"OP2 owner intervention permits completion after {final_case}")
         # A verdict can land between ticks, e.g. a dispatch after a reviewer
         # outage. The manager can ask to retry before the next tick, too.
         for late, verdict in (("lateop", "red"), ("latered", "red"), ("latechanges", "changes"),
@@ -10134,7 +10203,19 @@ def first_level():
         # consume it on resume without paying for a second reviewer.
         import review as rv_stop
         from unittest.mock import patch as stop_patch
-        cmd_start(prog_l, "stopgreen", "attended")
+        # A real dependent exposes a premature pause. A final promotion
+        # on a one-task run could hide it by immediately setting done.
+        next_body = two_l + ('[[row]]\nid = "next"\nstage = "s2"\ndesc = "d"\nkind = "run"\n'
+                             'seat = "w"\nreviewer = "r"\ndeps = ["impl"]\ncmd = "test -f src/next.py"\n')
+        prog_green = spawn_mod._program(home, "green", team_body=team_l, contract_body=next_body)
+        _sh.copy(os.path.join(prog_l, "roles", "r.md"), os.path.join(prog_green, "roles"))
+        _sh.copytree(os.path.join(prog_l, "plans"), os.path.join(prog_green, "plans"))
+        with open(os.path.join(prog_green, "plans", "next.json"), "w") as f:
+            _json.dump([{"do": "write", "path": "src/next.py", "body": "n = 2\n"},
+                        {"do": "report", "json": {"summary": "next"}}], f)
+        subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                        "sign", prog_green, "--kind", "arm", "--key", k], check=True)
+        cmd_start(prog_green, "stopgreen", "attended")
         green_rd = run_dir_of("stopgreen")
         dispatch_green = rv_stop.dispatch
 
@@ -10144,14 +10225,27 @@ def first_level():
             return hit
 
         with stop_patch.object(rv_stop, "dispatch", stop_on_green):
-            cmd_tick(prog_l, "stopgreen")
-        check(task_states(prog_l, green_rd)[0]["state"] == "reviewing"
+            cmd_tick(prog_green, "stopgreen")
+        check([t["state"] for t in task_states(prog_green, green_rd)] == ["reviewing", "blocked"]
               and rv_stop.latest(green_rd, "impl")[1]["verdict"] == "green",
               "FL2 STOP holds a completed green review before promotion")
         cmd_resume("stopgreen")
-        cmd_tick(prog_l, "stopgreen")
-        check(load_run(green_rd)["state"] == "done" and len(read_ledger(green_rd)) == 2,
-              "FL2 resume consumes the existing verdict with exactly one worker and one review")
+        pending = task_states(prog_green, green_rd)
+        with stop_patch.object(sys.modules[__name__], "_has_active_unresolvable", return_value=True):
+            check(not _breaker_pending(green_rd, pending),
+                  "FL2 the breaker lets a completed review advance")
+            with stop_patch.object(rv_stop, "gate_run", return_value="unverified"):
+                check(_breaker_pending(green_rd, pending),
+                      "FL2 an unverified review does not suppress the breaker")
+            with stop_patch.object(rv_stop, "_ref_now", return_value="a" * 40), \
+                    stop_patch.object(rv_stop, "gate_run", return_value=None):
+                check(_breaker_pending(green_rd, pending),
+                      "FL2 a different worker candidate still needs its own review")
+        rc_green = cmd_loop(prog_green, "stopgreen", interval=0.05, max_ticks=3)
+        check(rc_green == 0 and load_run(green_rd)["state"] == "done"
+              and [r[2] for r in read_ledger(green_rd)] == ["impl", "impl", "next", "next"]
+              and not os.path.isfile(os.path.join(green_rd, "pages.tsv")),
+              "FL2 resume consumes the green verdict once and runs its dependent without paging")
         # FL2r the reviewer's own budget spent after a green worker turn (Gemini's review
         # of 2026-12-15): the task waits at reviewing on the whole worker attempt, with
         # one budget_spent file, and once the seat has room a later tick reviews and promotes
