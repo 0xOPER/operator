@@ -1465,7 +1465,9 @@ class Door:
         doc = self._finish(verb, _normalize(res), detail=detail,
                            fix=_die_fix((detail or {}).get("err", "")), args=json.dumps(act, sort_keys=True).encode("utf-8"))
         if entry.legacy and doc["ok"]:
-            self.tally.setdefault("served", []).append(action_digest(req))
+            digest = action_digest(req)
+            if digest is not None:
+                self.tally.setdefault("served", []).append(digest)
         if verb == "stop" and doc["ok"]:
             self.abort.set()   # a stop ends the turn that asked: the door closes with it, and answers nothing more
         return doc
