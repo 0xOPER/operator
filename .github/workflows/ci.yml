@@ -165,6 +165,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Build image and run demo and check through wrapper
+        env:
+          # the apt mirror the image falls back to on its second attempt: a repository
+          # variable names it (this tree names no host); empty until the owner sets it
+          APT_FALLBACK_MIRROR: ${{ vars.APT_FALLBACK_MIRROR }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           scripts/docker-operator.sh --selftest

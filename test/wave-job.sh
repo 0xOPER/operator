@@ -77,6 +77,43 @@ WAVE
   out=$("$F/r/test/wave-job.sh" Y "$p" 2>&1); printf '%s\n' "$out" | grep -q 'good .* ok$' || { echo "selftest: the job read a dirty script"; st=1; }
   # Outside the wrapper it refuses to run.
   (cd "$F/r" && env -u WAVE_JOB_FIXTURE test/wave-job.sh Y "$p" >/dev/null 2>&1); [ $? = 2 ] || { echo "selftest: it ran outside the wrapper"; st=1; }
+  # Each of the three cleanroom guards (PWD, empty /home, loopback-only /proc/net/dev) refuses alone.
+  r_ls=$(command -v ls); r_grep=$(command -v grep)
+  mkstub() {
+    mkdir -p "$F/$1"
+    cat > "$F/$1/ls" <<EOF
+#!/bin/sh
+if [ "\$#" = 2 ] && [ "\$1" = -A ] && [ "\$2" = /home ]; then $2; exit 0; fi
+exec "$r_ls" "\$@"
+EOF
+    cat > "$F/$1/grep" <<EOF
+#!/bin/sh
+if [ "\$#" = 3 ] && [ "\$1" = -c ] && [ "\$2" = : ] && [ "\$3" = /proc/net/dev ]; then echo $3; exit 0; fi
+exec "$r_grep" "\$@"
+EOF
+    chmod +x "$F/$1/ls" "$F/$1/grep"
+  }
+  mkstub s_clean 'printf ""' 1
+  mkstub s_home 'echo user1' 1
+  mkstub s_net 'printf ""' 2
+  (cd "$F/r" && env -u WAVE_JOB_FIXTURE PATH="$F/s_clean:$PATH" "$F/r/test/wave-job.sh" Y "$p" >/dev/null 2>&1)
+  [ $? = 2 ] || { echo "selftest: wrong PWD with clean home/net was not refused"; st=1; }
+  run_at_work() {
+    if [ -d /work/operator ]; then
+      (cd /work/operator && env -u WAVE_JOB_FIXTURE PATH="$F/$1:$PATH" "$F/r/test/wave-job.sh" Y "$p" >/dev/null 2>&1)
+    else
+      local bw_args=(--ro-bind /usr /usr --ro-bind /etc /etc
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/sbin /sbin
+        --proc /proc --dev /dev --tmpfs /tmp --tmpfs /home --bind "$F" "$F"
+        --tmpfs /work --dir /work/operator --chdir /work/operator)
+      [ -e /lib64 ] && bw_args+=(--symlink usr/lib64 /lib64)
+      bwrap "${bw_args[@]}" -- \
+        env -u WAVE_JOB_FIXTURE PATH="$F/$1:$PATH" "$F/r/test/wave-job.sh" Y "$p" >/dev/null 2>&1
+    fi
+  }
+  if ! run_at_work s_clean; then echo "selftest: cleanroom shape did not pass"; st=1; fi
+  run_at_work s_home; [ $? = 2 ] || { echo "selftest: non-empty /home was not refused"; st=1; }
+  run_at_work s_net; [ $? = 2 ] || { echo "selftest: >1 net iface was not refused"; st=1; }
   "$F/r/test/wave-job.sh" Y >/dev/null 2>&1; [ $? = 2 ] || { echo "selftest: missing args aren't usage"; st=1; }
   [ "$st" = 0 ] && echo "selftest: OK (each rule breaks its own line, totals, VOID)"
   exit $st

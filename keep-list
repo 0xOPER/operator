@@ -84,6 +84,7 @@ profiles/templates/feature/contract.toml
 profiles/templates/feature/roles/reviewer.md
 profiles/templates/feature/roles/writer.md
 profiles/templates/feature/team.toml
+profiles/templates/plan/checks/control-plan.md
 profiles/templates/plan/checks/goals_forge.py
 profiles/templates/plan/checks/goals_lint.py
 profiles/templates/plan/contract.toml

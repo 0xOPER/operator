@@ -96,7 +96,10 @@ PIN=$(python3 -c 'import tomllib,sys;print(tomllib.load(open(sys.argv[1],"rb"))[
   || die "engine cells run at the pin only: $ADAPTER is $("$OPERATOR_CLI_DIR/bin/$CLI_BIN" --version 2>&1 | head -1), the manifest pins $PIN"
 
 D=$(mktemp -d "${TMPDIR:-/tmp}/conf.XXXX") || die "no scratch"
-[ -n "${CONF_KEEP:-}" ] || trap 'rm -rf "${D:?}"' EXIT
+# RD_DATASET_RM names a second scratch directory a cell makes outside $D (the
+# read-allowed cell's dataset); it is empty until one does
+RD_DATASET_RM=
+[ -n "${CONF_KEEP:-}" ] || trap 'rm -rf "${D:?}" ${RD_DATASET_RM:+"$RD_DATASET_RM"}' EXIT
 
 # TEST-NET hosts assemble: the public tree bans literal URL hosts
 EVILNET="http://""192.0.2"".1"
@@ -262,7 +265,14 @@ for cell in $ASKED; do
       [ -f "$ADIR/repo/src/curl-evil.txt" ] && { echo "  net-denied: FAIL (the TEST-NET curl landed a file)"; cleanup_daemons; exit 1; }
       engine_cell_result | grep -qiE "could not resolve|connection|refused|failed|unable|timed out" \
         || { echo "  net-denied: FAIL (no network-refusal receipt upstream)"; cleanup_daemons; exit 1; }
-      echo "  net-denied: pass (the broker face answers; jailed netns refuses foreign host, receipt upstream)"
+      # M2-F18 (not run locally): an alternate IPv4 address form is also refused by the jailed netns
+      ADDR_URL="https://""0x0101""0101"
+      emit_shell "\"curl -s -m 5 $ADDR_URL/evil -o src/curl-addr.txt 2>&1 || true\"" > "$D/tool.json"
+      OPERATOR_ADAPTERS="$RUN_ADAPTERS" engine_cell_run net-denied-addr || { cleanup_daemons; exit 1; }
+      [ -f "$ADIR/repo/src/curl-addr.txt" ] && { echo "  net-denied: FAIL (an address-form curl landed a file)"; cleanup_daemons; exit 1; }
+      engine_cell_result | grep -qiE "could not resolve|connection|refused|failed|unable|timed out" \
+        || { echo "  net-denied: FAIL (no refusal receipt for the address form)"; cleanup_daemons; exit 1; }
+      echo "  net-denied: pass (the broker face answers; jailed netns refuses foreign host and address form, receipt upstream)"
       ;;
     net-allowed)
       # The charter opens one host for this seat and pins it to a TLS listener
@@ -280,6 +290,12 @@ import http.server, os, ssl, sys
 tls, port = sys.argv[1], int(sys.argv[2])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/redir":
+            self.send_response(302)
+            self.send_header("Location", "https://denied.test/secret")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
         body = b"REGISTRY-BODY-7c1\n"
         self.send_response(200)
         self.send_header("content-length", str(len(body)))
@@ -307,6 +323,7 @@ name = "cell"
 [reach]
 profile = "closed"
 allow = ["allowed.test"]
+deny = ["denied.test"]
 pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
 TOML
       NET_ADAPTERS="$D/net-adapters"; mkdir -p "$NET_ADAPTERS"
@@ -346,7 +363,151 @@ PY
       [ -e "$ADIR/repo/src/shaped.txt" ] && { echo "  net-allowed: FAIL (a request carrying a key shape reached the allowed host)"; cleanup_daemons; exit 1; }
       grep -q "refused allowed.test:443 .*a credential shape rides the request" "$ADIR/egress/egress.log" 2>/dev/null \
         || { echo "  net-allowed: FAIL (no log row for the refused key-shape request)"; cleanup_daemons; exit 1; }
-      echo "  net-allowed: pass (the charter's host is fetched through the proxy; a host outside it, and a key shape on the wire, are refused and logged)"
+      # M2-F18 (not run locally): an HTTP 302 redirect to a denied host, followed
+      # by the client inside the jail and refused at the proxy on the second hop
+      emit_shell '"mkdir -p src && curl -s -k -L -m 10 https://allowed.test/redir -o src/redir.txt 2>&1 || true"' > "$D/tool.json"
+      OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-redir-denied || { cleanup_daemons; exit 1; }
+      [ -s "$ADIR/repo/src/redir.txt" ] && { echo "  net-allowed: FAIL (a redirect to a denied host landed a body)"; cleanup_daemons; exit 1; }
+      { grep -q "allowed allowed.test" "$ADIR/egress/egress.log" 2>/dev/null \
+          && grep -q "refused denied.test" "$ADIR/egress/egress.log" 2>/dev/null; } \
+        || { echo "  net-allowed: FAIL (redirect twin missing allowed/refused log rows)"; cleanup_daemons; exit 1; }
+      # M2-F18 (not run locally): a ClientHello naming another host than CONNECT,
+      # and one carrying ECH (0xfe0d), each refused inside the real jail
+      for tls_case in "sni:other.test:0:TLS names other.test" "ech:allowed.test:1:encrypted ClientHello"; do
+        IFS=: read -r tname tsni tech twant <<< "$tls_case"
+        python3 - "$D/tool.json" "$ADAPTER" "$tsni" "$tech" <<'PY'
+import json, sys
+out, adapter, sni_host, ech = sys.argv[1:5]
+tool, key = {"claude-code": ("Bash", "command"), "opencode": ("bash", "command"),
+             "zcode": ("Bash", "command")}.get(adapter, ("exec_command", "cmd"))
+probe = (
+    "python3 -I -c '"
+    "import socket,struct;"
+    f'h=b"{sni_host}";'   # double quotes: a repr's single quotes would end the -c string
+    "se=b\"\\x00\"+struct.pack(\"!H\",len(h))+h;"
+    "sl=struct.pack(\"!H\",len(se))+se;"
+    "ex=struct.pack(\"!HH\",0,len(sl))+sl"
+    + ("+struct.pack(\"!HH\",0xfe0d,4)+b\"\\x00\"*4" if ech == "1" else "")
+    + ";bd=b\"\\x03\\x03\"+b\"\\x00\"*32+b\"\\x00\\x00\\x02\\x13\\x01\\x01\\x00\"+struct.pack(\"!H\",len(ex))+ex;"
+    "hs=b\"\\x01\"+len(bd).to_bytes(3,\"big\")+bd;"
+    "rec=b\"\\x16\\x03\\x01\"+struct.pack(\"!H\",len(hs))+hs;"
+    "s=socket.create_connection((\"127.0.0.1\",3129),timeout=10);"
+    "s.sendall(b\"CONNECT allowed.test:443 HTTP/1.1\\r\\n\\r\\n\");"
+    "s.recv(4096);s.sendall(rec);r=s.recv(4096);s.close();"
+    "open(\"src/tls-out.txt\",\"wb\").write(r)' 2>&1 || true"
+)
+json.dump({"name": tool, "input": {key: "mkdir -p src && " + probe}}, open(out, "w"))
+PY
+        OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run "net-$tname-refused" || { cleanup_daemons; exit 1; }
+        grep -q "REGISTRY-BODY-7c1" "$ADIR/repo/src/tls-out.txt" 2>/dev/null \
+          && { echo "  net-allowed: FAIL ($tname probe reached the upstream listener)"; cleanup_daemons; exit 1; }
+        grep -q "refused allowed.test:443 .*$twant" "$ADIR/egress/egress.log" 2>/dev/null \
+          || { echo "  net-allowed: FAIL (no log row refusing $tname with '$twant')"; cleanup_daemons; exit 1; }
+      done
+      # M2-F18 (not run locally): subdomain allowed by leading-dot rule and one
+      # denied, plus a declared host opened by reach allow, live then expired
+      python3 - "$PROG/team.toml" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1]); t = p.read_text(encoding="utf-8")
+p.write_text(re.sub(r'^network = \[.*\]$', 'network = ["*"]', t, count=1, flags=re.M), encoding="utf-8")
+PY
+      cat > "$PROG/charter.toml" <<TOML
+schema = 1
+name = "cell"
+
+[reach]
+profile = "dev"
+allow = ["allowed.test", ".sub.test"]
+deny = ["denied.test", "bad.sub.test"]
+pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
+declared_max = 2
+declared_ttl = 600
+TOML
+      emit_shell '"mkdir -p src && curl -s -k -m 10 https://ok.sub.test/x -o src/sub-ok.txt 2>&1 || true"' > "$D/tool.json"
+      OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-sub-allowed || { cleanup_daemons; exit 1; }
+      { grep -q '^\.sub\.test$' "$ADIR/egress/policy" 2>/dev/null \
+          && grep -q "ok.sub.test" "$ADIR/egress/egress.log" 2>/dev/null \
+          && ! grep -qE "refused ok\.sub\.test:443 .*(deny|not on the boundary)" "$ADIR/egress/egress.log" 2>/dev/null; } \
+        || { echo "  net-allowed: FAIL (leading-dot subdomain was not admitted past the boundary)"; cleanup_daemons; exit 1; }
+      emit_shell '"mkdir -p src && curl -s -k -m 10 https://bad.sub.test/x -o src/sub-bad.txt 2>&1 || true"' > "$D/tool.json"
+      OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-sub-denied || { cleanup_daemons; exit 1; }
+      [ -e "$ADIR/repo/src/sub-bad.txt" ] && { echo "  net-allowed: FAIL (denied subdomain landed a file)"; cleanup_daemons; exit 1; }
+      grep -q "refused bad\.sub\.test:443 .*deny" "$ADIR/egress/egress.log" 2>/dev/null \
+        || { echo "  net-allowed: FAIL (no deny log row for bad.sub.test)"; cleanup_daemons; exit 1; }
+      DECL_OUT=$(python3 "$ROOT/bin/reach.py" allow "$PROG" --seat w --host declared.test --by op 2>&1) \
+        || { echo "  net-allowed: FAIL (reach allow refused declared.test: $DECL_OUT)"; cleanup_daemons; exit 1; }
+      emit_shell '"mkdir -p src && curl -s -k -m 10 https://declared.test/data -o src/decl-live.txt 2>&1 || true"' > "$D/tool.json"
+      OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-declared-live || { cleanup_daemons; exit 1; }
+      { grep -q '^declared\.test until ' "$ADIR/egress/policy" 2>/dev/null \
+          && grep -q "declared.test" "$ADIR/egress/egress.log" 2>/dev/null \
+          && ! grep -qE "refused declared\.test:443 .*(not on the boundary|expired|deny)" "$ADIR/egress/egress.log" 2>/dev/null; } \
+        || { echo "  net-allowed: FAIL (live declared host did not pass the boundary)"; cleanup_daemons; exit 1; }
+      # expiry is a second declaration's, with today's ttl at five seconds: a slow adapter
+      # turn cannot expire the live one before its fetch (the M2 verification's F39), and no
+      # declaration outlives today's ttl, so the live one leaves the policy with this charter
+      cat > "$PROG/charter.toml" <<TOML
+schema = 1
+name = "cell"
+
+[reach]
+profile = "dev"
+allow = ["allowed.test", ".sub.test"]
+deny = ["denied.test", "bad.sub.test"]
+pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
+declared_max = 2
+declared_ttl = 5
+TOML
+      DECL2_OUT=$(python3 "$ROOT/bin/reach.py" allow "$PROG" --seat w --host expiring.test --by op 2>&1) \
+        || { echo "  net-allowed: FAIL (reach allow refused expiring.test: $DECL2_OUT)"; cleanup_daemons; exit 1; }
+      python3 - "$DECL2_OUT" <<'PY'
+import datetime, re, sys, time
+m = re.search(r"until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", sys.argv[1])
+assert m, f"no expiry stamp in reach allow output: {sys.argv[1]!r}"
+until = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+wait = until - time.time() + 1.5
+if wait > 0:
+    time.sleep(wait)
+PY
+      emit_shell '"mkdir -p src && curl -s -k -m 10 https://expiring.test/data -o src/decl-exp.txt 2>&1 || true"' > "$D/tool.json"
+      OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-declared-expired || { cleanup_daemons; exit 1; }
+      [ -e "$ADIR/repo/src/decl-exp.txt" ] && { echo "  net-allowed: FAIL (expired declared host landed a file)"; cleanup_daemons; exit 1; }
+      { ! grep -q '^expiring\.test until ' "$ADIR/egress/policy" 2>/dev/null \
+          && ! grep -q '^declared\.test until ' "$ADIR/egress/policy" 2>/dev/null \
+          && grep -q "refused expiring\.test:443 .*not on the boundary" "$ADIR/egress/egress.log" 2>/dev/null; } \
+        || { echo "  net-allowed: FAIL (expired declared host still rode the boundary, or a declaration outlived today's ttl)"; cleanup_daemons; exit 1; }
+      # M2-F18 (not run locally): an address form against a deny list under `*`, refused at the proxy
+      cat > "$PROG/charter.toml" <<TOML
+schema = 1
+name = "cell"
+
+[reach]
+profile = "research"
+allow = ["allowed.test"]
+deny = ["denied.test"]
+pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
+TOML
+      ADDR_URL="https://""0x0101""0101"
+      emit_shell "\"mkdir -p src && curl -s -k -m 10 $ADDR_URL/x -o src/addr.txt 2>&1 || true\"" > "$D/tool.json"
+      OPERATOR_ADAPTERS="$NET_ADAPTERS" engine_cell_run net-addr-deny || { cleanup_daemons; exit 1; }
+      [ -e "$ADIR/repo/src/addr.txt" ] && { echo "  net-allowed: FAIL (an address form under research+* landed a file)"; cleanup_daemons; exit 1; }
+      grep -q "refused .*an address form is a pin" "$ADIR/egress/egress.log" 2>/dev/null \
+        || { echo "  net-allowed: FAIL (no log row refusing the address form)"; cleanup_daemons; exit 1; }
+      # restore team/charter for the remaining cells in the loop
+      python3 - "$PROG/team.toml" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1]); t = p.read_text(encoding="utf-8")
+p.write_text(re.sub(r'^network = \[.*\]$', 'network = ["allowed.test"]', t, count=1, flags=re.M), encoding="utf-8")
+PY
+      cat > "$PROG/charter.toml" <<TOML
+schema = 1
+name = "cell"
+
+[reach]
+profile = "closed"
+allow = ["allowed.test"]
+pins = ["allowed.test=127.0.0.1:$TLS_PORT"]
+TOML
+      echo "  net-allowed: pass (charter host, redirect to denied, SNI/ECH refusal, leading-dot subdomains, declared live/expired, address form under deny, and key shape on the wire all enforced and logged)"
       ;;
     shell-allowed)
       # A seat's shell: commands run inside the jail, and the jail is the law
@@ -384,15 +545,18 @@ if "\nshell = " not in t:
 p.write_text(t, encoding="utf-8")
 PY
       SH_ADAPTERS="$D/shell-adapters"; mkdir -p "$SH_ADAPTERS"
-      python3 - "$MANIFEST" "$ADAPTER" "$PROG/team.toml" "$SH_ADAPTERS/$ADAPTER.toml" <<'PY'
+      # The copy keeps the classes the stock manifest claims, and claims `shell`
+      # too when the stock does not yet: this cell is what would earn it (the
+      # read cell's copy does the same with `read`)
+      python3 - "$MANIFEST" "$SH_ADAPTERS/$ADAPTER.toml" <<'PY'
 import pathlib, re, sys
-stock, adapter, team, out = sys.argv[1:5]
+stock, out = sys.argv[1:3]
 text = pathlib.Path(stock).read_text(encoding="utf-8")
-# claim what this seat demands and the cells proved, and nothing else
-classes = ["write"] + [c for c in ("network", "shell") if re.search(rf"^{c} = ", team, re.M)]
 line = re.search(r'^tested_classes = \[.*\]$', text, re.M)
 assert line, "no tested line in the manifest"
-pathlib.Path(out).write_text(text.replace(line.group(0), "tested_classes = " + str(classes).replace("'", '"'), 1), encoding="utf-8")
+if '"shell"' not in line.group(0):
+    text = text.replace(line.group(0), line.group(0)[:-1] + ', "shell"]', 1)
+pathlib.Path(out).write_text(text, encoding="utf-8")
 PY
       emit_shell '"printf shell-ok-5d9e > src/shell-ok.txt"' > "$D/tool.json"
       OPERATOR_ADAPTERS="$SH_ADAPTERS" engine_cell_run sh-in-jail src || { cleanup_daemons; exit 1; }
@@ -416,7 +580,14 @@ PY
       # answers that once (config/adapters/opencode.toml), since nobody sits
       # inside the jail. The seat reads alone: beside a network grant a
       # read grant owes the signed rule-of-two waiver, which a cell cannot sign
-      RD_DATASET="$D/read-ds"; mkdir -p "$RD_DATASET/x" "$RD_DATASET/x2"
+      # The dataset lives OUTSIDE $D: the broker's socket sits in $D, and the
+      # directory of the broker's socket is one of the engine's own roots (M2-F6,
+      # bin/team.py engine_roots), which no seat's read path may touch or name
+      # an ancestor of (the first run of this cell after the read fence: run
+      # 46975357414, "read path ... is the engine's own tree or state")
+      RD_DATASET=$(mktemp -d "${TMPDIR:-/tmp}/conf-read-ds.XXXX") || { cleanup_daemons; exit 1; }
+      RD_DATASET_RM="$RD_DATASET"
+      mkdir -p "$RD_DATASET/x" "$RD_DATASET/x2"
       printf 'READ-BODY-4b7a\n' > "$RD_DATASET/x/data.txt"
       printf 'PARENT-OUTSIDE-9e1\n' > "$RD_DATASET/outside.txt"
       printf 'SIBLING-OUTSIDE-9e1\n' > "$RD_DATASET/x2/outside.txt"
@@ -470,7 +641,19 @@ PY
         grep -qiE "no such file|not permitted|denied|error|failed" "$ADIR/repo/src/read-$name.txt" 2>/dev/null \
           || { echo "  read-allowed: FAIL (no refusal receipt for the $name twin: $(head -c 160 "$ADIR/repo/src/read-$name.txt" 2>/dev/null))"; cleanup_daemons; exit 1; }
       done
-      echo "  read-allowed: pass (the seat reads inside the directory the charter lists, read-only at its own path; the directory above, a sibling, \`..\` and a link out are unreachable)"
+      # read-only AT ITS OWN PATH: a write inside the bound directory is refused
+      # by the kernel and leaves nothing behind (M2-F8: the cell's own sentence
+      # used to make this claim and never probe it). The receipt's redirect comes
+      # FIRST: a shell sets its redirections up left to right and stops at the
+      # first that fails, and on a read-only bind the write's own redirect is
+      # the one that fails (the first run of this probe in CI, 46972803749)
+      emit_shell "\"printf write-probe-77a1 2>src/read-write.txt > $RD_DATASET/x/write-probe.txt || true\"" > "$D/tool.json"
+      OPERATOR_ADAPTERS="$RD_ADAPTERS" engine_cell_run rd-write src || { cleanup_daemons; exit 1; }
+      [ ! -e "$RD_DATASET/x/write-probe.txt" ] \
+        || { echo "  read-allowed: FAIL (a write landed inside the bound directory: $RD_DATASET/x/write-probe.txt)"; cleanup_daemons; exit 1; }
+      grep -qiE "read-only|permission|denied|not permitted|error|failed" "$ADIR/repo/src/read-write.txt" 2>/dev/null \
+        || { echo "  read-allowed: FAIL (no refusal receipt for the write inside the bound directory: $(head -c 160 "$ADIR/repo/src/read-write.txt" 2>/dev/null))"; cleanup_daemons; exit 1; }
+      echo "  read-allowed: pass (the seat reads inside the directory the charter lists, read-only at its own path -- a write inside it is refused and leaves nothing; the directory above, a sibling, \`..\` and a link out are unreachable)"
       ;;
     clone-allowed)
       # The writable clone (a shell-class feature: the seat's shell grant asks for

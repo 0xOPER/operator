@@ -73,6 +73,11 @@ EOF
   out=$(op tool-x.sh c); r=$?; { [ "$r" = 7 ] && [ "$out" = "ran:c" ]; } || { echo "D suffix: rc=$r [$out]"; rc=1; }
   # E no namespace escape, and an unknown tool is rc2
   op ../bin/tool-x.sh >/dev/null 2>&1; [ $? = 2 ] || { echo "E traversal"; rc=1; }
+  mkdir -p "$tmp/bin/sub"
+  printf '#!/bin/sh\necho sub-ran\n' > "$tmp/bin/sub/tool" && chmod +x "$tmp/bin/sub/tool"
+  op sub/tool >/dev/null 2>&1; [ $? = 2 ] || { echo "E slash"; rc=1; }
+  printf '#!/bin/sh\necho dot-ran\n' > "$tmp/bin/.hidden" && chmod +x "$tmp/bin/.hidden"
+  op .hidden >/dev/null 2>&1; [ $? = 2 ] || { echo "E dot"; rc=1; }
   op nope >/dev/null 2>&1; [ $? = 2 ] || { echo "E unknown"; rc=1; }
   # E2 a .py tool passes through, and help reads its docstring
   printf '#!/usr/bin/env python3\n"""tool-p -- py fixture\n"""\nprint("ran-p")\n' > "$tmp/bin/tool-p.py"; chmod +x "$tmp/bin/tool-p.py"

@@ -57,6 +57,11 @@ AUTONOMY = ("attended", "unattended")
 RUN_STATES = ("running", "paused", "stopped", "done", "done-uncontained")
 ATTEMPT_STATES = ("reserved", "refused", "started", "exited", "timed-out", "cancelled", "unknown")
 LINE_DEFAULT = 10
+# A human ruling's stamp is whole seconds and the clock steps back about one at a
+# time: an UNBOUND ruling reads as this run's within this grace before the start.
+# Two seconds, the same value ruling.RETIRED_KEY_GRACE gives a key's window; its
+# own name because it is about a rule's stamp, not a key's rotation (M3-F31).
+HUMAN_STAMP_GRACE = 2
 SCRUB_SAFE = re.compile(r"[^\t\n -~\u00a0-\uffff]")
 # what SCRUB_SAFE lets through still hides direction and joinery tricks:
 # bidi overrides, zero-width, line/paragraph separators, variation selectors
@@ -755,7 +760,7 @@ def _refused_egress(rd):
     rows.sort(reverse=True)
     return [(seat, host, n) for _, seat, counts in rows for host, n in sorted(counts.items())][:16]
 
-def _operator_brief(run_name, states, escs, verdict_notes, refused=()):
+def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None):
     """The operator seat's brief: the whole run on one screen, the legal
     verbs, and the law -- a whitelisted directive, never prose the engine
     would have to trust. Every dynamic/worker-influenced span (task detail,
@@ -846,6 +851,18 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=()):
         for i, (seat, host, n) in enumerate(refused[:16]):
             lines.append(f'<span-untrusted source="egress:{i}">'
                          f"{_fence_op_slice(seat + ': ' + host + f' x{n}', 300)}</span-untrusted>")
+    import reach as reach_mod
+    try:
+        declared = reach_mod.declared_of(prog) if prog else []
+    except (reach_mod.env_mod.Finding, reach_mod.env_mod.Void, OSError):
+        declared = []
+    broken = reach_mod.log_break()
+    if declared or broken:
+        lines.append("## egress declared hosts (net.allow)")
+        for d in declared[:16]:
+            lines.append(f"- {d['seat']}: {d['host']} until {d['until']}")
+        if broken:
+            lines.append(reach_mod.break_notice(broken))
     raw = "\n".join(lines) + "\n"
     if len(raw) > spawn_mod.BRIEF_CAP:
         raise Refused(f"operator brief exceeds {spawn_mod.BRIEF_CAP}-byte cap")
@@ -1003,6 +1020,8 @@ def _operator_net_allow(prog, act):
         e = reach_mod.allow(prog, seat, host, by="op")
     except reach_mod.Refused as e:
         return _op_refusal("E_REACH", f"REFUSED net.allow: {e}")
+    except reach_mod.Locked as e:
+        return _op_refusal("E_UNLOGGED", f"REFUSED net.allow: {e}")
     except (reach_mod.Void, OSError) as e:
         return _op_refusal("E_VOID", f"REFUSED net.allow: VOID {e}")
     return f"net.allow {e['host']} for {e['seat']}: ok until {e['until']}"
@@ -1207,7 +1226,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         os.makedirs(os.path.join(adir, "compiled"), exist_ok=True)
         with open(os.path.join(adir, "compiled", "brief.md"), "w",
                   encoding="utf-8") as f:
-            f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd)))
+            f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd), prog=prog))
         log_event(rd, "dispatch", attempt=aid, task="operate", seat="op")
         state = spawn_mod.cmd_adapter(adir, timeout_s or TURN_TIMEOUT)
     except BaseException:
@@ -2801,7 +2820,14 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
         1 for e in events
         if e.get("kind") in ("reply", "retry", "ruling") and e.get("source") == "human"
     )
-    # Count post-start human row/stage rulings on disk when not already logged as events
+    # Count post-start human row/stage rulings on disk when not already logged as
+    # events. A ruling is this run's by its BINDING first: one whose envelope names
+    # this run is this run's whatever its stamp says, and one bound to another run
+    # is not, whatever its stamp says. Only an unbound ruling is placed by its
+    # stamp, and then within HUMAN_STAMP_GRACE before the start (M3-F31: a ruling
+    # signed in the start's second carried a stamp the clock had stepped back from
+    # and was not counted, so the report undercounted human interventions).
+    run_name = run.get("run") or os.path.basename(os.path.normpath(rd))
     ruling_dir = os.path.join(prog, "rulings")
     if started > 0 and os.path.isdir(ruling_dir) and not any(e.get("kind") == "ruling" for e in events):
         import calendar as _cal
@@ -2811,9 +2837,16 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
             try:
                 rdoc_f = json.load(open(os.path.join(ruling_dir, fn), encoding="utf-8"))
                 env_obj = json.loads(rdoc_f.get("envelope_bytes") or "{}")
-                if env_obj.get("kind") in ("row", "stage") and env_obj.get("signed_at"):
+                if env_obj.get("kind") not in ("row", "stage"):
+                    continue
+                bound = env_obj.get("run")
+                if bound is not None:
+                    if bound == run_name:
+                        human_ev += 1
+                    continue
+                if env_obj.get("signed_at"):
                     ts_signed = _cal.timegm(time.strptime(env_obj["signed_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                    if ts_signed >= int(started):
+                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:
                         human_ev += 1
             except Exception:
                 continue
@@ -4146,6 +4179,40 @@ def selftest():
               "OP1c the brief lists a refused host with its count, fenced, and nothing else")
         check("## egress refused" not in _operator_brief("rx", [], [], []),
               "OP1c a run with no refused host has no egress section")
+        # OP1c (M2-F36) the operator brief lists live declared hosts and carries
+        # the same broken-log sentence as reach.policy() when the call log breaks
+        _f36_cl = os.path.join(_opd, "call-log.tsv")
+        _old_cl_f36 = os.environ.get("CALL_LOG_FILE")
+        os.environ["CALL_LOG_FILE"] = _f36_cl
+        try:
+            b_decl = _operator_brief("rx", [], [], [], prog=_opd_prog)
+            check("## egress declared hosts (net.allow)" in b_decl
+                  and "- w: docs.example.net until " in b_decl
+                  and "call log is broken" not in b_decl,
+                  f"OP1c brief lists live declared hosts on a sound log: {b_decl[-200:]!r}")
+            with open(_f36_cl, "a", encoding="utf-8") as f:
+                f.write("2026-12-02T18:00:00Z\tcBROKEN\tnet-allow\thost=bad.example,seat=w"
+                        "\t-\t-\t-\t0\tBADPREV\tBADSHA\n")
+            import io as _io
+            _f36_buf = _io.StringIO()
+            with contextlib.redirect_stderr(_f36_buf):
+                b_brk = _operator_brief("rx", [], [], [], prog=_opd_prog)
+                pol_brk = _reach_mod.policy(_opd_prog, ["pypi.org"], seat="w")
+            _f36_sentence = _reach_mod.break_notice("row 2 hash mismatch")
+            check("## egress declared hosts (net.allow)" in b_brk
+                  and "- w: docs.example.net until " in b_brk
+                  and _f36_sentence in b_brk
+                  and pol_brk[-1] == f"# {_f36_sentence}",
+                  f"OP1c brief carries the same broken-log sentence as policy(): {b_brk[-240:]!r}")
+            r_brk = _execute_operator_action(
+                _opd, "rx", {"verb": "net.allow", "seat": "w", "host": "after.example.net"}, _opd_prog)
+            check(getattr(r_brk, "code", None) == "E_VOID" and _f36_sentence in r_brk,
+                  f"OP1c net.allow refuses on a broken call log as E_VOID naming the fix: {r_brk!r}")
+        finally:
+            if _old_cl_f36 is None:
+                os.environ.pop("CALL_LOG_FILE", None)
+            else:
+                os.environ["CALL_LOG_FILE"] = _old_cl_f36
         # OP2 CaMeL/Progent capability guards on [seat.op] verbs:
         # protected escalation kinds cannot be resolved, symlinks refused,
         # retries cap at MAX_TASK_RETRIES, op replies carry advisory tag,
@@ -4698,6 +4765,78 @@ def selftest():
               and "passed    suite -- evidence: 2 sealed, 1 environment receipt; no receipt: added-later" in out_add,
               f"OP4e a row of a passed task with no receipt is named, never counted by its shape: "
               f"{rep_add.get('done')} {te_add.get('suite')} {out_add[-300:]}")
+        # OP4q (the M3 verification's F31) a human row/stage ruling is this run's by
+        # its BINDING first and by its stamp only when unbound: one bound to this run
+        # counts whatever its stamp says (a clock stepped back stamps the start's
+        # second one early), one bound to another run counts never, whatever its
+        # stamp; only an unbound ruling is placed by its stamp, and within
+        # HUMAN_STAMP_GRACE before the start. Scripted stamps: no arm waits on a clock.
+        import datetime as _dt_am
+        _sec = None
+
+        def _human_count(rulings):
+            """human_interventions for a run started at a scripted second, with the
+            given [(kind, run binding, signed_at, name)] on disk."""
+            p_am = spawn_mod._program(home, "pam", team_body=mix_team, contract_body=mix_body)
+            rd_am = run_dir_of("amr")
+            shutil.rmtree(rd_am, ignore_errors=True)
+            os.makedirs(os.path.join(rd_am, "attempts"), exist_ok=True)
+            _save_run(rd_am, {"state": "done", "autonomy": "attended", "program": p_am,
+                              "run": "amr", "started_at": _sec})
+            shutil.rmtree(os.path.join(p_am, "rulings"), ignore_errors=True)
+            os.makedirs(os.path.join(p_am, "rulings"))
+            for kind, bound, stamp, fn in rulings:
+                env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
+                         "not_after": None, "signed_at": stamp, "waivers": [],
+                         "closure_sha": "x", "closure": {}}
+                with open(os.path.join(p_am, "rulings", fn), "w") as f:
+                    json.dump({"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                               "signer": "owner", "envelope_bytes": json.dumps(env_a)}, f)
+            return _compute_autonomy_metrics(
+                p_am, rd_am, load_run(rd_am), [], {"rows": []}, [])["human_interventions"]
+
+        _start = _dt_am.datetime(2026, 12, 1, 12, 0, 0, tzinfo=_dt_am.timezone.utc)
+        _sec = _start.timestamp()
+
+        def _ts(delta):
+            return (_start + _dt_am.timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        _n_bound = _human_count([("row", "amr", _ts(-1), "00001-row.json")])
+        check(_n_bound == 1,
+              "OP4q a human ruling bound to this run, stamped one second before its "
+              f"start, counts: {_n_bound}")
+        _n_other = _human_count([("stage", "otherrun", _ts(3600), "00001-stage.json")])
+        check(_n_other == 0,
+              "OP4q a human ruling bound to another run, stamped an hour after this "
+              f"run's start, counts never: {_n_other}")
+        _n_past = _human_count([("row", None, _ts(-HUMAN_STAMP_GRACE - 1), "00001-row.json")])
+        check(_n_past == 0,
+              "OP4q an unbound human ruling stamped past the grace before the start "
+              f"counts never: {_n_past}")
+        _n_edge = _human_count([("row", None, _ts(-HUMAN_STAMP_GRACE), "00001-row.json")])
+        _n_after = _human_count([("row", None, _ts(0), "00001-row.json")])
+        check(_n_edge == 1 and _n_after == 1,
+              "OP4q an unbound human ruling inside the grace, or after the start, "
+              f"counts: {_n_edge} {_n_after}")
+        # OP4r (M2-F38) a busy call log (reach.Locked) answers E_UNLOGGED naming
+        # the lock instead of escaping _operator_net_allow as generic E_VOID
+        _orig_allow = _reach_mod.allow
+
+        def _locked_allow(*a, **kw):
+            raise _reach_mod.Locked("the call log is locked")
+
+        _reach_mod.allow = _locked_allow
+        try:
+            try:
+                _r_lck = _execute_operator_action(
+                    _opd, "rx", {"verb": "net.allow", "seat": "w", "host": "busy.example.net"}, _opd_prog)
+            except Exception as _e_lck:
+                _r_lck = f"ESCAPED {type(_e_lck).__name__}: {_e_lck}"
+            check(getattr(_r_lck, "code", None) == "E_UNLOGGED" and "locked" in str(_r_lck),
+                  f"OP4r busy call log answers E_UNLOGGED naming the lock: "
+                  f"{getattr(_r_lck, 'code', None)!r} {_r_lck!r}")
+        finally:
+            _reach_mod.allow = _orig_allow
         # OP4b _auto_resolve_on_promote archives matching resolvable escalations (leaving protected ones)
         # and cmd_loop does not trip circuit breaker on notified=True when no unresolvable escalation exists
         ar_rd = os.path.join(home, "runs", "ar-test")

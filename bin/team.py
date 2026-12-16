@@ -114,14 +114,74 @@ def sh(argv):
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
-def engine_roots():
+def engine_roots(include_cli=True):
     """The engine's own tree and its state, resolved: what no seat's ro path and
     no environment's mount (bin/environment.py) may touch, in either direction.
-    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset."""
+    The state is OPERATOR_HOME, or where bin/lib/paths puts it when unset.
+
+    The directories of the engine's own files join them (M2-F6): the work
+    repository (CONTRACT_REPO: un-sparsed, with its .git), the directory of the
+    signers file, of the call log, the adapters' directory and the CLI
+    directory, and every OPERATOR_BROKER* socket's directory. Each is the
+    engine's by configuration, so a seat that read one would hold the engine's
+    own list of trust, its log, or the socket the seat talks to the broker
+    through. A variable that is unset adds nothing (its default already sits
+    under the engine's tree). crosses_engine walks this list in BOTH
+    directions, so an ancestor of any of them is refused too.
+
+    `include_cli=False` leaves OPERATOR_CLI_DIR itself out while keeping every
+    other engine root, for cli_prefix_refusal (bin/spawn.py, M2-F19): the CLI
+    prefix is checked as a host path the engine binds, not as a seat's read."""
     default_oph = os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
         "operator")
-    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)
+    home = os.environ.get("OPERATOR_HOME") or default_oph
+    out = [os.path.realpath(ROOT), os.path.realpath(home)]
+    if os.environ.get("CONTRACT_REPO"):
+        out.append(os.path.realpath(os.environ["CONTRACT_REPO"]))
+    files = (os.environ.get("OPERATOR_SIGNERS"),
+             os.environ.get("CALL_LOG_FILE"))
+    dirs = (os.environ.get("OPERATOR_ADAPTERS"),
+            os.environ.get("OPERATOR_CLI_DIR") if include_cli else None)
+    socks = [v for k, v in os.environ.items()
+             if k.startswith("OPERATOR_BROKER") and v.startswith("/")]
+    for f in files:
+        if f and f.startswith("/"):
+            out.append(os.path.realpath(os.path.dirname(f)))
+    for d in dirs:
+        if d and d.startswith("/"):
+            out.append(os.path.realpath(d))
+    for x in socks:
+        out.append(os.path.realpath(os.path.dirname(x)))
+    return tuple(dict.fromkeys(out))
+
+
+def ro_refusal(v):
+    """Why a seat's ro path is no data path this engine binds, or None when it is:
+    what can MOVE under it after the build. ONE law, asked at validate (load,
+    which also asks the jail's own mounts there, JAIL_OWNED: those are the jail's
+    fixed layout, not something a later swap changes) and again where the jail is
+    built (bin/spawn.py's ro_binds, M2-F7): the engine's own rooms, then the
+    engine's tree and state in either direction, on the literal and the resolved
+    path, then a link anywhere on the path. The threat: an attempt.json whose ro
+    path was swapped for a link to the engine's own state between the build and
+    the bind bound it."""
+    import environment as env_mod
+    why = env_mod.room_refusal(v)
+    if why:
+        return why
+    for p in (os.path.normpath(v), os.path.realpath(v)):
+        if p == os.sep or crosses_engine(p):
+            return (f"{v!r} touches the engine's own tree or state (or names an ancestor of "
+                    "it); bind a data path instead")
+    parts = os.path.normpath(v).split("/")[1:]
+    for i in range(1, len(parts) + 1):
+        cur = "/".join([""] + parts[:i])
+        if os.path.islink(cur):
+            return f"{v!r} has a link on its path ({cur!r}): name the real directory"
+        if not os.path.lexists(cur):
+            break
+    return None
 
 
 def crosses_engine(real, roots=None):
@@ -244,16 +304,25 @@ def load(prog):
                 if real == os.sep or os.path.normpath(v) == os.sep:
                     raise Finding(f"seat {sname}: ro {v!r} resolves to the host "
                                   f"root; name the data path itself")
+                # each directory the engine's own rooms may live in is the
+                # engine's, whole, whatever else it is on this host (the temp
+                # dir is a jail-owned mount too): asked first, so the reason
+                # given is the rooms (bin/environment.py, room_refusal)
+                import environment as env_mod
+                why = env_mod.room_refusal(v)
+                if why:
+                    raise Finding(f"seat {sname}: ro {why}")
                 for p in (v, real):
                     if any(p == q or p.startswith(q + "/") for q in JAIL_OWNED):
                         raise Finding(f"seat {sname}: ro {v!r} sits on one of the jail's "
                                       f"own mounts; bind a data path instead")
+                # then the ro path law asked here and again where the jail is
+                # built (ro_refusal): engine tree/state either way, and no link
+                why = ro_refusal(v)
+                if why:
+                    raise Finding(f"seat {sname}: ro {why}")
                 if not os.path.exists(v):
                     raise Finding(f"seat {sname}: ro {v!r} doesn't exist on this host")
-                if crosses_engine(real):
-                    raise Finding(f"seat {sname}: ro {v!r} touches the engine's own "
-                                  f"tree or state (or names an ancestor of it); "
-                                  f"bind a data path instead")
         if "read" in seat:
             # host directories the seat may read, bound read-only at their own
             # paths (docs/charter.md, the read class). The ro fence above is the
@@ -896,6 +965,46 @@ human = true
         ({"network": ["pypi.org"]}, [], "R-ro network alone owes no waiver"),
     ]:
         check(rule_of_two_grants(seat) == owes, f"{label}: {rule_of_two_grants(seat)}")
+    # R-roots the engine's own files by configuration are engine roots (M2-F6):
+    # each variable that names one moves that directory into the fence, so a
+    # read of the work repository or of the directory of the signers file, the
+    # call log, the adapters, the CLI tree or a broker socket is an engine read
+    _root_dirs = {k: os.path.join(tempfile.mkdtemp(prefix="tm-roots."), k) for k in
+                  ("CONTRACT_REPO", "OPERATOR_SIGNERS", "CALL_LOG_FILE", "OPERATOR_ADAPTERS",
+                   "OPERATOR_CLI_DIR", "OPERATOR_BROKER")}
+    for _d in _root_dirs.values():
+        os.makedirs(os.path.dirname(_d), exist_ok=True)
+        if os.environ.get(_d[0]) is None and _d.split("/")[-1] in ("CONTRACT_REPO",
+                                                                  "OPERATOR_ADAPTERS",
+                                                                  "OPERATOR_CLI_DIR"):
+            os.makedirs(_d, exist_ok=True)
+    _saved_roots = {k: os.environ.get(k) for k in _root_dirs}
+    try:
+        os.environ["CONTRACT_REPO"] = _root_dirs["CONTRACT_REPO"]
+        os.environ["OPERATOR_SIGNERS"] = os.path.join(_root_dirs["OPERATOR_SIGNERS"],
+                                                      "allowed_signers")
+        os.environ["CALL_LOG_FILE"] = os.path.join(_root_dirs["CALL_LOG_FILE"], "call-log.tsv")
+        os.environ["OPERATOR_ADAPTERS"] = _root_dirs["OPERATOR_ADAPTERS"]
+        os.environ["OPERATOR_CLI_DIR"] = _root_dirs["OPERATOR_CLI_DIR"]
+        os.environ["OPERATOR_BROKER"] = os.path.join(_root_dirs["OPERATOR_BROKER"], "b.sock")
+        for _k, _p in _root_dirs.items():
+            _dir = _p if _k in ("CONTRACT_REPO", "OPERATOR_ADAPTERS", "OPERATOR_CLI_DIR") \
+                else os.path.dirname(_p)
+            check(crosses_engine(os.path.realpath(_dir)),
+                  f"R-roots {_k}'s directory is an engine root: {_dir}")
+            check(crosses_engine(os.path.realpath(os.path.dirname(_dir))),
+                  f"R-roots and an ancestor of {_k}'s directory crosses it too")
+        for _k, _v in _saved_roots.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    finally:
+        for _k, _v in _saved_roots.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
     shutil.rmtree(ds, ignore_errors=True)
     # F rule of two with an environment (the review's open question 9): a seat
     # that holds env for an environment with any mounts, together with
@@ -1101,6 +1210,57 @@ human = true
             os.environ.pop("XDG_STATE_HOME", None)
         else:
             os.environ["XDG_STATE_HOME"] = _xdg
+    # F1f the engine's own rooms (the door's review, question 4;
+    # bin/environment.py, room_refusal): a directory the doors' socket rooms
+    # may live in is the engine's own, whole, so no seat binds it ro or reads
+    # it, and a directory below it is the program's to name. The roots are
+    # rebound to a directory of the suite's own and the team validates in this
+    # process, so the arm fires wherever the tree lives (load asks the rooms
+    # before the jail-owned mounts: under the room, everything writable is a
+    # jail-owned path). The ro leg below the root needs a legal writable dir,
+    # as the green leg of F1c does
+    import environment as env_mod
+    _rr = tempfile.mkdtemp(prefix="tm-rooms.")
+    os.makedirs(os.path.join(_rr, "mine"))
+    _real_roots = env_mod.room_roots
+    _fix = "is the engine's own rooms, where its doors' sockets live: name a directory of yours below it"
+    env_mod.room_roots = lambda: (_rr,)
+    try:
+        d = prog(BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                              f'adapter = "claude-code"\nro = ["{_rr}"]\n[seat.rev]', 1),
+                 roles=("worker.md", "reviewer.md"))
+        rc, out, err = inproc(d, env=with_manifests("write"))
+        check(rc == 1 and f"seat worker: ro '{_rr}' {_fix}" in err,
+              f"F1f ro of a room root refuses, naming the fix: rc={rc} {err[:200]}")
+        d = chartered(prog(read_team(f'["{_rr}"]'), roles=("worker.md", "reviewer.md")),
+                      f'read = ["{_rr}"]\n')
+        rc, out, err = inproc(d, env=with_manifests("read"))   # the class is earned again: F1c rewrote the manifest
+        check(rc == 1 and "read path" in err and _fix in err,
+              f"F1f a read of a room root refuses, naming the fix: rc={rc} {err[:200]}")
+        # below it is the program's to name, in the charter's list as in the grant
+        d = chartered(prog(read_team(f'["{_rr}/mine"]'), roles=("worker.md", "reviewer.md")),
+                      f'read = ["{_rr}/mine"]\n')
+        rc, out, err = inproc(d, env=with_manifests("read"))
+        check(rc == 0 and "seats=3" in out,
+              f"F1f a read of a directory below a room root validates: rc={rc} {out}{err[:160]}")
+        if _legal:
+            _rrl = tempfile.mkdtemp(prefix="tm-rooms.", dir=_legal_home)
+            os.makedirs(os.path.join(_rrl, "mine"))
+            env_mod.room_roots = lambda: (_rrl,)
+            try:
+                d = prog(BASE.replace('adapter = "claude-code"\n[seat.rev]',
+                                      f'adapter = "claude-code"\nro = ["{_rrl}/mine"]\n[seat.rev]', 1),
+                         roles=("worker.md", "reviewer.md"))
+                rc, out, err = inproc(d, env=with_manifests("write"))
+                check(rc == 0, f"F1f ro of a directory below a room root validates where the room "
+                               f"has a legal path: rc={rc} {err[:160]}")
+            finally:
+                shutil.rmtree(_rrl, ignore_errors=True)
+        else:
+            print("skipped: F1f ro leg below the root (no legal writable dir on this host)")
+    finally:
+        env_mod.room_roots = _real_roots
+        shutil.rmtree(_rr, ignore_errors=True)
     # F1d a seat's environments: a list of names, each one declared in the
     # charter the owner signs; env_minutes is what the seat may spend inside them
     def env_team(extra, budget=""):

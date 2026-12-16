@@ -125,7 +125,8 @@ def main(argv):
     if argv[1] == "events":
         # the witness of a 137 (bin/environment.py memory_kill): the actions of one container
         name = next((a.partition("=")[2] for a in argv if a.startswith("container=")), "")
-        acts = ["create", "start"] + (["oom"] if os.path.exists(rec(name, ".oom")) else []) \
+        lost = os.environ.get("FAKE_OOM_EVENTLESS")   # the daemon that lost the event of a fast kill
+        acts = ["create", "start"] + (["oom"] if os.path.exists(rec(name, ".oom")) and not lost else []) \
             + (["die"] if os.path.exists(rec(name, ".rc")) else [])
         for a in acts:
             out(a)
@@ -179,6 +180,10 @@ def main(argv):
         else:
             rc, status = "0", "running"
         oom = "false" if os.environ.get("FAKE_OOM_LATE") else "true" if os.path.exists(rec(name, ".oom")) else "false"
+        if os.environ.get("FAKE_OOM_EVENTLESS") and os.path.exists(rec(name, ".oom")) and status == "exited":
+            # the flag is set after the exit was read once: the first read says no, the next yes
+            oom = "true" if os.path.exists(rec(name, ".exit_seen")) else "false"
+            open(rec(name, ".exit_seen"), "w").close()
         out(argv[argv.index("--format") + 1]
             .replace("{{.State.Status}}", status)
             .replace("{{.State.ExitCode}}", rc)
@@ -204,7 +209,7 @@ def main(argv):
         return 0
     if argv[1] == "rm":
         keep = (".argv.json",) if os.environ.get("FAKE_NO_RM") == "1" else ()  # a selftest reads the argv back
-        for ext in (e for e in (".argv.json", ".out", ".rc", ".oom", ".pid") if e not in keep):
+        for ext in (e for e in (".argv.json", ".out", ".rc", ".oom", ".pid", ".exit_seen") if e not in keep):
             try:
                 os.unlink(rec(name, ext))
             except OSError:

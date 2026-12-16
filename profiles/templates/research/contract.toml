@@ -6,10 +6,18 @@
 #   leaves the row red, and the matrix records the row author-reachable.
 # A program copies this template, points brief/report at its own task, and
 # the seats come from its team.
+#
+# checks/ is the rows' oracle and lives in the WORK repository: commit it
+# there before the base commit the contract pin names (init's output says
+# so too), or every row that pins it is VOID at the pin. The fetch and the
+# rows all run the copy the inputs staged from the work repository
+# (python3 -I checks/...), never the program's own $PROG/checks: the author
+# cannot swap the checker that runs. The plan template's tools stay the
+# program's; this template's are the work's.
 schema = 2
 
 [setup]
-cmd = "python3 -I $PROG/checks/fetch_sources.py reports/report.md /env/sources"
+cmd = "python3 -I checks/fetch_sources.py reports/report.md /env/sources"
 inputs = ["checks/fetch_sources.py", "reports/report.md"]
 network = ["*"]
 
@@ -31,5 +39,5 @@ kind = "run"
 seat = "researcher"
 reviewer = "reviewer"
 deps = ["report.write"]
-cmd = "python3 -I $PROG/checks/citations.py reports/report.md /env/sources"
+cmd = "python3 -I checks/citations.py reports/report.md /env/sources"
 oracle = ["checks"]

@@ -226,7 +226,7 @@ def selftest():
         with open(os.path.join(prog, "skills", "alpha", "SKILL.md"), "a") as f:
             f.write("edited\n")
         drift, _ = check_drift(prog)
-        check(drift and any("drifted" in d for d in drift),
+        check(drift and any("w/skills/alpha" in d and "drifted" in d for d in drift),
               f"C content drift names itself: {drift}")
         # re-record after the edit (bound to a ruling id), then vanish
         record(prog, "r00002")

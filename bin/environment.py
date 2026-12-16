@@ -104,6 +104,13 @@ PIN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{
                     r")=((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$")
 # a host path an environment may never mount: the roots of the host itself and
 # the daemon's sockets. The engine's own tree and state join at validate time.
+# Every member is a SUBTREE, by whole path segments: /etc refuses /etc/ssl, and
+# /dev does not refuse /developer (in_subtree). /home is the one exact member
+# here and no subtree: /home itself is above every home, and a home is the
+# homes law's (read_refusal's loop, where a directory in the engine's own
+# user's home is the owner's to name). /root is a subtree below: the engine
+# refuses to run an environment as root, so everything under /root is another
+# user's home.
 SYSTEM_PATHS = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32",
                 "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr",
                 "/var", "/var/lib", "/var/lib/containers", "/var/lib/docker",
@@ -111,9 +118,32 @@ SYSTEM_PATHS = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32",
                 "/run/user", "/snap")
 SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker",
                    "/var/lib/containers", "/var/lib/podman", "/var/lib/kubelet")
+# the host's own roots, as subtrees, by whole path segments (M2-F2): /etc/ssl,
+# /boot/grub, /usr/local/etc and /var/log are all inside one of these, and
+# /developer is not /dev. Each is refused whole, literal and resolved. /home is
+# not here (it is an exact member of SYSTEM_PATHS: a read root under the
+# engine's own user's home is the owner's to name, the reviewer never asked for
+# more, and a CI runner's whole world -- its CLIs included -- lives under
+# /home/runner). /root is here: no environment runs as root.
+SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
+                "/root", "/snap", "/var", "/run", "/proc", "/sys", "/dev")
+# the trees under /var and /run that are the container daemons' own state and
+# the runtime's sockets, named so the refusal names them when /var or /run is
+# not the first thing the path meets (the review's table)
+SYSTEM_SUBTREES = ("/var/log", "/var/lib/docker", "/var/lib/containers",
+                   "/var/lib/podman", "/var/lib/kubelet", "/var/run",
+                   "/run/docker", "/run/podman", "/run/user", "/run/containers",
+                   "/run/systemd", "/run/dbus")
 SOCKETS = ("docker.sock", "podman.sock", "containerd.sock", "crio.sock",
            "containers.sock")
-RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine")  # the door's own container paths
+# the door's own paths INSIDE a container: a spec never mounts a host directory
+# onto one, nor anything below one (a subtree: /work/sub was mountable before
+# M2-F2). /opt is the same law for the adapters' CLI tree (OPERATOR_CLI_DIR
+# binds at /opt/cli, bin/spawn.py). /tmp is the one member asked EXACTLY: on the
+# host it is where data and every fixture lives, and the rooms law already
+# refuses its root whole; inside a container /tmp belongs to the door
+RESERVED = ("/work", "/tmp", "/w", "/prog", "/env", "/engine", "/opt")
+RESERVED_SUBTREES = tuple(r for r in RESERVED if r != "/tmp")
 # the read class: a credential or SSH directory by its path components (the
 # names the release lint refuses)
 CREDENTIAL_DIRS = {(".ssh",), (".aws",), (".kube",), (".docker",), (".gnupg",),
@@ -126,7 +156,21 @@ LOG_CAP = 1024 * 1024     # the first bytes kept, as the jail's run_capped keeps
 LOG_MAX = "4m"            # the daemon's log rotation: a printing runaway costs disk, not the host
 POLL = 0.25
 KILL_GRACE = 30           # seconds a killed run gets to die before the door gives up on it
-WITNESS_WAIT = 2          # seconds the witness of a 137 reads the daemon's event stream for an `oom` logged late
+# the witness of a 137 the door did not cause (memory_kill): the daemon's client has
+# WITNESS_CONNECT seconds to show its stream, and the read has WITNESS_WAIT from the
+# stream's first byte. Measured on the VM's real daemon (2026-11-30: an OOM-killed
+# container, its exit seen as the door sees it): the `oom` action comes with the
+# stream's first bytes, at most 6 ms after them in 70 runs, 50 of them under 16 and
+# 64 busy loops; the first byte came 18 ms after the exit idle, 89 ms under 16 loops
+# and 240 ms under 64. On CI's loaded runner (run 46509955089) the client took most
+# of two seconds to connect, and the old bound had no more than that to give.
+# The `oom` itself can come late: on CI's runners it arrived more than two seconds
+# after the stream's first byte four times on 2026-12-01 (runs 46619121306 and
+# 46693796818, arm L4; 46661867195 and that day's first battery, arm L4b), each
+# time for a kill 0.4 s after the start, on a runner under load. The read ends the
+# moment the event arrives, so the bound costs only the unwitnessed case
+WITNESS_CONNECT = 10        # seconds the client has to show the daemon's stream (its start is the host's)
+WITNESS_WAIT = 10           # seconds the stream is read for an `oom` logged late: five times the latest CI showed
 FAKE = os.path.join(ROOT, "test", "lib", "fake-container.py")
 # the worker's door: the environment socket a jail may carry when its seat holds env grants
 ENV_SOCK = "/op-envd.sock"        # the socket inside the jail
@@ -194,11 +238,35 @@ def runtime_sh(argv, **kw):
                    f"within {RUNTIME_CALL} s")
 
 
+def room_roots():
+    """The directories the engine's own rooms may live in: the two candidates
+    of short_dir, /tmp and the temp dir, once each and never /. Each is the
+    engine's own, whole, on any host: every door's socket room (op-envd-,
+    op-ctld-, op-egress-) is a private directory of the engine's uid inside
+    one, and a jailed seat is that uid too (room_refusal)."""
+    return tuple(c for c in dict.fromkeys(("/tmp", tempfile.gettempdir())) if c != os.sep)
+
+
 def short_dir():
-    """Where an AF_UNIX socket may live: the shortest writable of /tmp and the
-    temp dir. A socket path is capped at 108 bytes; an attempt's is not short."""
-    return min((c for c in ("/tmp", tempfile.gettempdir())
+    """Where an AF_UNIX socket may live: the shortest writable of the room
+    roots. A socket path is capped at 108 bytes; an attempt's is not short."""
+    return min((c for c in room_roots()
                 if os.path.isdir(c) and os.access(c, os.W_OK)), key=len)
+
+
+def room_refusal(host):
+    """Why nothing mounts, reads or binds ro one of the engine's own room
+    roots (room_roots), or None when `host` is none of them. The literal and
+    its resolution are both asked, as every fence here asks them: a link to a
+    room root binds the rooms, and a root named through a link is the root. The
+    threat: a seat that could reach a root could reach every seat's socket
+    room (the door's review, question 4)."""
+    roots = room_roots()
+    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}
+    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:
+        return (f"{host!r} is the engine's own rooms, where its doors' sockets live: "
+                "name a directory of yours below it")
+    return None
 
 
 def extra_roots():
@@ -334,7 +402,7 @@ def charter_findings(doc, prog=None):
                                     and all(isinstance(x, str) and ID_RE.fullmatch(x)
                                             for x in reserved["extra"])):
         out.append("[reserved] extra must be a list of names, [a-z0-9][a-z0-9._-]{0,63}")
-    out += environment_findings(doc)
+    out += environment_findings(doc, prog)
     return out
 
 
@@ -350,25 +418,46 @@ def pin_ok(pin):
     return int(m.group(6)) <= 65535
 
 
+def in_subtree(path, trees):
+    """Whether `path` is one of `trees`, or below one, by whole path segments:
+    /etc/ssl is in /etc's subtree, /developer is not in /dev's (M2-F2). The host
+    root holds everything, so no tree list can be asked without it."""
+    return any(path == t or (t == "/" and path.startswith("/")) or
+               (t != "/" and path.startswith(t + "/")) for t in trees)
+
+
 def mount_refusal(host, roots=()):
-    """Why an environment may not mount this host path, or None when it may."""
+    """Why an environment may not mount this host path, or None when it may. One
+    law for a mount, a read and an ro path (M2-F2): one clean absolute path, the
+    host's own roots as SUBTREES (in_subtree: /etc and everything below it), the
+    container sockets, the engine's own tree and state and everything they hold
+    or sit above, the paths the door uses inside an environment (and /opt, where
+    the adapters' CLI tree binds), and the engine's own rooms. The literal and
+    the resolved path are both asked for every one of them: a link into a system
+    tree or onto a daemon's socket is a bind of that tree (the review's table)."""
     import team as team_mod
     p = os.path.normpath(host)
     if p != host or "//" in host:
         return f"{host!r}: write it as one clean absolute path"
-    if p in SYSTEM_PATHS:
+    cands = (p, os.path.realpath(p))
+    if any(c in SYSTEM_PATHS for c in cands):
+        # the message today's arms pin: the exact member named
         return f"{host!r} is the host's own {p}: a spec mounts data, never the host"
-    if p.rsplit("/", 1)[-1].endswith(".sock") or any(s in p for s in SOCKETS):
+    if any(c.rsplit("/", 1)[-1].endswith(".sock") or any(s in c for s in SOCKETS)
+           for c in cands):
         return f"{host!r} is a container socket: the engine is the only container client"
-    if p.startswith(SYSTEM_PREFIXES):
-        return f"{host!r} is a system path: a spec mounts data, never the host"
     # the ro law of bin/team.py, literal and resolved: inside the engine's tree
-    # or state, or an ANCESTOR of either, crosses it
-    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):
+    # or state, or an ANCESTOR of either, crosses it. Asked before the host's own
+    # roots so a path inside the engine's tree names the engine it would expose,
+    # even where that tree sits under /var or /home (the review's table, M2-F6)
+    if any(team_mod.crosses_engine(c, roots) for c in cands):
         return f"{host!r} is the engine's own tree or state, or names an ancestor of it"
-    if p in RESERVED or p.startswith("/w/"):
+    if any(in_subtree(c, SYSTEM_TREES) for c in cands):
+        return f"{host!r} is a system path: a spec mounts data, never the host"
+    if any(in_subtree(c, RESERVED_SUBTREES) or c.startswith("/w/") or c in RESERVED
+           for c in cands):
         return f"{host!r} is a path the door uses inside the environment"
-    return None
+    return room_refusal(host)
 
 
 def read_roots(prog=None):
@@ -379,7 +468,7 @@ def read_roots(prog=None):
     return extra_roots() + ((os.path.realpath(prog),) if prog else ())
 
 
-def read_refusal(host, roots=(), homes=None):
+def read_refusal(host, roots=(), homes=None, walk=True):
     """Why a seat may not read this host path, or None when it may. The environment's
     mount law first (mount_refusal: one clean absolute path, never the host root, a
     system path or prefix, a container socket, at, inside or above an engine root --
@@ -388,29 +477,36 @@ def read_refusal(host, roots=(), homes=None):
     a credential or SSH directory; never a home directory or anything above one,
     whoever's it is (each tool keeps its credentials in its user's home), and never
     inside another user's; no link anywhere on the path (a link moves the bind's
-    target off what was checked). `homes` is the user database as (uid, home)
-    pairs -- the selftest brings its own. Existence is the caller's to ask: a
-    charter is law, a grant is a directory on this host."""
+    target off what was checked). Those last two are `_credential_home_link_refusal`,
+    the one home of the law a prefix bound whole must meet too (M2-F19).
+    `homes` is the user database as (uid, home) pairs -- the selftest brings its
+    own. Existence is the caller's to ask: a charter is law, a grant is a directory
+    on this host. Last, what the root HOLDS (read_root_refusal): a FIFO, a socket,
+    a mount or a tree past the walk's budget refuses it, because the bind is
+    recursive and read-only stops none of them (M2-F4, M2-F5). `walk=False` asks
+    the path alone, for the callers that check a path the engine itself is about
+    to create."""
     if not host.startswith("/"):
         return f"{host!r} is not an absolute host path"
     why = mount_refusal(host, roots)
     if why:
         return why
+    why = _credential_home_link_refusal(host, homes)
+    if why:
+        return why
     p = os.path.normpath(host)
-    parts = p.split("/")[1:]
-    for i, part in enumerate(parts):
-        if (part,) in CREDENTIAL_DIRS or (i and tuple(parts[i - 1:i + 1]) in CREDENTIAL_DIRS):
-            return (f"{host!r} names a credential or SSH directory "
-                    f"({'/'.join([''] + parts[:i + 1])}): a seat never reads one")
-    me = os.getuid()
-    for uid, home in ([(e.pw_uid, e.pw_dir) for e in pwd.getpwall()] if homes is None else homes):
-        if not home.startswith("/") or home == "/":
-            continue
-        if home == p or home.startswith(p + "/"):
-            return (f"{host!r} is a home directory, or holds one ({home}): every credential "
-                    "directory in a home would ride the bind")
-        if uid != me and p.startswith(home + "/"):
-            return f"{host!r} is inside another user's home ({home}): a seat never reads one"
+    if walk and os.path.isdir(p):
+        held = read_root_refusal(p)
+        if held:
+            return f"{host!r} {held}"
+    return None
+
+
+def _path_link_refusal(host):
+    """No link anywhere on `host`'s path: a link moves what is bound off what was
+    checked. Asked by _credential_home_link_refusal (a seat's read) and by
+    cli_prefix_refusal (every adapter jail's CLI tree, M2-F19)."""
+    parts = os.path.normpath(host).split("/")[1:]
     for i in range(1, len(parts) + 1):
         cur = "/".join([""] + parts[:i])
         if os.path.islink(cur):
@@ -418,6 +514,225 @@ def read_refusal(host, roots=(), homes=None):
         if not os.path.lexists(cur):
             break
     return None
+
+
+def _credential_home_link_refusal(host, homes=None, links=True):
+    """The read class's own half that needs no descriptor and reads nothing: never
+    a credential or SSH directory; never a home directory or anything above one;
+    never inside another user's home; and (when `links` is true) no link anywhere
+    on the path. Asked by read_refusal (a seat's read), and by cli_prefix_refusal
+    (every adapter jail's CLI tree, M2-F19), because both bind a host directory
+    whole, read-only, and neither may carry a home, a credential tree or a link's
+    target into the jail."""
+    p = os.path.normpath(host)
+    parts = p.split("/")[1:]
+    for i, part in enumerate(parts):
+        if (part,) in CREDENTIAL_DIRS or (i and tuple(parts[i - 1:i + 1]) in CREDENTIAL_DIRS):
+            return (f"{host!r} names a credential or SSH directory "
+                    f"({'/'.join([''] + parts[:i + 1])}): a seat never reads one")
+    me = os.getuid()
+    if homes is None:
+        db = [(e.pw_uid, e.pw_dir) for e in pwd.getpwall()]
+        env_home = os.environ.get("HOME", "")
+        if env_home.startswith("/"):
+            db.append((me, env_home))
+    else:
+        db = homes
+    for uid, home in db:
+        # each home, normalised and resolved, asked in both directions (M2-F3):
+        # where /home is a link (/home -> /var/home, as Fedora Silverblue,
+        # CoreOS and ostree hosts make it) the real ancestor of every home
+        # passed, and with it every .ssh, .aws, .gnupg, .claude, .codex and
+        # .config/gh inside them; a pw_dir with a trailing slash escaped the
+        # "inside another user's home" test because home + "/" doubled it
+        cands = {os.path.normpath(h) for h in (home, os.path.realpath(home))}
+        for h in cands - {"/", ""}:
+            if not h.startswith("/"):
+                continue
+            if h == p or h.startswith(p + "/"):
+                return (f"{host!r} is a home directory, or holds one ({h}): every credential "
+                        "directory in a home would ride the bind")
+            if uid != me and p.startswith(h + "/"):
+                return f"{host!r} is inside another user's home ({h}): a seat never reads one"
+    return _path_link_refusal(host) if links else None
+
+
+# what a read root may HOLD (M2-F4, M2-F5): bwrap --ro-bind is a recursive bind,
+# so a mount at or under a listed root crosses into the jail unseen by islink and
+# realpath; and MS_NODEV, MS_RDONLY, --unshare-net and --unshare-ipc do not stop
+# a FIFO or a pathname socket inside it (connect() on an AF_UNIX socket by inode
+# works across a network namespace and needs the inode's write permission, not
+# the mount's; a FIFO's pipe is the host's). So the engine looks at what the root
+# holds, by descriptor, before anything is bound. The walk STATS ONLY: it never
+# opens a file, so it costs one lstat a turn per entry and reads no dataset
+READ_ENTRIES = 20000           # entries one read-root walk names before it refuses (a budget, not a
+                               # limit: a dataset larger than this refuses and says so, never half-checks)
+READ_DEPTH = 64                # directory levels one read-root walk descends
+
+
+def _read_root_reason(name, st):
+    """Why one entry under a read root refuses the root, or None. Only the kinds
+    that cross a read-only bind carry a signal into the host: a FIFO and a
+    pathname socket. A device node is refused by the bind itself (MS_NODEV), and
+    a link is not followed here (O_NOFOLLOW opens it and says what it is)."""
+    if stat.S_ISFIFO(st.st_mode):
+        return f"holds a FIFO ({name})"
+    if stat.S_ISSOCK(st.st_mode):
+        return f"holds a socket ({name})"
+    return None
+
+
+def read_root_refusal(host, fd=None):
+    """Why a seat may not bind this host directory as a read root, or None when it
+    may: what the root HOLDS is part of the law (M2-F4, M2-F5). Walked by
+    descriptor, lstat only (nothing under the root is opened for reading, so a
+    turn's cost is one lstat per entry and no dataset byte), O_NOFOLLOW on each
+    directory, to READ_ENTRIES entries and READ_DEPTH levels: a FIFO or a socket
+    of any name refuses the root, and so does a walk that could not finish
+    inside its budget (a root the engine cannot see whole is not bound half).
+    On Linux /proc/self/mountinfo is read too: a mount point below the root, or
+    a root whose covering mount is a bind into another tree, refuses it (the
+    bind is recursive and would carry the foreign tree in).
+
+    `fd` is the descriptor the CALLER opened (bin/spawn.py's open_read_root,
+    which is also what --ro-bind-fd binds): then the inode walked here IS the
+    inode bound, one open for both questions. Without it the root is opened,
+    walked and closed, which is what validate asks (no bind follows)."""
+    own = fd is None
+    if own:
+        try:
+            fd = os.open(host, OPEN_DIR)
+        except OSError as e:
+            return f"can't be opened to see what it holds ({e.strerror or e})"
+    try:
+        seen, stop = _read_walk(fd, host, 0, [READ_ENTRIES])
+    finally:
+        if own:
+            os.close(fd)
+    if seen is not None:
+        return seen
+    if stop == "budget":
+        return (f"holds more than {READ_ENTRIES} entries or is deeper than {READ_DEPTH} "
+                "levels, so the engine can't see all of it: name a smaller dataset")
+    if stop == "unreadable":
+        return ("holds a directory the engine can't read, so it can't see all of it: check "
+                "the directory's permissions (the walk names every entry and opens none for "
+                "reading)")
+    return _mountinfo_refusal(host)
+
+
+def _read_walk(dfd, host, depth, budget):
+    """One directory of a read root, by descriptor. Returns (reason, stop): the
+    reason a kind refuses it, and "budget" or "unreadable" when the walk ended
+    before it was whole (each its own sentence above, because each has its own
+    fix). Recursion is depth-first inside the loop: one subdirectory is opened,
+    walked and closed before the next is named, so a directory wider than the
+    engine's descriptor limit keeps no more than READ_DEPTH open at once.
+    `budget` is a one-element list so every level spends the same count."""
+    try:
+        with os.scandir(dfd) as it:
+            entries = list(it)
+    except OSError:
+        return None, "unreadable"
+    for e in entries:
+        budget[0] -= 1
+        if budget[0] < 0:
+            return None, "budget"
+        try:
+            st = os.stat(e.name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return None, "unreadable"
+        why = _read_root_reason(os.path.join(host, e.name), st)
+        if why:
+            return why, None
+        if stat.S_ISDIR(st.st_mode):
+            if depth + 1 > READ_DEPTH:
+                return None, "budget"
+            try:
+                sub = os.open(e.name, OPEN_DIR, dir_fd=dfd)
+            except OSError:
+                return None, "unreadable"
+            try:
+                why, stop = _read_walk(sub, host, depth + 1, budget)
+            finally:
+                os.close(sub)
+            if why or stop:
+                return why, stop
+    return None, None
+
+
+PSEUDO_FS = frozenset({
+    "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs",
+    "debugfs", "tracefs", "configfs", "pstore", "efivarfs", "bpf",
+    "binfmt_misc", "fusectl", "hugetlbfs", "mqueue", "autofs", "nsfs",
+})
+
+
+def _mountinfo_refusal(host, path="/proc/self/mountinfo"):
+    """Why a read root may not be bound because of a mount (M2-F4, M2-F22), or
+    None. On Linux /proc/self/mountinfo lists every mount of this namespace; its
+    fields are id, parent, major:minor, mount root, mount point, options, ...,
+    '-', fstype, source, super options. A mount point strictly below the root is
+    a foreign tree the recursive bind would carry in; the longest-prefix mount
+    covering the root (ancestor mounts included) refuses whenever it sits on a
+    kernel or pseudo filesystem, has a mount root other than /, or binds a root
+    already mounted elsewhere (such as a bind of /). The octal escapes (\\040 a
+    space, \\011 a tab, \\012 a newline, \\134 a backslash) are decoded before
+    comparing. A host without mountinfo (this Mac) has nothing to read. `path` is
+    the seam the selftest brings its own listing through, as `clock` and `homes`
+    are elsewhere: the room cannot mount, and the law is this function's."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    real = os.path.realpath(host)
+    best = None
+    first_point = {}
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        fields = left.split(" ")
+        if len(fields) < 5:
+            continue
+        dev = fields[2]
+        mount_root = _mount_unescape(fields[3])
+        point = _mount_unescape(fields[4])
+        fstype = _mount_unescape(right.split(" ", 1)[0]) if sep and right else ""
+        first_point.setdefault((dev, mount_root), point)
+        covers = (point == "/" or point in (real, host)
+                  or (point != "/" and (real.startswith(point + "/")
+                                        or host.startswith(point + "/"))))
+        if covers:
+            if best is None or len(point) >= len(best[0]):
+                best = (point, mount_root, dev, fstype)
+        elif point.startswith(real.rstrip("/") + "/"):
+            return (f"holds a mount of another tree below it ({point}): the bind is recursive "
+                    "and would carry it into the jail")
+    if best is None:
+        return None
+    bpoint, broot, bdev, bfstype = best
+    if bfstype in PSEUDO_FS:
+        return (f"sits on a kernel or pseudo filesystem ({bfstype!r} at {bpoint!r}): "
+                "a seat reads data, never a kernel interface")
+    if bpoint != "/" and (broot not in ("/", "")
+                          or first_point.get((bdev, broot)) != bpoint):
+        return (f"is itself a bind of another tree (its covering mount's root is {broot!r}): "
+                "name the directory in the tree that holds it")
+    return None
+
+
+def _mount_unescape(text):
+    """A mountinfo field with its octal escapes decoded (\\040 a space, \\011 a
+    tab, \\012 a newline, \\134 a backslash)."""
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\" and i + 3 < len(text) + 1 and re.fullmatch(r"[0-7]{3}", text[i + 1:i + 4]):
+            out.append(chr(int(text[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 def device_refusal(path):
@@ -440,9 +755,12 @@ def device_refusal(path):
     return None
 
 
-def environment_findings(doc):
+def environment_findings(doc, prog=None):
     # TOML reads [[environment.<name>]] as environment = {name: [block, ...]}: one
-    # block per environment, and a repeated header appends to the same name
+    # block per environment, and a repeated header appends to the same name.
+    # `prog` is the program whose charter this is: with it, a mount meets the
+    # SAME roots a read does (read_roots), so mounts = ["<prog>:rw"] -- a
+    # container overwriting the program's signed files -- refuses (M2-F6)
     out = []
     envs = doc.get("environment", {})
     if not isinstance(envs, dict):
@@ -493,7 +811,7 @@ def environment_findings(doc):
                     if not mt:
                         out.append(f"{w}: mount {m!r} must be '/host/path:ro' or '/host/path:rw'")
                         continue
-                    why = mount_refusal(mt.group(1), extra_roots())
+                    why = mount_refusal(mt.group(1), read_roots(prog))
                     if why:
                         out.append(f"{w}: mount {why}")
         if "network" in spec and spec["network"] != "none":
@@ -729,26 +1047,32 @@ def memory_kill(cli, target, since):
     by its memory limit: an `oom` action for that container, read once after the
     exit, so it does not race with it. The daemon can publish the exit before it
     sets State.OOMKilled (CI run 46429382758: arm L4 read `exited 137 false`), so
-    the flag alone is not a cause. The read returns the moment the action is seen
-    and stops at WITNESS_WAIT seconds after it began, for an `oom` the daemon logs
-    after the `die`. A daemon that can't be asked says no: nothing is claimed
-    without a witness."""
-    until = time.time() + WITNESS_WAIT
+    the flag alone is not a cause. The read never loses the witness to its own
+    bound (CI run 46509955089: the bound began before the client was started, and
+    on a loaded runner the client took most of it to connect). The client has
+    WITNESS_CONNECT seconds to show the daemon's stream; from its first byte (a
+    container's `create` and `start` events are behind it) the read has
+    WITNESS_WAIT seconds for the `oom`, on the monotonic clock. `--until` lies a
+    minute past both, so the read's own bound ends it, never the daemon's. A
+    daemon that can't be asked says no: nothing is claimed without a witness."""
+    until = int(time.time()) + WITNESS_CONNECT + WITNESS_WAIT + 60
     try:
-        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(int(until)),
+        p = subprocess.Popen([cli, "events", "--since", str(int(since) - 5), "--until", str(until),
                               "--filter", f"container={target}", "--format", "{{.Action}}"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
         return False
     try:
-        seen = b""
+        seen, began = b"", None   # began: the monotonic moment the stream's first byte came
         while True:
-            left = until - time.time()
+            left = WITNESS_CONNECT if began is None else WITNESS_WAIT - (time.monotonic() - began)
             if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
-                return False      # the bound passed: no `oom` came
+                return False      # the bound passed: no stream came, or no `oom` in it
             chunk = os.read(p.stdout.fileno(), 4096)
             if not chunk:
                 return False      # the daemon ended the stream
+            if began is None:
+                began = time.monotonic()
             seen += chunk
             if b"oom" in (b"\n" + seen).split(b"\n"):
                 return True
@@ -791,9 +1115,10 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
     for m in spec["mounts"]:
         host = m.rsplit(":", 1)[0]
         real = os.path.realpath(host)
-        # a symlink into a refused root refuses too, socket before existence:
-        # the daemon's socket may be absent in a room and is refused either way
-        why = mount_refusal(real, extra_roots())
+        # the law (mount_refusal) asks the literal and the resolved path alike, so a link
+        # into a refused root refuses too; socket before existence: the daemon's socket may
+        # be absent in a room and is refused either way
+        why = mount_refusal(real, read_roots(prog))
         if why:
             raise Refused(f"environment {name!r}: mount {host!r} resolves to {real!r}: {why}")
         if not os.path.exists(real):
@@ -852,6 +1177,14 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
             # bounded read of the daemon's event stream after the exit is the witness. With
             # none the run stays killed with its cause unknown, and the front door says so
             oom = oom or memory_kill(cli, target, started)
+            if not oom:
+                # the flag can be set after the exit the poll read, and the event itself can be
+                # lost for a run that dies within half a second of its start (arm L4 on CI: runs
+                # 46619121306, 46661867195, 46693796818 and 84b8fae's on 2026-12-02, a kill at
+                # 0.39 s and no `oom` in ten seconds). Asked once more before the container
+                # goes: the witness the daemon keeps on the container itself, about 20 ms
+                st = runtime_sh([cli, "inspect", "--format", "{{.State.OOMKilled}}", cname])
+                oom = st.returncode == 0 and st.stdout.strip() == "true"
         logs = subprocess.Popen([cli, "logs", cname], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
@@ -1251,7 +1584,7 @@ class Door:
     is verified on every run, the seat's grants and budget bound it, and the
     turn's end is the door's end: a run in flight is killed, nothing new runs."""
 
-    def __init__(self, attempt, prog, grants, budget_secs=None):
+    def __init__(self, attempt, prog, grants, budget_secs=None, clock=time.monotonic):
         self.dir = os.path.join(attempt, "envd")
         self.work = os.path.join(self.dir, "work")
         self.record = os.path.join(self.dir, "sock")   # where the socket is, for the jail's binds
@@ -1262,6 +1595,7 @@ class Door:
         self.prog = prog
         self.grants = sorted(set(grants or ()))
         self.budget_secs = budget_secs
+        self.clock = clock   # the read's one deadline is measured on it (the selftest brings a faster one)
         self.abort = threading.Event()
         self.used = 0.0
         self._srv = None
@@ -1318,14 +1652,22 @@ class Door:
                 break
             with conn:
                 data = b""
+                # one deadline for the whole read (the door's review, P3): the
+                # timeout is per recv, so a connection that dribbled a byte at a
+                # time held the one serving slot for as long as it liked. Every
+                # recv after the first waits for what is left of the bound, and
+                # at the bound it no longer waits: the request is cut
+                end = self.clock() + DOOR_READ
                 try:
                     while len(data) <= DOOR_IN:
                         chunk = conn.recv(65536)
                         if not chunk:
                             break
                         data += chunk
+                        conn.settimeout(max(end - self.clock(), 0))
                 except OSError:
                     data = b""
+                conn.settimeout(DOOR_READ)   # the answer leaves under the whole bound, as it did
                 try:
                     req = json.loads(data.decode("utf-8") or b"null")
                 except (ValueError, UnicodeDecodeError):
@@ -1645,7 +1987,10 @@ def selftest():
 
         def validates(needle, label, text=None):
             write(cpath, text if text is not None else charter_text())
-            got = charter_findings(charter(prog))
+            # with the program named, as every door names it: the program and
+            # the configured engine directories are roots a mount meets too
+            # (M2-F6), and a mount of them is a finding with its own wording
+            got = charter_findings(charter(prog), prog)
             check(any(needle in g for g in got), f"{label}: {got}")
 
         def clean(text, label):
@@ -1696,6 +2041,44 @@ def selftest():
                 os.environ.pop("XDG_STATE_HOME", None)
             else:
                 os.environ["XDG_STATE_HOME"] = old_xdg
+        # V7e the engine's own files by configuration are engine roots too
+        # (M2-F6): the work repository (with its .git), the signers file's
+        # directory, the call log's, the adapters' and the CLI directory, and
+        # every OPERATOR_BROKER* socket's -- a read of one is a read of the
+        # engine's list of trust, its log, or the door it talks through
+        ext = os.path.join(base, "ext-roots")
+        _dirs = {k: os.path.join(ext, k) for k in
+                 ("workrepo", "signers", "logs", "adapters", "cli", "broker")}
+        for _d in _dirs.values():
+            os.makedirs(_d, exist_ok=True)
+        saved_ext = {k: os.environ.get(k) for k in
+                     ("CONTRACT_REPO", "OPERATOR_SIGNERS", "CALL_LOG_FILE", "OPERATOR_ADAPTERS",
+                      "OPERATOR_CLI_DIR", "OPERATOR_BROKER")}
+        try:
+            os.environ["CONTRACT_REPO"] = _dirs["workrepo"]
+            os.environ["OPERATOR_SIGNERS"] = os.path.join(_dirs["signers"], "allowed_signers")
+            os.environ["CALL_LOG_FILE"] = os.path.join(_dirs["logs"], "call-log.tsv")
+            os.environ["OPERATOR_ADAPTERS"] = _dirs["adapters"]
+            os.environ["OPERATOR_CLI_DIR"] = _dirs["cli"]
+            os.environ["OPERATOR_BROKER"] = os.path.join(_dirs["broker"], "b.sock")
+            for _label, _d in _dirs.items():
+                got = read_refusal(_d, read_roots(prog))
+                check(got is not None and "engine's own tree or state" in got,
+                      f"V7e the {_label} directory is an engine root, refused as a read: {got}")
+            got = read_refusal(_dirs["workrepo"], read_roots(prog))
+            check(got is not None, "V7e the work repository itself (with its .git) is refused")
+            for _k, _v in saved_ext.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+        except Exception:
+            for _k, _v in saved_ext.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            raise
         # V20 a mount is one clean absolute path: no `..`, no doubled slash (the
         # runtime binds the literal, so the validate-time literal is what counts)
         validates("one clean absolute path", "V20 a mount path with `..` is refused",
@@ -1706,6 +2089,13 @@ def selftest():
         for m in ("/w/export:ro", "/prog:ro", "/engine:rw"):
             validates("path the door uses", f"V21 a mount onto the door's own {m} is refused",
                       charter_text(mounts=f'["{m}"]'))
+        # V21b a mount meets the SAME roots a read does, the program among them
+        # (M2-F6): mounts = ["<prog>:rw"] let a container overwrite the program's
+        # signed files on the host; the program's parent is an ancestor of it
+        validates("engine's own tree", "V21b a mount of the program itself is refused",
+                  charter_text(mounts=f'["{prog}:rw"]'))
+        validates("engine's own tree", "V21b and so is a mount of the program's parent",
+                  charter_text(mounts=f'["{os.path.dirname(prog)}:rw"]'))
         validates("never root", "V8 root is refused", charter_text(user='"0:0"'))
         validates("limits names memory", "V9 a missing memory limit is refused",
                   charter_text(limits="cpus = 1\n  pids = 16\n  wall = 30"))
@@ -1813,6 +2203,54 @@ def selftest():
               f"V20 a home directory, and anything above one, refuse: {r_hold}")
         check(read_refusal("/xhomes/me/ds", (), fake_homes) is None,
               "V20 a data path under the engine's own home passes the law")
+        # V20i each home is taken normalised and resolved, and both are asked in
+        # both directions (M2-F3): where /home is a link (Silverblue, CoreOS,
+        # ostree) the real ancestor of every home passed, and with it every
+        # .ssh, .aws, .gnupg, .claude, .codex and .config/gh inside them; a
+        # pw_dir with a trailing slash escaped the "inside another user's" test
+        hm = os.path.join(base, "homes-real")
+        os.makedirs(os.path.join(hm, "alice", "docs"), exist_ok=True)
+        os.makedirs(os.path.join(hm, "bob"), exist_ok=True)
+        os.symlink("homes-real", os.path.join(base, "homes-link"))
+        pw_link = os.path.join(base, "homes-link", "alice")
+        r_anc = read_refusal(hm, (), [(os.getuid() + 1, pw_link)])
+        r_in = read_refusal(os.path.join(hm, "alice", "docs"), (), [(os.getuid() + 1, pw_link)])
+        r_sib = read_refusal(os.path.join(hm, "bob"), (), [(os.getuid() + 1, pw_link)])
+        check(r_anc is not None and "holds one" in r_anc,
+              f"V20i a symlinked pw_dir: the real ancestor of every home refuses: {r_anc}")
+        check(r_in is not None and "inside another user's home" in r_in,
+              f"V20i a symlinked pw_dir: the real home's own subtree refuses: {r_in}")
+        check(r_sib is None,
+              f"V20i a symlinked pw_dir does not refuse its sibling: {r_sib}")
+        ts = os.path.join(base, "homes-ts")
+        os.makedirs(os.path.join(ts, "carol", "docs"), exist_ok=True)
+        r_ts = read_refusal(os.path.join(ts, "carol", "docs"), (), [(os.getuid() + 1,
+                                                                    os.path.join(ts, "carol") + "/")])
+        r_own = read_refusal(os.path.join(ts, "carol", "docs"), (), [(os.getuid(),
+                                                                     os.path.join(ts, "carol") + "/")])
+        check(r_ts is not None and "inside another user's home" in r_ts,
+              f"V20i a trailing-slash pw_dir: another user's home refuses: {r_ts}")
+        check(r_own is None, f"V20i the engine's own home, however spelled, passes: {r_own}")
+        # V20j /home is above every home and refuses; a read root INSIDE the
+        # engine's own user's home is the owner's to name, and only another
+        # user's home's inside refuses (the charter's sentence, and what a CI
+        # runner's whole world needs: its CLIs and its scratch live under
+        # /home/runner). The mount law has no homes loop, so /home exact is
+        # what tells it apart from a home
+        hr = os.path.join(base, "realhome")
+        os.makedirs(os.path.join(hr, "mine", "datasets"), exist_ok=True)
+        os.makedirs(os.path.join(hr, "other", "datasets"), exist_ok=True)
+        own_homes = [(os.getuid(), os.path.join(hr, "mine")),
+                     (os.getuid() + 1, os.path.join(hr, "other"))]
+        got_home = mount_refusal("/home", read_roots(prog))
+        got_mine = read_refusal(os.path.join(hr, "mine", "datasets"), read_roots(prog), own_homes)
+        got_other = read_refusal(os.path.join(hr, "other", "datasets"), read_roots(prog), own_homes)
+        check(got_home is not None and "host's own /home" in got_home,
+              f"V20j the host's own /home is above every home and refuses: {got_home}")
+        check(got_mine is None,
+              f"V20j a read root inside the engine's own user's home is the owner's: {got_mine}")
+        check(got_other is not None and "inside another user's home" in got_other,
+              f"V20j and inside another user's home refuses: {got_other}")
         os.symlink(base, os.path.join(base, "rdlink"))
         r_link = read_refusal(os.path.join(base, "rdlink", "datasets"), read_roots(prog))
         check(r_link is not None and "has a link on its path" in r_link,
@@ -1820,6 +2258,141 @@ def selftest():
         check(read_refusal(os.path.join(base, "datasets"), read_roots(prog)) is None
               and read_refusal("datasets", read_roots(prog)) is not None,
               "V20 a plain data directory passes the law; a relative path never does")
+        # V20k what a read root HOLDS (M2-F4, M2-F5): the bind is recursive, and
+        # MS_RDONLY, MS_NODEV, --unshare-net and --unshare-ipc stop neither a
+        # FIFO nor a pathname socket, so the root is walked by descriptor,
+        # lstat only, and a FIFO or a socket of any name refuses it; a tree past
+        # the budget refuses too, because a root the engine cannot see whole is
+        # not bound half
+        holds = os.path.join(base, "holds")
+        os.makedirs(os.path.join(holds, "clean", "sub"), exist_ok=True)
+        write(os.path.join(holds, "clean", "sub", "data.txt"), "D\n")
+        check(read_root_refusal(os.path.join(holds, "clean")) is None,
+              "V20k a clean dataset passes the walk")
+        os.makedirs(os.path.join(holds, "fifo"))
+        os.mkfifo(os.path.join(holds, "fifo", "pipe"))
+        got_f = read_root_refusal(os.path.join(holds, "fifo"))
+        check(got_f is not None and "holds a FIFO" in got_f,
+              f"V20k a FIFO inside a read root refuses it: {got_f}")
+        os.makedirs(os.path.join(holds, "deepfifo", "a", "b"))
+        os.mkfifo(os.path.join(holds, "deepfifo", "a", "b", "p"))
+        got_df = read_root_refusal(os.path.join(holds, "deepfifo"))
+        check(got_df is not None and "holds a FIFO" in got_df,
+              f"V20k a FIFO below a subdirectory refuses it: {got_df}")
+        os.makedirs(os.path.join(holds, "sock"))
+        _s_ok = True
+        try:
+            import socket as _socket
+            _socks = []
+            for _n in (".s.PGSQL.5432", "agent.sock"):
+                _sk = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                _sk.bind(os.path.join(holds, "sock", _n))
+                _socks.append(_sk)
+        except OSError:
+            _s_ok = False
+        try:
+            if _s_ok:
+                got_sk = read_root_refusal(os.path.join(holds, "sock"))
+                check(got_sk is not None and "holds a socket" in got_sk,
+                      f"V20k a socket of any name refuses the root: {got_sk}")
+        finally:
+            for _sk in (_socks if _s_ok else []):
+                _sk.close()
+        os.makedirs(os.path.join(holds, "big"))
+        for _i in range(8):
+            write(os.path.join(holds, "big", f"f{_i}"), "x")
+        _real_budget = READ_ENTRIES
+        globals()["READ_ENTRIES"] = 4
+        try:
+            got_big = read_root_refusal(os.path.join(holds, "big"))
+            check(got_big is not None and "can't see all of it" in got_big,
+                  f"V20k a root past the walk's budget refuses, and names the budget: {got_big}")
+        finally:
+            globals()["READ_ENTRIES"] = _real_budget
+        check(read_root_refusal(os.path.join(holds, "big")) is None,
+              "V20k the same root passes under the real budget")
+        # a root WIDER than the descriptor limit keeps no more than READ_DEPTH
+        # open at once (the recursion is depth-first, one subdirectory at a time)
+        wide = os.path.join(holds, "wide")
+        for _w in range(120):
+            os.makedirs(os.path.join(wide, f"d{_w}"), exist_ok=True)
+            write(os.path.join(wide, f"d{_w}", "f"), "x")
+        got_wide = read_root_refusal(wide)
+        check(got_wide is None, f"V20k a root wider than the descriptor limit walks whole: {got_wide}")
+        # a subdirectory the engine cannot read gets its OWN sentence: the fix
+        # is the directory's permissions, never a smaller dataset
+        dark = os.path.join(holds, "dark")
+        os.makedirs(os.path.join(dark, "closed"), exist_ok=True)
+        os.chmod(os.path.join(dark, "closed"), 0)
+        try:
+            got_dark = read_root_refusal(dark)
+            check(got_dark is not None and "can't read" in got_dark
+                  and "permissions" in got_dark and "smaller dataset" not in got_dark,
+                  f"V20k an unreadable subdirectory refuses with the read-error sentence: {got_dark}")
+        finally:
+            os.chmod(os.path.join(dark, "closed"), 0o755)
+        # V20l the mountinfo law the room cannot mount, through its `path` seam
+        # (as `clock` and `homes` are seams elsewhere): a mount point below the
+        # root, a root that IS a bind of another tree, and the octal escapes a
+        # space, a tab and a backslash are written as
+        mi = os.path.join(base, "mountinfo")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"21 20 253:1 {base}/datasets {base}/datasets/sub rw - ext4 /dev/root rw\n")
+        got_below = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        check(got_below is not None and "mount of another tree" in got_below,
+              f"V20l a mount point below the root refuses it: {got_below}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"22 20 253:1 {base}/elsewhere {base}/datasets rw - ext4 /dev/root rw\n")
+        got_at = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        check(got_at is not None and "is itself a bind" in got_at,
+              f"V20l a root whose covering mount is a bind of another tree refuses: {got_at}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n")
+        check(_mountinfo_refusal(os.path.join(base, "datasets"), path=mi) is None,
+              "V20l a root under the plain / mount passes")
+        write(mi, "23 20 253:1 /real/a\\040b /tmp/a\\040b rw - ext4 /dev/root rw\n")
+        got_esc = _mountinfo_refusal("/tmp/a b", path=mi)
+        check(got_esc is not None and "is itself a bind" in got_esc and "/real/a b" in got_esc,
+              f"V20l an octal-escaped mount point is decoded before comparing: {got_esc}")
+        # V20m M2-F22: the covering mount is the longest prefix (ancestor binds
+        # included), and a covering mount whose root is / still refuses when it
+        # sits on a pseudo filesystem or binds a root already mounted elsewhere
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"24 20 253:9 {base}/elsewhere {base}/mnt rw - ext4 /dev/vdb rw\n")
+        got_anc = _mountinfo_refusal(os.path.join(base, "mnt", "runs"), path=mi)
+        check(got_anc is not None and "is itself a bind" in got_anc,
+              f"V20m a bind mount on an ancestor of the listed root refuses: {got_anc}")
+        check(_mountinfo_refusal(os.path.join(base, "mnt2", "runs"), path=mi) is None,
+              "V20m a sibling sharing a prefix with the mount point passes")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"25 20 0:71 / {base}/mnt rw - tmpfs tmpfs rw\n")
+        check(_mountinfo_refusal(os.path.join(base, "mnt", "runs"), path=mi) is None,
+              "V20m a dedicated non-system data mount covering an ancestor passes")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"25 20 0:71 / {base}/mnt rw - tmpfs tmpfs rw\n"
+                  f"26 25 253:9 {base}/elsewhere {base}/mnt rw - ext4 /dev/vdb rw\n")
+        got_over = _mountinfo_refusal(os.path.join(base, "mnt", "runs"), path=mi)
+        check(got_over is not None and "is itself a bind" in got_over,
+              f"V20m an overmount at the same ancestor wins and refuses: {got_over}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"27 20 0:5 / {base}/datasets rw - proc proc rw\n")
+        got_proc = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        got_proc_sub = _mountinfo_refusal(os.path.join(base, "datasets", "1"), path=mi)
+        check(got_proc is not None and "kernel or pseudo filesystem" in got_proc
+              and got_proc_sub is not None and "kernel or pseudo filesystem" in got_proc_sub,
+              f"V20m procfs mounted at or above the root refuses: {got_proc} / {got_proc_sub}")
+        write(mi, "20 1 253:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+                  f"28 20 253:1 / {base}/datasets rw - ext4 /dev/root rw\n")
+        got_slash = _mountinfo_refusal(os.path.join(base, "datasets"), path=mi)
+        got_slash_sub = _mountinfo_refusal(os.path.join(base, "datasets", "sub"), path=mi)
+        check(got_slash is not None and "is itself a bind" in got_slash
+              and got_slash_sub is not None and "is itself a bind" in got_slash_sub,
+              f"V20m a bind of / at or above the root refuses: {got_slash} / {got_slash_sub}")
+        # and the read law reaches it: a grant over a root holding a FIFO refuses
+        got_rf = read_refusal(os.path.join(holds, "fifo"), read_roots(prog))
+        check(got_rf is not None and "holds a FIFO" in got_rf,
+              f"V20k the read law asks what the root holds: {got_rf}")
+        check(read_refusal(os.path.join(holds, "fifo"), read_roots(prog), walk=False) is None,
+              "V20k walk=False asks the path alone, for the callers that need that")
         # V20c the fence of bin/team.py (crosses_engine) is what refuses a read
         # path at or above an engine root, the program a root here: the mount
         # law answers first, with its own wording, for a mount and a read alike
@@ -1847,6 +2420,56 @@ def selftest():
         # V20e a device is a system path to the read class: the mount law refuses
         # it before any device rule, which is an environment's `devices` law
         rd('["/dev/null"]', "is a system path", "V20e a read path on a device refuses as a system path")
+        # V20f an entry of [reach].read that is not one clean absolute host
+        # directory refuses by name (M2-F1 part 3): the empty entry made
+        # `p.startswith(r + "/")` true for every absolute path in
+        # bin/reach.py's check_read, so every absolute path read covered
+        for text, needle, label in (
+                ('[""]', "is not an absolute host path", "V20f the empty entry"),
+                ('["relative/dir"]', "is not an absolute host path", "V20f a relative entry"),
+                (f'["{base}/datasets/"]', "one clean absolute path", "V20f a trailing slash"),
+                (f'["{base}//datasets"]', "one clean absolute path", "V20f a doubled slash"),
+                (f'["{base}/x/../datasets"]', "one clean absolute path", "V20f a `..` segment")):
+            rd(text, needle, f"{label} is no clean absolute host directory")
+        # V20g one path law (M2-F2): the host's own roots are subtrees by whole
+        # path segments, on the literal and on the resolved path, for a mount
+        # and a read alike; a path that only shares a prefix with one passes;
+        # /opt is the adapters' CLI tree's (OPERATOR_CLI_DIR binds there)
+        for p, needle, label in (
+                ("/etc/ssl", "is a system path", "V20g /etc/ssl"),
+                ("/boot/grub", "is a system path", "V20g /boot/grub"),
+                ("/usr/local/etc", "is a system path", "V20g /usr/local/etc"),
+                ("/snap/core", "is a system path", "V20g /snap/core"),
+                ("/var/log", "is a system path", "V20g /var/log"),
+                ("/var/lib/docker/x", "is a system path", "V20g the daemon's state"),
+                ("/run/docker/x", "is a system path", "V20g the runtime's socket tree"),
+                ("/engine/bin", "path the door uses", "V20g /engine/bin"),
+                ("/work/sub", "path the door uses", "V20g /work/sub"),
+                ("/prog/sub", "path the door uses", "V20g /prog/sub"),
+                ("/env/sub", "path the door uses", "V20g /env/sub"),
+                ("/opt/cli", "path the door uses", "V20g the adapters' CLI tree"),
+                ("/w/x", "path the door uses", "V20g /w/x")):
+            got_m = mount_refusal(p, read_roots(prog))
+            got_r = read_refusal(p, read_roots(prog))
+            check(got_m is not None and needle in got_m and got_r is not None and needle in got_r,
+                  f"{label} is refused, as a mount and as a read: {got_m} / {got_r}")
+        for p in ("/developer/corpus", "/etcetera", "/devdata", "/procdata", "/sysdata"):
+            got_m = mount_refusal(p, read_roots(prog))
+            check(got_m is None and read_refusal(p, read_roots(prog)) is None,
+                  f"V20g {p} merely shares a prefix with a host root, and passes: {got_m}")
+        # V20h the literal and the resolved path are both asked, for a mount:
+        # a link into a system tree or onto a daemon's socket is a bind of it
+        lk_sys = os.path.join(base, "lk-sys")
+        lk_sock = os.path.join(base, "lk-sock")
+        if not os.path.lexists(lk_sys):
+            os.symlink("/proc", lk_sys)
+        if not os.path.lexists(lk_sock):
+            os.symlink("/var/run/docker.sock", lk_sock)
+        got_sys = mount_refusal(lk_sys, read_roots(prog))
+        got_sock = mount_refusal(lk_sock, read_roots(prog))
+        check(got_sys is not None and got_sock is not None and "container socket" in got_sock,
+              f"V20h a link into a system tree and onto a daemon's socket are refused for a "
+              f"mount, literal and resolved: {got_sys} / {got_sock}")
         # V18f a charter past its not_after that also lists read directories:
         # the date is the first finding, so the list neither hides nor delays it
         write(cpath, charter_text() + '\n[standing]\nnot_after = "2000-01-01T00:00:00Z"\n'
@@ -1855,6 +2478,53 @@ def selftest():
         check(got[:1] == ["[standing] not_after has passed: the charter stood until "
                           "2000-01-01T00:00:00Z; the owner signs a new date"],
               f"V18f a charter past its not_after with a read list refuses at validate, the date first: {got}")
+        # V22 the engine's own rooms (the door's review, question 4): each
+        # directory the doors' socket rooms may live in (room_roots: /tmp and
+        # the temp dir) is the engine's own, whole, on any host -- nothing
+        # mounts it and nothing reads it, because every room inside it is the
+        # engine's uid's, as a jailed seat is; a directory below it is the
+        # program's to name. /tmp is a path the door uses inside the
+        # environment too, and hears that law first (V21). The roots are
+        # rebound to a directory of the suite's own, so the arm fires wherever
+        # the tree lives
+        rr, rlink = os.path.join(base, "rooms"), os.path.join(base, "rooms-link")
+        os.makedirs(os.path.join(rr, "mine"))
+        os.symlink(rr, rlink)
+        real_roots = room_roots
+        fix = "is the engine's own rooms, where its doors' sockets live: name a directory of yours below it"
+        globals()["room_roots"] = lambda: (rr,)
+        try:
+            got = mount_refusal(rr, read_roots(prog))
+            check(got is not None and fix in got, f"V22 a room root is refused, naming the fix: {got}")
+            validates("is the engine's own rooms", "V22 a mount of a room root is refused",
+                      charter_text(mounts=f'["{rr}:rw"]'))
+            rd(f'["{rr}"]', "is the engine's own rooms", "V22 a read of a room root is refused")
+            got = mount_refusal(rlink, read_roots(prog))
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22b a link to a room root is refused: {got}")
+            globals()["room_roots"] = lambda: (rlink,)
+            got = mount_refusal(rr, read_roots(prog))
+            check(got is not None and "is the engine's own rooms" in got,
+                  f"V22b a room root named through a link is refused: {got}")
+            globals()["room_roots"] = lambda: (rr,)
+            check(mount_refusal(os.path.join(rr, "mine"), read_roots(prog)) is None
+                  and read_refusal(os.path.join(rr, "mine"), read_roots(prog)) is None,
+                  "V22c a directory below a room root is the program's to name")
+            clean(charter_text(mounts=f'["{rr}/mine:ro"]') + f'\n[reach]\nread = ["{rr}/mine"]\n',
+                  "V22c a mount and a read below a room root validate")
+        finally:
+            globals()["room_roots"] = real_roots
+            os.unlink(rlink)
+        # V22d the roots are /tmp and the temp dir, once each, and never /
+        real_tempdir = tempfile.tempdir
+        try:
+            check("/tmp" in real_roots() and tempfile.gettempdir() in real_roots()
+                  and len(set(real_roots())) == len(real_roots()) and os.sep not in real_roots(),
+                  f"V22d room_roots holds /tmp and the temp dir, once each: {real_roots()}")
+            tempfile.tempdir = os.sep
+            check(real_roots() == ("/tmp",), f"V22d a temp dir of / is no room root: {real_roots()}")
+        finally:
+            tempfile.tempdir = real_tempdir
 
         # C a contract row's laws
         import contract as contract_mod
@@ -1970,6 +2640,50 @@ def selftest():
               and "memory limit" not in said.getvalue() and "wall clock" not in said.getvalue(),
               f"D3d a 137 with no witness is killed with its cause unknown, and the note says so: "
               f"{said.getvalue()[-120:]!r}")
+        # D3f the event can be lost for a run that dies within half a second of its start (arm
+        # L4 on CI, five times): the daemon's flag, set after the exit was read once and read
+        # again before the container goes, is the witness then. Here the stream shows no `oom`
+        # and the first read after the exit says false: the second read says true
+        os.environ.update({"FAKE_OOM_EVENTLESS": "1", "FAKE_FAST": "1"})
+        try:
+            (rc, out, meta, cid), d = recorded(["sh", "-c", "echo __fake_oom__; exit 137"])
+        finally:
+            os.environ.pop("FAKE_OOM_EVENTLESS", None)
+            os.environ.pop("FAKE_FAST", None)   # the fixture's own speed again (a review by Grok Build)
+        check(rc == 137 and meta["oom"] is True,
+              f"D3f a 137 whose event was lost is a memory kill when the daemon's flag says so on the second read: {meta}")
+        # D3e the witness read never loses the witness to its own bound (the CI flake
+        # of arm L4, run 46509955089): the bound began before the client was started,
+        # and on a loaded host the client took most of it to connect. Two clients of
+        # the suite's own, in the runtime's shape: one connects slowly and then shows
+        # `oom`, which is a witness; one shows a stream that says no `oom` and ends
+        # when `--until` passes, as the daemon does, and the read ends by its own
+        # bound, which begins at the stream's first byte and is the witness's alone.
+        # The constants are the suite's own here, small
+        slow_cli = write(os.path.join(base, "slow-client"), f'#!/bin/sh\nsleep 0.2\nexec "{FAKE}" "$@"\n')
+        quiet_cli = write(os.path.join(base, "quiet-client"),
+                          '#!/bin/sh\nuntil_=$(expr "$*" : ".*--until \\([0-9]*\\).*")\nprintf "create\\nstart\\n"\n'
+                          'while [ "$(date +%s)" -lt "$until_" ]; do sleep 0.5; done\n')
+        for c in (slow_cli, quiet_cli):
+            os.chmod(c, 0o755)
+        real_wait, small_wait = WITNESS_WAIT, 0.1
+        globals()["WITNESS_WAIT"] = small_wait
+        try:
+            write(os.path.join(rec, "slowbox.oom"), "")
+            t0 = time.monotonic()
+            slow = memory_kill(slow_cli, "slowbox", time.time())
+            t_slow = time.monotonic() - t0
+            t0 = time.monotonic()
+            quiet = memory_kill(quiet_cli, "anybox", time.time())
+            t_quiet = time.monotonic() - t0
+        finally:
+            globals()["WITNESS_WAIT"] = real_wait
+            os.unlink(os.path.join(rec, "slowbox.oom"))
+        check(slow is True, f"D3e a client that connects slowly and then shows oom is a witness: {slow} "
+                            f"after {t_slow:.2f}s")
+        check(quiet is False and small_wait <= t_quiet < WITNESS_CONNECT,
+              f"D3e a stream that says no oom is read for the witness bound from its first byte, and no "
+              f"longer: {quiet} after {t_quiet:.2f}s")
         t0 = time.monotonic()
         (rc, out, meta, cid), d = recorded(["sh", "-c", "sleep 20"], timeout=0.01)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 12,
@@ -2548,6 +3262,48 @@ def selftest():
         finally:
             held.close()
             globals()["DOOR_READ"] = real_read
+        # F3n one deadline for the whole read (the door's review, P3): the
+        # timeout is per recv, so a connection that dribbled a byte at a time
+        # kept the one serving slot for as long as it liked. This door's clock
+        # runs twenty times as fast, so the bound costs a twentieth of the
+        # time: a byte every few milliseconds, for longer than any bound, and
+        # the well-formed ask behind it is answered inside the bound and a
+        # margin. The dribbler
+        # is a thread of the suite's own: it stops on an event the arm sets in
+        # its finally, before the door is closed
+        globals()["DOOR_READ"] = 1.0
+        real_mono = time.monotonic
+        door_n = Door(adir_f, prog, ["t"], clock=lambda: real_mono() * 20).start()
+        drip_stop = threading.Event()
+        drip = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        drip.settimeout(10)   # a bound on failure only
+        drip.connect(door_n.sock)
+
+        def dribble():
+            while not drip_stop.wait(0.005):
+                try:
+                    drip.send(b" ")
+                except OSError:
+                    return
+
+        dripper = threading.Thread(target=dribble, daemon=True)
+        dripper.start()
+        try:
+            t0 = real_mono()
+            try:
+                r = raw(door_n.sock, {"env": "nope", "argv": ["true"]}, timeout=5)
+                answered = "refused" in r and "isn't granted to this seat" in r["refused"]
+            except OSError:
+                answered, r = False, "no answer in 5 s"
+            took = real_mono() - t0
+            check(answered and took < 2, f"F3n a connection that dribbles a byte at a time doesn't hold the "
+                  f"door: the ask behind it is answered inside the bound and a margin ({took:.2f}s): {r}")
+        finally:
+            drip_stop.set()
+            dripper.join(timeout=5)
+            drip.close()
+            door_n.close()
+            globals()["DOOR_READ"] = real_read
         # F3j every call to the runtime has one too: a daemon that hangs is VOID
         globals()["RUNTIME_CALL"] = 0.3
         try:
@@ -2770,6 +3526,52 @@ def first_level():
         check("not a character device" in (device_refusal(os.path.join("/dev", blocks[0])) or ""),
               f"L10 the host's block device /dev/{blocks[0]} is refused")
     check(device_refusal("/dev/null") is None, "L10b a character device binds")
+    # L11 what a read root HOLDS, by mount (M2-F4): /proc/self/mountinfo is per
+    # namespace, so this arm makes its own bind mount under a scratch directory
+    # of its own and removes it in a finally. A mount point below the root
+    # refuses the root (the bind is recursive); so does a root that IS a bind of
+    # another tree. The arm owns both mounts; `sudo -n` is the VM's and CI's
+    # runner's own privilege, and with neither the arm skips and says so
+    mi_base = tempfile.mkdtemp(prefix="environment-mi.")
+    try:
+        mi_root = os.path.join(mi_base, "ds")
+        os.makedirs(os.path.join(mi_root, "below"))
+        mi_src = os.path.join(mi_base, "src")
+        os.makedirs(mi_src)
+        with open(os.path.join(mi_src, "t"), "w") as f:
+            f.write("t\n")
+        check(read_root_refusal(mi_root) is None,
+              "L11 a clean root with no mount reads whole")
+        can_mount = shutil.which("sudo") is not None and \
+            subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+        if can_mount:
+            r_b = subprocess.run(["sudo", "-n", "mount", "--bind", mi_src,
+                                  os.path.join(mi_root, "below")], capture_output=True)
+            try:
+                got_b = read_root_refusal(mi_root) if r_b.returncode == 0 else None
+                check(r_b.returncode != 0 or (got_b is not None and "mount of another tree" in got_b),
+                      f"L11 a mount below a read root refuses it: {got_b}")
+            finally:
+                if r_b.returncode == 0:
+                    subprocess.run(["sudo", "-n", "umount", os.path.join(mi_root, "below")],
+                                   capture_output=True)
+            mi_at = os.path.join(mi_base, "at")
+            os.makedirs(mi_at)
+            r_a = subprocess.run(["sudo", "-n", "mount", "--bind", mi_src, mi_at],
+                                 capture_output=True)
+            try:
+                got_a = read_root_refusal(mi_at) if r_a.returncode == 0 else None
+                check(r_a.returncode != 0 or (got_a is not None and "is itself a bind" in got_a),
+                      f"L11 a root that is itself a bind of another tree refuses: {got_a}")
+            finally:
+                if r_a.returncode == 0:
+                    subprocess.run(["sudo", "-n", "umount", mi_at], capture_output=True)
+            check(read_root_refusal(mi_root) is None,
+                  "L11 after the arm's own umount the root reads whole again")
+        else:
+            print("skipped: L11's mount arms (no non-interactive sudo on this host)")
+    finally:
+        shutil.rmtree(mi_base, ignore_errors=True)
     real_fsize = FSIZE
     cli = shutil.which("docker")
     if not cli:
@@ -2836,9 +3638,14 @@ def first_level():
         check(len(ifs) == 1 and ifs[0].strip().startswith("lo:"), f"L2 no network but loopback: {ifs}")
         rc, out, _ = run_env(prog, "t", work, bb("touch /x 2>/dev/null && echo WRITABLE || echo ro"))
         check(rc == 0 and out.strip() == b"ro", f"L3 the rootfs is read-only: {out!r}")
+        # the runaway sleeps a second every fourth doubling and dies about five seconds in: the
+        # daemon's OOM watcher is attached asynchronously, and a run that dies within half a
+        # second of its start can exit before its own event exists (five lost witnesses on CI)
         rc, out, meta = run_env(prog, "t", work, [BB, "sh", "-c",
-                                                  'x=aaaaaaaaaa; while :; do x="$x$x"; done; echo alive'])
-        check(rc == 137 and meta["oom"] is True, f"L4 the memory limit kills a runaway: rc={rc} meta={meta}")
+                                                  f'x=aaaaaaaaaa; i=0; while :; do x="$x$x"; i=$((i+1)); '
+                                                  f'[ $((i % 4)) = 0 ] && {BB} sleep 1; done; echo alive'])
+        check(rc == 137 and meta["oom"] is True,
+              f"L4 the memory limit kills a runaway: rc={rc} secs={meta.get('secs')} oom={meta.get('oom')}")
         # L12 the jail's own limits on disk (review F8): a file the run writes stops at
         # FSIZE (SIGXFSZ: 153), and no core file may be written. The limit is set to
         # one MiB for the arm, at a size it can write past in a moment
@@ -2857,18 +3664,25 @@ def first_level():
         rc, out, meta = run_env(prog, "t", work, [BB, "sleep", "60"], timeout=2)
         check(rc == 124 and meta["timed_out"] is True and time.monotonic() - t0 < 20,
               f"L5 the wall clock kills a long run: rc={rc} secs={time.monotonic() - t0:.0f}")
-        # L4b the same kill's witness on the real daemon: the daemon's event stream says oom for
-        # that container (memory_kill), and for a 137 with no witness (the run exits 137 itself: a
-        # container's init, pid 1, cannot SIGKILL itself from inside) it says nothing, within its bound.
+        # L4b the same kill's witness on the real daemon, read as the door reads it: the daemon's
+        # event stream says oom for that container (memory_kill) or its own flag does, and for a 137
+        # with no witness (the run exits 137 itself: a container's init, pid 1, cannot SIGKILL itself
+        # from inside) neither says anything, the event read within its bound.
         # Both containers are this suite's own, launched here and removed by id
         ran_id, plain_id = None, None
         try:
             since = time.time()
+            # the runaway sleeps a second every fourth doubling, as L4's does: the daemon's OOM
+            # watcher is attached asynchronously, and a run that dies within half a second of its
+            # start can exit before its own event exists (CI run of 8372160: this arm's stream
+            # showed no oom for a kill the daemon had made)
             ran_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
                          "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
                          "--cap-drop", "ALL",
                          "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
-                         "--", image, BB, "sh", "-c", 'x=aaaaaaaaaa; while :; do x="$x$x"; done']).stdout.strip()
+                         "--", image, BB, "sh", "-c",
+                         f'x=aaaaaaaaaa; i=0; while :; do x="$x$x"; i=$((i+1)); '
+                         f'[ $((i % 4)) = 0 ] && {BB} sleep 1; done']).stdout.strip()
             plain_since = time.time()
             plain_id = sh([cli, "run", "-d", "--label", f"{L_LAUNCH}={engine_id()}", "--memory", "64m",
                            "--memory-swap", "64m", "--pids-limit", "32", "--network", "none", "--read-only",
@@ -2880,17 +3694,26 @@ def first_level():
                 while sh([cli, "inspect", "--format", "{{.State.Status}}", cid_]).stdout.strip() == "running"                         and time.monotonic() < deadline:
                     time.sleep(POLL)
             t0b = time.monotonic()
-            witnessed = memory_kill(cli, ran_id, since)
+            event = memory_kill(cli, ran_id, since)
             t_wit = time.monotonic() - t0b
+            # the witness as the door reads it (run_env): the event, or the daemon's own flag
+            # asked once more before the container goes. The event alone is the daemon's timing,
+            # not the door's: on a loaded runner it came late or never for a kill the daemon had
+            # made (CI runs 46949134084 and 46975357414: no `oom` in ten seconds, the flag true)
+            flag = sh([cli, "inspect", "--format", "{{.State.OOMKilled}}", ran_id]).stdout.strip() == "true"
+            witnessed = event or flag
+            by = "event" if event else ("flag" if flag else "none")
             t0b = time.monotonic()
             unwitnessed = memory_kill(cli, plain_id, plain_since)
             t_un = time.monotonic() - t0b
             plain_state = sh([cli, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", plain_id])
-            check(witnessed is True and unwitnessed is False and t_un < WITNESS_WAIT + 10
+            check(witnessed is True and unwitnessed is False and WITNESS_WAIT <= t_un < WITNESS_CONNECT + WITNESS_WAIT + 5
                   and plain_state.returncode == 0 and plain_state.stdout.strip() == "137 false",
-                  f"L4b the witness on the real daemon: the event stream says oom for a memory kill and "
-                  f"nothing for a 137 with no witness (took {t_wit:.1f}s and {t_un:.1f}s): {witnessed} "
-                  f"{unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
+                  f"L4b the witness on the real daemon: a memory kill is witnessed by its `oom` event or by "
+                  f"the daemon's own flag, and a 137 with no witness by neither, read for its whole bound and "
+                  f"no longer (the event read took {t_wit:.1f}s and the unwitnessed {t_un:.1f}s, the bound "
+                  f"{WITNESS_WAIT} to {WITNESS_CONNECT + WITNESS_WAIT + 5}s; the kill was witnessed by: {by}): "
+                  f"{witnessed} {unwitnessed}, the unwitnessed run reads {plain_state.stdout.strip()!r}")
         finally:
             for cid_ in (ran_id, plain_id):
                 if cid_:
@@ -3012,6 +3835,39 @@ def first_level():
                             capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
         check(r8.returncode == 0,
               f"L8 a worker-shaped jail sees no container socket: rc={r8.returncode} {r8.stderr[-200:]!r}")
+        # L8b live mountinfo ancestor-bind and bind-of-/ proof in a real mount
+        # namespace (M2-F22): the reviewer's HOST_SECRET_VIA_ANCESTOR_BIND probe
+        anc_script = (
+            "import os, subprocess, sys\n"
+            f"sys.path.insert(0, {os.path.join(ROOT, 'bin')!r})\n"
+            "import environment as env\n"
+            "b = sys.argv[1]\n"
+            "sec = os.path.join(b, 'real-oph-like')\n"
+            "os.makedirs(os.path.join(sec, 'runs'), exist_ok=True)\n"
+            "open(os.path.join(sec, 'runs', 'secret.txt'), 'w').write('HOST_SECRET_VIA_ANCESTOR_BIND\\n')\n"
+            "mnt = os.path.join(b, 'mntpoint'); os.makedirs(mnt, exist_ok=True)\n"
+            "subprocess.run(['mount', '--bind', sec, mnt], check=True)\n"
+            "r1 = env.read_refusal(os.path.join(mnt, 'runs'), roots=(sec,))\n"
+            "mnt_e = os.path.join(b, 'mntetc'); os.makedirs(mnt_e, exist_ok=True)\n"
+            "subprocess.run(['mount', '--bind', '/etc', mnt_e], check=True)\n"
+            "sub_e = next(d for d in os.listdir('/etc') if os.path.isdir(os.path.join('/etc', d))\n"
+            "             and not os.path.islink(os.path.join('/etc', d)))\n"
+            "r2 = env.read_refusal(os.path.join(mnt_e, sub_e), roots=())\n"
+            "mnt_s = os.path.join(b, 'mntslash'); os.makedirs(mnt_s, exist_ok=True)\n"
+            "subprocess.run(['mount', '--rbind', '/', mnt_s], check=True)\n"
+            "r3 = env._mountinfo_refusal(os.path.join(mnt_s, 'home'))\n"
+            "assert r1 and 'is itself a bind' in r1, r1\n"
+            "assert r2 and 'is itself a bind' in r2, r2\n"
+            "assert r3 and 'is itself a bind' in r3, r3\n"
+            "print('ANCESTOR-BIND-REFUSED')\n"
+        )
+        anc_dir = os.path.join(base, "anc-probe")
+        os.makedirs(anc_dir, exist_ok=True)
+        r8b = subprocess.run(["unshare", "-Ur", "-m", sys.executable, "-I", "-c", anc_script, anc_dir],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        check(r8b.returncode == 0 and "ANCESTOR-BIND-REFUSED" in r8b.stdout,
+              f"L8b a real ancestor bind mount or bind of / refuses: rc={r8b.returncode} "
+              f"out={r8b.stdout!r} err={r8b.stderr[-200:]!r}")
         # L9 the whole way: a jailed seat's client -> the door -> the real daemon.
         # Signed the documented way (docs/quickstart.md): CONTRACT_REPO exported
         # and no pin, so the ruling closes over a base the engine's environment

@@ -125,7 +125,7 @@ bin/operator.sh run start myteam --run r1 --autonomy attended --from /path/to/wo
 bin/operator.sh run tick myteam --run r1     # dispatch, collect, review, settle
 
 # With real CLIs (single-origin or multi-provider; real keys stay host-side in broker.py):
-OPERATOR_CLI_DIR=/usr/local \
+OPERATOR_CLI_DIR=/path/to/cli-prefix \
 OPERATOR_ANTHROPIC_ORIGIN=https://api.example.com \
 OPERATOR_ANTHROPIC_CREDENTIAL="$YOUR_ANTHROPIC_KEY" \
 OPERATOR_OPENAI_ORIGIN=https://api.example.com \

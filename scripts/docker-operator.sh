@@ -123,6 +123,7 @@ if [ "$REBUILD" = 1 ] || ! "$DOCKER_BIN" image inspect "$IMAGE" >/dev/null 2>&1;
   "$DOCKER_BIN" build \
     --build-arg "USER_UID=$BUILD_UID" \
     --build-arg "USER_GID=$BUILD_GID" \
+    --build-arg "APT_FALLBACK_MIRROR=${APT_FALLBACK_MIRROR:-}" \
     -t "$IMAGE" "$ROOT" || die "docker build failed"
 fi
 

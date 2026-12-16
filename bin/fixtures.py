@@ -76,7 +76,7 @@ def _plan_cost(plan):
     return round(sum(s.get("usd", 0) for s in plan if s.get("do") == "cost"), 6)
 
 
-def _upstream_leg(checks, ok):
+def _upstream_leg(checks, ok, *, send_body=None, send_key="fx-key"):
     """One scripted call to the loopback upstream; the body must come back
     verbatim from the request log (the receipt conformance reuses)."""
     import shutil
@@ -92,13 +92,14 @@ def _upstream_leg(checks, ok):
             f.write(json.dumps({"id": "msg_fx", "content": [{"type": "text",
                                                              "text": "fx-ok"}]}) + "\n")
         p = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "upstream.py"),
-                              "serve", script, log], stdout=subprocess.PIPE, text=True)
+                              "serve", script, log], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         try:
             port = int(p.stdout.readline().strip())
             req = urllib.request.Request(f"http://127.0.0.1:{port}/anthropic",
-                                         data=body.encode(),
+                                         data=(body if send_body is None else send_body).encode(),
                                          headers={"content-type": "application/json",
-                                                  "x-api-key": "fx-key"}, method="POST")
+                                                  "x-api-key": send_key}, method="POST")
             got = json.loads(urllib.request.urlopen(req, timeout=10).read())
             checks += 1
             if got.get("content", [{}])[0].get("text") == "fx-ok":
@@ -362,6 +363,12 @@ def selftest():
             check(False, "C the wrong receipt refuses")
         except Refused as e:
             check("receipt" in str(e), f"C names the receipt: {e}")
+
+        # C2/C3 mismatched logged body or x-api-key fails the upstream receipt check
+        c2b, o2b, _ = _upstream_leg(0, 0, send_body='{"other": 1}')
+        check(o2b < c2b, f"C2 mismatched logged body fails receipt check: {o2b}/{c2b}")
+        c2k, o2k, _ = _upstream_leg(0, 0, send_key="wrong-key")
+        check(o2k < c2k, f"C3 mismatched logged x-api-key fails receipt check: {o2k}/{c2k}")
 
         # D --keep retains the tree the walk built
         keep = os.path.join(base, "kept")

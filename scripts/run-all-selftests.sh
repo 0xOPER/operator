@@ -39,6 +39,12 @@ selftest() {
   [ $r = 1 ] || { echo "G2 exceptions past the ceiling passed: rc=$r"; rc=1; }
   printf 'none\n' > "$T/fx/test/selftest-exceptions.tsv"; run
   [ $r = 1 ] || { echo "H an exception with no reason passed: rc=$r"; rc=1; }
+  printf 'none\t\twho\tR3\n' > "$T/fx/test/selftest-exceptions.tsv"; run
+  [ "$r" = 1 ] || { echo "H2 an exception with empty reason passed: rc=$r"; rc=1; }
+  printf 'none\twhy\t\tR3\n' > "$T/fx/test/selftest-exceptions.tsv"; run
+  [ "$r" = 1 ] || { echo "H3 an exception with empty owner passed: rc=$r"; rc=1; }
+  printf 'none\twhy\twho\t\n' > "$T/fx/test/selftest-exceptions.tsv"; run
+  [ "$r" = 1 ] || { echo "H4 an exception with empty expiry passed: rc=$r"; rc=1; }
   fx 2; printf '#!/bin/sh\n# --selftest\necho "selftest: OK"\nexit 1\n' > "$T/fx/bin/liar"; chmod +x "$T/fx/bin/liar"; run
   [ $r = 1 ] || { echo "I an OK line with exit 1 passed: rc=$r"; rc=1; }
   fx 0; for i in 1 2; do printf '#!/bin/sh\n# --selftest\nexit 1\n' > "$T/fx/bin/f$i"; chmod +x "$T/fx/bin/f$i"; done; run

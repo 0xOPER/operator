@@ -153,6 +153,13 @@ Rules (`bin/environment.py`, built):
   `ro` paths keep), or anything outside its own list refuses at validate
   (`bin/environment.py --selftest`, arms V3 to V7d; rows `EN-engine-tree`,
   `EN-mount-default-state`, `TM-engine-ancestor`, `TM-engine-default-state`).
+  Each directory the engine's own rooms may live in (`/tmp` and the temp
+  dir, `room_roots` in `bin/environment.py`) is the engine's own, whole, on
+  any host: no spec mounts it and no seat reads it or binds it `ro`, because
+  every door's socket room is inside it, while a directory below it is the
+  program's to name (`bin/environment.py --selftest`, arm V22; `bin/team.py
+  --selftest`, arm F1f; rows `EN-room-root`, `EN-room-root-real`,
+  `TM-room-root`).
 - Every run writes a receipt into the hash-chained call log: environment, image
   digest, argv hash, exit code, duration, runtime, and a fingerprint of what
   the run left in its work directory: every regular file's path and bytes,
@@ -267,9 +274,41 @@ resolving, and that address may be one the host itself holds, so a pin can
 reach the engine host's own services, and only the owner's signature stands
 there (`bin/reach.py --selftest`, arm E: a pin rides for an allowed host
 only).
-The proxy refuses a ClientHello that carries the ECH extension (`0xfe0d`),
-wherever it sits: encrypted ClientHello would hide the real name behind an
-allowed front (`bin/egress-proxy.py --selftest`, arms K; row `EP-ech`).
+The proxy reads the ClientHello whole before it connects: over as many TLS
+handshake records as the message takes, up to `HEAD_MAX`, and not one record
+further than the message needs. Nor is any record longer than `HEAD_MAX`, the
+whole flight is at most `HEAD_MAX` plus a header per record, and it takes at
+most sixty-four records; one deadline covers the whole flight and one the
+request head, each an absolute instant, so a client dripping a byte at a time
+starts no fresh clock and cannot hold a slot. The name it carries must be the
+host the CONNECT asked for, and the proxy refuses a ClientHello that carries
+the ECH extension (`0xfe0d`), wherever in the message it sits: encrypted
+ClientHello would hide the real name behind an allowed front, and a ClientHello
+split so the ECH sits in a record the proxy never read was the same bypass.
+Every bound inside the message is checked and a message that says more than it
+carries is refused by name: the extension block ends where the body ends and
+is walked to its last byte, a second server name extension is refused, and the
+server name list's own length, its entry type and its entry count are checked.
+An allow rule must be a host name, so an address in any spelling or with a
+trailing dot, a stray space and an IPv6 literal are Void
+(`bin/egress-proxy.py --selftest`, arms K, K2, L1, L2, L3 and L4; rows
+`EP-ech`, `EP-hello-next`, `EP-hello-forward`, `EP-hello-complete`,
+`EP-hello-type`, `EP-hello-close`, `EP-hello-stall`, `EP-hello-firstempty`,
+`EP-hello-max`, `EP-hello-message`, `EP-hello-sid`, `EP-hello-suites`,
+`EP-hello-compression`, `EP-hello-extlen`, `EP-hello-extbody`,
+`EP-hello-extend`, `EP-hello-snilen`, `EP-hello-named`,
+`EP-hello-record-max`, `EP-hello-record-max2`, `EP-hello-wire-max`,
+`EP-hello-records`, `EP-hello-deadline`, `EP-head-deadline`,
+`EP-hello-extends`, `EP-hello-exttrail`, `EP-hello-twonames`,
+`EP-hello-listlen`, `EP-hello-entrylen`, `EP-policy-name`, `EP-policy-strip`).
+An address is never a host name: a host the platform's resolver would read as
+an IPv4 address -- one to four parts, decimal, octal or hex -- is refused
+before the resolver is asked, because under an allow-all profile it would
+reach a host the deny list names by its address, directly or through a
+redirect. An address is a pin in `[reach].pins`, which the owner signs, and an
+allow rule in an address form makes the boundary Void
+(`bin/egress-proxy.py --selftest`, arm L; rows `EP-name-address`,
+`EP-policy-address`, `EP-hostname`).
 A boundary that won't load answers a jailed client with a fixed reason: the
 cause, which can name the policy file's host path, stays in the connection's
 log row, flattened as every reason there is (`--selftest`, arm I5; row
@@ -291,7 +330,11 @@ and the broker stays the only door that has one.
 
 Built so far (M2, first slice): the policy comes from the charter and the proxy
 re-reads it on every connection; a seat's `network` grant is bounded by the
-charter and refused outside it; the jail gets the proxy as its only door, with
+charter and refused outside it, and the grant the policy is built from is
+today's -- read from the ruled team for the seat, and only for an adapter whose
+manifest proves the `network` class, which is the writable clone's law line for
+line, so a re-driven attempt's `attempt.json` opens nothing by itself; the jail
+gets the proxy as its only door, with
 one log row per connection; `network` is in the `tested_classes` of
 `claude-code`, `codex` and `opencode`, each with a `net-allowed` conformance
 cell; a credential shape riding a request head is refused and logged (the
@@ -312,16 +355,40 @@ not run in CI as this is written. The `declared` rule is built: `operator reach 
 --seat <seat> --host <host>`, and the operator seat's `net.allow` directive,
 open one host on 443 for a seat that already holds a network grant, for
 `declared_ttl` seconds while fewer than `declared_max` are live, never a
-denied host; every one is a row in the call log, and it rides the seat's next
-turn. The log is the record: a live declaration is a `net-allow` row read
-back under today's charter and team (a bare name that is not denied, a seat
-that still holds a grant, a profile that still carries the rule, a lifetime
-within today's `declared_ttl`, today's `declared_max` with the oldest first);
-the store under `runs/` is a cache and grants nothing of its own, and
-`reach allow` holds a lock around its read-then-write (`bin/reach.py
---selftest`, arms H; rows `RC-declared-log`, `RC-declared-rule`,
-`RC-declared-host`, `RC-declared-denied`, `RC-declared-grant`,
-`RC-declared-expiry`, `RC-declared-count`, `RC-allow-lock`). Not buildable
+denied host and never an IPv4 address form (`egress-proxy.py`'s
+`is_address_form`); every one is a row in the call log carrying the program's
+16-hex `prog=` key, and it rides the seat's next turn. The log is the record:
+`bin/reach.py` verifies the call log in one pass under a shared flock
+(SHA-256 or HMAC-SHA-256 under `CALL_LOG_TOKEN`, plain rows refused in a token
+run, chain link checked, stopping at the first break and naming it once on
+stderr), and a live declaration is a verified `net-allow` row with `rc == 0`,
+matching this program's `prog=` key (rows with no `prog` count for no
+program), dated within `AT_SKEW` (60 s) of the row's own stamp and never more
+than 60 s in the future, read back under today's charter and team (a bare name
+that is not an address form and not denied, a seat that still holds a grant, a
+profile that still carries the rule, a lifetime within today's `declared_ttl`,
+today's `declared_max` with the oldest first); the store under `runs/` is a
+cache and grants nothing of its own, and `reach allow` holds one shared
+`.reach-declared.lock` beside the resolved call log around its read-then-write
+and refuses as `Void` before writing the store or a row while the call log is
+broken (naming the break and the fix; `policy()` emits the same sentence as a
+trailing `#` comment that `egress-proxy.py` ignores, and the operator brief
+carries it beside the seat's declared hosts). `logged()` is silent only on
+`FileNotFoundError` (any other `OSError` is named once on stderr with the
+basename and counts as no declaration), a present unparseable `at` is dropped
+with one stderr notice instead of falling back to the row's stamp, and
+`run.py`'s `_operator_net_allow` answers a busy call log (`reach.Locked`) as
+`E_UNLOGGED` (`bin/reach.py --selftest`, arms H, V, D, A, F36 and F37;
+`bin/run.py --selftest`, arms OP1c and OP4r; rows `RC-declared-log`,
+`RC-declared-rule`, `RC-declared-host`, `RC-declared-denied`,
+`RC-declared-grant`, `RC-declared-expiry`, `RC-declared-count`,
+`RC-allow-lock`, `RC-allow-lock-wait`, `RC-allow-lock-refuse`, `RC-log-cols`,
+`RC-log-token`, `RC-log-hash`, `RC-log-chain`, `RC-declared-rc`,
+`RC-declared-prog`, `RC-declared-skew-early`, `RC-declared-skew-late`,
+`RC-declared-skew-future`, `RC-allow-lock-shared`, `RC-is-address-form`,
+`RC-netallow-address`, `RC-declared-address`, `RC-allow-broken-log`,
+`RC-policy-broken-log`, `RC-log-oserror`, `RC-declared-at-present`,
+`RN-netallow-locked`). Not buildable
 as the plan first wrote it: "egress bodies" —
 an HTTPS tunnel's body is encrypted, and the broker's request bodies are the
 worker's own prompts, where key-shaped strings are often honest fixtures.
@@ -349,7 +416,16 @@ the stated exfiltration path with no waiver at all (measured: one turn read a
 host directory with the proxy in the same jail). So beside a `network` grant
 the door now asks for the same signed `rule-of-two` waiver, with the same
 named fix: the jail is not built without it. What `ro` binds on its own does
-not change.
+not change. Each directory the engine's own rooms may live in (`/tmp` and the
+temp dir) is never read or bound `ro` whole, on any host: every door's socket
+room is inside it, and a directory below it is the program's to name. The CLI
+prefix (`OPERATOR_CLI_DIR`, which every adapter jail binds whole, read-only, at
+`/opt/cli`) meets the same read path and holds law on its literal and resolved
+path before any jail is built: never `/`, a system path or subtree, a container
+socket, a room root, a home or anything above one, a credential or SSH
+directory, another user's home, a link on its path, a FIFO, socket or foreign
+mount inside it, or anything touching the engine's state, tree, program or other
+configured engine roots.
 
 The writable clone is built (M2). A seat that holds `shell` gets a real
 clone: in its jail the repository binds read-write, `.git` with it, so the
@@ -368,12 +444,26 @@ legs. It plants what a writable `.git` could plant after a real turn and runs
 the real delivery chain (seal, gate, collect, candidate); it drives the
 turned attempt again through the engine's own verb (`spawn.py adapter`); and
 in a clone it lets the worker's own turn plant from inside the jail, then
-runs the chain again. Nothing may fire on the host. A control shows the
-plants are live, and `--sabotage` shows that each leg can fail. A static half
-backs the walk: `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
+runs the chain again, collect and the re-drive included. Nothing may fire on
+the host. A control shows the plants are live, and it shows every one of them
+fire: the default `.git/hooks` set and a relative `core.hooksPath` set, the
+fsmonitor, pager, ssh command, git proxy, credential helper, the include and
+the includeIf, an alias, `url.*.insteadOf`, and the clean, smudge and process
+filters with the diff command. `--sabotage` shows that each leg can fail: the
+collector, the re-drive's prepare, the gate, the candidate, the seal of a
+clone, and a seal jail that runs git inside itself -- the last by the mark it
+leaves in the one mount that jail can write, since the walk's marker directory
+is not mounted there. A static half backs the walk: `GIT_FUNCTIONS` and
+`GIT_PARENT_FUNCTIONS` (`bin/spawn.py`)
 say where engine git lives (the helpers, the build's own repositories, and
 after the build the run's parent only), and the selftest refuses a git call
-anywhere else in the module.
+anywhere else in the module. It sees every road to git: a call through a
+wrapper (`_tree_read`, `check_tree`, both named), an absolute path to git, a
+shell handed a command string that names it, and a `subprocess` argv the scan
+cannot read outside a short list of launchers (`LAUNCHER_FUNCTIONS`, one
+comment each). Inside a parent-only function, `parent` may only be the
+parameter or `parent_of(...)`, and the seal's own script runs a closed list of
+subcommands (`SEAL_GIT_COMMANDS`).
 
 What a writable `.git` lets a worker plant, and why none of it reaches the
 host. There is no kill switch: a setting written into a config the worker can
@@ -385,20 +475,26 @@ only where git runs with that repository's config, and after the build that
 is the worker's own jail and nowhere else (no engine git runs in the attempt:
 `GIT_FUNCTIONS`). The seal stages the work tree into a git directory of its
 own (`SEAL_SCRIPT`'s `GIT_DIR`), so it consults neither the clone's config
-nor its hooks, and git matches no path inside a work tree's `.git`, even
-under the grant that names it (measured): `.git` is never delivered, and a
-side branch's commit and blob stay out of the parent. Host-side code never
-opens a file under `.git`. No jail binds `.git` on its own any more, so a
-worker cannot aim a bind through it. Delivery is what it was: the main work
-tree's files, under the seat's grants, through the git-object gate; a
-worktree the worker adds is the worker's own and delivers nothing. The
-contract's own fence says the same where `contract.py run`, `advance` and
-`done` stand on it alone (a sealed row's candidate diff): the seat's grants
-on every path, a list; a seat with no grant, or one the team does not name,
-writes nothing, and a candidate that touched anything outside the oracle is
-refused path by path (`outside seat write grants`); a team file that does not
-load refuses the row by name (`the team no longer loads`). Before, each of
-those answered `None`, which switched the fence off.
+nor its hooks, nor any file of the clone's `.git`: the droppings list it
+trusts is the engine's own, written into the attempt before any worker exists
+and bound into the seal jail read-only. git matches no path inside a work
+tree's `.git`, even under the grant that names it (measured): `.git` is never
+delivered, and a side branch's commit and blob stay out of the parent.
+Host-side code never opens a file under `.git`. No writable-clone jail binds
+`.git` on its own any more, and the read-only bind a plain attempt gets
+refuses a `.git` that is a link rather than following it, so a worker cannot
+aim a bind through it. The seal jail starts in `/seal` and enters `/w/repo`
+only after `GIT_DIR` and `GIT_WORK_TREE` are set, so no command of it reads
+the directory it stands in before git is told where to look. Delivery is
+what it was: the main work tree's files, under the seat's grants, through the
+git-object gate; a worktree the worker adds is the worker's own and delivers
+nothing. The contract's own fence says the same where `contract.py run`,
+`advance` and `done` stand on it alone (a sealed row's candidate diff): the
+seat's grants on every path, a list; a seat with no grant, or one the team
+does not name, writes nothing, and a candidate that touched anything outside
+the oracle is refused path by path (`outside seat write grants`); a team file
+that does not load refuses the row by name (`the team no longer loads`).
+Before, each of those answered `None`, which switched the fence off.
 
 The seam the walk had was closed first (measured before and after: a planted
 `core.fsmonitor` fired on the host, then did not). `adapter_prepare`
@@ -568,14 +664,34 @@ More power to act needs stronger evidence law, not weaker.
   are runner configs. A green run row runs once more against each. A green that stays green on either
   wears `reviewed-only` on its filed result (`twin=hollow-green` or
   `line=line-green` in the call log), in the task's receipts, beside the row in
-  the reviewer's pack, and as the weakest link of every task that rests on the
-  row. So `sealed` promises this much: the check went red on both hollow twins
+  the reviewer's pack, and as the weakest link of every task that rests on
+  the row. So `sealed` promises this much: the check went red on both hollow twins
   before it was green on the candidate. A check that needs one byte, one line,
   or any letter or digit of a file the seal does not pin is caught; one that
   needs a specific word of a file is not, and that weakness rides the review.
-  One class runs the one-line twin alone: a linter or a type check (the derived
-  `lint.*`, `type.*`, `vet.go`), because nothing is wrong with an empty file
-  and its empty twin stayed green whatever it measured. A `git` row is its
+  On a row with an oracle, a sealed green runs once more against a third twin,
+  the candidate's export with every oracle body one line of text and the
+  candidate's own bodies untouched: a green that stays green there never read
+  what the seal pins, and the pin decided nothing, so the row is
+  `reviewed-only` with the twin named (`oracle=oracle-green`).
+  `sealed` means the check was shown to read the pinned oracle; measured, never
+  by a list of shapes (the second review's M3-F17). A twin that did not end by
+  its own exit -- timed out or missing runner (rc 124 to 127), killed by a
+  signal (rc < 0), or OOM/signal exit (rc >= 128, e.g. 137) -- is a third
+  verdict, named (`hollow-timeout`, `line-timeout`, `oracle-timeout`), never a
+  red -- a timed-out or signal-killed mutant is not a kill (the M3 review's N6),
+  and the same ruling holds for a twin (M2-F31) -- and an unmeasured twin is
+  never clean: the row reads `reviewed-only`, its line names the twin, and its
+  note names the signal. A twinnable green earns its label only by allow-list
+  (`*_RED` on its filed twin marks; missing or unknown marks read
+  `reviewed-only`). A kept green of a row with an oracle carries the third mark,
+  or the engine files the result again; a row with no oracle runs no oracle twin
+  and files no mark for it.
+  One class runs the one-line twin in place of the empty one: a linter or a type
+  check (the derived `lint.*`, `type.*`, `vet.go`), because nothing is wrong
+  with an empty file and its empty twin stayed green whatever it measured; one
+  of them that pins an oracle runs the oracle twin too, as any row with an
+  oracle does (the second review's M3-F17). A `git` row is its
   own hollow twin, `forbid` or not: its check reads the diff's paths, the same
   whatever the bodies hold, so it is `reviewed-only` by its shape and on its
   result (before, a dummy `forbid` read `author-reachable`, and `evaluate`
@@ -712,16 +828,50 @@ More power to act needs stronger evidence law, not weaker.
   on a four-byte file. Built: it now reads the document
   (`profiles/templates/feature/checks/docs_check.py`: a title, a section, at
   least 40 words of prose, no placeholder), so four bytes with a heading are
-  red. The plan template's lint refuses a goal check that only asks that a
-  path exists or holds a byte, its forge plants those hollows beside the
-  always-true one, and its sample goals run tests. The plan template's rows
+  red; the fence that opened a code block is remembered (its marker and its
+  length) and only the same marker, at least as long, closes it -- a `~~~`
+  inside a ``` block ends nothing -- and the placeholder scan reads the prose
+  and the headings, never the code (the second review's M3-F23). The plan
+  template's lint refuses a goal check that only asks that a path exists or
+  holds a byte, and measures what it cannot read: a goal's check is measured
+  twice, in an empty tree (the paths it names exist with no body) and in a
+  one-line tree (the engine's own one-line twin, a glob matched with two names
+  per `*`); green on either is refused, a chain separator that throws a
+  failing command's rc away before a trivial or echoing command is refused by
+  shape, and a check that did not finish is refused as not measured -- an
+  unmeasured check is never passed. The lint's and the forge's limits are said
+  where they are written: a check that reads a file which already exists and
+  will not change passes every measurement, and a check that needs exactly N
+  lines passes for an N the trees do not plant. A plan's commands run only
+  inside the check jail (a UTS namespace named `engine-jail`): reading a plan
+  and refusing it by shape stays possible anywhere, and both tools refuse the
+  rest, naming how to run them (through `contract.py`, or the room a suite
+  builds). The plan template's forge plants every known hollow into EVERY
+  goal's check, spliced inside the goal's own span by offsets, and re-lints
+  each; its control runs the two tools themselves over a control plan the
+  program ships (`checks/control-plan.md`, outside what the planner seat may
+  write), green exactly when the tools run -- nothing in the template requires
+  a goal's check to pass before its goal is met (the second review's M3-F16;
+  red until a plan exists is `expect_base_fail` on the rows that read
+  `plan.md`). The plan template's rows
   carry no oracle and read `author-reachable`: what they read of the work is
   the author's own plan, and the lint and the forge are the program's. Their
   oracle used to name a `checks/` directory of the work repository that the
   rows never read, so on any repository without one every row was VOID (the
-  M3 review's F9); the control is anchored by `expect_base_fail` instead, red
-  until a plan exists. The research template's citation row is red on
-  a report with nothing to verify. Every shipped template's rows go red on
+  M3 review's F9). The research template's citation row is red on
+  a report with nothing to verify, and a blockquote is one unit: its marker
+  verifies every line of the block, a fabricated line whose marker sits on
+  another line is red with the line named, an indented honest quote verifies
+  like any other, and the manifest is a set of (body hash, URL) pairs written
+  one way and read the same way -- a manifest whose columns are not the
+  writer's refuses rather than guessing, and a `#fragment` is stripped before
+  a URL is matched (the second review's M3-F20). The research template is
+  consistent about where `checks/` lives: its rows pin the work repository's
+  `checks/` at the base commit and run the pinned copy from the export
+  (`python3 -I checks/...`), never the program's own `$PROG/checks`; `init`
+  says to commit `checks/` before the base commit, and `contract.py lint`
+  names a repository without one as a finding with that fix, where it used to
+  be a VOID when a row ran (the second review's M3-F21). Every shipped template's rows go red on
   the hollow twin of an honest candidate, the plan template's on a repository
   with no `checks/` directory (the first-level arms D8, D9, D10 of
   `bin/contract.py`).
@@ -799,6 +949,16 @@ control is removed.
 |---|---|---|
 | credential broker | a prompt-injected worker exfiltrates the key | the canary walk, the topology drill, the broker selftest |
 | the one-line twin | a check that needs one byte, one line or any letter of a file the seal does not pin (`test -s`, `grep -q .`, `wc -c`, a one-liner counting bytes) went red on the empty twin and read `sealed` on any file with a body; the plan template's lint blessed it | rows `CT-line-body`, `CT-line-build`, `CT-line-run`, `CT-line-verdict`, `CT-line-label`, `CT-line-refuse`, `CT-line-kept`, `CT-line-receipt`, `CT-line-receipt-kept`, `PL-one-byte-shapes`, `PL-one-byte-measure`, `PL-forge-onebyte` (`test/evidence-check.py`, `test/plan-template-check.sh`, the first levels of `contract.py`, `run.py` and `derive.py`) |
+| sealed means the check was shown to read its pinned oracle | a check that read anything but the oracle went red on both hollow twins and earned `sealed` (a wrong file, a glob that names no pinned path, a stat of `$PROG`); a twin that timed out read as a red; a pinned FILE oracle was never hollowed, so a check that read it stayed green; a derived linter with an oracle ran no oracle twin; and an oracle twin that emptied the candidate's own bodies too let a check that read the work keep `sealed` without ever reading the pin | rows `CT-oracle-twin-build`, `-cand`, `-blob`, `-run`, `-verdict`, `-label`, `-kept`, `CT-lint-twin`, `-run`, `CT-twin-timeout`, `-label` (`test/evidence-check.py`, arms OC1 to OC6; `bin/contract.py --first-level`, arm N4g) |
+| a goal's check is measured twice, and an unmeasured check never passes | the plan template's lint measured one tree only, so a check green where the work is absent passed, a check it could not measure printed a note and passed, and a glob named nothing in the synthetic trees | rows `PL-empty-tree`, `PL-not-measured`, `PL-glob-match`, `PL-trivial-tail`, `PL-trivial-head2` (`test/plan-template-check.sh`) |
+| a plan's commands run only inside the check jail | the plan template's lint and forge ran a model-written plan's commands bare on the host, and no environment variable could say `jailed` | rows `PL-jail-lint`, `PL-jail-forge` (`test/plan-template-check.sh`) |
+| the plan template's control is the tools over the fixture the program ships | the control ran every goal's check where the plan lives, the shipped plan failed its own control, and a plan passed only by carrying checks that already pass | rows `FT-plan-control-wired`, `FT-plan-control-fixture`, `FT-plan-first-level-control` (`bin/init.py --selftest`; `bin/contract.py --first-level`, arm D9; `test/plan-template-check.sh` runs the control and a sabotage of it) |
+| the forge hollows every goal, inside its own span, and leaves no scratch | `--plant-forge` hollowed `goals[0]` alone, rewrote the first textual match in the whole file (prose included), and leaked `/tmp/forge.*` | rows `FT-plan-second-goal`, `PL-forge-span`, `PL-forge-tmpdir` (`test/plan-template-check.sh`) |
+| every line of a blockquote is verified; the manifest is pairs, written one way and read the same way | a fabricated quote whose `[n]` sat on another line passed, an indented honest quote was refused as unparseable, the second run of the fetch swapped the manifest's columns and reded every saved citation, and two anchors of one page overwrote each other | rows `RT-quote-block`, `RT-quote-verbatim`, `RT-unparseable`, `RT-manifest-seal`, `RT-manifest-pairs`, `RT-fragment`, `RT-numbered-map`, `RT-unfetched` (`bin/contract.py --first-level`, arm D8; `test/citation-seal-check.sh`) |
+| a template is consistent about where `checks/` lives | the research template pinned a `checks/` of the work repository its rows never read and ran the program's own copy; on any repository without one every row was VOID at run time | rows `FT-plan-oracle`, `FT-research-pinned`, `FT-research-first-level-oracle`, `CT-lint-oracle-pin` (`bin/init.py --selftest`, arms E3, E4; `bin/contract.py --first-level`, arm D8); `contract.py lint` names a missing oracle at the pin with the fix |
+| the wildcard's fetcher is the shipped one -- the copy that actually runs | the wildcard's guard hashed the program's copy while the inputs staged the work repository's, and the fetch command read `$PROG/checks` while the staged copy was what the guard read, so a candidate could fetch anything at the tip | rows `CT-wildcard`, `CT-wildcard-fs-hash`, `CT-wildcard-landed` (`bin/contract.py --first-level`, arm N3b) |
+| the hook instance quotes its paths | a log path with a space rendered a hook that died (`with: command not found`), and a `;` or a `$()` in the path ran a command on the host | rows `IN-hook-quote`, `IN-hook-ctl` (`bin/init.py --selftest`) |
+| the fence is remembered, and the placeholder scan reads the prose | a `~~~` inside a ``` block ended the code, a document with no prose passed on its code's headings and words, and a placeholder in an example refused valid documentation | rows `FT-docs-fence`, `FT-docs-prose`, `FT-docs-title`, `FT-docs-placeholder` (`bin/init.py --selftest`) |
 | the measured result: a control runs measured as the row it is, and the promote gate reads a measured result only | a control re-run bare files a green that overwrites the control's own verdict in the call log, a reviewed-only or a refused one, and the gate accepted it | rows `CT-control-measured`, `-reuse`, `-probe`, `-refused`, `CT-gate-measured`, `CT-gate-control-measured` (`test/evidence-check.py`) |
 | a row a verdict closes is never sealed: it pins nothing and writes no label | an external row claims an oracle it never runs and reads `sealed` | rows `CT-external-oracle`, `-label`, `-class`, `CT-label-reviewed`, `RV-human-verdict` |
 | no mutant is not a met floor | a floor above zero on a source the generator made no mutant of read green with nothing measured; the generator had no arithmetic, constant, loop or return to mutate | rows `CT-mut-no-mutant`, `CT-mut-wide`, `CT-mut-unmeasured-receipt`, `AM-wide-opt-in`, `AM-wide-arith`, `AM-wide-aug`, `AM-wide-const`, `AM-wide-loop`, `AM-wide-ret`, `AM-wide-kill` (`test/evidence-check.py`, arms F4b, F7, F2b; `scripts/ast-mutants.py --selftest`) |
@@ -820,13 +980,27 @@ control is removed.
 | three ways around the charter's floor close | under a charter floor an `expect_base_fail` row without `test_paths` got no floor; a decoy `test_paths` passed the base-fail proof on an rc that means no test ran (4, 2); a `TYPE_CHECKING` guard yielded a mutant nothing can kill | rows `CT-floor-needs-tests`, `CT-basefail-codes`, `AM-type-checking` (`test/evidence-check.py`, arms N8a to N8c) |
 | a kept result's receipt is the result it is | a result kept from the call log came back with no environment and no mutation line, so a second evaluation's digest read `environment_receipts=0` for a row that ran in one | rows `CT-receipt-env`, `CT-receipt-mutation` (`test/evidence-check.py`, arms N9, N9b), with `CT-line-receipt`, `CT-line-receipt-kept`, `CT-mut-unmeasured-receipt` and `CT-mix-receipt-twin`, whose needles follow the one helper |
 | a ruling's `not_after` and its run are law wherever it verifies | an arm ruling whose not-after had passed still verified and the closure check closed on it; a row ruling signed for run `r1` counted under run `r2` | rows `RL-not-after`, `RL-run-binding` (`bin/ruling.py --selftest`), `RN-row-ruling-run` (`bin/run.py --selftest`, arm OP4l), `CT-closure-run` (`test/evidence-check.py`, arm N10), with `RN-human-verify` and `CT-closure-verify`, whose needles follow the call that passes the run |
+| no ruling is placed by a clock that steps: a retired key's window keeps a named grace at its start and none at its end, and a human ruling is this run's by its binding first | the clock steps back about a second every ten seconds and a stamp is whole seconds, so a ruling signed in the window's first second read as signed before the window opened and a lawful ruling was refused; a human `row`/`stage` ruling signed in the start's first second was dropped from `autonomy_metrics["human_interventions"]` and the digest undercounted human interventions | rows `RL-retired-grace-start`, `RL-retired-grace-end` (`bin/ruling.py --selftest`, arm H3), `RV-retired-grace` (`bin/review.py --selftest`, arm N16), `RN-human-by-run`, `RN-human-by-stamp` (`bin/run.py --selftest`, arm OP4q): `RETIRED_KEY_GRACE` and `HUMAN_STAMP_GRACE` are each 2 s, and a key's window end stays exact |
+| the call log's append holds its lock whole | the last-row newline check ran before `flock`, so two writers passed it at once and the second glued its row onto a half row the first left, breaking the chain; and `EXIT` alone was trapped, so a record killed by INT, TERM or HUP left its two payload temps under the caller's TMPDIR | rows `CL-newline-under-lock`, `CL-trap-signals` (`bin/call-log.sh --selftest`, arms J and K) |
 | the digest names what the JSON names, and `start` says what it could not measure | the digest printed `reviewed_only_rows=2` and named no row; `start` said nothing of a baseline it could not measure; no row pinned the line that names the known red, nor the baseline's capture of a row it could not measure or of an error | rows `RN-digest-reviewed-rows`, `RN-start-unmeasured`, `RN-digest-unmeasured`, `RN-digest-known-red-line`, `RN-digest-unmeasured-json`, `RN-digest-error-json`, `RN-digest-unmeasured-lines`, `RN-unmeasured-error-line` (`bin/run.py --selftest`, arms OP4c, OP4j, OP4n); `RN-known-red-unmeasured`, `RN-known-red-error` (`bin/run.py --first-level`, arms FL2b3, FL2b3c) |
 | the digest fails closed | a team file that no longer loaded read `none yet; claims ride the contract's rows on the candidate` with exit 0, and receipts that were not records were dropped in silence | rows `RN-report-error`, `RN-report-error-rc`, `RN-receipts-records` (`bin/run.py --selftest`, arm OP4p) |
 | the contract's own seat-write fence holds on every path | `_seat_allowed_writes` answered `None` for a read-only seat, for a seat the team does not name, for a missing or broken team file (any exception swallowed), and `None` switched the check off | rows `CT-seat-readonly`, `CT-seat-team-raises` (`test/evidence-check.py`, arms N13a to N13c) |
 | `done` and `advance` refuse a program whose machine rows are all unknown | both verbs printed the unrun rows and exited 0, so a program nobody had measured at the pin read done while the promote gate refused the same task | rows `CT-done-all-unknown`, `CT-advance-all-unknown`, `CT-advance-stage-unknown` (`test/evidence-check.py`, arms N15, N15b, N15c) |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
+| the CLI prefix (`OPERATOR_CLI_DIR`) meets the read law before any jail is built | `OPERATOR_CLI_DIR=$HOME/.local`, `/usr/local`, `/`, `$HOME` or a symlink exposes the engine's state (`call-log`, `signers/`, every run), the host's `/usr/local`, a home or a FIFO/socket inside every adapter jail at `/opt/cli` | rows `SP-cli-prefix-state`, `SP-cli-prefix-system`, `SP-cli-prefix-home`, `SP-cli-prefix-link`, `SP-cli-prefix-holds` (`bin/spawn.py --selftest`, arm Q2; `bin/spawn.py --first-level`, arm S-cli) |
+| the collector masks `_seat_broker_token(attempt)` beside `OPERATOR_CREDENTIAL` | a turned worker copies the broker's per-attempt HMAC seat token (`op-seat:...`) from its adapter env into `out/` and rides it into the engine-side record | row `SP-collect-seat-token` (`bin/spawn.py --selftest`, arm E3b; `bin/spawn.py --first-level`, arm F) |
+| open question for the owner (M2-F20): `opencode.json`'s `external_directory: allow` stays unconditional | kept unconditional under delegation because the jail and the charter bound what a seat reaches outside its tree once `OPERATOR_CLI_DIR` meets the read law (M2-F19) and conditional planting can only be proved by CI's conformance cells at the pin; the reviewer's alternative is to plant `external_directory: allow` only for a seat that holds a `read` or `ro` grant | none built; decision recorded for the owner (`config/adapters/opencode.toml`, row `SP-oc-external`) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
+| the ClientHello is read whole, and the name it carries is the host the CONNECT asked for (the M2 review's F17) | a ClientHello split over two handshake records hid its ECH extension in the second: the proxy read one record, the parser walked past the end of it in silence, and the records that carried the hidden name went upstream | `bin/egress-proxy.py --selftest`, arms K and K2 (a split inside the SNI, inside the handshake header, over four and over forty records; ECH in record two and ECH cut in two; a record of another type mid-flight; a client that closes first; a message past `HEAD_MAX`; every bound inside the message; a one-record ClientHello costs two reads and nothing after it); rows `EP-ech`, `EP-hello-next`, `EP-hello-forward`, `EP-hello-complete`, `EP-hello-type`, `EP-hello-close`, `EP-hello-stall`, `EP-hello-max`, `EP-hello-message`, `EP-hello-sid`, `EP-hello-suites`, `EP-hello-compression`, `EP-hello-extlen`, `EP-hello-extbody`, `EP-hello-extend`, `EP-hello-sni`, `EP-hello-snilen`, `EP-hello-named` |
+| an address is never a host name (the M2 review's F16, the proxy's half) | `NAME` accepted labels of digits and hex and `handle` asked nothing else, so `0x01010101`, `16843009`, `1.1`, `0177.0.0.1` and a dotted quad passed as names, the platform resolved them as IPv4 addresses, and under `*` with a deny list they were allowed: a worker reached a denied host by its address, directly or through a redirect. An allow rule could spell one too | `bin/egress-proxy.py --selftest`, arm L (the five forms refused under `*` with a deny list and the resolver never asked; `ok.test` and a leading-dot rule as before; an allow rule in an address form makes the policy Void; a deny rule in one is harmless; a name outside the label law refused); rows `EP-name-address`, `EP-policy-address`, `EP-hostname` |
+| the declared rule is verified, program-scoped, date-bounded, and serialized beside the log (the M2 review's F15) | `reach.logged` read the call log with `open()` without checking the SHA-256 chain, `CALL_LOG_TOKEN` HMAC, or `rc == 0`; `declared_of` accepted future-dated `at` stamps (e.g. 2099 for 73 years) and omitted program scoping (replaying program A's declaration into program B and spending B's `declared_max`); and `_declared_lock` locked per-program over the shared log | `bin/reach.py --selftest`, arms V1–V6 and D1–D4 (good log, edited row, removed middle row, malformed row, forged row under token, wrong token, plain row in token run, `rc=1` row, each compared against `call-log.sh verify`; reviewer's forged row, 2099 row, cross-program replay and no-`prog` row, 30 s vs 120 s skew at both ends and future, two programs sharing one `.reach-declared.lock` beside the resolved log); rows `RC-log-cols`, `RC-log-token`, `RC-log-hash`, `RC-log-chain`, `RC-declared-rc`, `RC-declared-prog`, `RC-declared-skew-early`, `RC-declared-skew-late`, `RC-declared-skew-future`, `RC-allow-lock-shared` |
+| an address is never a host name at `reach.allow()` or `declared_of()` (the M2 review's F16, the reach half) | `reach._is_address` asked `ipaddress` alone, so `0x01010101`, `16843009`, `1.1` and `0177.0.0.1` passed `allow()` and `declared_of()` as bare host names | `bin/reach.py --selftest`, arm A (`_is_address` delegates to `egress-proxy.py`'s `is_address_form` so one structural law serves both files; the five address forms refused at both `allow()` and `declared_of()` while an ordinary bare host still declares); rows `RC-is-address-form`, `RC-netallow-address`, `RC-declared-address` |
+| network conformance cells for declared, redirect, subdomains, address form, and SNI/ECH (the M2 review's F18, conformance half) | `test/conformance.sh` `net-allowed`/`net-denied` previously covered only a pinned allow, an outside-policy deny, and a proxy-header credential shape | `test/conformance.sh` `net-denied` and `net-allowed` (CI-only, not run locally): `net-denied-addr`, `net-redir-denied`, `net-sni-refused`, `net-ech-refused`, `net-sub-allowed`, `net-sub-denied`, `net-declared-live`, `net-declared-expired`, `net-addr-deny` |
+| the declared rule refuses on a broken call log, surfaces the break, reports log read errors and malformed `at`, and maps a busy log to `E_UNLOGGED` (the M2 verification's F36, F37, F38) | on a broken call log `reach.allow()` succeeded, diverged `runs/reach-declared.json`, and appended dead post-break rows while neither the policy nor the operator brief named the break; `logged()` silently swallowed `IsADirectoryError`/`PermissionError`; `declared_of()` fell back to `row_ts` on malformed `at=garbage`; and `_operator_net_allow` let `reach.Locked` escape to the door as generic `E_VOID` | `bin/reach.py --selftest`, arms F36 and F37 (broken-log `Void` refusal leaving store and log untouched, trailing `#` policy comment accepted by `egress-proxy.py`'s `load_policy`, sound-log control, missing vs directory call log stderr with basename, malformed `at` dropped with one stderr notice while absent `at` keeps `row_ts`); `bin/run.py --selftest`, arms OP1c and OP4r (operator brief carries the same break sentence beside declared hosts; scripted `reach.Locked` answers `E_UNLOGGED`); rows `RC-allow-broken-log`, `RC-policy-broken-log`, `RC-log-oserror`, `RC-declared-at-present`, `RN-netallow-locked` |
+| the first flight's own bounds, and one deadline for it and for the request head (the M2 verification's F22) | `read_hello` bounded only the message, not the records: a 65,535-byte record was read and forwarded (`len(wire)=65546`), 1-byte records padded a 68-byte ClientHello to 6x its size, and `Conn.read_exact` restarted a 30-second clock on every `recv`, so a client dripping a byte every 25 seconds could hold one of the sixty-four slots for days | `bin/egress-proxy.py --selftest`, arms L1 and L2 (a 65,535-byte record and a 20,000-byte first record refused at their headers before their bodies are read; the 1-byte spread refused by the record count; a 16-byte-record ClientHello still allowed; the widest legal wire held by WIRE_MAX; a flight past it refused; a head dribbled past the deadline refused while the whole head sent at once is read; and a one-record ClientHello costs two reads and one deadline check); rows `EP-hello-record-max`, `EP-hello-record-max2`, `EP-hello-wire-max`, `EP-hello-records`, `EP-hello-deadline`, `EP-head-deadline` |
+| the parser's last questions: the extension block's own ends, one server name, and the server name list (the M2 verification's F23) | `sni` checked `end > len(body)` rather than "ends where the body ends", exited the extension loop with one to three bytes unread, ignored a second `0x0000` extension naming a denied host, and never checked `server_name_list_length` or a second `ServerName` entry: OpenSSL refuses all of these, so no OpenSSL upstream is misled today, but a permissive SNI router taking the last entry would see a name the proxy did not | `bin/egress-proxy.py --selftest`, arm L3 (the reviewer's C1, C2, C3, C4 and C6 refused by name; an entry whose type is not a host name reads as no name; one, two and three trailing bytes each refused); rows `EP-hello-extends`, `EP-hello-exttrail`, `EP-hello-twonames`, `EP-hello-listlen`, `EP-hello-entrylen` (`EP-hello-sni` is retired: the list checks imply the bound it held) |
+| an allow rule is a host name, and an empty first record is the same stall (the M2 verification's F24) | `load_policy` loaded `0x01010101.`, `16843009.`, a dotted quad with a trailing dot, a rule with spaces before `until` and `::1` as allow rules (harmless at request time, but not what the boundary says), and an empty first handshake record answered `TLS names nothing` instead of the stall sentence an empty later record gets | `bin/egress-proxy.py --selftest`, arm L4 and arm K2's first-empty check (each spelling Void and naming the law; a name, a leading-dot rule and a deny rule still load; the empty first record refused as stalled); rows `EP-policy-name`, `EP-policy-strip`, `EP-hello-firstempty`, `EP-hello-stall` |
 | sealed oracle, runner-config seal, `pytest-guard` | test tampering, fake green | the hollow battery, the sealed probes |
 | dual gate with provenanced verdicts | forged or stale review | the review suite's forgery arms |
 | ledger that always settles | budget evasion | the settle arms |
@@ -867,7 +1041,7 @@ each row by delegation.
 | M0 | Charter law | the signed plan | this document |
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
-| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the two hollow twins (every body emptied, and every body one line of text) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract). Open: a receipt beats a note (M4) |
+| M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twins (every body emptied, every body one line of text, and on a row with an oracle the oracle bodies one line of text: a green that stays green there never read what the seal pins, so `sealed` means the check was shown to read the pinned oracle) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract). Open: a receipt beats a note (M4) |
 | M4 | The manager | triage seat becomes executive | in progress, first stage: the door is built. The seat that holds the operator role has `operator ctl` in its jail, six verbs go through it with their guards and one row of the call log per request, every refusal carries a stable code and its fix, and the plan's abuse table is written as arms (section 6). Open: the other eleven verbs, the stop law, the purse, the cell, the goal, the exit programs |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |
