@@ -1206,6 +1206,13 @@ NEUTERS = [
      '    paged = _page(rd, f"run {run_name} halted: the manager made no move in {hit[0]} of its "\n'
      '                      f"turns in a row")',
      '    paged = False'),
+    ("RN-quiet-page-first", RN,
+     '    if not paged:\n'
+     '        log_event(rd, "page-retry",\n'
+     '                  reason="the pager refused the quiet manager\'s halt; the run did not pause, "',
+     '    if False:\n'
+     '        log_event(rd, "page-retry",\n'
+     '                  reason="the pager refused the quiet manager\'s halt; the run did not pause, "'),
     ("RN-quiet-failed", RN,
      '        _record_op_quiet(rd, run_name, _ctl_moved(adir))\n        raise',
      '        raise',

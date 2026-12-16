@@ -1903,8 +1903,6 @@ def _record_op_quiet(rd, run_name, moved):
         n = 0 if moved else int(r.get("op_quiet_streak") or 0) + 1
         r["op_quiet_streak"] = n
         if n >= OP_QUIET_MAX and r.get("state") in ("running", "paused") and not r.get("halt"):
-            r["state"] = "paused"
-            r["halt"] = [MANAGER_HALT]
             hit.append(n)
         _save_run(rd, r)
     _try_lock_retry(rd, _upd)
@@ -1913,6 +1911,32 @@ def _record_op_quiet(rd, run_name, moved):
     esc_dir = os.path.join(rd, "escalations")
     live = sorted(n for n in (os.listdir(esc_dir) if os.path.isdir(esc_dir) else [])
                   if n.endswith(".md"))
+    # the page first, as every pause: it lands only through the pager, and a backend
+    # that refuses leaves the run where it was, with the count standing, so the next
+    # quiet turn sends it again (Gemini's review of 2026-12-15: the halt was written
+    # first, and a refused page was lost for good)
+    paged = _page(rd, f"run {run_name} halted: the manager made no move in {hit[0]} of its "
+                      f"turns in a row")
+    if not paged:
+        log_event(rd, "page-retry",
+                  reason="the pager refused the quiet manager's halt; the run did not pause, "
+                         "and the next quiet turn re-sends")
+        return
+    halted = []
+
+    def _halt():
+        try:
+            r = load_run(rd)
+        except (Refused, Void):
+            return
+        if r.get("state") in ("running", "paused") and not r.get("halt"):
+            r["state"] = "paused"
+            r["halt"] = [MANAGER_HALT]
+            _save_run(rd, r)
+            halted.append(True)
+    _try_lock_retry(rd, _halt)
+    if not halted:
+        return
     # the body never says "operator turn": cmd_tick reads that phrase as a failed turn's file
     escalate_file(rd, "halt",
                   f"the manager made no move in {hit[0]} of its turns in a row while "
@@ -1920,8 +1944,6 @@ def _record_op_quiet(rd, run_name, moved):
                   f"answer the escalations above (run.py resolve {run_name} <file>, or retry the "
                   f"task), retire this halt file (run.py resolve {run_name} <its name>), then "
                   f"run.py resume {run_name}")
-    paged = _page(rd, f"run {run_name} halted: the manager made no move in {hit[0]} of its "
-                      f"turns in a row")
     log_event(rd, "operate-quiet-halt", turns=hit[0], escalations=len(live), paged=paged)
 
 
@@ -6648,6 +6670,31 @@ def selftest():
               and "run opquiet halted: the manager made no move"
               in open(os.path.join(rd_q, "pages.tsv"), encoding="utf-8").read(),
               f"OP2 a quiet manager halts the run for the owner once, and pages: {q1} {q2} {q_halts}")
+        # the page comes first: a pager that refuses leaves the run running with the count
+        # standing, and the next quiet turn re-sends it and pauses
+        rd_qp = run_dir_of("opquietp")
+        os.makedirs(os.path.join(rd_qp, "escalations"), exist_ok=True)
+        _save_run(rd_qp, {"state": "running", "autonomy": "unattended", "program": prog,
+                          "run": "opquietp", "started_at": time.time()})
+        _pg_was = os.environ.get("OPERATOR_PAGER_COMMAND")
+        os.environ["OPERATOR_PAGER_COMMAND"] = "false"
+        try:
+            for _ in range(OP_QUIET_MAX):
+                _record_op_quiet(rd_qp, "opquietp", False)
+        finally:
+            if _pg_was is None:
+                os.environ.pop("OPERATOR_PAGER_COMMAND", None)
+            else:
+                os.environ["OPERATOR_PAGER_COMMAND"] = _pg_was
+        qp1 = load_run(rd_qp)
+        qp1_halts = [n for n in os.listdir(os.path.join(rd_qp, "escalations")) if n.endswith("-halt.md")]
+        _record_op_quiet(rd_qp, "opquietp", False)
+        qp2 = load_run(rd_qp)
+        check(qp1["state"] == "running" and not qp1.get("halt") and qp1_halts == []
+              and qp1["op_quiet_streak"] == OP_QUIET_MAX
+              and any(e.get("kind") == "page-retry" for e in read_events(rd_qp))
+              and qp2["state"] == "paused" and qp2.get("halt") == [MANAGER_HALT],
+              f"OP2 the quiet halt pages first, and a refused page leaves the run running: {qp1} {qp2}")
         cmd_resume("opquiet")
         _record_op_quiet(rd_q, "opquiet", False)
         q3 = load_run(rd_q)
