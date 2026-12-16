@@ -993,8 +993,7 @@ def dispatch(run_name, task, timeout_s, locked=False):
             "Your ONLY deliverable is a FILE. Nobody reads your final message; "
             "a turn whose file is missing is a failed turn. Call your "
             "file-writing tool exactly once and write this to "
-            "/w/repo/report-out.json -- the one file the engine mounted "
-            "into your session, your only writable path outside the repo:\n"
+            f"{spawn_mod.report_path_for(adir)} -- the report file for this turn:\n"
             '{"verdict": "green" | "red" | "changes", "reason": "one or two '
             'lines naming FILE AND LINE", "summary": "review of <task>"}\n\n'
             f"You are the reviewer for task {task}. Read the review pack at "
@@ -2043,12 +2042,14 @@ def first_level():
                  "except OSError:\n"
                  "    ro_ok=True\n"
                  "ok_all=(len(p)>0 and 'v=2' in c and ro_ok and '# persona: rev' in b and '## task specification' in b)\n"
-                 "open('/w/out/report.json','w').write(json.dumps({"
+                 "assert 'write this to /w/repo/verdict.json' in b\n"
+                 "open('/w/repo/verdict.json','w').write(json.dumps({"
                  "'verdict': 'green' if ok_all else 'red', "
                  "'reason': 'cand=%r ro=%s' % (c.strip(), ro_ok)}))")
         argv_line = json.dumps(["python3", "-c", inner])
         with open(os.path.join(stub_adapters, "stubrev.toml"), "w") as f:
             f.write('schema = 2\nname = "stubrev"\nversion_tested = "0"\n'
+                    'report_mount = "/w/repo/verdict.json"\n'
                     f'argv = {argv_line}\nengine_bins = []\n')
         os.environ["OPERATOR_ADAPTERS"] = stub_adapters
         try:

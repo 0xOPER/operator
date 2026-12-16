@@ -2097,7 +2097,7 @@ def _refused_egress(rd):
     return [(seat, host, n) for _, seat, counts in rows for host, n in sorted(counts.items())][:16]
 
 def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None,
-                    op_seat="op"):
+                    op_seat="op", report_path="/w/out/report.json"):
     """The operator seat's brief: the whole run on one screen, the legal
     verbs, and the law -- a whitelisted directive, never prose the engine
     would have to trust. Every dynamic/worker-influenced span (task detail,
@@ -2115,7 +2115,7 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         "",
         "Use operator ctl to act now. A report is optional after a successful "
         "call. Do not repeat completed calls in the report. To submit actions "
-        "by file, write /w/repo/report-out.json in this form:",
+        f"by file, write {report_path} in this form:",
         '{"actions": [{"verb": "retry", "task": "<task-id>"},',
         '              {"verb": "reply", "task": "<task-id>", "note": "<one line to the worker>"},',
         '              {"verb": "resolve", "file": "<escalation filename>"},',
@@ -3120,7 +3120,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         with open(os.path.join(adir, "compiled", "brief.md"), "w",
                   encoding="utf-8") as f:
             f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd), prog=prog,
-                                    op_seat=op_seat))
+                                    op_seat=op_seat, report_path=spawn_mod.report_path_for(adir)))
         if os.path.exists(stop_path):   # placed while this turn was being built
             raise Refused("the run took a STOP sentinel before the operator turn started")
         log_event(rd, "dispatch", attempt=aid, task="operate", seat=op_seat)
@@ -10746,12 +10746,13 @@ open("/w/out/report.json", "w").write(json.dumps({"verdict": "changes", "reason"
                     "d = " + repr(_acts) + "\n"
                     "d['view'] = _w\n"
                     "d['operator'] = shutil.which('operator') or ''\n"
-                    "open('/w/repo/report-out.json','w').write(json.dumps(d))")
+                    "assert 'by file, write /w/repo/actions.json' in open('/w/compiled/brief.md').read()\n"
+                    "open('/w/repo/actions.json','w').write(json.dumps(d))")
         with open(os.path.join(stub_adapters, "stubop.toml"), "w") as f:
             f.write('schema = 2\nname = "stubop"\nversion_tested = "0"\n'
                     f'argv = {json.dumps(["python3", "-c", inner_op])}\n'
                     'engine_bins = []\n'
-                    'report_mount = "/w/repo/report-out.json"\n')
+                    'report_mount = "/w/repo/actions.json"\n')
         team_o = team_l + ('\n[seat.op]\nrole = "roles/op.md"\n'
                            'adapter = "stubop"\n[seat.op.budget]\nusd = 6.0\n')
         prog_o = spawn_mod._program(home, "po", team_body=team_o,

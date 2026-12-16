@@ -40,6 +40,7 @@ env: OPERATOR_HOME (runs live under it), OPERATOR_ADAPTERS,
 exit: 0 done, 1 refused, 2 usage or VOID, 3 the run's lock is held
 """
 import ast
+from contextlib import contextmanager, suppress
 import fcntl
 import hashlib
 import hmac
@@ -894,13 +895,7 @@ def compose_brief(attempt):
                 os.environ.pop("OPERATOR_PROG_ID", None)
         # the report channel rides EVERY composed brief: the worker's outcome
         # crosses at out/report.json and nowhere else
-        report_path = "/w/out/report.json"
-        try:
-            m = adapter_manifest(adapter_of(attempt))
-            if m.get("report_mount"):
-                report_path = m["report_mount"]
-        except Exception:
-            pass
+        report_path = report_path_for(attempt)
         parts.append(
             "report: when the work is done (or you must stop), write ONE JSON "
             f"object to {report_path} -- "
@@ -2259,6 +2254,27 @@ def adapter_manifest(adapter):
         return tomllib.load(f)
 
 
+def _report_mount(manifest):
+    """One absolute file, used literally in both a mount and a CLI rule."""
+    path = manifest.get("report_mount", "")
+    if path == "":
+        return ""
+    if (not isinstance(path, str) or not re.fullmatch(r"(/[A-Za-z0-9_.-]+)+", path)
+            or any(part in (".", "..") for part in path.split("/"))):
+        raise Refused("report_mount must name one absolute file with literal path components")
+    return path
+
+
+def report_path_for(attempt):
+    """All three briefs must name the same file that cmd_adapter collects."""
+    try:
+        manifest = adapter_manifest(adapter_of(attempt))
+    except Void:
+        # A raw worker can have a brief without an installed adapter.
+        manifest = {}
+    return _report_mount(manifest) or "/w/out/report.json"
+
+
 def _seat_broker_token(attempt):
     """When OPERATOR_BROKER_SEAT_KEY is set on the host, mint a seat+attempt
     HMAC placeholder token `op-seat:<seat>:<aid>:<mac>` so broker.py attributes
@@ -2477,19 +2493,14 @@ def adapter_prepare(attempt, manifest, broker):
         # the-world entry would refuse EVERY write including the grants (the
         # write-outside conformance cell caught exactly that). In default
         # mode the headless worker refuses unlisted writes (P5).
-        meta_r = meta_load(attempt)
-        report_mount = manifest.get("report_mount", "")
-        mount_rules = ([f"Write({p})" for p in
-                        (report_mount.lstrip("/"),
-                         "/" + report_mount.lstrip("/"),
-                         "//" + report_mount.lstrip("/"))]
-                       if report_mount else [])
+        report_mount = _report_mount(manifest)
+        mount_rules = []
         # Claude Code checks Edit even for Write on the pre-created report
         # mount. Match only that file, with the filesystem-absolute spelling.
-        if report_mount == "/w/repo/report-out.json":
-            mount_rules.append("Edit(//w/repo/report-out.json)")
+        if report_mount:
+            mount_rules = [f"Write(/{report_mount})", f"Edit(/{report_mount})"]
         review_rules = []
-        if meta_r.get("review_turn"):
+        if meta.get("review_turn"):
             # the review channel rides INSIDE the git root at review-out/
             # (a bind cmd_adapter mounts): claude anchors its writable
             # project at the .git root, cwd and rules notwithstanding
@@ -2617,6 +2628,39 @@ def adapter_hook_log(manifest):
     return None
 
 
+@contextmanager
+def _report_target(attempt, mount):
+    """A temporary bind target must not become part of a source patch."""
+    if not mount.startswith("/w/repo/"):
+        yield
+        return
+    target = os.path.join(attempt, "repo", mount.removeprefix("/w/repo/"))
+    parent, name = os.path.split(target)
+    _assert_no_symlink_under(attempt, target)
+    os.makedirs(parent, exist_ok=True)
+    _assert_no_symlink_under(attempt, target)
+    if os.path.lexists(target):
+        if not os.path.isfile(target):
+            raise Refused(f"refusing non-regular report mount target {target!r}")
+        yield
+        return
+    # Keep the directory and our empty file open across the turn. Never
+    # remove a pre-existing file or follow a changed path during cleanup.
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(name, flags, 0o600, dir_fd=directory), "wb") as placeholder:
+            try:
+                yield
+            finally:
+                with suppress(FileNotFoundError):
+                    current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if current.st_size == 0 and os.path.samestat(current, os.fstat(placeholder.fileno())):
+                        os.unlink(name, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
 def cmd_adapter(attempt, timeout):
     """Runs the seat's adapter argv in the worker jail (the manifest path; the
     raw `worker --` seam stays for arms). C8: the manifest's env (credential +
@@ -2656,7 +2700,7 @@ def cmd_adapter(attempt, timeout):
     # belt-and-suspenders that broke the channel (three live runs, 0/3+0/3)
     if manifest.get("permission_mode"):
         argv += ["--permission-mode", manifest["permission_mode"]]
-    report_mount = manifest.get("report_mount", "")
+    report_mount = _report_mount(manifest)
     report_backing = None
     if report_mount:
         # the report channel as ONE FILE inside the CLI's writable world
@@ -2679,17 +2723,6 @@ def cmd_adapter(attempt, timeout):
             # report_mount never overwrites a fresh /w/out/report.json
             fd_r = os.open(report_backing, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
             os.close(fd_r)
-        if report_mount.startswith("/w/repo/"):
-            rel_rm = os.path.relpath(report_mount, "/w/repo")
-            host_rm = os.path.join(attempt, "repo", rel_rm)
-            _assert_no_symlink_under(attempt, host_rm)
-            os.makedirs(os.path.dirname(host_rm), exist_ok=True)
-            _assert_no_symlink_under(attempt, host_rm)
-            if not os.path.lexists(host_rm):
-                fd_m = os.open(host_rm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                os.close(fd_m)
-            elif os.path.islink(host_rm) or not os.path.isfile(host_rm):
-                raise Refused(f"refusing non-regular report mount target {host_rm!r}")
         extra_binds += ["--bind", report_backing, report_mount]
     if meta.get("review_turn"):
         # the pack joins the reviewer's session for READS; and the reviewer
@@ -2804,11 +2837,12 @@ def cmd_adapter(attempt, timeout):
         # has no live supervisor for that sweep to find.
         if os.path.exists(os.path.join(os.path.dirname(parent_of(attempt)), "STOP")):
             raise Stopped("the run stopped while the adapter was being prepared")
-        state = supervise(full, timeout,
-                          os.path.join(attempt, "transcript.out"),
-                          os.path.join(attempt, "transcript.err"),
-                          watch=os.path.dirname(attempt), parse=True, append=True,
-                          record=os.path.join(attempt, "supervisor.json"), pass_fds=read_fds)
+        with _report_target(attempt, report_mount):
+            state = supervise(full, timeout,
+                              os.path.join(attempt, "transcript.out"),
+                              os.path.join(attempt, "transcript.err"),
+                              watch=os.path.dirname(attempt), parse=True, append=True,
+                              record=os.path.join(attempt, "supervisor.json"), pass_fds=read_fds)
         if report_backing and os.path.isfile(report_backing) and not os.path.islink(report_backing):
             rdata = b""
             rfd = os.open(report_backing, os.O_RDONLY | os.O_NOFOLLOW)
@@ -5784,17 +5818,37 @@ def selftest():
                   "Write(//w/repo/report-out.json)" in allow_cc,
                   "H3b the settings allow the report channel and its mount")
             source_edits = {"Edit(src/**)", "Edit(/w/repo/src/**)"}
-            check({a for a in allow_cc if a.startswith("Edit(")} ==
-                  source_edits | {"Edit(//w/repo/report-out.json)"}
-                  and not m_cc.get("permission_mode") and "--permission-mode" not in argv_cc,
-                  "H3c the worker may edit only its grants and the existing report file")
-            for other in ("", "/w/repo/another.json"):
-                adapter_prepare(aw8, dict(m_cc, report_mount=other), BROKER)
+            check(not m_cc.get("permission_mode")
+                  and not any(a.split("=", 1)[0] == "--permission-mode" for a in argv_cc),
+                  "H3c the Claude worker uses default permission mode")
+            for mount in ("/w/repo/report-out.json", "/w/repo/another.json", ""):
+                adapter_prepare(aw8, dict(m_cc, report_mount=mount), BROKER)
                 with open(os.path.join(aw8, "compiled", "adapter-settings.json")) as f:
-                    other_rules = json.load(f)["permissions"]["allow"]
-                check({a for a in other_rules if a.startswith("Edit(")} == source_edits
-                      and not any("report-out.json" in a for a in other_rules),
-                      f"H3c no extra edit grant or stale report path for mount {other!r}")
+                    rules = json.load(f)["permissions"]["allow"]
+                expected = {f"Edit(/{mount})", f"Write(/{mount})"} if mount else set()
+                check({a for a in rules if a.startswith("Edit(")} ==
+                      source_edits | {a for a in expected if a.startswith("Edit(")}
+                      and {a for a in rules if "report-out.json" in a or "another.json" in a} == expected,
+                      f"H3c the only extra permissions match the active report mount {mount!r}")
+            for bad_mount in ("repo/x", "/w/repo/../x", "/w/repo/.", "/w//x", "/w/repo/",
+                              "/w/repo/*", "/w/repo/[ab]", "/w/repo/x?", "/w/repo/x)", 42):
+                try:
+                    adapter_prepare(aw8, dict(m_cc, report_mount=bad_mount), BROKER)
+                    check(False, f"H3c nonliteral report mount accepted: {bad_mount!r}")
+                except Refused as e:
+                    check("report_mount" in str(e), f"H3c the refusal names the mount: {e}")
+            # The mount can shadow a repository file. Cleanup owns only the
+            # empty file it created, including when a turn ends early.
+            mounted = os.path.join(aw8, "repo", "result.json")
+            with _report_target(aw8, "/w/repo/result.json"):
+                os.unlink(mounted)
+                with open(mounted, "w"):
+                    pass
+            check(os.path.isfile(mounted), "H3c cleanup preserves a replacement file")
+            with _report_target(aw8, "/w/repo/result.json"):
+                pass
+            check(os.path.isfile(mounted), "H3c cleanup preserves an existing empty file")
+            os.unlink(mounted)
             try:
                 with contextlib_redirect():
                     real_brief = compose_brief(aw8)
@@ -9600,6 +9654,18 @@ def first_level():
                 rm_refused = True
             check(rm_refused and open(canary_g4).read() == "HOST-CANARY-INTACT\n",
                   "G4 report_mount symlink at out/report.json refuses and leaves host canary intact")
+            # A report-only turn under a source grant has no patch to deliver.
+            a_only = build_attempt(rd, "w", ["src/**"], "integration/R", "g4-only", "impl", prog, ["w"])
+            with open(os.path.join(a_only, "repo", ".gitignore"), "w") as f:
+                f.write("!src/*.json\n")
+            with open(os.path.join(rm_ad, "stub.toml"), "w") as f:
+                f.write('schema = 2\nname = "stub"\nversion_tested = "0"\n'
+                        'argv = ["python3", "-c", "open(\'/w/repo/src/result.json\',\'w\').write(\'{}\')"]\n'
+                        'engine_bins = []\nreport_mount = "/w/repo/src/result.json"\n')
+            cmd_adapter(a_only, 30)
+            check(any(r.get("file") == "report.json" and r.get("body") == "{}"
+                      for r in collect(a_only)) and seal(a_only) == "no-diff",
+                  "G4 a report under a source grant leaves no placeholder in the patch")
         finally:
             if old_ad_g4 is None:
                 os.environ.pop("OPERATOR_ADAPTERS", None)

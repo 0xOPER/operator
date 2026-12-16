@@ -1265,9 +1265,10 @@ review and zero human interventions.
 - Claude Code 2.1.318 ran a named workflow with two child agents on a
   six-item packing calculation. Both runs produced identical code. The
   supervised worker initially completed the edit but could not deliver its
-  report. At `3136d16` its settings allow Edit on the pre-created report
-  file alone in addition to the seat's grants. The worker's default
-  permission mode is unchanged.
+  report. The successful probe used the standard mount at `3136d16`.
+  The worker now gets Edit on the exact configured report file in
+  addition to its source grants. A pinned CLI test covers the default
+  and an alternate path. The worker's default mode is unchanged.
 - Local Deep Research at `835e4c4` ran its source-based `quick_summary`
   pipeline over two pinned installation excerpts. Both runs returned
   identical port numbers and source citations. The fixed retriever
