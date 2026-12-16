@@ -700,7 +700,10 @@ budget still blocks dispatch. A second failure leaves the review pending
 and an idle run pages and pauses. Inspect the reviewer before using
 `review.py dispatch <run> <task>` and resuming. A red verdict, a request for
 changes or a policy refusal does not grant an automatic review retry.
-The manager and the tick share this allowance. A review that times out
+The manager and the tick share this allowance. A stop that interrupts a
+review preserves the allowance until resume. A completed verdict waits for
+resume before promotion. A timed-out reviewer spends none of the worker's
+retries. A review that times out
 cannot deliver a verdict, even if its report arrived before the timeout.
 A later verdict recorded outside a tick still opens the corresponding
 question. If another task has advanced integration, the worker must try
@@ -715,7 +718,9 @@ ticking indefinitely. If the manager skips the last deferred non-goal on
 an unattended run, the loop rechecks the task graph and outstanding owner
 questions under the run lock before marking it done. New holds answering a
 red review name its numbered record so a later decision still counts. Older
-holds keep their original meaning.
+holds keep their original meaning. When `spawn` lifts a deferral that
+archived a red review, the engine restores the protected question for that
+decision under the run lock. A previous owner resolution remains effective.
 
 **The loop breaker.** When an idle graph waits on a protected escalation, the
 loop pages the owner before pausing. A refused page leaves the loop running
@@ -1227,12 +1232,22 @@ each row by delegation.
 | M1 | Environments | container and GPU work | built: the charter, the door, `env` rows, the worker socket, a fingerprint of the work directory in every receipt, every run labelled with what it is and removed when a dead engine leaves it behind. The daemon's live arms (`bin/environment.py --first-level`) are proven on one host only until CI's first run with `OPERATOR_REQUIRE_LIVE=1` is green (section 4). The exit is the parked program's two rows closing as machine rows |
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twins (every body emptied, every body one line of text, and on a row with an oracle the oracle bodies one line of text: a green that stays green there never read what the seal pins, so `sealed` means the check was shown to read the pinned oracle) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract); a receipt beats a note (`evidence.attach`, M4 stage C1) |
-| M4 | The manager | triage seat becomes executive | in progress, stages C1 to C4 built so far: the door with its seventeen verbs, built and reviewed (C1 and C1b: every verb through `operator ctl` on the operator seat's turns alone, eight requests a turn, refusals counted, one row of the call log per request, twenty-seven stable refusal codes (`ctl why`)); the stop law's six gaps (C2); the owner's goal, `run.py start --goal` seeding the must goal and the base commit's derivation as the run's first plan version (C3 turn 1); the manager's cell (C3 turn 2): the read-only fenced `/w/compiled/state.md` view written before each operator turn, `operator ctl` first on the jail's PATH, SELF-scope program memory written from the report's `notes` list, the charter's reach over `[seat.op]` unchanged, and `[seat.op]`'s model family apart from every worker's by default; the digest with its non-goals, its spend and the manager's own notes, and the four default charters (C3 turn 3); C4 turn 1: the five-task synthetic as a first-level arm (a run started the owner's way, the stub manager decomposing the goal into four tasks through the door, one impossible task and one red review closing as non-goals with their reasons, the run ending `done` with no hand verb), and the manager's hold past a red review (decision D3: a hold with the verdict on disk at its own act stands and the verdict stays in the receipts and the digest, and a hold placed before a verdict that lands later never masks it). C4 turn 2: a hold that stands archives the task's open resolvable questions and its `review_red` when the hold answered it, one `auto-resolve` event per file with the hold's receipt, so the run ends with no escalation live and nobody paged (the synthetic asserts it). The purse (C2): the charter's run-wide ceilings on every reservation and the pause with one owner's ask when one is spent. Not built: the two real exit programs |
+| M4 | The manager | triage seat becomes executive | in progress, stages C1 to C4 built so far: the door with its seventeen verbs, built and reviewed (C1 and C1b: every verb through `operator ctl` on the operator seat's turns alone, eight requests a turn, refusals counted, one row of the call log per request, twenty-seven stable refusal codes (`ctl why`)); the stop law's six gaps (C2); the owner's goal, `run.py start --goal` seeding the must goal and the base commit's derivation as the run's first plan version (C3 turn 1); the manager's cell (C3 turn 2): the read-only fenced `/w/compiled/state.md` view written before each operator turn, `operator ctl` first on the jail's PATH, SELF-scope program memory written from the report's `notes` list, the charter's reach over `[seat.op]` unchanged, and `[seat.op]`'s model family apart from every worker's by default; the digest with its non-goals, its spend and the manager's own notes, and the four default charters (C3 turn 3); C4 turn 1: the five-task synthetic as a first-level arm (a run started the owner's way, the stub manager decomposing the goal into four tasks through the door, one impossible task and one red review closing as non-goals with their reasons, the run ending `done` with no hand verb), and the manager's hold past a red review (decision D3: a hold with the verdict on disk at its own act stands and the verdict stays in the receipts and the digest, and a hold placed before a verdict that lands later never masks it). C4 turn 2: a hold that stands archives the task's open resolvable questions and its `review_red` when the hold answered it, one `auto-resolve` event per file with the hold's receipt, so the run ends with no escalation live and nobody paged (the synthetic asserts it). The purse (C2): the charter's run-wide ceilings on every reservation and the pause with one owner's ask when one is spent. The revised control and pilot ran unattended on 2026-12-16 (below). |
 | M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
 | M6 | Scale and prove | serial dispatch; the claim | open |
 
 Order: M0, then M1 and M2, then M3, M4, M5, M6. M3 comes before M4 because
 more power to act needs the evidence law first.
+
+**M4 verification, 2026-12-16.** The five-task synthetic closed with three
+passed tasks, two reported non-goals and no open questions. In the revised
+live evaluation at `8f03a8d`, the Wordstats fixture at `d45c580` served as
+the small control. The Local Deep Research pilot used a signed, focused
+contract for issue #10991 on `835e4c4`. The manager reassigned the
+task to a worker with the required write grant and resolved the original
+question. Both runs finished with passing sealed checks, green cross-family
+reviews, zero human interventions and no open escalations. This exercises
+a source repair. Running the application itself belongs to M5.
 
 The owner's goal is the one `must` task, and no model writes it.
 `run.py start --goal "<text>"` writes it, with the derivation's sealed rows

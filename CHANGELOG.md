@@ -96,6 +96,7 @@ All notable changes to OPERATOR are documented in this file.
 
 ### Fixes
 - A reviewer that fails to return a verdict gets one more turn on the same checked candidate. The worker keeps its passing attempt. Each review has its own reservation and uses the worker's evidence. A second failure pauses an otherwise idle run for inspection.
+- Lifting a deferral restores a red review question that the deferral archived. A final skip or an explicit owner resolution still stands. A timed-out reviewer no longer spends a worker retry. A stop during review preserves the retry allowance and prevents further promotions until resume. Finished review turns release their slots immediately.
 - Runs started with `--from` record the exact signed closure verified at startup. Previously the second lookup could lose the base repository and store a dash in the check receipts.
 - A hold answering a red review records the verdict it answered. A later decision on the same task can still open a question. Older six- and seven-field hold rows remain readable.
 - The manager now gets explicit guidance to let the next tick dispatch a newly reassigned task. A review request cannot use the previous worker's pack. A timeout discards any premature verdict. A late red or changes verdict opens one question per decision, and stale candidates can be retried against the new base.

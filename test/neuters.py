@@ -1343,6 +1343,35 @@ NEUTERS = [
      '    if False:\n'
      '        # the review is held while this file stands',
      "bin/run.py --first-level"),
+    # A spawn reopens only a review red that this deferral auto-archived.
+    ("CD-lift-skip", RN,
+     '    if verb == "task.defer" and cur and cur["state"] == "skipped":',
+     '    if False:', CDS),
+    ("CD-lift-lock", RN,
+     '        except BlockingIOError:\n'
+     '            return _op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        return _spawn_task_locked(rd, run_name, verb, task, prog)',
+     '        except BlockingIOError:\n'
+     '            pass\n'
+     '        return _spawn_task_locked(rd, run_name, verb, task, prog)', CDS),
+    ("CD-lift-red", RN,
+     '        _restore_deferred_red(rd, run_name, task, verdicts.get(task))',
+     '        pass', CDS),
+    ("CD-lift-record", RN,
+     '        if row["state"] != "deferred" or row.get("record", hit[0]) != hit[0]:',
+     '        if row["state"] != "deferred":', CDS),
+    ("CD-lift-boundary", RN,
+     '        if row["state"] != "deferred" or row.get("record", hit[0]) != hit[0]:',
+     '        if row.get("record", hit[0]) != hit[0]:', CDS),
+    ("CD-lift-repeated", RN,
+     '        receipts.add(row["receipt"])',
+     '        receipts.add(row["receipt"])\n        break', CDS),
+    ("CD-lift-receipt", RN,
+     '                and e.get("receipt") in receipts and _escalation_kind(e.get("file")) == "review_red"):',
+     '                and _escalation_kind(e.get("file")) == "review_red"):', CDS),
+    ("CD-lift-kind", RN,
+     '                and e.get("receipt") in receipts and _escalation_kind(e.get("file")) == "review_red"):',
+     '                and e.get("receipt") in receipts):', CDS),
     ("CD-review-retry-cap", RN,
      '            if wait_doc and wait_doc[0] == "failed":',
      '            if False:', CDS),
@@ -1353,10 +1382,32 @@ NEUTERS = [
      '                _hold_failed_review(rd, task, src_adir, e)',
      '                pass', CDS),
     ("CD-review-retry-settle", RN,
-     '            except review_mod.ReviewTurnFailed as e:\n'
-     '                settle(rd, prog)',
-     '            except review_mod.ReviewTurnFailed as e:\n'
-     '                pass', CDS),
+     '        return review_mod.dispatch(run_name, task, timeout, locked=True)\n    finally:\n        settle(rd, prog)',
+     '        return review_mod.dispatch(run_name, task, timeout, locked=True)\n    finally:\n        pass', CDS),
+    ("CD-review-stop-wait", RN,
+     '                if isinstance(_spend_refusal(e), spawn_mod.Stopped):',
+     '                if False:', CDS),
+    ("RV-review-interrupted", RV,
+     '    if supervisor.get("rc") != 0 and os.path.exists(os.path.join(rd, "STOP")):',
+     '    if False:'),
+    ("RN-review-sibling-stop", RN,
+     '        if os.path.exists(os.path.join(rd, "STOP")):\n            break  # even an already recorded verdict',
+     '        if False:\n            break  # even an already recorded verdict'),
+    ("RN-review-promotion-stop", RN,
+     '                if os.path.exists(os.path.join(rd, "STOP")):\n                    break  # the verdict is on disk',
+     '                if False:\n                    break  # the verdict is on disk'),
+    ("RN-inline-promotion-stop", RN,
+     '            if os.path.exists(os.path.join(rd, "STOP")):\n                break  # keep the completed review',
+     '            if False:\n                break  # keep the completed review', "bin/run.py --first-level"),
+    ("RN-stop-cause", RN,
+     '        cause = e.__cause__ or e.__context__',
+     '        cause = e.__context__'),
+    ("RN-review-timeout-count", RN,
+     '        if isinstance(meta, dict) and meta.get("review_turn") is True:',
+     '        if False:'),
+    ("RN-review-timeout-prefix", RN,
+     '        if isinstance(meta, dict) and meta.get("review_turn") is True:',
+     '        if r[0].startswith("rev-"):'),
     # Out-of-band reviews use the same escalation and protected retry rules.
     ("RN-verdict-collect", RN,
      '        verdicts[task] = hit',
@@ -1554,7 +1605,7 @@ NEUTERS = [
      '        log_event(rd, "wait-long", tasks=sorted(set(waited)), held=held)\n        filed = True',
      '        log_event(rd, "wait-long", tasks=sorted(set(waited)), held=held)'),
     ("RN-spend-unwrap", RN,
-     '    if isinstance(e, review_mod.Refused) and isinstance(e.__context__, spawn_mod.Refused):',
+     '    if isinstance(e, review_mod.Refused):',
      '    if False:'),
     ("SP-purse-floor", SP,
      '            if now >= ceiling - floor:',
@@ -1712,21 +1763,13 @@ NEUTERS = [
     # an adapter reviewer verdicts in its OWN turn; skipping the turn leaves
     # the task reviewing and the FL2 verdict arm dies
     ("RN-drive-reviewer-turn", RN,
-     '                record_path, verdict_v = review_mod.dispatch(run_name, task,\n                                                             TURN_TIMEOUT, locked=True)',
+     '                record_path, verdict_v = _dispatch_review(rd, prog, run_name, task, TURN_TIMEOUT)',
      '                pass  # no reviewer turn, verdict stays green',
      "bin/run.py --first-level"),
-    # promotion writes its marker: without the FILE a promoted task reads
-    # reviewing forever (task_states greps the marker, not the ref -- and the
-    # row breaks the CONDITION, since neutering only the write left the open
-    # creating an empty marker the arms happily read)
     ("RN-drive-marker", RN,
-     '                record_path, verdict_v = review_mod.dispatch(run_name, task,\n'
-     '                                                             TURN_TIMEOUT, locked=True)\n'
-     '                settle(rd, prog)\n'
+     '                record_path, verdict_v = _dispatch_review(rd, prog, run_name, task, TURN_TIMEOUT)\n'
      '            if verdict_v != "green":',
-     '                record_path, verdict_v = review_mod.dispatch(run_name, task,\n'
-     '                                                             TURN_TIMEOUT, locked=True)\n'
-     '                settle(rd, prog)\n'
+     '                record_path, verdict_v = _dispatch_review(rd, prog, run_name, task, TURN_TIMEOUT)\n'
      '            if verdict_v == "green":', "bin/run.py --first-level"),
 
     # A failed review turn names the checked candidate. Policy refusals remain final.

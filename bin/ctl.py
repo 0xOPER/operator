@@ -3460,6 +3460,14 @@ def selftest():
                 moved_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
             check(refused(moved_c8f, "E_LINT") and "candidate moved" in moved_c8f["result"],
                   f"C8 review.request cannot move the retry to a different candidate: {_brief(moved_c8f)}")
+            def _stop_reviewer(*args, **kwargs):
+                raise review_mod.Refused("interrupted") from spawn_mod.Stopped("STOP")
+
+            with patch.object(review_mod, "dispatch", _stop_reviewer):
+                stop_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
+            wait_c8f = run_mod._review_wait_doc(rd_c8f, task_c8f)
+            check(refused(stop_c8f, "E_STOPPED") and wait_c8f and wait_c8f[0] == "stop",
+                  f"C8 stop during manager review preserves the retry: {_brief(stop_c8f)}")
             second_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
             third_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
         finished_c8f = run_mod._review_wait_doc(rd_c8f, task_c8f)
@@ -4856,6 +4864,63 @@ def selftest():
                                "signed_at": "2026-12-10T00:00:00Z", "signed": False}, f)
             return rd_2
 
+        # A deferral answers the red only while the task stays deferred.
+        # The manager cannot turn that automatic archive into an owner resolution.
+        for lift_case in ("lift-red", "lift-owner", "lift-skip", "lift-new"):
+            rd_lift = _seed_r2(lift_case, False, "red")
+            run_mod._file_review_verdict(rd_lift, lift_case, "tfree", "w-tfree",
+                                         "tfree-001.json", "red", "rev-tfree-999999")
+            door_lift = Door(_op_attempt(rd_lift))
+            if lift_case == "lift-owner":
+                red_name = run_mod._open_escalation(rd_lift, "review_red", "on tfree\n")
+                run_mod.cmd_resolve(lift_case, red_name, False)
+                _esc(rd_lift, "20260101T000003Z-episode.md", "episode", "task tfree needs guidance")
+            verb_lift = "task.skip" if lift_case == "lift-skip" else "task.defer"
+            held_lift = _ask(door_lift, {"verb": verb_lift, "task": "tfree", "reason": "later"})
+            check(ran(held_lift) and not run_mod._has_active_review_red(rd_lift, "tfree"),
+                  f"R2 {lift_case} closes its red question while held: {_brief(held_lift)}")
+            if lift_case == "lift-red":
+                again = _ask(door_lift, {"verb": "task.defer", "task": "tfree", "reason": "still waiting"})
+                busy = run_mod.with_lock(rd_lift, lambda: _ask(door_lift, {"verb": "spawn", "task": "tfree"}))
+                check(ran(again) and refused(busy, "E_ENGINE") and run_mod.skip_state_of(rd_lift, "tfree"),
+                      f"R2 spawn waits for the same lock as defer and retry: {_brief(busy)}")
+            elif lift_case == "lift-new":
+                newer = dict(review_mod.latest(rd_lift, "tfree")[1], attempt="rev-tfree-2")
+                with open(os.path.join(rd_lift, "reviews", "tfree-002.json"), "w") as f:
+                    json.dump(newer, f)
+            spawn_lift = _ask(door_lift, {"verb": "spawn", "task": "tfree"})
+            if lift_case == "lift-skip":
+                defer_skip = _ask(door_lift, {"verb": "task.defer", "task": "tfree", "reason": "reopen"})
+                check(refused(spawn_lift, "E_ENGINE") and refused(defer_skip, "E_ENGINE")
+                      and not run_mod._has_active_review_red(rd_lift, "tfree"),
+                      f"R2 a final skip stays closed: {_brief(spawn_lift)}")
+                continue
+            red_name = run_mod._open_escalation(rd_lift, "review_red", "on tfree\n")
+            retry_lift = _ask(door_lift, {"verb": "retry", "task": "tfree"})
+            if lift_case == "lift-owner":
+                check(ran(spawn_lift) and not red_name and ran(retry_lift, "retry tfree: ok"),
+                      f"R2 lifting a deferral respects an owner's prior resolution: {_brief(retry_lift)}")
+                continue
+            if lift_case == "lift-new":
+                check(ran(spawn_lift) and refused(retry_lift, "E_PROTECTED")
+                      and not any(e["kind"] == "review-reopened" for e in events(rd_lift))
+                      and any(e.get("record") == "tfree-002.json" for e in events(rd_lift)),
+                      "R2 a newer red earns its own question instead of restoring the old one")
+                continue
+            check(ran(spawn_lift) and red_name and refused(retry_lift, "E_PROTECTED")
+                  and run_mod.latest_attempt(rd_lift, "w", "tfree") == "w-tfree",
+                  f"R2 lifting a deferral restores the red review before retry: {_brief(retry_lift)}")
+            if red_name:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_mod.cmd_tick(prog_sk, lift_case)
+                check(refused(_ask(door_lift, {"verb": "retry", "task": "tfree"}), "E_PROTECTED"),
+                      "R2 the next tick keeps the restored red protected")
+                run_mod.cmd_resolve(lift_case, red_name, False)
+                after_lift = Door(_op_attempt(rd_lift))
+                check(ran(_ask(after_lift, {"verb": "task.defer", "task": "tfree", "reason": "again"}))
+                      and ran(_ask(after_lift, {"verb": "spawn", "task": "tfree"}))
+                      and ran(_ask(after_lift, {"verb": "retry", "task": "tfree"}), "retry tfree: ok"),
+                      "R2 the owner can resolve the restored red once")
         rd_r2_rev = _seed_r2("r2-reviewing", False, "report")
         st_r2_rev = {t["task"]: t["state"] for t in run_mod.task_states(prog_sk, rd_r2_rev)}
         for verb_r2 in ("task.skip", "task.defer"):

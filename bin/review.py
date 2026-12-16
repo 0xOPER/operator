@@ -1072,6 +1072,8 @@ def dispatch(run_name, task, timeout_s, locked=False):
         raise Refused("the review turn has no readable supervisor record") from e
     if not isinstance(supervisor, dict) or supervisor.get("disk_stopped"):
         raise Refused("the reviewer stopped for disk space or lost its supervisor record")
+    if supervisor.get("rc") != 0 and os.path.exists(os.path.join(rd, "STOP")):
+        raise Refused("the run stopped during review") from spawn_mod.Stopped("STOP")
     if supervisor.get("timed_out"):
         raise ReviewTurnFailed(cand, "the review turn timed out without a valid verdict")
     rc = supervisor.get("rc")
@@ -1747,6 +1749,8 @@ def selftest():
         seen_turns = []
 
         def turn(adir_r, timeout):
+            if rc_r == -15:
+                open(os.path.join(rd, "STOP"), "w").close()
             with open(os.path.join(adir_r, "supervisor.json"), "w") as f:
                 json.dump(rc_r if isinstance(rc_r, dict) else {"rc": rc_r}, f)
             with open(os.path.join(adir_r, "compiled", "pack.md"), encoding="utf-8") as f:
@@ -1755,6 +1759,7 @@ def selftest():
 
         early_red = {"body": '{"verdict":"red"}'}
         cases = ((1, {}, "failed"),
+                 (-15, early_red, "stopped"),
                  ({"rc": None, "timed_out": True}, early_red, "failed"),
                  ({"rc": None, "timed_out": True, "disk_stopped": True}, early_red, "refused"),
                  ({"rc": 1}, early_red, "refused"),
@@ -1773,8 +1778,11 @@ def selftest():
                     _, outcome = dispatch("w1", "lat", 90, locked=True)
                 except ReviewTurnFailed as e:
                     outcome = "failed" if e.candidate == cand_lat else "wrong candidate"
-                except (Refused, spawn_mod.Refused):
-                    outcome = "refused"
+                except (Refused, spawn_mod.Refused) as e:
+                    outcome = "stopped" if isinstance(e.__cause__, spawn_mod.Stopped) else "refused"
+                finally:
+                    if rc_r == -15:
+                        os.unlink(os.path.join(rd, "STOP"))
                 run_mod.settle(rd, prog_lat)
                 check(outcome == expected_r and bool(latest(rd, "lat")) == (expected_r == "red"),
                       f"N14h reviewer exit {rc_r} and {result_r} gave {outcome}, expected {expected_r}")

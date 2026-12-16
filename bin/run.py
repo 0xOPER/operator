@@ -411,7 +411,7 @@ def skip_rows(rd, *, with_record=False):
 def skip_state_of(rd, task):
     """The task's own hold that still stands, or None. A skip is final for the run; a
     deferral is lifted by the manager's next dispatch of the task (a `spawn` row for it)
-    and either is superseded by a later hold of the task."""
+    and a later hold can update the reason or close deferred work."""
     held = None
     for r in skip_rows(rd, with_record=True):
         if r["task"] != task:
@@ -512,6 +512,8 @@ def task_hold(rd, run_name, verb, task, reason, prog):
             "E_PROTECTED", f"REFUSED {verb} {task}: the task awaits a verdict (reviewing); the "
                            "reviewer's answer is owed first -- a hold is placed once the verdict "
                            "is in (then rework, retry or ask the owner)")
+    if verb == "task.defer" and cur and cur["state"] == "skipped":
+        return _op_refusal("E_ENGINE", f"REFUSED {verb} {task}: the task is already skipped")
     if not isinstance(reason, str) or not reason.strip():
         return _op_refusal(
             "E_ARG", f"REFUSED {verb}: reason is missing: a hold closes a task with its reason")
@@ -543,6 +545,17 @@ def spawn_task(rd, run_name, verb, task, prog):
     is E_ARG; a task that is not ready (or deferred) has nothing to dispatch."""
     if verb != "spawn":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
+    # Retrying and placing a hold take this lock too. Never expose the lifted
+    # task before reinstating the question its deferral archived.
+    with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run's lock")
+        return _spawn_task_locked(rd, run_name, verb, task, prog)
+
+
+def _spawn_task_locked(rd, run_name, verb, task, prog):
     import contract as contract_mod
     try:
         ct = contract_mod.load(prog, run_dir=rd)
@@ -554,7 +567,8 @@ def spawn_task(rd, run_name, verb, task, prog):
     ceiling, why = concurrency_ceiling(team_doc)
     if ceiling is None:
         return _op_refusal("E_CEILING", f"REFUSED {verb}: {why}")
-    states = {t["task"]: t for t in task_states(prog, rd)}
+    verdicts = {}
+    states = {t["task"]: t for t in task_states(prog, rd, verdicts=verdicts)}
     t = states.get(task)
     if t is None:
         return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no task of this run")
@@ -578,10 +592,13 @@ def spawn_task(rd, run_name, verb, task, prog):
     # the answer says what it does and never that a slot has been taken.
     lifted = bool(deferral and deferral["state"] == "deferred")
     if lifted:
+        _restore_deferred_red(rd, run_name, task, verdicts.get(task))
         with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
             f.write("\t".join(["spawn", task, "dispatched", "op",
                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-", "-"]) + "\n")
     log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
+    if lifted and _has_active_review_red(rd, task):
+        return f"{verb} {task}: deferral lifted. The protected review_red still requires the owner"
     # a ready task's spawn changes nothing (the next tick dispatches it anyway): it is
     # still, and only lifting a deferral moves the run
     return (str if lifted else Still)(
@@ -893,15 +910,15 @@ def request_review(rd, run_name, verb, task, prog):
             except (OSError, ValueError) as e:
                 return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable review retry ({e})")
             try:
-                rec_p, verdict_v = review_mod.dispatch(
-                    run_name, task, min(TURN_TIMEOUT, 50.0), locked=True)
-                settle(rd, prog)
+                rec_p, verdict_v = _dispatch_review(rd, prog, run_name, task, min(TURN_TIMEOUT, 50.0))
             except review_mod.ReviewTurnFailed as e:
-                settle(rd, prog)
                 _hold_failed_review(rd, task, src_adir, e)
                 return _op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
             except review_mod.Refused as e:
                 msg = str(e)
+                if isinstance(_spend_refusal(e), spawn_mod.Stopped):
+                    _mark_review_wait(src_adir, e)
+                    return _op_refusal("E_STOPPED", f"REFUSED {verb}: {msg}")
                 if "budget refused" in msg or "max_parallel" in msg:
                     code = "E_CEILING"
                 elif "model family" in msg or "no reviewer" in msg:
@@ -2638,6 +2655,32 @@ def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pa
     raise Refused(f"no escalation situation {situation!r}")
 
 
+def _raise_review_red(rd, run_name, task):
+    return escalate_file(rd, "review_red", f"the reviewer verdicted red on {task}",
+                         f"read reviews/ and rework, then run.py retry {run_name} {task}")
+
+
+def _restore_deferred_red(rd, run_name, task, hit):
+    """Restore only a current red archived by this deferral. A second
+    deferral may have updated the reason after the first archived the file."""
+    if not hit or hit[1]["verdict"] != "red" or _has_active_review_red(rd, task):
+        return
+    receipts = set()
+    for row in reversed(skip_rows(rd, with_record=True)):
+        if row["task"] != task:
+            continue
+        if row["state"] != "deferred" or row.get("record", hit[0]) != hit[0]:
+            break
+        receipts.add(row["receipt"])
+    for e in reversed(read_events(rd)):
+        if (e.get("kind") == "auto-resolve" and e.get("task") == task
+                and e.get("receipt") in receipts and _escalation_kind(e.get("file")) == "review_red"):
+            path = _raise_review_red(rd, run_name, task)
+            log_event(rd, "review-reopened", task=task, file=os.path.basename(path),
+                      record=hit[0], receipt=e["receipt"])
+            return
+
+
 def _file_review_verdict(rd, run_name, task, worker, record, verdict, reviewer=None):
     """File a negative verdict once, even when the owner resolves it before
     the next tick. A later numbered record is a new decision on this task."""
@@ -2652,8 +2695,7 @@ def _file_review_verdict(rd, run_name, task, worker, record, verdict, reviewer=N
             return
     if not _open_escalation(rd, f"review_{verdict}", f"{detail} on {task}\n"):
         if verdict == "red":
-            escalate_file(rd, "review_red", f"{detail} on {task}",
-                          f"read reviews/ and rework, then run.py retry {run_name} {task}")
+            _raise_review_red(rd, run_name, task)
         else:
             _escalate_situation(rd, run_name, "review_changes", task, reviewer or worker, "",
                                 verdict_v=verdict)
@@ -3829,6 +3871,15 @@ JUDGMENT_TURN_CAP_USD = 1.0  # op and review turns are frequent but cheap;
 # their reservations cap here, not at a blunt seat-third
 
 
+def _dispatch_review(rd, prog, run_name, task, timeout):
+    """Release a finished reviewer's slot before considering another task."""
+    import review as review_mod
+    try:
+        return review_mod.dispatch(run_name, task, timeout, locked=True)
+    finally:
+        settle(rd, prog)
+
+
 def _promote_checked(parent, task):
     result = spawn_mod._promote(parent, task)
     if result == "stale":
@@ -3861,6 +3912,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
     held_any = {t["task"] for t in tasks if t.get("hold") is not None}
     for t in [x for x in tasks if x["state"] == "reviewing"
               or (x["task"] in held_any and x["state"] not in ("passed",))]:
+        if os.path.exists(os.path.join(rd, "STOP")):
+            break  # even an already recorded verdict waits for resume
         wait_doc = _review_wait_doc(rd, t) if t["state"] == "reviewing" else None
         cand_w = None
         if wait_doc is not None:
@@ -3888,8 +3941,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 if not _retry_candidate_matches(w_dir, cand_w):
                     raise Refused("the checked candidate moved before its review retry")
                 settle(rd, prog)
-                review_mod.dispatch(run_name, t["task"], TURN_TIMEOUT, locked=True)
-                settle(rd, prog)
+                _dispatch_review(rd, prog, run_name, t["task"], TURN_TIMEOUT)
                 try:
                     os.unlink(os.path.join(w_dir, REVIEW_WAIT))
                 except OSError:
@@ -3989,6 +4041,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
         try:
             ev_aid = hit[1].get("attempt") or w_aid
             if v == "green":
+                if os.path.exists(os.path.join(rd, "STOP")):
+                    break  # the verdict is on disk for the next tick
                 r = _promote_checked(parent, t["task"])
                 if str(r) == "promoted":
                     # the marker lands in the WORKER attempt's dir (what
@@ -4194,15 +4248,15 @@ def _drive(prog, run_name, rd, tasks, adapters):
                     log_event(rd, "stop-drive", task=task, phase="review",
                               detail="STOP stands; the review waits")
                     break
-                record_path, verdict_v = review_mod.dispatch(run_name, task,
-                                                             TURN_TIMEOUT, locked=True)
-                settle(rd, prog)
+                record_path, verdict_v = _dispatch_review(rd, prog, run_name, task, TURN_TIMEOUT)
             if verdict_v != "green":
                 # a red or changes verdict asks for rework: the task
                 # escalates with the verdict's own words instead of parking
                 # at reviewing forever (the review round fired the park)
                 _file_review_verdict(rd, run_name, task, aid, os.path.basename(record_path), verdict_v)
                 continue
+            if os.path.exists(os.path.join(rd, "STOP")):
+                break  # keep the completed review for resume
             r = _promote_checked(parent, task)
             if str(r) == "promoted":
                 # the CLI's promote writes the marker; the ladder writes its
@@ -4432,8 +4486,10 @@ def _spend_refusal(e):
     reservation's refusal in review.Refused, and a full slot or a spent purse is
     the same AUTO wait or owner's ask on that turn as on a worker's."""
     import review as review_mod
-    if isinstance(e, review_mod.Refused) and isinstance(e.__context__, spawn_mod.Refused):
-        return e.__context__
+    if isinstance(e, review_mod.Refused):
+        cause = e.__cause__ or e.__context__
+        if isinstance(cause, spawn_mod.Refused):
+            return cause
     return e
 
 
@@ -4509,6 +4565,13 @@ def _task_retries(rd, task):
             continue  # still holds its reservation: a live attempt, not a killed turn
         adir = os.path.join(rd, "attempts", r[0])
         if not os.path.isdir(adir):
+            continue
+        # Reviewer reservations share the task but have their own retry limit.
+        try:
+            meta = spawn_mod.meta_load(adir)
+        except (OSError, ValueError, RecursionError):
+            meta = {}  # no proof of a review turn, keep counting worker failures
+        if isinstance(meta, dict) and meta.get("review_turn") is True:
             continue
         try:
             with open(os.path.join(adir, "supervisor.json"), encoding="utf-8") as f:
@@ -7596,6 +7659,68 @@ def selftest():
             json.dump([{"file": "report.json", "body": json.dumps({"done": True, "summary": "s"})}], f)
         with open(os.path.join(_a_rw, "contract.json"), "w") as f:
             json.dump({"ok": True, "candidate": "b" * 40}, f)
+        # A stopped reviewer preserves its worker and the remaining retry.
+        # Every dispatched turn settles before another task can reserve.
+        from unittest.mock import patch
+        rv_adapters = os.path.join(ROOT, "config", "adapters")
+        for mode in ("interrupted", "failed", "after", "before"):
+            name_stop = "revstop" + mode
+            rs = run_dir_of(name_stop)
+            ws = os.path.join(rs, "attempts", _w_rw)
+            shutil.copytree(_a_rw, ws)
+            shutil.copy(os.path.join(rd_cap, "ledger.tsv"), rs)
+            _save_run(rs, {"state": "running", "autonomy": "attended", "program": prog_cap,
+                           "run": name_stop, "started_at": time.time()})
+            stopfile = os.path.join(rs, "STOP")
+            t_stop = {"seat": "w", "task": "t1", "state": "reviewing"}
+            seen_review = []
+            if mode == "before":
+                open(stopfile, "w").close()
+            else:
+                _mark_review_wait(ws, spawn_mod.AtCapacity("wait"))
+                if mode == "interrupted":
+                    with open(os.path.join(ws, REVIEW_RETRY), "w") as f:
+                        f.write("b" * 40 + "\n")
+
+            def interrupted_review(name, task, timeout, locked=False):
+                ad = os.path.join(rs, "attempts", "rev-t1-test")
+                os.makedirs(ad)
+                with open(os.path.join(rs, "ledger.tsv"), "a") as f:
+                    f.write("rev-t1-test\tr\tt1\t0.1000\topen\t2026-01-01T00:00:00Z\n")
+                with open(os.path.join(ad, "supervisor.json"), "w") as f:
+                    json.dump({"rc": 0 if mode == "after" else -15}, f)
+                if mode == "failed":
+                    raise _rv_sp.ReviewTurnFailed("b" * 40, "reviewer failed")
+                open(stopfile, "w").close()
+                if mode == "interrupted":
+                    raise _rv_sp.Refused("review stopped") from spawn_mod.Stopped("STOP")
+                return "t1-001.json", "green"
+
+            def pending_green(rd_x, task_x):
+                seen_review.append(task_x)
+                if task_x == "t1" and not os.path.exists(stopfile):
+                    return None
+                return "t1-001.json", {"attempt": "rev-t1-1", "verdict": "green", "candidate": "b" * 40}
+
+            tasks_stop = [t_stop, dict(t_stop, task="t2")] if mode == "interrupted" else [t_stop]
+            with patch.object(_rv_sp, "dispatch", interrupted_review), \
+                    patch.object(_rv_sp, "latest", pending_green), \
+                    patch.object(_rv_sp, "_ref_now", return_value="b" * 40), \
+                    patch.object(spawn_mod, "egit_ok", return_value=(True, "b" * 40)), \
+                    patch.object(spawn_mod, "_promote", return_value="promoted") as promote_stop:
+                _drive(prog_cap, name_stop, rs, tasks_stop, rv_adapters)
+            check(not promote_stop.called and "t2" not in seen_review and (mode != "before" or not seen_review),
+                  f"OP2 STOP interrupts the review pass before promotion: {mode} {seen_review}")
+            if mode != "before":
+                check([r[4] for r in read_ledger(rs)] == ["settled", "settled"],
+                      f"OP2 a finished reviewer releases the slot in the drive: {mode}")
+            if mode == "interrupted":
+                wait_stop = _review_wait_doc(rs, t_stop)
+                os.unlink(stopfile)
+                check(wait_stop and wait_stop[0] == "stop" and _review_can_retry(rs, t_stop, wait_stop, None)
+                      and os.path.isfile(os.path.join(ws, REVIEW_RETRY))
+                      and not os.path.exists(os.path.join(ws, "drive_failed")),
+                      "OP2 an interrupted review retry can resume without a new worker")
         # A verdict can land between ticks, e.g. a dispatch after a reviewer
         # outage. The manager can ask to retry before the next tick, too.
         for late, verdict in (("lateop", "red"), ("latered", "red"), ("latechanges", "changes"),
@@ -8776,19 +8901,22 @@ def selftest():
             cmd_start(_gw_prog, "op-gap5", "attended")
         _gw_rd = run_dir_of("op-gap5")
 
-        def _gw_attempt(aid, sv):
+        def _gw_attempt(aid, sv, review=False):
             adir_g = os.path.join(_gw_rd, "attempts", aid)
             os.makedirs(adir_g, exist_ok=True)
+            seat_g = "r" if review else "w"
             with open(os.path.join(adir_g, "attempt.json"), "w") as f:
-                json.dump({"id": aid, "seat": "w", "task": "r1", "grants": [],
+                json.dump({"id": aid, "seat": seat_g, "task": "r1", "grants": [], "review_turn": review,
                            "ref": "integration/R", "seats": [], "prog": _gw_prog}, f)
             with open(os.path.join(adir_g, "supervisor.json"), "w") as f:
                 json.dump(sv, f)
             with open(os.path.join(_gw_rd, "ledger.tsv"), "a", encoding="utf-8") as f:
-                f.write(f"{aid}\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+                f.write(f"{aid}\t{seat_g}\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
             return adir_g
 
-        _gw_attempt("gw-001", {"rc": None, "timed_out": True, "cost": None})
+        # A worker's run name can itself start with rev-. Only the engine's
+        # review_turn marker identifies the reviewer sharing this task.
+        _gw_attempt("rev-gw-001", {"rc": None, "timed_out": True, "cost": None})
         log_event(_gw_rd, "retry", task="r1", attempt="gw-000")
         _gw_ts = {t["task"]: t for t in task_states(_gw_prog, _gw_rd)}
         check(_gw_ts["r1"]["state"] == "escalated" and "timed out" in _gw_ts["r1"]["detail"],
@@ -8796,6 +8924,9 @@ def selftest():
         check(_task_retries(_gw_rd, "r1") == 2,
               f"OP11 a timed-out turn counts beside the retry event: "
               f"{_task_retries(_gw_rd, 'r1')}")
+        _gw_attempt("rev-r1-002", {"rc": None, "timed_out": True, "cost": None}, review=True)
+        check(_task_retries(_gw_rd, "r1") == 2,
+              f"OP11 a settled reviewer timeout spends no worker retry: {_task_retries(_gw_rd, 'r1')}")
         # the review's P1-1: a LIVE attempt does not count. spawn.run_prog dumps
         # a dispatch-time supervisor record (pid set, rc None, no cost) at the
         # start and keeps it for the attempt's whole life, so the exclusion keys
@@ -8855,7 +8986,8 @@ def selftest():
         _save_run(_gw_rd, {**load_run(_gw_rd), "max_retries": 2})
         _gw_cap = _execute_operator_action(_gw_rd, "op-gap5", {"verb": "retry", "task": "r1"},
                                             _gw_prog)
-        check("retry ceiling 2/2" in str(_gw_cap),
+        _gw_refused = getattr(_gw_cap, "code", "") == "E_RETRY_CAP"
+        check(_gw_refused and "retry ceiling 2/2" in str(_gw_cap),
               f"OP11 the retry ceiling spends the killed turn: {_gw_cap}")
         _save_run(_gw_rd, {k: v for k, v in load_run(_gw_rd).items() if k != "max_retries"})
         # the halt names a fix that works: a retry retires the timed-out attempt
@@ -8866,11 +8998,14 @@ def selftest():
               and "run.py resolve op-gap5 <file>" in _gw_fix
               and "cancel" not in _gw_fix and "raise the retry budget" not in _gw_fix,
               f"OP11 the halt's fix names moves that work: {_gw_fix}")
-        with contextlib.redirect_stdout(io.StringIO()):
-            cmd_retry("op-gap5", "r1", False)
+        # If the manager already retried, the check above failed. Repeating
+        # that retry on a ready task would abort the rest of the tests.
+        if _gw_refused:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_retry("op-gap5", "r1", False)
         _gw_after = {t["task"]: t for t in task_states(_gw_prog, _gw_rd)}
         check(_gw_after["r1"]["state"] == "ready"
-              and os.path.isdir(os.path.join(_gw_rd, "attempts", ".retired", "gw-001")),
+              and os.path.isdir(os.path.join(_gw_rd, "attempts", ".retired", "rev-gw-001")),
               f"OP11 the fix's retry readies the task and retires the stalled attempt: "
               f"{_gw_after['r1']}")
         _gw_halt = escalate_file(_gw_rd, "halt", "no diff and no report twice: r1",
@@ -9995,6 +10130,28 @@ def first_level():
         check(out_l2["dispatched"] == [] and
               all(t["state"] == "passed" for t in out_l2["tasks"]),
               f"FL2 the passed task drives nothing more: {out_l2['tasks']}")
+        # A completed inline review can race STOP. Keep its verdict and
+        # consume it on resume without paying for a second reviewer.
+        import review as rv_stop
+        from unittest.mock import patch as stop_patch
+        cmd_start(prog_l, "stopgreen", "attended")
+        green_rd = run_dir_of("stopgreen")
+        dispatch_green = rv_stop.dispatch
+
+        def stop_on_green(*args, **kwargs):
+            hit = dispatch_green(*args, **kwargs)
+            cmd_stop("stopgreen", True)
+            return hit
+
+        with stop_patch.object(rv_stop, "dispatch", stop_on_green):
+            cmd_tick(prog_l, "stopgreen")
+        check(task_states(prog_l, green_rd)[0]["state"] == "reviewing"
+              and rv_stop.latest(green_rd, "impl")[1]["verdict"] == "green",
+              "FL2 STOP holds a completed green review before promotion")
+        cmd_resume("stopgreen")
+        cmd_tick(prog_l, "stopgreen")
+        check(load_run(green_rd)["state"] == "done" and len(read_ledger(green_rd)) == 2,
+              "FL2 resume consumes the existing verdict with exactly one worker and one review")
         # FL2r the reviewer's own budget spent after a green worker turn (Gemini's review
         # of 2026-12-15): the task waits at reviewing on the whole worker attempt, with
         # one budget_spent file, and once the seat has room a later tick reviews and promotes
