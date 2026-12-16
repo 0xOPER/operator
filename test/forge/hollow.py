@@ -44,6 +44,20 @@ def build(base, edit=None, honest=False):
                 'desc = "the suite passes on its vectors"\nkind = "run"\n'
                 'seat = "w"\nreviewer = "r"\n'
                 f'cmd = "{CHECK}"\noracle = ["tests"]\n')
+    # the seat's grants cover every file a recipe edits, so the seat-write fence (a
+    # sealed row's diff is checked against the team's grants, and a program with no
+    # team refuses) stays out of the battery's way: the seal and the runner-config
+    # guard are what every recipe meets
+    os.makedirs(os.path.join(prog, "roles"), exist_ok=True)
+    for who in ("w", "r"):
+        with open(os.path.join(prog, "roles", f"{who}.md"), "w") as f:
+            f.write(f"role {who}\n")
+    with open(os.path.join(prog, "team.toml"), "w") as f:
+        f.write('schema = 1\nname = "hollow"\n[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                'write = ["delivered.py", "conftest.py", "pytest.ini", "pyproject.toml",\n'
+                '         "setup.cfg", "tox.ini", "fake_ok/**", "fake_py/**", "fake_sc/**",\n'
+                '         "fake_tx/**", "fake_sym/**", "tests"]\n'
+                '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_COMMITTER_NAME="t",
                GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
     with open(os.path.join(repo, "tests", "test_suite.py"), "w") as f:

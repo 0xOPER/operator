@@ -49,9 +49,98 @@ usd = 2.0
 Shipped templates default to `adapter = "stub"` and omit `[seat.op]`. Starting a run with `--autonomy unattended` refuses unless `[seat.op]` is defined with an `adapter` (in `bin/run.py`, `cmd_operate` refuses with `no op seat on this team`).
 
 - **Empty repo grants:** `[seat.op]` carries no `write` grants; its attempts are never sealed, imported, or promoted into the repository.
-- **Adapter requirement:** `[seat.op]` delivers its directive JSON via `/w/repo/report-out.json`, so choose an adapter whose manifest defines `report_mount` (`claude-code`, `opencode`, or `zcode`; `codex` and `stub` do not mount it).
-- **Bounded effect:** The engine consumes only `report.json` from an operator turn and accepts at most 8 whitelisted directives per turn from 6 verbs: `retry`, `reply`, `resolve`, `cancel`, `stop`, and `net.allow` (`{"seat": "<seat>", "host": "<host>"}`: one host on 443 for a seat that already holds a network grant, inside the charter's `declared_max` and `declared_ttl`, never a denied host; `docs/charter.md`).
+- **Adapter requirement:** `[seat.op]` delivers its directive JSON via `/w/repo/report-out.json`, so choose an adapter whose manifest defines `report_mount` (`claude-code`, `opencode`, or `zcode`; `codex` and `stub` do not mount it). An adapter without it can still act, through the manager's door below: a turn that ran a verb through the door is not failed for leaving no report.
+- **Bounded effect:** The engine consumes only `report.json` from an operator turn and accepts at most 8 whitelisted directives per turn from 6 verbs: `retry`, `reply`, `resolve`, `cancel`, `stop`, and `net.allow` (`{"seat": "<seat>", "host": "<host>"}`: one host on 443 for a seat that already holds a network grant, inside the charter's `declared_max` and `declared_ttl`, never a denied host; `docs/charter.md`). The same six verbs go through the manager's door, below, by the same functions: one request at a time, each answered in JSON and logged.
 - **Evidence in the brief:** the brief lists the hosts the charter's proxy refused in the run's attempts, per seat with a count, fenced as untrusted, so `net.allow` answers on evidence. Host guards block `resolve` (and autonomous `retry` on `review_red`) for protected escalations (`halt`, `stop`, `security`, `ruling`, `gate_refused`, `retry_cap`, `review_red`) and enforce `MAX_TASK_RETRIES = 3`.
+
+### The manager's door (`operator ctl`)
+
+The seat that holds the operator role (today `[seat.op]` with an adapter) gets
+one more thing in its jail: the engine's door (`bin/ctl.py`;
+`docs/charter.md` section 6). Its turn's jail carries a socket,
+`/op-ctld.sock` (`OPERATOR_CTL_SOCKET`), served by the engine from outside it,
+and `operator` first on the PATH, so nothing in the CLI tree an operator names
+(`OPERATOR_CLI_DIR`) shadows it. No other seat's jail has either: a worker
+cannot reach the operator's socket, by its jail path or by its own.
+
+```sh
+operator ctl retry task=build
+operator ctl reply task=build note="the tests want a fixture; see src/t/"
+operator ctl net.allow seat=w host=docs.example.net
+operator ctl why E_RETRY_CAP     # any refusal's rule, bound and fix
+operator ctl help                # the verbs and what each takes
+```
+
+Every call prints one JSON object and nothing else. Exit 0: the verb ran. Exit
+1: the door refused; the JSON names the code and the fix. Exit 2: no door in
+this jail, a malformed ask (`E_USAGE`), no rendered table (`E_TABLE`), or the
+door could not answer or record (the JSON says whether the verb ran). `help`
+and `why` read the table the engine renders into the jail and send nothing.
+A value that holds spaces or newlines is one word to the shell:
+`note="$(cat note.md)"`; `--json FILE` (or `-` for stdin) carries the arguments
+as one JSON object beside, or instead of, `key=value`.
+
+A request carries the verb and its arguments; nothing else in it is trusted.
+The run, the seat and the attempt are the door's own, read from the attempt it
+serves. One request runs at a time per seat and the others wait in a bounded
+queue (8). A request is at most 512 KiB and one JSON object nested at most 64
+deep. A verb runs only when the call log can take its row: each request,
+refused or not, is then one hash-chained row with the label `ctl` (keys `run`,
+`seat`, `attempt`, `verb`, `args` -- the arguments' SHA-256, never the
+arguments --, `result`, `code`; the row's stdout hash is the answer's) and one
+`ctl` event in the run.
+
+The report directive (above) still works in a turn that holds the door: both
+transports call the same functions. A turn that ran a verb through the door may
+leave the report empty or write none. `stop` through the door ends the turn
+that asked: its row is written engine-side, its answer may not reach the
+jail, and the door closes with it, so nothing more is served in that turn.
+
+| Verb | Takes | Bound | Never |
+|---|---|---|---|
+| `retry task=<id>` | `task` | the per-task retry ceiling (3; run.json's `max_retries` replaces it), and never over an active review_red | retry past a red review or the ceiling: a protected escalation stays |
+| `reply task=<id> [note=<text>]` | `task`, `note` (optional) | a note of 2000 characters, riding the task's next attempt as mail tagged advisory | instruct as an authority: the note is tagged advisory and alters no grant, contract or ruling |
+| `resolve file=<file>` | `file` | a live escalation of a resolvable kind, by its bare file name | resolve a protected escalation: halt, stop, security, ruling, gate_refused, retry_cap, review_red |
+| `cancel attempt=<id>` | `attempt` | one open reservation whose worker is provably dead | release a live worker's slot |
+| `stop [reason=<text>]` | `reason` (optional) | the whole run: every live jail dies and the STOP sentinel holds | resume: STOP is one-way for every model (the owner resumes) |
+| `net.allow seat=<id> host=<host>` | `seat`, `host` | the declared rule: one host on 443, for a seat that holds a network grant, inside declared_max for declared_ttl | touch the deny classes, or open a grant a seat does not hold |
+
+A refusal names its fix, and one code names one rule; `operator ctl why <code>`
+prints the rule, the bound and the fix:
+
+| Code | Rule | Bound | Fix |
+|---|---|---|---|
+| `E_SHAPE` | a request is one JSON object | UTF-8 JSON, one object, nested at most 64 deep | `operator ctl <verb> key=value ...` (`operator ctl help` lists the verbs and what each takes) |
+| `E_SIZE` | a request is bounded | 512 KiB (524288 bytes) | shorten the arguments: what a verb's own bound cannot carry belongs in a file the task reads |
+| `E_VERB` | only a verb of the table goes through the door | the table: `operator ctl help`, or `ctl.py verbs` | `operator ctl help` lists the verbs; the six reserved questions are the owner's and no verb reaches them |
+| `E_ARG` | every argument is one the verb takes, in its shape | the verb's own shape: `operator ctl help <verb>` | pass only the verb's arguments |
+| `E_PROTECTED` | a protected escalation is the owner's | halt, stop, security, ruling, gate_refused, retry_cap, review_red | resolve nothing and wait for the owner (`run.py resume <run>` after the owner's resolve); reply to the task naming what must happen |
+| `E_KIND` | an escalation of a kind the engine does not know fails closed | episode, needs_input, conflict, contract_red resolve; anything else does not | leave the file: a person reads it and names its kind |
+| `E_NO_ESCALATION` | resolve names a live escalation file | a bare `.md` name under `<run>/escalations/`, a regular file, no link | `operator ctl resolve file=<name>`; list them: `run.py status <run>` |
+| `E_UNREADABLE` | the escalation file must read | its first 2048 bytes | inspect the file under `<run>/escalations/` by hand |
+| `E_RETRY_CAP` | retries of one task are capped | 3 per task (`MAX_TASK_RETRIES`; run.json's `max_retries` replaces it) | reply to the task: the guidance rides its next dispatch. The owner reviews `attempts/.retired/` for the task, or raises the ceiling |
+| `E_REACH` | net.allow is the declared rule's verb | one host on 443, for a seat that holds a network grant, inside `declared_max` for `declared_ttl`, never a denied host | the engine's words in `result` name this refusal's fix; a host beyond the rule is the owner's (the charter's `[reach]`), so reply to the task |
+| `E_ENGINE` | the verb's own function refused | the verb's law (the operator seat, above) | the engine's own words are in `result` and `detail`: they say what to do |
+| `E_UNLOGGED` | a verb runs only when the call log can take its row | one row per request, through `bin/call-log.sh` | make the call log writable and unlocked (`CALL_LOG_FILE`, its directory), then ask again |
+| `E_CLOSED` | the door is open only for the seat's turn | the turn | ask again in the seat's next turn: the door opens with it |
+| `E_NOSOCKET` | only the seat that holds the operator role has a door | `[seat.op]` with an adapter in `team.toml` | the owner adds the seat (the operator seat, above) |
+| `E_VOID` | the door did not answer, or could not record its answer | one answer per request | ask again; if it stays silent, the run's events and the call log say why |
+| `E_USAGE` | the client sends one verb and the arguments it takes | `operator ctl <verb> [key=value ...] [--json FILE]`; `operator ctl why <code>`; `operator ctl help [<verb>]` | `operator ctl help` lists the verbs and what each takes |
+| `E_TABLE` | `help` and `why` read the table the engine renders into the jail | `/engine/ctl-table.json`, written when the door opens | ask inside the operator's turn; if the table stays missing, say so in the report |
+
+A key no verb takes is `E_ARG`, and the refusal says which never it touched:
+`run` and `attempt` are the door's own; `reviewer`, `verdict`, `label`,
+`write`, `network`, `env`, `cmd`, `test_paths`, `ceiling`, `max_retries`,
+`usd` and `deny` are the owner's or the engine's.
+
+The other verbs of the charter's table (`plan.set`, `task.add`, `task.skip`,
+`task.defer`, `spawn`, `reassign`, `rebudget`, `env.run`, `review.request`,
+`evidence.attach`, `escalate.owner`) are not through the door yet: each is
+`E_VERB`. A verb that lands is one entry in `VERBS` (`bin/ctl.py`): its
+argument shape, its bound, its never and the function it calls. The door
+validates, bounds and logs it from the entry; the jail's brief and `help`
+render from it; and the plan's abuse table has an arm per row that demands the
+verb's never the day it lands (`ABUSE`, `bin/ctl.py --selftest`).
 
 Every seat key: `role`, `adapter`, `human`, `write`, `read`, `see`, `network`,
 `shell`, `mcp`, `memory`, `skills`, `budget`, `model`, `repo_context`, `gpu`,
@@ -214,7 +303,12 @@ and closes with it: a run in flight is killed.
 
 When signing an arm ruling (`bin/operator.sh ruling sign <dir> --kind arm`),
 you can also bind it to a single run (`--run <name>`) and/or an expiry time
-(`--not-after <UTC ISO-8601>`).
+(`--not-after <UTC ISO-8601>`). Both are law wherever the ruling verifies, not
+only at the run's start: a ruling past its not-after refuses at the digest and
+at both gates (`passed its not-after <date>; re-sign it`), and a ruling signed
+for another run is refused there and dropped from the digest's human rows,
+named (`ruling not verified: <file>: the ruling binds run 'r1', not 'r2'`). A
+row ruling takes the same two limits.
 
 Rows with the same seat, stage and deps form ONE task: one attempt, one
 delivery, one review.
@@ -278,7 +372,11 @@ diff_base = "step"                  # git rows only: "step" (commit^1, default) 
 
 *(Note: `driver = "external"` routes a `run` row through an external verdict
 gate and cannot be combined with `cmd` on the same row; `bin/contract.py`
-refuses both together.)*
+refuses both together. A verdict closes such a row, so it takes no `oracle`,
+`oracle_from` or `evidence` either: validate refuses each, the fix named. It is
+never sealed and never author-reachable, and its green is the verdict's own
+class: `human` when a person's signed verdict verifies, `reviewed-only`
+otherwise.)*
 
 ### The evidence label
 
@@ -299,34 +397,56 @@ The default derives from the shape, and an explicit label that lies refuses:
   `control` twin (itself anchored by `oracle` or `expect_base_fail`) or
   `expect_base_fail = true` (optionally with `test_paths = ["tests"]` to
   transplant newly authored candidate tests onto `CONTRACT_PIN` and verify
-  they fail on the unpatched base) is how such a row anchors. A row with
+  they fail on the unpatched base) is how such a row anchors. `test_paths`
+  names tests: a test file (`test_*.py`, `*_test.py`, `conftest.py`, and the
+  test files of the languages `derive` knows), or a directory under a test
+  directory (`test`, `tests`, `__tests__`, `spec`, `specs`, `e2e`). Validate
+  refuses anything else: a path named there is kept whole on the hollow twin
+  and never mutated, so it cannot be the work under check. A row with
   neither is not a finding: `bin/operator.sh contract lint` names it, and it
-  carries `reviewed-only` unless its hollow twin stays red.
+  carries `reviewed-only` unless its hollow twins stay red. An `oracle` names
+  paths of the pinned tree that the row's check reads, and nothing else: a
+  check the program holds (`$PROG/checks/...`) reading the author's own work
+  has none and is `author-reachable`. The plan template's rows are that shape,
+  which is why the template runs on any repository (the M3 review's F9).
 - **human** -- a person signs. `ruling.py sign --kind row --row <id>`.
 - **reviewed-only** -- no row writes this one; the engine sets it on a result.
-  Every green `run` row runs once more against a hollow twin of the candidate:
-  the same export with every body the seal does not pin emptied (the oracle, the
-  runner configs and the row's own `test_paths` stay). A row that stays green
-  cannot fail on wrong work, so its result carries `reviewed-only` (`twin=hollow-green`
-  in the call log), its receipts say so, the reviewer's pack says so beside the
-  row, and every task that rests on the row is only as strong as it. A `git` row
-  that only `require`s paths is its own hollow twin. The label changes no exit
-  code and blocks no promotion; `evidence = "reviewed-only"` in a row refuses.
+  Every green `run` row runs once more against two hollow twins of the
+  candidate: the same export with every body the seal does not pin emptied, and
+  again with every body replaced by one line of text (the oracle, the runner
+  configs and the row's own `test_paths` stay, on every row). A row that stays
+  green on either
+  cannot fail on wrong work, so its result carries `reviewed-only`
+  (`twin=hollow-green` or `line=line-green` in the call log), its receipts say
+  so, the reviewer's pack says so beside the row, and every task that rests on
+  the row is only as strong as it. A linter or a type check among the derived
+  rows (`lint.ruff`, `lint.flake8`, `type.mypy`, `type.tsc`, `lint.cargo`,
+  `vet.go`) runs the one-line twin alone: nothing is wrong with an empty file,
+  and its empty twin said nothing. A `git` row is its own hollow twin,
+  `forbid` or not: its check reads the diff's paths, the same whatever the
+  bodies hold (the M3 review's N5). The label changes no exit code and blocks no promotion;
+  `evidence = "reviewed-only"` in a row refuses.
 
 ### The twin law (`control`) and differential falsifiability (`expect_base_fail`)
 
 A `control` row runs the CHECKER'S own inputs through the same check. A control
 that can't fail proves nothing, so a row whose control is red or hollow fails
-its own row -- the twin must be alive, not present. Alternatively, setting
+its own row -- the twin must be alive, not present. The engine measures a
+control as the row it is: its base probe when it claims `expect_base_fail`,
+then its check with both hollow twins, filed in the call log under the
+control's own id with the verdicts it earned; a result already measured is
+used again and never re-run bare, and the promote gate (`gate_task_green`)
+counts a measured result only, a control's as a row's. Alternatively, setting
 `expect_base_fail = true` on a `run` row enforces a two-point differential
 gate: the engine runs `cmd` on `CONTRACT_PIN` first and refuses as vacuous if
 it exits 0 on the unmodified base commit before requiring exit 0 on the
 candidate.
 
 `expect_base_fail` is a claim about *why* the check fails on the base, and the
-engine measures it: a green row also runs against its hollow twin, and a row
-that stays green there fails on the base only because a path is new. Such a
-row refuses with the verdict filed beside it (`twin=hollow-green`, rc 1),
+engine measures it: a green row also runs against each hollow twin, and a row
+that stays green there fails on the base only because a path is new, or a file
+has no body. Such a row refuses with the verdicts filed beside it
+(`twin=hollow-green`, or `twin=hollow-red` with `line=line-green`; rc 1),
 naming the two honest ways out: anchor the row with a `control` twin, or drop
 `expect_base_fail` and let the row carry the `reviewed-only` label. Validate
 refuses the one shape that is existence-class by construction, a bare `test`
@@ -340,23 +460,47 @@ line of a new file passes it and is weakness for the review to read.
 
 A row with `test_paths` may set `min_mutation_kill = 0.5`: the engine makes the
 mutants of the candidate's changed Python source with `scripts/ast-mutants.py`'s
-generator (outside the oracle, the row's `test_paths` and test files), runs the
+generator (outside the oracle, the row's `test_paths` and test files; for a row
+with `deps` the change is the step's own, from the step's parent to the
+candidate, as it is for a sealed row; for a row without, from the pin), runs the
 row's own check once per mutant through the same jail, and the row is red when
 the tests kill less than that share. The red names the floor, the share and the
 surviving mutants' ids. A program's `charter.toml` may set
 `[evidence].min_mutation_kill` as the default for every row with `test_paths`; a
 row may raise its floor and never lower the charter's, and the floor never runs
-in a program without a charter. A row with no changed Python source to mutate
-meets it vacuously and its result says `mutants=0`.
+in a program without a charter. The charter's floor reaches a row through its
+tests: under a charter floor an `expect_base_fail` row that names no
+`test_paths` is refused at load (`name the row's tests`). With `test_paths`
+transplanted onto the base, only a base run that means the tests ran and failed
+is a base-fail: rc 4 and 2 (a usage error: the path the cmd names is not there,
+no such script) refuse as 5, 126 and 127 do. The mutants are the generator's comparisons and
+guards and, for the floor, its wide classes: arithmetic swaps (`+`/`-`, `*`/`/`,
+also augmented), numeric constants, a loop that iterates nothing and a return of
+`None`. Left out on purpose: string constants, `%`, `//`, `**`, lookups,
+statement deletion, and a guard on `TYPE_CHECKING`, which is false at runtime
+and whose mutant would be the same code. No mutant is not a met floor: a row whose changed source
+yields none is red when its floor is above zero, and the red says so
+(`unmeasured`); a floor of zero asks nothing and its result says `mutants=0`.
+The limit: a test that only hashes the source kills every mutant and meets the
+floor; the floor cannot tell a kill that checked behaviour from one that
+checked the file's bytes.
 
 Two caps keep the cost bounded: at most 40 mutants run for one row, and their
 runs share a 600-second wall. The sample is sized from the candidate's own
-measured run time (the wall over twice that time, rounded up to a coarse rung)
-and taken evenly by position, so the same diff gives the same sample every
-time; the result row says `sampled=` when it sampled. A mutant left running to
-its own deadline (four times the candidate's run, at least 10 seconds) counts as
-killed and is reported as killed by timeout. A floor the wall cannot measure is
-red and says so: an unmeasured floor never reads as met.
+measured run time, taken before any hollow twin runs: the wall over one
+mutant's deadline, which is four times the candidate's rung, at least 10
+seconds and at most the row's timeout, the same number the run gives each
+mutant, so a sample in which every mutant hangs to its deadline fits the
+wall. The sample is taken evenly by position, so the same diff gives the same
+sample every time; the row's line says `sampled=` when it sampled. A sample
+under five is red, `the wall cannot measure this floor`: make the suite
+faster or split the change. A mutant starts only with room to be stopped
+inside the wall, its deadline cut to that room, and the wall is read again
+after the last mutant. A mutant is killed by a test that fails on it, never
+by the clock: a mutant whose run timed out, or found no runner (rc 124, 125,
+126, 127), kills nothing and is no survivor either; it is reported
+(`timeouts=`, `not_run=`) and stays in the total. A floor the wall cannot
+measure is red and says so: an unmeasured floor never reads as met.
 
 ### Kinds
 
@@ -370,7 +514,7 @@ red and says so: an unmeasured floor never reads as met.
   refuses exact trivial commands (`true`, `:`, `pass`...) as well as `|| true`
   / `true ||` shell short-circuits, and names every `run` row that carries
   none of `oracle`, `control` or `expect_base_fail`: such a row is
-  `reviewed-only` unless its hollow twin stays red.
+  `reviewed-only` unless its hollow twins stay red.
 - **ruling** -- a signed ruling of the named kind IS the row's green.
 - **tsv** -- the ENGINE generates the check: `file` must exist, parse, hold
   `columns` columns and at least `rows_min` rows (an EMPTY tsv is never
@@ -429,7 +573,8 @@ long: at the pin its hollow twin stays green too, so the label below makes it
 
 `derive pin <program-dir> <run-parent> --at <commit>` runs every derived row
 twice at the commit, through the check jail: on the tree, which says which
-rows are red there (the known-red baseline: done then means no new red), and
+rows are red there (the known-red baseline: a known red is still a red; see
+below), and
 on a hollow twin of it, the same paths with every file outside the row's
 oracle emptied. A row that stays green on the hollow twin cannot fail on
 wrong work by itself, and the pin prints `STAYS GREEN on a hollow twin` beside
@@ -443,13 +588,17 @@ in `run.json`), and from there a derived row whose twin stayed green is
 `reviewed-only` at most, before it ever runs: by its shape, by its result, in
 the task's mix and as the weakest link (`bin/contract.py`, `pin_twin`; rows
 `CT-pin-twin-label`, `CT-pin-twin-verdict`). A twin that did not run, or a
-record that disagrees with itself, is unknown and never clean: the row keeps
-its own label and is not promoted on it, and the line that shows the evidence
-says so: `1 sealed; the hollow twin did not run for make.lint (unknown, never
-clean)` on a task's line in `next` and in the digest, and one line naming the
-rows from `advance` and `done` (`contract.py done <program-dir> --run <name>`
-reads the run's record; without a run named, a row keeps the twin law of its
-own result alone). A twin that went red proves nothing either way. No row
+record that disagrees with itself, is unknown, and unknown is the weakest
+label: the row is `reviewed-only`, and the line that shows the evidence says
+why: `2 reviewed-only; the hollow twin did not run for make.lint (unknown,
+never clean)` on a task's line in `next` and in the digest, and one line
+naming the rows from `advance` and `done` (`contract.py done <program-dir>
+--run <name>` reads the run's record, an empty one when the run holds none;
+without a run named, a row keeps the twin law of its own result alone). A
+task whose machine rows are all unknown cannot close, and `contract.py done`
+and `contract.py advance` refuse a program whose machine rows are all
+unknown, naming the rows, where they used to print them and exit 0. A twin
+that went red proves nothing either way. No row
 writes the verdict for itself: `hollow_green`, `hollow_rc` or `pin_twin` in a
 row refuses at validate, naming the law and the fix (row `CT-pin-twin-forged`).
 
@@ -460,8 +609,10 @@ A derived row is a starting point. One that needs what the jail does not have
 `derive`: each runs at the base commit through the check jail, nothing is filed
 as a check, and `run.json` holds the result (`known_red`). `run.py report`
 names the rows already red at the base. A program with no such row pays
-nothing. The gate does not yet read the baseline: a row red at the base and
-still red at the candidate blocks its task like any red row.
+nothing. The gate decides on each row's result and never reads the baseline:
+any red keeps the goal open, a known red among them, and the digest names it.
+The two honest ways out are to fix it, or for the owner to take the row out of
+the contract.
 
 ### The evidence mix
 

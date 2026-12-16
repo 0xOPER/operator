@@ -27,6 +27,7 @@ env: OPERATOR_SIGNERS, OPERATOR_HOME, CONTRACT_REPO, CONTRACT_TIP, CONTRACT_PIN
 exit: 0 closed or verified, 1 refused, 2 usage or VOID
 """
 import base64
+import calendar
 import hashlib
 import json
 import os
@@ -312,7 +313,11 @@ def signers_history():
     return out
 
 
-def verify_one(prog, name, doc):
+def verify_one(prog, name, doc, run_name=None):
+    """Verify one ruling: the program's closure and the signature, and then the ruling's
+    own limits, which are law wherever a ruling verifies, not only where spawn asks at a
+    run's start (the M3 review's N10): its `not_after`, by the comparison spawn makes, and
+    the run it was signed for, wherever the verifier knows the run (`run_name`)."""
     sf = signers_file()
     if not os.path.isfile(sf):
         raise Void(f"no signers file at {sf}")
@@ -336,6 +341,16 @@ def verify_one(prog, name, doc):
             or serialise(env.get("closure")) != doc["closure_bytes"].encode()
             or env.get("closure_sha") != hashlib.sha256(doc["closure_bytes"].encode()).hexdigest()):
         raise Refused(f"{name}: ruling envelope metadata does not match its signed bytes")
+    if doc.get("not_after"):
+        try:
+            ends = calendar.timegm(time.strptime(doc["not_after"], "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            raise Refused(f"{name}: the ruling's not_after {doc['not_after']!r} doesn't parse; re-sign it")
+        if time.time() > ends:
+            raise Refused(f"{name}: the ruling passed its not-after {doc['not_after']}; re-sign it")
+    if run_name is not None and doc.get("run") and doc["run"] != run_name:
+        raise Refused(f"{name}: the ruling binds run {doc['run']!r}, not {run_name!r}; "
+                      "a new ruling arms this run")
     with tempfile.TemporaryDirectory(prefix="ruling.") as t:
         s = os.path.join(t, "envelope.sig")
         try:
@@ -607,6 +622,53 @@ def selftest():
     with open(rm_path, "w") as f:
         json.dump(orig_m, f, indent=1, sort_keys=True)
     check(verb("verify", prog, rm_path, env=env).returncode == 0, "C2 intact envelope verifies")
+    # N10 (the M3 review's) a ruling's own limits are law wherever it verifies, not only
+    # where spawn asks at a run's start: its not-after (a scripted clock; nothing waits on
+    # one) and the run it was signed for. The ruling above is bound to run r1 and stands
+    # until 2099-01-01
+    _had = {k_: os.environ.get(k_) for k_ in env}
+    os.environ.update(env)
+    _doc_m, _now = json.load(open(rm_path)), time.time
+    _name_m = os.path.basename(rm_path)
+
+    def _verified(*args, **kw):
+        try:
+            verify_one(prog, *args, **kw)
+            return None
+        except Refused as ex:
+            return str(ex)
+    try:
+        _late = calendar.timegm(time.strptime("2100-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))
+        time.time = lambda: _late
+        _why_late = _verified(_name_m, _doc_m)
+    finally:
+        time.time = _now
+    check(_why_late is not None and "passed its not-after 2099-01-01T00:00:00Z" in _why_late
+          and "re-sign" in _why_late,
+          f"N10 an arm ruling past its not-after refuses, naming the date and the fix: {_why_late}")
+    _why_run = _verified(_name_m, _doc_m, run_name="r2")
+    check(_verified(_name_m, _doc_m) is None and _verified(_name_m, _doc_m, run_name="r1") is None
+          and _why_run is not None and "binds run 'r1', not 'r2'" in _why_run,
+          f"N10 a ruling verifies before its not-after and under the run it was signed for, "
+          f"and refuses under another run's name: {_why_run}")
+    rs_row = verb("sign", prog, "--kind", "row", "--row", "a", "--key", k1,
+                  "--not-after", "2099-12-31T00:00:00Z", env=env)
+    check(rs_row.returncode == 0, f"N10 a row ruling with a not-after signs: {rs_row.stderr}")
+    _doc_r, _name_r = json.load(open(rs_row.stdout.strip())), os.path.basename(rs_row.stdout.strip())
+    try:
+        time.time = lambda: _late
+        _why_row = _verified(_name_r, _doc_r)
+    finally:
+        time.time = _now
+    check(_verified(_name_r, _doc_r) is None
+          and _why_row is not None and "passed its not-after 2099-12-31T00:00:00Z" in _why_row,
+          f"N10 a row ruling verifies before its not-after and refuses after it: {_why_row}")
+    os.unlink(rs_row.stdout.strip())      # the later arms list this program's rulings
+    for k_, v_ in _had.items():
+        if v_ is None:
+            os.environ.pop(k_, None)
+        else:
+            os.environ[k_] = v_
     # C3 tree_sha length-prefixes entries so ["ab","c"] vs ["a","bc"] never collide
     t_a, t_b = os.path.join(base, "ta"), os.path.join(base, "tb")
     os.makedirs(t_a)

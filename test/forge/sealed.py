@@ -36,6 +36,21 @@ def _git_env():
                 GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_EMAIL="t@x")
 
 
+def _team(prog):
+    """The program's team: the seat's grants cover the deliverable the tip edits,
+    so the seat-write fence (a sealed row's diff is checked against the team's
+    grants, and a program with no team refuses) stays out of the battery's way --
+    the seal is what each probe meets."""
+    os.makedirs(os.path.join(prog, "roles"), exist_ok=True)
+    for who in ("w", "r"):
+        with open(os.path.join(prog, "roles", f"{who}.md"), "w") as f:
+            f.write(f"role {who}\n")
+    with open(os.path.join(prog, "team.toml"), "w") as f:
+        f.write('schema = 1\nname = "sealed"\n[seat.w]\nrole = "roles/w.md"\nadapter = "stub"\n'
+                'write = ["delivered.py", "src/**"]\n'
+                '[seat.r]\nrole = "roles/r.md"\nadapter = "stub"\n')
+
+
 def build(base, check_body, tip_edit=None, honest=False):
     """A work repo: base holds the oracle + a good deliverable (the pin);
     the tip breaks the deliverable. check_body writes tests/run.py at BASE
@@ -50,6 +65,7 @@ def build(base, check_body, tip_edit=None, honest=False):
                 'seat = "w"\nreviewer = "r"\n'
                 f'cmd = "{CHECK_PY}"\noracle = ["tests"]\n'
                 'evidence = "sealed"\n')
+    _team(prog)
     env = _git_env()
     os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
     with open(os.path.join(repo, "tests", "run.py"), "w") as f:
@@ -182,6 +198,7 @@ def p_void_missing(base):
                 'desc = "d"\nkind = "run"\nseat = "w"\nreviewer = "r"\n'
                 f'cmd = "{CHECK_PY}"\noracle = ["tests", "ghost-vectors"]\n'
                 'evidence = "sealed"\n')
+    _team(prog)
     with open(os.path.join(repo, "tests", "run.py"), "w") as f:
         f.write("import sys; sys.exit(0)\n")
     env = _git_env()

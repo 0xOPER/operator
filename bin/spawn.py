@@ -280,7 +280,7 @@ def verify(prog, seat, run_name):
     import environment as env_mod
     try:
         with env_mod.ruled_base(newest[1], run_name=run_name):
-            ruling_mod.verify_one(prog, newest[0], newest[1])
+            ruling_mod.verify_one(prog, newest[0], newest[1], run_name=run_name)
     except ruling_mod.Void as e:
         raise Void(str(e))
     except ruling_mod.Refused as e:
@@ -616,6 +616,7 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
     # (a .github with a hundred files) meant widening DELIVERY. `see` names
     # paths for the checkout only; the tree check still gates on the grants.
     see, gpu, ro, env, network, shell, read = [], False, [], [], [], [], []
+    ctl = False   # the manager's door (bin/ctl.py): captured like every other grant
     if prog:
         try:
             _, seats_doc, _ = load_team(prog)
@@ -629,6 +630,8 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
         network = list(seat_doc.get("network") or [])
         shell = list(seat_doc.get("shell") or [])
         read = list(seat_doc.get("read") or [])
+        import ctl as ctl_mod
+        ctl = ctl_mod.holds_role(seat, seat_doc)
     visible = grants + see
     stage_info = os.path.join(stage_repo, ".git", "info")
     os.makedirs(stage_info, exist_ok=True)
@@ -655,6 +658,7 @@ def build_attempt(rd, seat, grants, ref, aid, task, prog, seats):
             "start": start_sha, "task": task, "prog": prog,
             "seats": [x for x in (seats or []) if x],
             "gpu": gpu, "ro": ro, "env": env, "network": network, "shell": shell, "read": read,
+            "ctl": ctl,
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     # a queued reply rides this attempt's mail, once: the pending note is
     # consumed here so a second reply re-pends instead of stacking silently
@@ -925,14 +929,16 @@ def compose_brief(attempt):
     # execute, and evidence had no road into the loop). They ride the
     # NEXT composed brief for THEIR task, fenced like all foreign bytes
     # and STATED operator-supplied: evidence to read, never instruction
-    # to obey. The dir is engine-owned run state -- no jail ever writes
-    # it; retirement is the supervisor's hand (mv to evidence/.retired/)
+    # to obey. The file is <task>.md, that whole name and no other:
+    # auth.other.md is not auth's (the M3 review's N14). The dir is
+    # engine-owned run state -- no jail ever writes it; retirement is the
+    # supervisor's hand (mv to evidence/.retired/)
     rd_ev = os.path.dirname(os.path.dirname(os.path.abspath(attempt)))
     evdir = os.path.join(rd_ev, "evidence")
     task_ev = str(meta.get("task") or "")
     if os.path.isdir(evdir) and task_ev:
         for name in sorted(os.listdir(evdir)):
-            if not (name.startswith(task_ev + ".") and name.endswith(".md")):
+            if name != task_ev + ".md":
                 continue
             p = os.path.join(evdir, name)
             if not os.path.isfile(p) or os.path.islink(p):
@@ -1557,7 +1563,39 @@ def jail_binds_for(attempt, etc_dir, repo_rw=True):
         except OSError:
             raise Refused("the environment door isn't up for this attempt: it starts with "
                           "the turn (env_door), never without it")
+    if meta.get("ctl"):
+        # the manager's door: its socket, its client, `operator` first on the
+        # PATH and the table (bin/ctl.py). As the environment door's, the socket
+        # exists only while the door is up, so a jail is built after ctl_door() starts
+        import ctl as ctl_mod
+        try:
+            flat += ctl_mod.ctl_binds(attempt)
+        except OSError:
+            raise Refused("the manager's door isn't up for this attempt: it starts with "
+                          "the turn (ctl_door), never without it")
     return flat
+
+
+def ctl_door(attempt, meta):
+    """The manager's door for a turn of the seat that holds the operator role
+    (docs/charter.md section 6): started here, one request at a time, and closed
+    by the caller when the turn ends. None for any other seat. The role is held
+    again here, where the jail is built, from the ruled team: an attempt whose
+    meta claims it for a seat the team no longer gives it to refuses the turn,
+    so the door never opens on a stale claim."""
+    if not meta.get("ctl"):
+        return None
+    import ctl as ctl_mod
+    prog = meta.get("prog")
+    if not prog:
+        raise Refused("the manager's door needs the program directory: the operator role is the "
+                      "team's ([seat.op] with an adapter), and this attempt names no program")
+    _, seats, _ = load_team(prog)   # a team that can't be read refuses: Refused or Void, named
+    if not ctl_mod.holds_role(meta["seat"], seats.get(meta["seat"])):
+        raise Refused(f"seat {meta['seat']!r} no longer holds the operator role in team.toml, "
+                      "so this turn gets no manager's door: the operator seat is [seat.op] with "
+                      "an adapter; rebuild the attempt")
+    return ctl_mod.Door(attempt).start()
 
 
 def env_door(attempt, meta):
@@ -1675,16 +1713,30 @@ def egress_wrapper(next_script):
             f'exec /bin/sh {next_script} "$@"\n')
 
 
+def ctl_jail(meta):
+    """What the jail of a seat that holds the manager's door adds: its PATH
+    entry, FIRST, and the env pair that names the socket. `operator` is the
+    door's own name there (bin/ctl.py), and first on the PATH means nothing on a
+    later directory -- the CLI tree an operator names included -- shadows it.
+    (path prefix, env pairs): nothing, for any other seat's jail."""
+    if not meta.get("ctl"):
+        return "", ()
+    import ctl as ctl_mod
+    return (os.path.dirname(ctl_mod.CTL_OPERATOR) + ":",
+            ((ctl_mod.CTL_SOCKET_ENV, ctl_mod.CTL_SOCK),))
+
+
 def worker_argv(attempt, cmd, etc_dir, nproc=NPROC):
     """The worker jail: repo rw (.git its own read-only bind, unless the seat's
     clone opens it: repo_binds), out and home rw, compiled ro, generated
     identifiers over a bare /etc, prlimit nproc inside, fsize and core outside."""
     meta = meta_load(attempt)
-    setenvs = (("HOME", "/w/home"), ("PATH", "/usr/bin:/bin"),
+    ctl_path, ctl_env = ctl_jail(meta)
+    setenvs = (("HOME", "/w/home"), ("PATH", ctl_path + "/usr/bin:/bin"),
                ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
                ("PYTHONNOUSERSITE", "1"),
                ("OPERATOR_PROGRAM", meta.get("prog") or "-"),
-               ("OPERATOR_SEAT", meta["seat"]), ("OPERATOR_RUN", meta["id"]))
+               ("OPERATOR_SEAT", meta["seat"]), ("OPERATOR_RUN", meta["id"])) + ctl_env
     if meta.get("env"):
         setenvs += (("OPERATOR_ENV_SOCKET", "/op-envd.sock"),)
     return (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
@@ -2186,16 +2238,21 @@ def cmd_adapter(attempt, timeout):
         cli_bins = "/opt/cli/bin:"
     door = env_door(attempt, meta)
     egress = None
+    ctl = None
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
+        # inside the try: whatever raises below, the door closes with the turn
+        ctl = ctl_door(attempt, meta)
         etc = generated_etc(tmp)
-        setenvs = [("HOME", "/w/home"), ("PATH", cli_bins + "/usr/bin:/bin"),
+        ctl_path, ctl_env = ctl_jail(meta)
+        setenvs = [("HOME", "/w/home"), ("PATH", ctl_path + cli_bins + "/usr/bin:/bin"),
                    ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
                    ("PYTHONNOUSERSITE", "1"),
                    ("OPERATOR_PROGRAM", meta.get("prog") or "-"),
                    ("OPERATOR_SEAT", meta["seat"]), ("OPERATOR_RUN", meta["id"])]
         if door is not None:
             setenvs.append(("OPERATOR_ENV_SOCKET", "/op-envd.sock"))
+        setenvs += ctl_env
         adapter_e = adapter_env(attempt, manifest, broker_url)
         hook_log = adapter_hook_log(manifest)
         if hook_log:
@@ -2253,6 +2310,8 @@ def cmd_adapter(attempt, timeout):
     finally:
         if door is not None:
             door.close()
+        if ctl is not None:
+            ctl.close()
         if egress is not None:
             egress_stop(*egress)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2348,11 +2407,16 @@ def cmd_worker(attempt, timeout, cmd):
     door = env_door(attempt, meta_load(attempt))
     tmp = tempfile.mkdtemp(prefix="spawn-etc.")
     try:
-        state = supervise(worker_argv(attempt, cmd, generated_etc(tmp)), timeout,
-                          os.path.join(attempt, "transcript.out"),
-                          os.path.join(attempt, "transcript.err"),
-                          watch=os.path.dirname(attempt), parse=True, append=True,
-                          record=os.path.join(attempt, "supervisor.json"))
+        ctl = ctl_door(attempt, meta_load(attempt))
+        try:
+            state = supervise(worker_argv(attempt, cmd, generated_etc(tmp)), timeout,
+                              os.path.join(attempt, "transcript.out"),
+                              os.path.join(attempt, "transcript.err"),
+                              watch=os.path.dirname(attempt), parse=True, append=True,
+                              record=os.path.join(attempt, "supervisor.json"))
+        finally:
+            if ctl is not None:
+                ctl.close()
     finally:
         if door is not None:
             door.close()
@@ -3421,6 +3485,17 @@ def selftest():
                   f"and stated: {be9[-200:]!r}")
             check(DATA_CLAUSE in be9,
                   "C1a the DATA LAW rides the fenced brief too")
+            # E9b the channel takes <task>.md, that whole name and no other: a
+            # file whose name merely began with the task's (r1.other.md) rode the
+            # brief before the M3 review's N14
+            with open(os.path.join(evd, "r1.other.md"), "w") as f:
+                f.write("PREFIX-EVIDENCE-8e2 not this task's file\n")
+            with contextlib_redirect():
+                brief_e9b = compose_brief(adir_e9)
+            be9b = open(brief_e9b, encoding="utf-8").read()
+            check("PREFIX-EVIDENCE-8e2" not in be9b and "r1.other.md" not in be9b
+                  and "EVIDENCE-BODY-3d7" in be9b,
+                  f"E9b only <task>.md rides the brief: {be9b[-200:]!r}")
         finally:
             shutil.rmtree(adir_e9, ignore_errors=True)
         # S-env a seat's environments (docs/charter.md): the grants ride the
@@ -5271,15 +5346,17 @@ def selftest():
 
 def _mutant_leftovers(attempt):
     """What a mutant leaves behind is this attempt's own and no other process's:
-    the environment door's room (its record names the socket) and the egress
-    proxies still serving this attempt's policy. Stopped by pid, rooms removed."""
+    the environment door's room and the manager's door's (each record names the
+    socket) and the egress proxies still serving this attempt's policy. Stopped
+    by pid, rooms removed."""
     import shutil as _sh
-    rec = os.path.join(attempt, "envd", "sock")
-    if os.path.isfile(rec):
-        with open(rec, encoding="utf-8") as f:
-            room = os.path.dirname(f.read().strip())
-        if room and os.path.basename(room).startswith("op-envd-"):
-            _sh.rmtree(room, ignore_errors=True)
+    for sub, prefix in (("envd", "op-envd-"), ("ctld", "op-ctld-")):
+        rec = os.path.join(attempt, sub, "sock")
+        if os.path.isfile(rec):
+            with open(rec, encoding="utf-8") as f:
+                room = os.path.dirname(f.read().strip())
+            if room and os.path.basename(room).startswith(prefix):
+                _sh.rmtree(room, ignore_errors=True)
     pol = os.path.join(attempt, "egress", "policy")
     found = subprocess.run(["pgrep", "-f", f"serve .* {re.escape(pol)}"],
                            capture_output=True, text=True).stdout.split()

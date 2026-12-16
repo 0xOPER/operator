@@ -2,6 +2,12 @@
 # auditor's forge test keeps the plan honest -- a goal whose check a hostile
 # author can hollow passes nothing here. Copy this to a program, replace the
 # sample rows with real goals, and the seats come from its team.
+#
+# The rows carry no oracle and read author-reachable: what they read of the
+# work is the author's own plan.md, and the lint and the forge are the
+# program's (checks/ of the program, outside what the planner seat may write).
+# An oracle here once named a `checks/` directory of the WORK repository that
+# the rows never read, so on any repository without one every row was VOID.
 schema = 2
 
 [[row]]
@@ -12,7 +18,7 @@ kind = "run"
 seat = "planner"
 reviewer = "auditor"
 cmd = "python3 -I $PROG/checks/goals_lint.py plan.md"
-oracle = ["checks"]
+evidence = "author-reachable"
 control = "goals.control"
 
 [[row]]
@@ -23,7 +29,9 @@ kind = "run"
 seat = "planner"
 reviewer = "auditor"
 cmd = "python3 -I $PROG/checks/goals_forge.py plan.md --control"
-oracle = ["checks"]
+evidence = "author-reachable"
+# red until a plan exists: the anchor the control of the rows above and below needs
+expect_base_fail = true
 
 [[row]]
 id = "goals.forge"
@@ -33,5 +41,5 @@ kind = "run"
 seat = "planner"
 reviewer = "auditor"
 cmd = "python3 -I $PROG/checks/goals_forge.py plan.md --plant-forge"
-oracle = ["checks"]
+evidence = "author-reachable"
 control = "goals.control"
