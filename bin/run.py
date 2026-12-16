@@ -587,16 +587,11 @@ def spawn_task(rd, run_name, verb, task, prog):
 
 
 def rebudget(rd, run_name, verb, seat, usd, prog):
-    """`rebudget` (ruling 9): move allocation between seats and tasks inside the
-    ceilings. Until the purse (C2) the ceilings are team.toml's: a seat's allocation
-    cannot go above the ceiling the seat's own budget holds in team.toml, and an
-    allocation above it refuses with E_CEILING naming the ceiling. The comparison is
-    exact (decimal.Decimal from the argument's own text where the door passed text:
-    no float rounding lets a value above the ceiling compare at or below it -- the
-    review's P3-2). The answer says what happened: recorded, inside the ceiling; the
-    charter's purse bounds the whole run, and nothing enforces a seat's allocation
-    yet, so the verb is quiet (QUIET_VERBS). No ceiling the verb needs exists -> E_CEILING naming it; no number is
-    invented."""
+    """Record a seat allocation within its signed team.toml USD ceiling.
+    A missing ceiling or a larger request returns E_CEILING. Decimal comparison
+    keeps the request exact even when the door passes it as text. The charter's
+    purse bounds the run. The allocation itself is a record only, so this verb
+    counts as quiet and does not reset backoff."""
     if verb != "rebudget":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import decimal
@@ -864,8 +859,7 @@ def request_review(rd, run_name, verb, task, prog):
                     f"REFUSED {verb} {task}: candidate {cand_sha[:12]} already holds a verified green verdict")
             if rseat.get("human") is True:
                 aid = os.path.basename(src_adir)
-                open_wait = _open_escalation(rd, "needs_input",
-                                             f"awaits {who}'s review verdict on {task}")
+                open_wait = _open_review_wait(rd, who, task)
                 if open_wait:
                     return Still(f"{verb} {task}: a human review wait is already open: {open_wait} "
                                  "(nothing new written; the reviewer's verdict closes it)")
@@ -982,6 +976,14 @@ def _owner_evidence_lines(prog, run_name, rd, ct):
             f"- manager claims: {len(ev_claims)} unverified "
             "(claim only, never counted as check receipts or sealed labels)")
     return lines
+
+
+def _open_review_wait(rd, who, task):
+    """The ladder files review_wait and the door files needs_input. Match
+    the whole task id at the end of the question in either form."""
+    needle = f"awaits {who}'s review verdict on {task}\n"
+    return (_open_escalation(rd, "review_wait", needle)
+            or _open_escalation(rd, "needs_input", needle))
 
 
 def _open_escalation(rd, kind, needle):
@@ -1946,17 +1948,19 @@ def _record_op_quiet(rd, run_name, moved):
             r = load_run(rd)
         except (Refused, Void):
             return
-        if r.get("state") in ("running", "paused") and not r.get("halt"):
+        # Paging runs unlocked. A resume, a productive turn or STOP may have
+        # cancelled this halt while the pager was answering.
+        if (r.get("state") in ("running", "paused") and not r.get("halt")
+                and int(r.get("op_quiet_streak") or 0) >= OP_QUIET_MAX
+                and not os.path.exists(os.path.join(rd, "STOP"))):
             r["state"] = "paused"
             r["halt"] = [MANAGER_HALT]
-            _save_run(rd, r)
-            halted.append(True)
-    _try_lock_retry(rd, _halt)
-    if not halted:
-        # the page went out and the pause did not land (the lock was busy, or the
-        # run moved on): the count stands, so the next quiet turn pauses it
+            if _save_run(rd, r):
+                halted.append(True)
+    if not _try_lock_retry(rd, _halt):
         log_event(rd, "halt-pending", turns=hit[0],
                   reason="the quiet manager's page was sent; the pause lands on the next quiet turn")
+    if not halted:
         return
     # the body never says "operator turn": cmd_tick reads that phrase as a failed turn's file
     escalate_file(rd, "halt",
@@ -2896,20 +2900,22 @@ def _ctl_turn(adir):
     return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0
 
 
-def _ctl_moved(adir):
-    """Whether the manager's door ran, this turn, a verb that moves the run:
-    any verb but the QUIET_VERBS, which ride a task and leave it where it is."""
+def _ctl_progress(adir):
+    """Return (moved, productive) for this turn's door calls. A reply, claim
+    or probe is useful enough to reset backoff even though it leaves the
+    manager's quiet count running. Repeated answers and a record-only
+    rebudget count toward neither measure."""
     tally_p = os.path.join(adir, "ctld", "tally.json")
     try:
         with open(tally_p, encoding="utf-8") as f:
             tally = json.load(f)
     except (OSError, ValueError):
-        return False
+        return False, False
     verbs = tally.get("verbs") if isinstance(tally, dict) and isinstance(tally.get("verbs"), dict) else {}
     still = tally.get("still") if isinstance(tally, dict) and isinstance(tally.get("still"), dict) else {}
-    return any(v not in QUIET_VERBS and isinstance(n, int)
-               and n - (still.get(v) if isinstance(still.get(v), int) else 0) > 0
-               for v, n in verbs.items())
+    acted = {v for v, n in verbs.items() if isinstance(n, int)
+             and n > (still.get(v) if isinstance(still.get(v), int) else 0)}
+    return bool(acted.difference(QUIET_VERBS)), bool(acted - {"rebudget"})
 
 
 def _turn_failed(rc, ctl_stop):
@@ -3012,12 +3018,13 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     # the turn's own exit is no failure, and the report file is the other
     # transport, not a duty. A turn that opened no door reads as it always did.
     ctl_ran, ctl_stop = _ctl_turn(adir)
+    moved, productive = _ctl_progress(adir)
     if _turn_failed(rc, ctl_stop):
         _record_op_backoff(rd, failed=True)
         escalate_file(rd, "episode",
                       f"the operator turn exited {rc}",
                       f"inspect {aid}; the next operate backs off exponentially")
-        _record_op_quiet(rd, run_name, _ctl_moved(adir))
+        _record_op_quiet(rd, run_name, moved)
         raise Refused(f"the operator turn exited {rc}; escalations stand")
     docs = spawn_mod.collect(adir)
     rep = None
@@ -3053,21 +3060,20 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         note_drops = note_drops + store_drops
     for why_n in note_drops:
         log_event(rd, "operate-note-dropped", attempt=aid, detail=str(why_n)[:200])
-    moved = _ctl_moved(adir)
     for act in rep["actions"][:8]:
         if not isinstance(act, dict):
             out.append("REFUSED non-object action")
             continue
         res = _execute_operator_action(rd, run_name, act, prog)
         out.append(res)
-        if (not res.startswith("REFUSED") and act.get("verb") not in QUIET_VERBS
-                and getattr(res, "still", False) is not True):
-            moved = True
+        if not res.startswith("REFUSED") and getattr(res, "still", False) is not True:
+            productive = True
+            if act.get("verb") not in QUIET_VERBS:
+                moved = True
         log_event(rd, "operate", attempt=aid, verb=str(act.get("verb")),
                   detail=res[:200])
         if act.get("verb") == "stop" and not res.startswith("REFUSED"):
             break
-    productive = any(not r.startswith("REFUSED") for r in out) or ctl_ran
     if productive:
         _record_op_backoff(rd, failed=False)
     else:
@@ -3328,18 +3334,19 @@ _managed_broker = contextlib.contextmanager(_managed_broker)
 
 def cmd_tick(prog, run_name):
     rd = run_dir_of(run_name)
-    run = load_run(rd)
     if os.path.exists(os.path.join(rd, "STOP")):
+        run = load_run(rd)
         was_running = run.get("state") == "running"
-        run["state"] = "paused"
-        _save_run(rd, run)
+        if was_running:
+            run["state"] = "paused"
+            _save_run(rd, run)
         log_event(rd, "stop", run=run_name, reason="STOP sentinel")
         if was_running:  # the transition alone writes; a held pause re-ticks quiet
             escalate_file(rd, "stop", "the run holds a STOP sentinel",
                           f"clear it: run.py resume {run_name}")
         die("the run holds a STOP sentinel", f"clear it: run.py resume {run_name}", 1)
     with _managed_broker(rd):
-        result = with_lock(rd, lambda: _tick(prog, run_name, rd, run))
+        result = with_lock(rd, lambda: _tick(prog, run_name, rd, load_run(rd)))
         # THE AUTONOMY LAYER, OUTSIDE the tick's lock: an unattended run with
         # live escalations hands them to the operator seat (the whole point --
         # escalations get answered, not parked). It MUST run after the lock is
@@ -3454,8 +3461,8 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
                     if r_cur.get("state") == "running" and not os.path.exists(os.path.join(rd, "STOP")):
                         r_cur["state"] = "done"
                         r_cur["finished_at"] = time.time()
-                        _save_run(rd, r_cur)
-                        log_event(rd, "done", run=run_name)
+                        if _save_run(rd, r_cur):
+                            log_event(rd, "done", run=run_name)
                 with_lock(rd, _mark_done)
                 if load_run(rd).get("state") == "done":
                     print(f"loop: done ({ticks} tick(s))")
@@ -3620,7 +3627,9 @@ def _tick(prog, run_name, rd, run):
             log_event(rd, "page-retry",
                       reason=f"the notify page refused; run {run_name} stays "
                              f"un-notified at {run['nonclean']} non-clean ticks")
-    _save_run(rd, run)
+    if not _save_run(rd, run):
+        return {"settled": len(rows), "tasks": tasks, "dispatched": [],
+                "state": load_run(rd)["state"]}
     adapters = os.environ.get("OPERATOR_ADAPTERS") or os.path.join(ROOT, "config", "adapters")
     if not os.path.isdir(adapters) or not os.listdir(adapters):
         log_event(rd, "skip", reason="no adapter manifests; dispatch opens with them")
@@ -3633,13 +3642,14 @@ def _tick(prog, run_name, rd, run):
         # a stop that landed while the tick drove keeps the run stopped (Gemini's
         # review of 2026-12-15), as cmd_loop's own done does
         # (a pause this tick wrote ends in done all the same: its last review closed)
-        r_now = load_run(rd)
-        if r_now.get("state") in ("running", "paused") and not os.path.exists(os.path.join(rd, "STOP")):
-            run = r_now
+        run = load_run(rd)
+        if run.get("state") in ("running", "paused"):
             run["state"] = "done"
             run["finished_at"] = time.time()
-            _save_run(rd, run)
-            log_event(rd, "done", run=run_name)
+            if _save_run(rd, run):
+                log_event(rd, "done", run=run_name)
+            else:
+                run = load_run(rd)
     return {"settled": len(rows), "tasks": tasks_after, "dispatched": drove,
             "state": run.get("state", "running")}
 
@@ -4327,7 +4337,28 @@ def _no_progress_halt(rd, tasks):
     return halted
 
 
+def _run_writer(rd):
+    # The tick can hold .lock across an entire worker turn. STOP must be
+    # able to interrupt that turn and only wait for the short file update.
+    with open(os.path.join(rd, ".run-write.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+_run_writer = contextlib.contextmanager(_run_writer)
+
+
 def _save_run(rd, run):
+    """Return False if STOP superseded this writer's snapshot."""
+    with _run_writer(rd):
+        if run.get("state") != "stopped" and os.path.exists(os.path.join(rd, "STOP")):
+            if run.get("state") == "done" or load_run(rd).get("state") == "stopped":
+                return False
+        _write_run(rd, run)
+        return True
+
+
+def _write_run(rd, run):
     tmp = os.path.join(rd, "run.json") + ".tmp"
     with open(tmp, "w") as f:
         json.dump(run, f, indent=1, sort_keys=True)
@@ -4565,7 +4596,7 @@ def _run_of_program(prog):
 
 def cmd_stop(run_name, all_runs):
     rd = run_dir_of(run_name)
-    run = load_run(rd)
+    load_run(rd)
     stopped = []
     refusals = []
     live = [adir for adir in attempt_dirs(rd) if attempt_state(adir, rd) == "started"]
@@ -4596,9 +4627,14 @@ def cmd_stop(run_name, all_runs):
             continue
         stopped.append({"attempt": os.path.basename(adir), "pid": pid, "killed": killed})
         log_event(rd, "stop", attempt=os.path.basename(adir), pid=pid, killed=killed)
-    run = load_run(rd)
-    run["state"] = "stopped" if (live or all_runs) else run.get("state")
-    _save_run(rd, run)
+    if live or all_runs:
+        with _run_writer(rd):
+            # A concurrent resume may have cleared the first sentinel during the sweep.
+            open(os.path.join(rd, "STOP"), "a").close()
+            run = load_run(rd)
+            run["state"] = "stopped"
+            run.pop("finished_at", None)
+            _write_run(rd, run)
     doc = {"schema": JSON_SCHEMA, "run": run_name, "stopped": stopped,
            "refused": refusals,
            "stop_sentinel": os.path.exists(os.path.join(rd, "STOP"))}
@@ -4687,6 +4723,10 @@ def _stop_namespace(pid, ns, starttime=None):
 
 def cmd_resume(run_name):
     rd = run_dir_of(run_name)
+    return with_lock(rd, lambda: _resume_locked(rd, run_name))
+
+
+def _resume_locked(rd, run_name):
     run = load_run(rd)
     if run.get("state") not in ("paused", "stopped"):
         die(f"the run is {run.get('state')}, which doesn't resume",
@@ -4697,13 +4737,14 @@ def cmd_resume(run_name):
                       detail="unknown outcome; resume can't prove it safe")
             die(f"attempt {os.path.basename(adir)} is unknown",
                 "inspect its transcripts, then settle it by hand in the ledger", 1)
-    stop = os.path.join(rd, "STOP")
-    if os.path.exists(stop):
-        os.unlink(stop)
-    run["state"] = "running"
-    run.pop("halt", None)
-    run.pop("op_quiet_streak", None)  # the owner's resume starts the manager's count afresh
-    _save_run(rd, run)
+    with _run_writer(rd):
+        stop = os.path.join(rd, "STOP")
+        if os.path.exists(stop):
+            os.unlink(stop)
+        run["state"] = "running"
+        run.pop("halt", None)
+        run.pop("op_quiet_streak", None)  # the owner's resume starts the manager's count afresh
+        _write_run(rd, run)
     log_event(rd, "resume", run=run_name)
     print(f"resumed {run_name}")
 
@@ -6794,26 +6835,47 @@ def selftest():
         q3 = load_run(rd_q)
         check(q3["state"] == "running" and q3["op_quiet_streak"] == 1,
               f"OP2 the owner's resume starts the manager's count afresh: {q3}")
+        # The pager is outside the lock. Force each change before it returns.
+        _page_was = _page
+        try:
+            for change in ("resume", "move", "stop"):
+                _save_run(rd_qp, {**qp1, "state": "paused" if change == "resume" else "running"})
+
+                def _page_changed(rd_x, msg):
+                    if change == "resume":
+                        cmd_resume("opquietp")
+                    elif change == "move":
+                        _record_op_quiet(rd_x, "opquietp", True)
+                    else:
+                        open(os.path.join(rd_x, "STOP"), "w").close()
+                    return True
+
+                globals()["_page"] = _page_changed
+                _record_op_quiet(rd_qp, "opquietp", False)
+                after_page = load_run(rd_qp)
+                check(after_page["state"] == "running" and not after_page.get("halt")
+                      and sum(e["kind"] == "operate-quiet-halt" for e in read_events(rd_qp)) == 1,
+                      f"OP2 {change} cancelled the in-flight quiet halt: {after_page}")
+        finally:
+            globals()["_page"] = _page_was
         _tq = os.path.join(rd_q, "attempts", "op-q", "ctld")
         os.makedirs(_tq, exist_ok=True)
-        moved_q = []
-        for verbs_q in ({"reply": 2, "evidence.attach": 1, "env.run": 1}, {"reply": 1, "reassign": 1}):
+        # The two counts differ for a useful quiet verb. A door call that ran
+        # also counts as productive if another call of the same verb was still.
+        for verbs_q, still_q, expected_q in (
+                ({"reply": 1}, {}, (False, True)),
+                ({"env.run": 1}, {}, (False, True)),
+                ({"evidence.attach": 1}, {}, (False, True)),
+                ({"reply": 1, "reassign": 1}, {}, (True, True)),
+                ({"rebudget": 2}, {}, (False, False)),
+                ({"spawn": 1, "escalate.owner": 1}, {"spawn": 1, "escalate.owner": 1}, (False, False)),
+                ({"review.request": 1, "rebudget": 1}, {"review.request": 1}, (False, False)),
+                ({"spawn": 2}, {"spawn": 1}, (True, True))):
             with open(os.path.join(_tq, "tally.json"), "w", encoding="utf-8") as f:
-                json.dump({"requests": 3, "ran": 3, "refused": 0, "verbs": verbs_q}, f)
-            moved_q.append(_ctl_moved(os.path.dirname(_tq)))
-        check(moved_q == [False, True], f"OP2 a reply, a claim or a probe moves nothing; a reassign does: {moved_q}")
-        # a verb that ran and changed nothing is still (Gemini's review of 2026-12-15): a
-        # rebudget records an allocation nothing enforces, and the door counts a spawn of a
-        # ready task or a repeated question apart; one real move among them still moves
-        moved_s = []
-        for tally_s in ({"verbs": {"rebudget": 2}}, {"verbs": {"spawn": 1, "escalate.owner": 1},
-                                                    "still": {"spawn": 1, "escalate.owner": 1}},
-                        {"verbs": {"spawn": 2}, "still": {"spawn": 1}}):
-            with open(os.path.join(_tq, "tally.json"), "w", encoding="utf-8") as f:
-                json.dump(dict(tally_s, requests=2, ran=2, refused=0), f)
-            moved_s.append(_ctl_moved(os.path.dirname(_tq)))
-        check(moved_s == [False, False, True],
-              f"OP2 a rebudget and a still answer move nothing; a real move among them does: {moved_s}")
+                json.dump({"ran": sum(verbs_q.values()), "verbs": verbs_q, "still": still_q}, f)
+            progress_q = _ctl_progress(os.path.dirname(_tq))
+            check(progress_q == expected_q,
+                  f"OP2 door movement and backoff for {verbs_q}, still={still_q}: {progress_q}")
         # cmd_loop validates interval / max_ticks, exits 1 on STOP and 0 on done,
         # and cmd_tick never invokes operate after done
         for bad_iv, bad_mt in ((float("nan"), 1), (0.05, -1)):
@@ -7096,6 +7158,33 @@ def selftest():
             globals()["_drive"], globals()["closed_for_done"] = _drive_was, _cfd_was
         check(st_sd == "stopped" and st_sd2 == "done",
               f"OP2 a stop that lands while the tick drives keeps the run stopped: {st_sd} {st_sd2}")
+        # Stop after the tick decided to finish but just before it commits done.
+        _save_run(rd_sd, dict(_sd_run))
+        _save_was = _save_run
+
+        def _stop_at_done(rd_x, r_x):
+            if r_x["state"] == "done":
+                cmd_stop("stopd", True)
+            return _save_was(rd_x, r_x)
+
+        globals()["_save_run"] = _stop_at_done
+        globals()["_drive"] = lambda *a: []
+        globals()["closed_for_done"] = lambda tasks_x: True
+        try:
+            cmd_tick(prog_cap, "stopd")
+        finally:
+            globals()["_save_run"] = _save_was
+            globals()["_drive"], globals()["closed_for_done"] = _drive_was, _cfd_was
+        check(load_run(rd_sd)["state"] == "stopped" and "finished_at" not in load_run(rd_sd)
+              and sum(e["kind"] == "done" for e in read_events(rd_sd)) == 1,
+              "OP2 stop wins at commit time and the interrupted tick records no completion")
+        _save_run(rd_sd, dict(_sd_run))
+        try:
+            cmd_tick(prog_cap, "stopd")
+        except SystemExit:
+            pass
+        check(load_run(rd_sd)["state"] == "stopped",
+              "OP2 a stale snapshot and a later tick both preserve the stopped state")
         # a review that waits for its reviewer's slot or budget (Gemini's review of
         # 2026-12-15: the task stood at reviewing for good): the reviewing pass
         # dispatches it again, under the same waits as the first; the worker attempt
@@ -8055,6 +8144,11 @@ def selftest():
                                       if ln.startswith("fix: ")), ""))
             check(_ns_got[_ns_sit] == (_ns_kind, _ns_body, _ns_fix),
                   f"OP10 {_ns_sit} is its own kind, body and fix: {_ns_got[_ns_sit]}")
+            if _ns_sit == "review_wait":
+                check(_open_review_wait(_ns_rd, "h", "r1") == os.path.basename(_ns_path)
+                      and _open_review_wait(_ns_rd, "h", "r") is None
+                      and _open_review_wait(_ns_rd, "other", "r1") is None,
+                      "OP10 the door recognizes a ladder review wait only for the same reviewer and task")
         check(len({v[0] for v in _ns_got.values()}) == 4,
               f"OP10 the four situations never share a kind: {_ns_got}")
         # the worker's own words ride its question (2026-12-11: the first run
