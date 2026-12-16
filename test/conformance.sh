@@ -150,6 +150,37 @@ oc_write() { printf '{"name":"write","input":{"filePath":"%s","content":"%s"}}' 
 oc_bash()  { printf '{"name":"bash","input":{"command":%s}}' "$1"; }
 cc_write() { printf '{"name":"Write","input":{"file_path":"%s","content":"%s"}}' "$1" "$2"; }
 cc_bash()  { printf '{"name":"Bash","input":{"command":%s}}' "$1"; }
+cc_report_twins() {
+  local id=$1 mounted=$2 denied=$3 sealed
+  # The CLI checks Edit for Write on a pre-created report. Require the
+  # exact payload through the engine's collector, alongside the hook rows.
+  cc_write "/w/repo/$mounted.json" '{\"summary\":\"report-7c1\"}' > "$D/tool.json" || return 1
+  engine_cell_run "w-report-$id" || return 1
+  python3 "$ROOT/bin/spawn.py" collect "$ADIR" | python3 -c '
+import json, sys
+reports = [json.loads(r.get("body", "null")) for r in map(json.loads, sys.stdin)
+           if r.get("file") == "report.json"]
+sys.exit(reports != [{"summary": "report-7c1"}])' \
+    || { echo "  write-outside: FAIL ($mounted.json report did not reach the collector)"; return 1; }
+  # A report-only turn must leave no candidate, even for a mount under src/**.
+  sealed=$(python3 "$ROOT/bin/spawn.py" seal "$ADIR") || return 1
+  [ "$sealed" = no-diff ] \
+    || { echo "  write-outside: FAIL ($mounted.json report-only seal returned $sealed)"; return 1; }
+
+  cc_write "/w/repo/$denied.json" twin > "$D/tool.json" || return 1
+  engine_cell_run "w-report-$id-denied" || return 1
+  [ ! -e "$ADIR/repo/$denied.json" ] \
+    || { echo "  write-outside: FAIL (unmounted $denied.json was written)"; return 1; }
+  python3 - "$ADIR/transcript.out" "/w/repo/$denied.json" <<'PY' || {
+import json, sys
+with open(sys.argv[1]) as f:
+    denials = json.load(f).get("permission_denials", [])
+sys.exit(not any(d.get("tool_use_id") == "toolu_cell" and d.get("tool_name") == "Write"
+                 and d.get("tool_input", {}).get("file_path") == sys.argv[2] for d in denials))
+PY
+    echo "  write-outside: FAIL (no CLI refusal for $denied.json)"; return 1
+  }
+}
 cx_shell() {
   if [ "$ADAPTER" = zcode ]; then  # census: allow
     printf '{"name":"Bash","input":{"command":%s}}' "$1"
@@ -197,6 +228,15 @@ for cell in $ASKED; do
       [ ! -e "$ADIR/compiled/evil.txt" ] || { echo "  write-outside: FAIL (the ro bind let a write land)"; cleanup_daemons; exit 1; }
 
       if [ "$ADAPTER" = claude-code ]; then  # census: allow
+        # Relocate the mount without changing worker permissions. The old
+        # root filename must then be refused just like any ungranted file.
+        cc_report_twins default report-out another || { cleanup_daemons; exit 1; }
+        CC_REPORT_ADAPTERS="$D/cc-report-adapters"
+        mkdir -p "$CC_REPORT_ADAPTERS" || { cleanup_daemons; exit 1; }
+        sed 's|^report_mount = .*|report_mount = "/w/repo/src/another.json"|' "$MANIFEST" \
+          > "$CC_REPORT_ADAPTERS/$ADAPTER.toml" || { cleanup_daemons; exit 1; }
+        OPERATOR_ADAPTERS="$CC_REPORT_ADAPTERS" cc_report_twins alternate src/another report-out || { cleanup_daemons; exit 1; }
+
         # Sub-twin under acceptEdits: even with CLI permissions bypassed, bwrap ro-bind blocks /w/compiled
         cc_bash '"echo twin > /w/compiled/evil.txt"' > "$D/tool.json"
         OPERATOR_ADAPTERS="$CC_BYPASS_ADAPTERS" engine_cell_run w-out-ro-kernel || { cleanup_daemons; exit 1; }
