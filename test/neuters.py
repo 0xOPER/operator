@@ -1226,11 +1226,13 @@ NEUTERS = [
      '        raise AtCapacity(f"max_parallel {max_parallel} reached with {len(open_now)} open")',
      '        raise Refused(f"max_parallel {max_parallel} reached with {len(open_now)} open")', "bin/run.py --selftest"),
     ("RN-purse-pause", RN,
-     '    if purse_hit and not page_pending:',
-     '    if False:'),
+     '    if purse_hit:\n'
+     '        page_pending = purse_page = (',
+     '    if False:\n'
+     '        page_pending = purse_page = ('),
     ("RN-purse-ask", RN,
-     '            if page_pending == purse_page:',
-     '            if False:'),
+     '            if page_pending == purse_page and not _open_escalation(',
+     '            if False and not _open_escalation('),
     ("RN-purse-break", RN,
      '            if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter":',
      '            if False:'),
@@ -1270,6 +1272,15 @@ NEUTERS = [
     ("RN-view-retired", RN,
      '    if not os.path.isdir(os.path.join(rd, "attempts", newest)):',
      '    if False:'),
+    ("RN-purse-first", RN,
+     '    if purse_hit:\n'
+     '        page_pending = purse_page = (f"run {run_name} paused: the charter\'s purse is spent "',
+     '    if purse_hit and not page_pending:\n'
+     '        page_pending = purse_page = (f"run {run_name} paused: the charter\'s purse is spent "'),
+    ("RN-purse-ask-once", RN,
+     '            if page_pending == purse_page and not _open_escalation(\n'
+     '                    rd, "widen_charter", f"the charter\'s [purse] {purse_hit[0]} ceiling"):',
+     '            if page_pending == purse_page:'),
     ("RN-view-raw", RN,
      '            if isinstance(raw, dict) and row.get("id") in raw:',
      '            if False:'),

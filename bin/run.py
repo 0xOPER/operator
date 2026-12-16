@@ -3507,12 +3507,15 @@ def _tick(prog, run_name, rd, run):
                     for t in tasks)
             and not any(t["state"] in ("ready", "running") for t in tasks)):
         page_pending = (f"run {run_name} paused: every task is escalated, blocked, "
-                        f"reviewing or passed")
+                        f"reviewing or closed")
     # the charter's purse spent is one clean pause and one exact ask, the owner's
-    # (charter section 7: "charter ceiling hit"); no verb raises a ceiling
+    # (charter section 7: "charter ceiling hit"); no verb raises a ceiling. It
+    # comes before the escalated and stuck pauses: with the purse spent no retry
+    # and no manager turn can reserve, so the ask is the owner's whatever else
+    # stands (Gemini's review of 2026-12-15: an escalated last task hid it)
     purse_hit = spawn_mod.purse_spent(prog, rd)
     purse_page = None
-    if purse_hit and not page_pending:
+    if purse_hit:
         page_pending = purse_page = (f"run {run_name} paused: the charter's purse is spent "
                                      f"({purse_hit[0]} {purse_hit[1]} of {purse_hit[2]})")
     halted = _no_progress_halt(rd, tasks)
@@ -3535,7 +3538,8 @@ def _tick(prog, run_name, rd, run):
                       fix=_halt_fix(run_name, rd))
         elif page_pending:
             run["state"] = "paused"
-            if page_pending == purse_page:
+            if page_pending == purse_page and not _open_escalation(
+                    rd, "widen_charter", f"the charter's [purse] {purse_hit[0]} ceiling"):
                 escalate_file(rd, "widen_charter",
                               f"the charter's [purse] {purse_hit[0]} ceiling of {purse_hit[2]} is spent "
                               f"({purse_hit[1]}); the run is paused and nothing more is dispatched",
@@ -6794,6 +6798,33 @@ def selftest():
               and any(e.get("kind") == "purse-spent" for e in read_events(rd_pu)),
               f"OP2 a spent purse pauses the run once, with one owner's ask, and reserves nothing: "
               f"state={load_run(rd_pu)['state']} esc={esc_pu}")
+        # the purse comes first: a last task that ended escalated must not hide it behind
+        # the escalated pause (Gemini's review of 2026-12-15), and a second pause files
+        # no second ask
+        rd_pu2 = run_dir_of("pu2")
+        os.makedirs(os.path.join(rd_pu2, "attempts", "pu2-001"), exist_ok=True)
+        _pu2_run = {"state": "running", "autonomy": "unattended", "program": prog_pu,
+                    "run": "pu2", "started_at": time.time()}
+        _save_run(rd_pu2, dict(_pu2_run))
+        with open(os.path.join(rd_pu2, "ledger.tsv"), "w") as f:
+            f.write("pu2-001\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        with open(os.path.join(rd_pu2, "attempts", "pu2-001", "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 1.0}, f)
+        _st_pu2 = [t["state"] for t in task_states(prog_pu, rd_pu2)]
+        for _ in range(2):
+            try:
+                cmd_tick(prog_pu, "pu2")
+            except SystemExit:
+                pass
+            _save_run(rd_pu2, dict(_pu2_run))
+        esc_pu2 = [n for n in os.listdir(os.path.join(rd_pu2, "escalations")) if n.endswith(".md")]
+        pages_pu2 = open(os.path.join(rd_pu2, "pages.tsv"), encoding="utf-8").read()
+        check(_st_pu2 == ["escalated"]
+              and [_escalation_kind(n) for n in esc_pu2].count("widen_charter") == 1
+              and pages_pu2.count("the charter's purse is spent") == 2
+              and "every task escalated or closed" not in pages_pu2,
+              f"OP2 a spent purse comes before the escalated pause, its ask filed once: "
+              f"{_st_pu2} esc={esc_pu2} pages={pages_pu2[-200:]}")
         # a full concurrency ceiling is the stop table's AUTO class: the ladder waits, and
         # escalates nothing; the asking manager's own row never takes the slot it asks for
         prog_cap = spawn_mod._program(home, "pcap", contract_body=(
