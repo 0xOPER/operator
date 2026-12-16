@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """citations -- verify every quote in a report against its SAVED source.
 
-Runs OFFLINE (the check jail has no network): the report's [n] citations name
-URLs by their order in the sources dir's *.url files; each quoted passage
-must appear verbatim in the matching *.body. A fabricated URL has no saved
-copy; a fabricated quote isn't in its source's bytes; either leaves the row
-red with the citation named.
+Runs OFFLINE (the check jail has no network). The report's [n] citations name
+URLs in its numbered closing list. Each quoted passage must appear verbatim in
+the matching *.body. A fabricated URL or quote leaves the row red with the
+citation named.
 
-The quote syntax is the report's own: '>' blockquote lines, the citing line
-carrying the [n] marker. A blockquote is ONE unit: its marker verifies every
-line of the block -- a fabricated line whose marker sits on another line is
-red with the line named (the second review's M3-F20), a block with no marker
-at all is refused, and a marker that isn't at the end of its line is an
-unparseable quote line, refused, never skipped. An indented blockquote is a
-blockquote like any other.
+Each '>' quotation ends with a single [n] marker. Adjacent quotations can
+cite different sources. A marker covers all lines since the previous marker
+in the block, and the final marker also covers any trailing lines. Empty
+quotations and blocks with no marker are refused. An indented blockquote is
+a blockquote like any other.
 
 The manifest is the seal: only bodies it names are citable truth (a
 hand-planted .url/.body pair certifies nothing -- the review planted one and
@@ -61,6 +58,18 @@ def line_quote(ln):
     text = ln.strip()[1:].strip()          # the '>' off
     text = CITE_RE.sub("", text).strip()   # the markers off
     return text
+
+
+def quote_groups(blocks):
+    """Pair each marker with its own lines, including any unmarked continuation."""
+    for block in blocks:
+        markers = [(i + 1, int(m.group(1))) for i, ln in enumerate(block)
+                   if (m := CITE_RE.search(ln))]
+        start = 0
+        for end, n in markers[:-1]:
+            yield n, block[start:end]
+            start = end
+        yield (markers[-1][1] if markers else None), block[start:]
 
 
 def read_manifest(mp, bad):
@@ -125,6 +134,8 @@ def main(argv):
         for ln in block:
             if not QUOTE_RE.match(ln) and CITE_RE.search(ln):
                 bad.append(f"an unparseable quote line: {ln.strip()[:60]!r}")
+            elif len(CITE_RE.findall(ln)) > 1:
+                bad.append(f"multiple citation markers on one quote line: {ln.strip()[:60]!r}")
     if structure_only:
         cites = [int(m.group(1)) for m in CITE_RE.finditer(text)]
         if not text.strip() or not cites or not listed:
@@ -141,31 +152,23 @@ def main(argv):
     if not QUOTE_RE.search(text):
         bad.append("no quote to verify: a report with no '>' quote line cites nothing")
     n_q = 0
-    for block in blocks:
-        # a blockquote is one unit: its markers name the source(s), and every
-        # line of the block is verified against them
-        markers = []
-        for ln in block:
-            for m in CITE_RE.finditer(ln):
-                n = int(m.group(1))
-                if n not in markers:
-                    markers.append(n)
-        if not markers:
+    for n, block in quote_groups(blocks):
+        if n is None:
             bad.append(f"a '>' quote block with no citation marker, so none of it is "
                        f"verified: {block[0].strip()[:60]!r}")
             continue
-        want, body = None, None
-        for n in markers:
-            u = listed.get(n)
-            if u is None:
-                bad.append(f"[{n}] has no URL at that position in the numbered list")
-                continue
+        if not any(line_quote(ln) for ln in block):
+            bad.append(f"[{n}] empty quote: a marker alone quotes nothing")
+            continue
+        u = listed.get(n)
+        if u is not None:
             hit = next((h for h in bodies if (h, u) in sealed), None)
             if hit is None:
                 bad.append(f"[{n}] {u}: no saved source (fabricated URL or unfetched)")
                 continue
-            want, body = u, bodies[hit]
-        if body is None:
+            body = bodies[hit]
+        else:
+            bad.append(f"[{n}] has no URL at that position in the numbered list")
             continue
         for ln in block:
             q = line_quote(ln)
@@ -173,7 +176,7 @@ def main(argv):
                 continue    # a bare '>' spacer line quotes nothing
             n_q += 1
             if q.encode() not in body:
-                bad.append(f"[{markers[0]}] quote not verbatim in {want}: {q[:60]!r} "
+                bad.append(f"[{n}] quote not verbatim in {u}: {q[:60]!r} "
                            f"(every line of a blockquote is verified)")
     for b in bad:
         print(f"citations: {b}", file=sys.stderr)

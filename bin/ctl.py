@@ -471,9 +471,13 @@ def _must_keep_why(signed, cand):
             return f"must row {rid!r} cannot be dropped"
         if crow.get("must") is not True:
             return f"must row {rid!r} cannot clear must = true"
+        # everything but the worker and the added deps stays: `reassign` moves a
+        # task to the seat that can do it, and the owner's task is no exception
+        # (2026-12-11, the second program: the door refused the move its own
+        # E_MUST fix names)
         if any(d not in crow["deps"] for d in srow["deps"]) or (
-            {k: v for k, v in crow.items() if k != "deps"}
-            != {k: v for k, v in srow.items() if k != "deps"}
+            {k: v for k, v in crow.items() if k not in ("deps", "seat")}
+            != {k: v for k, v in srow.items() if k not in ("deps", "seat")}
         ):
             return f"must row {rid!r} is the owner's and cannot be weakened or altered"
         stack = [rid]
@@ -616,6 +620,12 @@ def _apply_plan_rows_locked(rd, prog, verb, raw_rows):
     added = f" {raw_rows[0]['id']}" if verb == "task.add" and isinstance(raw_rows[0].get("id"), str) else ""
     if verb == "task.add":
         raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)
+    elif verb == "reassign":
+        # Derive the edit from the same locked version the new snapshot extends.
+        move = raw_rows[0]
+        raw_rows = _reassigned_rows(cur, cur_raw, seats, move["id"], move["seat"])
+        if isinstance(raw_rows, run_mod.OpRefusal):
+            return raw_rows
     if len(raw_rows) > 256:
         return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")
     green_groups, protected = _green_protected(rd, cur)
@@ -725,46 +735,33 @@ def _ctl_reassign(rd, run_name, act, prog):
 
 
 def _reassign(rd, prog, task, seat):
-    if not prog:
-        return run_mod._op_refusal("E_ENGINE", "REFUSED reassign: attempt names no program")
-    try:
-        if contract_mod.has_plan(rd):
-            _, _, cur_path = contract_mod.verify_plan_chain(prog, rd)
-            cur_bytes = contract_mod._read_regular_bytes(cur_path, "active plan contract.toml")
-        else:
-            cur_bytes = contract_mod._read_regular_bytes(
-                os.path.join(prog, "contract.toml"), "signed contract.toml")
-        cur_raw = tomllib.loads(cur_bytes.decode("utf-8"))
-        cur = contract_mod.load(prog, run_dir=rd)
-        _, seats, _ = team_mod.load(prog)
-    except (contract_mod.Void, team_mod.Void, OSError) as e:
-        return run_mod._op_refusal("E_VOID", f"REFUSED reassign: VOID {e}")
-    except (contract_mod.Finding, team_mod.Finding, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        return run_mod._op_refusal("E_ENGINE", f"REFUSED reassign: {e}")
+    return _apply_plan_rows(rd, prog, "reassign", [{"id": task, "seat": seat}])
+
+
+def _reassigned_rows(cur, cur_raw, seats, task, seat):
     trows = contract_mod.task_rows_for(cur, task)
     if not trows:
         return run_mod._op_refusal("E_ARG", f"REFUSED reassign: task {task!r} is no row of the contract")
-    seat_doc = seats.get(seat)
-    if seat_doc is None:
+    if seat not in seats:
         return run_mod._op_refusal("E_ARG", f"REFUSED reassign: seat {seat!r} isn't on the team")
     # a human seat is refused by the pipeline's own law (the door's grant guard: a new
     # pair on a human seat is E_LINT), so no second check lives here
     ids = {t["id"] for t in trows}
     old_seats = {rid: (cur["by_id"].get(rid) or {}).get("seat") for rid in ids}
-    raw_rows = [{**r, "seat": seat} if isinstance(r, dict) and r.get("id") in ids else r
-                for r in cur_raw.get("row", [])]
     if all(old_seats.get(rid) == seat for rid in ids):
         return run_mod._op_refusal(
             "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")
-    # the pipeline's other guards run as plan.set's; only the moved rows (whose seat
-    # changed) have their new seat/reviewer pair judged by the new-row cross-family law
-    return _apply_plan_rows(rd, prog, "reassign", raw_rows)
+    return [{**r, "seat": seat} if r["id"] in ids else r for r in cur_raw["row"]]
 
 
 def _ctl_task_skip(rd, run_name, act, prog):
     """One task closes with its reason (ruling 7): the task's rows, results and verdicts
-    stay where they are; the digest gains the row; a must task refuses with E_MUST and a
-    task holding a red review verdict refuses with E_PROTECTED."""
+    stay where they are; the digest gains the row; a must task refuses with E_MUST. A
+    red review verdict is answered, not erased (D3): a hold with the verdict on disk
+    stands and archives the task's review_red (the engine's auto-resolve, carrying the
+    hold's receipt), the verdict stays in the receipts and the digest, and a verdict
+    that lands after the hold still escalates the task (task_states reads the hold's
+    own row)."""
     return _task_hold(rd, run_name, prog, "task.skip", act)
 
 
@@ -775,9 +772,11 @@ def _ctl_task_defer(rd, run_name, act, prog):
 
 def _task_hold(rd, run_name, prog, verb, act):
     """The engine's own task_hold (run.py, one law for the digest, the states and the
-    pack), then the digest's row carrying this request's call-log receipt. The run's
-    lock is held around validate, the call-log row and the digest row, as every
-    state-changing verb does (the review's P2-4): a hold and a tick never interleave."""
+    pack), then the digest's row carrying this request's call-log receipt, then the
+    engine's archive of the questions that hold answered (run.py _auto_resolve_on_hold).
+    The run's lock is held around validate, the call-log row, the digest row and the
+    archive, as every state-changing verb does (the review's P2-4): a hold and a tick
+    never interleave."""
     os.makedirs(rd, exist_ok=True)
     with open(os.path.join(rd, ".lock"), "a", encoding="utf-8") as lf:
         try:
@@ -799,9 +798,16 @@ def _task_hold_locked(rd, run_name, prog, verb, act):
         return run_mod._op_refusal(
             "E_UNLOGGED", f"REFUSED {verb}: the call log refused the row; the task is not held")
     try:
-        run_mod.note_skip(rd, verb, act["task"], act["reason"], receipt)
+        row = run_mod.note_skip(rd, verb, act["task"], act["reason"], receipt)
     except (run_mod.Void, OSError) as e:
         return run_mod._op_refusal("E_VOID", f"REFUSED {verb}: VOID skips.tsv can't be written ({e})")
+    # the hold that just landed is the engine's own answer to the task's open
+    # questions (run.py _auto_resolve_on_hold): its resolvable files, and its
+    # review_red only when the hold row says it answered the verdict. The door's
+    # own refusal of every protected kind stands; this is the engine closing what
+    # its lawful act answered, never a verb resolving one.
+    run_mod._auto_resolve_on_hold(rd, act["task"], receipt,
+                                  (row or {}).get("over") == "red")
     state = "skipped" if verb == "task.skip" else "deferred"
     return f"{verb} {act['task']}: {state} (reason recorded, receipt {receipt})"
 
@@ -916,15 +922,17 @@ VERBS = {
         "task.skip", {"task": Arg("id"), "reason": Arg("text", 500, nonempty=True)},
         bound="one task of the run's contract, never a must task, with a reason of at most 500 characters; "
               "the skip is a row in the run's digest (skips.tsv) carrying its call-log receipt",
-        never="erase a red verdict or a non-goal, or close a must task: the task's rows keep every result and "
-              "the verdict stands red in the receipts, the gate and the report",
+        never="erase a red verdict or a non-goal, or close a must task: the task's rows keep every result "
+              "and a red verdict stands in the receipts, the gate and the report; a hold stands over "
+              "one only when it answered it",
         call=_ctl_task_skip),
     "task.defer": Verb(
         "task.defer", {"task": Arg("id"), "reason": Arg("text", 500, nonempty=True)},
         bound="one task of the run's contract, never a must task, with a reason of at most 500 characters; "
               "the deferral is a row in the run's digest (skips.tsv) and the next `spawn` of the task lifts it",
         never="erase a red verdict or a non-goal, or postpone a must task: the task's rows keep every result "
-              "and the verdict stands red in the receipts, the gate and the report",
+              "and a red verdict stands in the receipts, the gate and the report; a hold stands over "
+              "one only when it answered it",
         call=_ctl_task_defer),
     "spawn": Verb(
         "spawn", {"task": Arg("id")},
@@ -944,8 +952,8 @@ VERBS = {
         call=_ctl_reassign),
     "rebudget": Verb(
         "rebudget", {"seat": Arg("id"), "usd": Arg("num")},
-        bound="an allocation at or below the seat's own usd ceiling in team.toml (until C2's purse "
-              "holds the ceilings); never above it",
+        bound="an allocation at or below the seat's own usd ceiling in team.toml, recorded (the "
+              "charter's purse bounds the run; nothing enforces a seat's allocation yet); never above it",
         never="raise a ceiling: a raise refuses with E_CEILING naming the ceiling, and a ceiling "
               "that does not exist is named, never invented",
         call=_ctl_rebudget),
@@ -1086,11 +1094,13 @@ CODES = {
                    "handle non-reserved work through the manager's own verbs, or name one of the charter's "
                    "reserved classes (" + ", ".join(run_mod.RESERVED_OWNER_CLASSES)
                    + ", or a signed [reserved].extra name)"),
-    "E_PROTECTED": ("a protected escalation, and a task's red verdict, are the owner's",
-                    ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS) + "; and no task holding a red review "
-                    "verdict takes a skip, a defer, or a repeat review.request on the same candidate",
+    "E_PROTECTED": ("a protected escalation is the owner's, and the engine refuses to act over one",
+                    ", ".join(run_mod.UNRESOLVABLE_ESC_KINDS) + "; an active review_red refuses retry "
+                    "and a repeat review.request on the same candidate; a hold that answered a "
+                    "review_red archives its file (auto-resolve, the hold's receipt), and a hold never "
+                    "masks a verdict that lands after it",
                     "resolve nothing and wait for the owner (run.py resume <run> after the owner's resolve); "
-                    "reply to the task naming what must happen, or rework a red-verdicted task"),
+                    "reply to the task naming what must happen, rework it, or hold it once its verdict is in"),
     "E_KIND": ("an escalation of a kind the engine does not know fails closed",
                ", ".join(run_mod.RESOLVABLE_ESC_KINDS) + " resolve; anything else does not",
                "leave the file: a person reads it and names its kind"),
@@ -1115,6 +1125,9 @@ CODES = {
     "E_UNLOGGED": ("a verb runs only when the call log can take its row",
                    "one row per request, through bin/call-log.sh",
                    "make the call log writable and unlocked (CALL_LOG_FILE, its directory), then ask again"),
+    "E_STOPPED": ("STOP is one-way for every model: no verb but stop acts on a stopped run",
+                  "the run's STOP sentinel, placed before any live jail is killed",
+                  "end the turn: nothing acts until the owner resumes (run.py resume <run>)"),
     "E_CLOSED": ("the door is open only for the seat's turn",
                  "the turn", "ask again in the seat's next turn: the door opens with it"),
     "E_NOSOCKET": ("only the seat that holds the operator role has a door",
@@ -1245,7 +1258,23 @@ def _normalize(res):
         return {"ok": False, "code": code, "result": text}
     if text.startswith("REFUSED"):
         return {"ok": False, "code": "E_ENGINE", "result": text}
+    if getattr(res, "still", False) is True:   # it ran and changed nothing (run.py Still)
+        return {"ok": True, "code": "OK", "result": text, "still": True}
     return {"ok": True, "code": "OK", "result": text}
+
+
+def action_digest(req):
+    """Match the six report verbs by their effective arguments. Keep only
+    the digest in the turn tally, never a worker's mail or a stop reason."""
+    verb = req.get("verb")
+    if verb not in run_mod.OPERATOR_VERBS:
+        return None
+    args = {k: req[k] for k in VERBS[verb].args if k in req}
+    if not all(isinstance(v, str) for v in args.values()):
+        return None
+    if verb == "reply":
+        args["note"] = args.get("note", "")[:2000]
+    return hashlib.sha256(json.dumps([verb, args], sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _die_fix(err):
@@ -1406,6 +1435,12 @@ class Door:
         if bad:
             return self._finish(None, {"ok": False, "code": bad, "result": _why_not(bad, data)}, args=data)
         verb = req.get("verb")
+        if verb != "stop" and os.path.exists(os.path.join(self.rd, "STOP")):
+            # STOP is one-way: a turn that started before the sentinel, or beside
+            # it, acts on nothing; its requests are rows, and refused
+            return self._finish(_name(verb), {"ok": False, "code": "E_STOPPED",
+                                              "result": f"REFUSED {_name(verb) or 'request'}: the run holds a STOP sentinel"},
+                                args=data)
         entry = VERBS.get(verb) if isinstance(verb, str) else None
         if entry is None:
             return self._finish(_name(verb), {"ok": False, "code": "E_VERB",
@@ -1429,6 +1464,8 @@ class Door:
         res, detail = self._apply(verb, act)
         doc = self._finish(verb, _normalize(res), detail=detail,
                            fix=_die_fix((detail or {}).get("err", "")), args=json.dumps(act, sort_keys=True).encode("utf-8"))
+        if entry.legacy and doc["ok"]:
+            self.tally.setdefault("served", []).append(action_digest(req))
         if verb == "stop" and doc["ok"]:
             self.abort.set()   # a stop ends the turn that asked: the door closes with it, and answers nothing more
         return doc
@@ -1468,6 +1505,9 @@ class Door:
         if ans["ok"]:
             self.tally["ran"] += 1
             self.tally["verbs"][verb] = self.tally["verbs"].get(verb, 0) + 1
+            if ans.get("still") is True:   # ran, changed nothing: run.py's quiet count reads it
+                still = self.tally.setdefault("still", {})
+                still[verb] = still.get(verb, 0) + 1
         else:
             self.tally["refused"] += 1
         core = {"schema": SCHEMA, "ok": ans["ok"], "verb": _name(verb), "code": ans["code"],
@@ -2067,6 +2107,21 @@ def selftest():
               and len([e for e in events(rd) if e["kind"] == EVENT_KIND]) == n_stop
               and run_mod.load_run(rd)["state"] == "stopped",
               f"C an ok stop closes the door that asked: nothing more is served, logged or run: {after}")
+        # a turn already open when another hand placed STOP acts on nothing: every verb but stop
+        # is a row, refused E_STOPPED, and the run is left as the stop left it
+        rd = _fixture_run(prog, "c-stopped", retries=1)
+        d = Door(_op_attempt(rd))
+        open(os.path.join(rd, "STOP"), "w").close()
+        n_ev = len(run_mod.read_events(rd))
+        ans = _ask(d, {"verb": "retry", "task": "t1"})
+        ans2 = _ask(d, {"verb": "reassign", "task": "t1", "seat": "w"})
+        check(refused(ans, "E_STOPPED") and ans.get("logged") is True and ans.get("rc") == 1
+              and refused(ans2, "E_STOPPED")
+              and not any(e.get("kind") == "retry" for e in run_mod.read_events(rd)[n_ev:])
+              and not os.path.isdir(os.path.join(rd, "plan")),
+              f"C a turn open under STOP: every verb but stop is refused E_STOPPED and logged: {_brief(ans)}")
+        check(ran(_ask(d, {"verb": "stop", "reason": "again"}), "stop: live jails stopped and sentinel placed"),
+              "C stop still runs under STOP")
         rd = _fixture_run(prog, "c-stop2")
         d = Door(_op_attempt(rd))
         check(ran(_ask(d, {"verb": "stop"})) and "operator stop" in open(os.path.join(rd, "STOP"), encoding="utf-8").read(),
@@ -2188,6 +2243,16 @@ def selftest():
             ans_ms = _ask(Door(_op_attempt(rd_ms)), {"verb": "plan.set", "plan": bad_m})
             check(refused(ans_ms, "E_MUST") and not contract_mod.has_plan(rd_ms),
                   f"C2 plan.set refuses {why_lbl} as E_MUST: {_brief(ans_ms)}")
+        # ...and the one key `reassign` exists to change may change: the owner's task
+        # moves to another worker seat with its must flag, its reviewer and its check
+        # (2026-12-11, the second program: the door refused the move its own fix names)
+        ans_rm = _ask(Door(_op_attempt(rd_ms)), {"verb": "reassign", "task": "t1", "seat": "w_oa"})
+        cur_rm = contract_mod.load(prog_ps, run_dir=rd_ms)["by_id"]
+        check(ran(ans_rm, "reassign: v0001") and contract_mod.has_plan(rd_ms)
+              and cur_rm["t1"].get("must") is True and cur_rm["t1"]["seat"] == "w_oa"
+              and cur_rm["t1"]["reviewer"] == "r" and cur_rm["t1"]["cmd"] == r_t1["cmd"],
+              f"C2 reassign moves a must task to another worker seat, everything else "
+              f"kept: {_brief(ans_rm)}")
         # E_APPEND_ONLY on a non-must task (t2) that holds a provenanced green review
         cand_t2 = "b" * 40
         rev_t2 = os.path.join(rd_ps, "attempts", "rev-t2")
@@ -2580,9 +2645,10 @@ def selftest():
               f"C3 ctl why answers for E_LABEL, E_CEILING and E_LINT new cases: {w_lbl} / {w_ceil}")
 
         # C4 task.skip and task.defer (ruling 7): a task closes or postpones with its reason;
-        # never on a must task (E_MUST) and never over a red verdict (E_PROTECTED); the
-        # digest gains the row (verb, task, reason, actor, time, the call-log id); the
-        # task's rows keep every result and its evidence mix is unchanged
+        # never on a must task (E_MUST), never while a verdict is pending (E_PROTECTED); a
+        # hold that answered a red verdict stands and archives its file; the digest gains
+        # the row (verb, task, reason, actor, time, the call-log id); the task's rows keep
+        # every result and its evidence mix is unchanged
         ct_sk = ('schema = 2\n'
                  '[[row]]\nid = "t1"\nstage = "s"\ndesc = "deliver the feature"\nkind = "run"\nseat = "w"\n'
                  'reviewer = "r"\ncmd = "python3 -m py_compile src/a.py"\nmust = true\n'
@@ -2597,6 +2663,21 @@ def selftest():
         with open(os.path.join(prog_sk, "charter.toml"), "w") as f:
             f.write(CHARTER)
         rd_sk = _fixture_run(prog_sk, "c4-skip")
+
+        def _esc(rd_e, name_e, kind_e, body_e):
+            d_e = os.path.join(rd_e, "escalations")
+            os.makedirs(d_e, exist_ok=True)
+            p_e = os.path.join(d_e, name_e)
+            with open(p_e, "w", encoding="utf-8") as f_e:
+                f_e.write(f"# escalation: {kind_e}\n\n{body_e}\n")
+            return p_e
+
+        # a resolvable question of the held task, and one of a DIFFERENT task: the
+        # hold archives the first and leaves the second live
+        esc_tfree = _esc(rd_sk, "20260101T000001Z-contract_red.md", "contract_red",
+                         "contract checks failed on tfree: py_compile is red")
+        esc_t1 = _esc(rd_sk, "20260101T000002Z-contract_red.md", "contract_red",
+                      "contract checks failed on t1: py_compile is red")
         rows_before = {r["id"]: r for r in contract_mod.load(prog_sk, run_dir=rd_sk)["by_id"].values()}
         ans = _ask(Door(_op_attempt(rd_sk)), {"verb": "task.skip", "task": "tfree",
                                               "reason": "the feature moved to t1"})
@@ -2611,6 +2692,16 @@ def selftest():
               and rows_after == rows_before
               and st_sk["goal"]["state"] == "ready",
               f"C4 task.skip holds tfree with its reason and its receipt, and the rows keep every result: {_brief(ans)}")
+        auto_sk = [e for e in run_mod.read_events(rd_sk) if e.get("kind") == "auto-resolve"]
+        res_tfree = os.path.join(rd_sk, "escalations", "resolved",
+                                 os.path.basename(esc_tfree))
+        check(os.path.isfile(res_tfree) and not os.path.isfile(esc_tfree)
+              and os.path.isfile(esc_t1)
+              and any(e.get("task") == "tfree" and e.get("file") == os.path.basename(esc_tfree)
+                      and e.get("receipt") == sk[0]["receipt"] for e in auto_sk)
+              and not any(e.get("file") == os.path.basename(esc_t1) for e in auto_sk),
+              f"C4 a standing hold archives tfree's resolvable question, never another task's, "
+              f"and the auto-resolve carries the hold's receipt: auto={auto_sk}")
         check(any(r["verb"] == "task.skip" and r["task"] == "tfree" and r["run"] == "c4-skip"
                   for r in reach_mod.logged(LABEL)),
               "C4 task.skip's hold is one call-log row carrying the task and the verb")
@@ -2630,18 +2721,91 @@ def selftest():
         ans = _ask(Door(_op_attempt(rd_df)), {"verb": "task.defer", "task": "goal", "reason": "later"})
         check(refused(ans, "E_MUST") and len(run_mod.skip_rows(rd_df)) == 1,
               f"C4 task.defer on a must task is E_MUST and holds nothing: {_brief(ans)}")
-        # (b) a task holding a red review verdict refuses the hold with E_PROTECTED
+        # (b) a red review verdict is answered, not erased (D3): a hold with the
+        # verdict already on disk stands (the task reads skipped, the verdict stays in
+        # the digest and the non-goals, and the hold's own row records that it answered
+        # it), while a hold placed BEFORE a verdict that lands later never masks it
+        # (the C1b review's P2-1) -- whatever the two stamps say.
+        def _red_record(rd_red, when, attempt="rev-tfree-000001"):
+            os.makedirs(os.path.join(rd_red, "reviews"), exist_ok=True)
+            json.dump({"schema": 1, "task": "tfree", "run": os.path.basename(rd_red),
+                       "seat": "r", "verdict": "red", "note": "the work does not hold",
+                       "candidate": "c" * 40, "attempt": attempt,
+                       "signed_at": when, "signed": False},
+                      open(os.path.join(rd_red, "reviews", "tfree-001.json"), "w",
+                           encoding="utf-8"))
+
         rd_red = _fixture_run(prog_sk, "c4-red")
-        os.makedirs(os.path.join(rd_red, "reviews"), exist_ok=True)
-        json.dump({"schema": 1, "task": "tfree", "run": "c4-red", "seat": "r", "verdict": "red",
-                   "note": "the work does not hold", "candidate": "c" * 40,
-                   "signed_at": "2026-12-05T00:00:00Z", "signed": False},
-                  open(os.path.join(rd_red, "reviews", "tfree-001.json"), "w", encoding="utf-8"))
-        for verb in ("task.skip", "task.defer"):
-            ans = _ask(Door(_op_attempt(rd_red)), {"verb": verb, "task": "tfree", "reason": "move on"})
-            check(refused(ans, "E_PROTECTED") and "red review verdict" in ans["result"]
-                  and run_mod.skip_rows(rd_red) == [],
-                  f"C4 {verb} over a red verdict is E_PROTECTED and holds nothing: {_brief(ans)}")
+        esc_red = _esc(rd_red, "20260101T000003Z-review_red.md", "review_red",
+                       "the reviewer verdicted red on tfree")
+        _red_record(rd_red, "2026-12-05T00:00:00Z")
+        ans = _ask(Door(_op_attempt(rd_red)), {"verb": "task.skip", "task": "tfree",
+                                              "reason": "move on; the reviewer refused it"})
+        st_red = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_red)}
+        buf_red = io.StringIO()
+        with contextlib.redirect_stdout(buf_red):
+            run_mod.cmd_report(prog_sk, "c4-red", True)
+        doc_red = json.loads(buf_red.getvalue())
+        check(ran(ans, "task.skip tfree: skipped") and st_red["tfree"]["state"] == "skipped"
+              and st_red["tfree"]["hold"]["state"] == "skipped"
+              and run_mod.skip_rows(rd_red)[0]["over"] == "red"
+              and doc_red["reviews"]["verdicts"].get("tfree") == "red"
+              and [(h["task"], h["state"]) for h in doc_red.get("non_goals") or []]
+              == [("tfree", "skipped")],
+              f"C4 a hold that answered a red verdict stands, and the verdict reports its "
+              f"non-goal: {_brief(ans)} state={st_red['tfree']['state']} "
+              f"over={run_mod.skip_rows(rd_red)[0]['over']} "
+              f"verdicts={doc_red.get('reviews', {}).get('verdicts')}")
+        res_red = os.path.join(rd_red, "escalations", "resolved",
+                               os.path.basename(esc_red))
+        auto_red = [e for e in run_mod.read_events(rd_red) if e.get("kind") == "auto-resolve"]
+        check(os.path.isfile(res_red) and not os.path.isfile(esc_red)
+              and any(e.get("task") == "tfree" and e.get("file") == os.path.basename(esc_red)
+                      and e.get("receipt") == run_mod.skip_rows(rd_red)[0]["receipt"]
+                      for e in auto_red),
+              f"C4 the hold that answered the red archives the task's review_red with its "
+              f"receipt: auto={auto_red}")
+        rd_red2 = _fixture_run(prog_sk, "c4-red2")
+        esc_red2 = _esc(rd_red2, "20260101T000004Z-review_red.md", "review_red",
+                        "the reviewer verdicted red on tfree")
+        open(os.path.join(rd_red2, "attempts", "w-1", "promoted"), "w").close()
+        ans = _ask(Door(_op_attempt(rd_red2)), {"verb": "task.skip", "task": "tfree",
+                                               "reason": "in flight, no verdict yet"})
+        _red_record(rd_red2, "2026-12-05T00:00:00Z")
+        st_red2 = {t["task"]: t for t in run_mod.task_states(prog_sk, rd_red2)}
+        check(ran(ans, "task.skip tfree: skipped") and st_red2["tfree"]["state"] == "escalated"
+              and "the reviewer verdicted red" in st_red2["tfree"]["detail"]
+              and run_mod.skip_rows(rd_red2)[0]["over"] == "-",
+              f"C4 a hold placed before the verdict never masks it, whatever the stamps: "
+              f"{st_red2['tfree']} over={run_mod.skip_rows(rd_red2)[0]['over']}")
+        res_red2 = os.path.join(rd_red2, "escalations", "resolved",
+                                os.path.basename(esc_red2))
+        auto_red2 = [e for e in run_mod.read_events(rd_red2) if e.get("kind") == "auto-resolve"]
+        check(os.path.isfile(esc_red2) and not os.path.isfile(res_red2)
+              and not any(e.get("task") == "tfree" for e in auto_red2),
+              f"C4 a hold placed before the red verdict archives nothing: auto={auto_red2}")
+        rd_nv = _fixture_run(prog_sk, "c4-never")
+        never_kinds = ("halt", "stop", "security", "ruling", "gate_refused",
+                       "retry_cap", "widen_charter")
+        never_files = {
+            k_nv: _esc(rd_nv, f"20260101T0001{n_nv:02d}Z-{k_nv}.md", k_nv,
+                       f"a {k_nv} question on tfree")
+            for n_nv, k_nv in enumerate(never_kinds, 1)}
+        esc_nv_ep = _esc(rd_nv, "20260101T000020Z-episode.md", "episode",
+                         "task tfree raised during drive: the concurrency ceiling")
+        ans = _ask(Door(_op_attempt(rd_nv)), {"verb": "task.skip", "task": "tfree",
+                                              "reason": "the manager closes the resolvable one"})
+        auto_nv = [e for e in run_mod.read_events(rd_nv) if e.get("kind") == "auto-resolve"]
+        res_nv_ep = os.path.join(rd_nv, "escalations", "resolved",
+                                 os.path.basename(esc_nv_ep))
+        never_names = {os.path.basename(p_nv) for p_nv in never_files.values()}
+        check(ran(ans, "task.skip tfree: skipped")
+              and all(os.path.isfile(p_nv) for p_nv in never_files.values())
+              and os.path.isfile(res_nv_ep) and not os.path.isfile(esc_nv_ep)
+              and not any(e.get("file") in never_names for e in auto_nv),
+              f"C4 a standing hold leaves halt, stop, security, ruling, gate_refused, "
+              f"retry_cap and owner-reserved kinds live, and archives only the resolvable "
+              f"question: auto={auto_nv}")
         # (c) the reason is the door's text argument: required, at most 500, no LF or control
         for req, needle in (
                 ({"verb": "task.skip", "task": "tfree"}, "reason is missing"),
@@ -2840,6 +3004,31 @@ def selftest():
               and after["seat"] == "w2" and after["reviewer"] == before["reviewer"] == "r"
               and {k: v for k, v in after.items() if k != "seat"} == {k: v for k, v in before.items() if k != "seat"},
               f"C5 reassign moves the seat and nothing else, keeping the reviewer: {_brief(ans)}")
+        # Interleave a second writer exactly when reassign selects the task.
+        # An unlocked read lets task.add succeed and then loses its new row.
+        extra_c5 = {**r_ta1, "id": "tlate", "stage": "s2"}
+        added_c5 = _apply_plan_rows(rd_c5, prog_c5, "task.add", [extra_c5])
+        competing_c5 = []
+        lookup_c5 = contract_mod.task_rows_for
+
+        def _competing_add(cur, task):
+            contract_mod.task_rows_for = lookup_c5
+            competing_c5.append(_apply_plan_rows(rd_c5, prog_c5, "task.add",
+                                                 [{**extra_c5, "id": "tconcurrent"}]))
+            return lookup_c5(cur, task)
+
+        contract_mod.task_rows_for = _competing_add
+        try:
+            moved_c5 = _reassign(rd_c5, prog_c5, "tmove", "w3")
+        finally:
+            contract_mod.task_rows_for = lookup_c5
+        rows_c5 = contract_mod.load(prog_c5, run_dir=rd_c5)["by_id"]
+        check(added_c5.startswith("task.add tlate: v0002") and moved_c5.startswith("reassign: v0003")
+              and len(competing_c5) == 1 and getattr(competing_c5[0], "code", None) == "E_ENGINE"
+              and "holds this run's lock" in competing_c5[0]
+              and rows_c5["tmove"]["seat"] == "w3" and "tlate" in rows_c5 and "tconcurrent" not in rows_c5,
+              f"C5 reassign locks before reading and preserves the last addition: {added_c5} "
+              f"{competing_c5} {moved_c5} {list(rows_c5)}")
         # a row on a task that holds a green review cannot be moved (E_APPEND_ONLY)
         rd_c5g = _fixture_run(prog_c5, "c5-green", green_review=True)
         ans = _ask(Door(_op_attempt(rd_c5g)), {"verb": "reassign", "task": "t1", "seat": "w2"})
@@ -2917,12 +3106,12 @@ def selftest():
 
         # C6 rebudget (ruling 9): an allocation at or below the seat's own usd ceiling in
         # team.toml lands; a raise refuses with E_CEILING naming the ceiling; a seat whose
-        # budget holds no usd ceiling is refused, named (the purse, C2, does not exist yet)
+        # budget holds no usd ceiling is refused, named (the charter's purse is the run's, not a seat's)
         rd_c6 = _fixture_run(prog, "c6-rebudget")
         d_c6 = Door(_op_attempt(rd_c6))
         ans = _ask(d_c6, {"verb": "rebudget", "seat": OP_SEAT, "usd": "4.5"})
         check(ran(ans, f"rebudget {OP_SEAT}: 4.5 of 6.0 usd recorded, inside the ceiling")
-              and "(the purse that enforces an allocation is the next stage's)" in ans["result"]
+              and "(a record: the charter's purse bounds the run, and nothing enforces a seat's allocation yet)" in ans["result"]
               and any(e["kind"] == "rebudget" and e.get("seat") == OP_SEAT for e in events(rd_c6)),
               f"C6 rebudget inside the ceiling lands and is an event: {_brief(ans)}")
         for req, needle in (({"verb": "rebudget", "seat": OP_SEAT, "usd": "6.5"},
@@ -4860,7 +5049,8 @@ def selftest():
         ans_r7a = _ask(Door(_op_attempt(rd_r7)), req_r7)
         fn_r7a = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
                         if n.endswith(".md"))[0]
-        ans_r7b = _ask(Door(_op_attempt(rd_r7)), req_r7)
+        _d_r7b = Door(_op_attempt(rd_r7))
+        ans_r7b = _ask(_d_r7b, req_r7)
         esc_r7 = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
                         if n.endswith(".md"))
         # a different reserved class is a different question and still lands
@@ -4879,7 +5069,8 @@ def selftest():
         ans_r7h1 = _ask(Door(_op_attempt(rd_r7h)), {"verb": "review.request", "task": "t_hum"})
         waits_r7 = [n for n in os.listdir(os.path.join(rd_r7h, "escalations"))
                     if n.endswith(".md")]
-        ans_r7h2 = _ask(Door(_op_attempt(rd_r7h)), {"verb": "review.request", "task": "t_hum"})
+        _d_r7h2 = Door(_op_attempt(rd_r7h))
+        ans_r7h2 = _ask(_d_r7h2, {"verb": "review.request", "task": "t_hum"})
         waits_r7b = [n for n in os.listdir(os.path.join(rd_r7h, "escalations"))
                      if n.endswith(".md")]
         check(ran(ans_r7h1, "pack ready for human reviewer own")
@@ -4888,6 +5079,13 @@ def selftest():
               and waits_r7b == waits_r7,
               f"R7 one open human-review wait per task: the repeat names {waits_r7!r} and "
               f"writes nothing: {_brief(ans_r7h2)}")
+        # a repeat that writes nothing ran and changed nothing: the door counts it still, so
+        # the engine's quiet-manager count reads it as no move (Gemini's review of 2026-12-15)
+        check(_d_r7b.tally.get("still") == {"escalate.owner": 1}
+              and _d_r7h2.tally.get("still") == {"review.request": 1}
+              and "still" not in ans_r7b and "still" not in ans_r7h2,
+              f"R7 a repeated question is counted still in the tally, and the answer is as before: "
+              f"{_d_r7b.tally} {_d_r7h2.tally}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)
@@ -5089,7 +5287,9 @@ def first_level():
         check([r["code"] for r in got] == ["OK", "E_ENGINE", "E_REACH", "E_REVIEWER", "E_ARG"]
               and all(r["run"] == "flctl" and r["seat"] == OP_SEAT and r["attempt"] == "fl-ctl-op1" for r in got),
               f"FL1 one row per request, each naming the door's own run, seat and attempt: {[(r['verb'], r['code']) for r in got]}")
-        check(gone(a_op) and tally(a_op) == {"requests": 5, "ran": 1, "refused": 4, "verbs": {"reply": 1}},
+        reply_hash = action_digest({"verb": "reply", "task": "t1", "note": "focus on tests"})
+        check(gone(a_op) and tally(a_op) == {"requests": 5, "ran": 1, "refused": 4, "verbs": {"reply": 1},
+                                             "served": [reply_hash]},
               f"FL1 the turn's end took the socket away, and the tally is what the door served: {tally(a_op)}")
         check(sum(1 for e in run_mod.read_events(rd) if e["kind"] == EVENT_KIND) == 5,
               "FL1 the run keeps an event per request")
@@ -5195,8 +5395,11 @@ def first_level():
         check(len(got) == 7 and all(r["attempt"] == op_aid for r in got)
               and [r["result"] for r in got] == ["ok", "ok", "refused", "ok", "refused", "refused", "refused"],
               f"FL3 one row per request of the turn: {[(r['verb'], r['code']) for r in got]}")
+        served = [reply_hash, action_digest({"verb": "retry", "task": "t1"}),
+                  action_digest({"verb": "resolve", "file": FOSSIL})]
         check(gone(a_turn) and tally(a_turn) == {"requests": 7, "ran": 3, "refused": 4,
-                                                 "verbs": {"reply": 1, "retry": 1, "resolve": 1}},
+                                                 "verbs": {"reply": 1, "retry": 1, "resolve": 1},
+                                                 "served": served},
               f"FL3 the door closed with the turn: {tally(a_turn)}")
         check(not [e for e in run_mod.read_events(rd) if e["kind"] == "operate"],
               "FL3 nothing rode the report directive")
@@ -5244,6 +5447,22 @@ def first_level():
         check(out_json(os.path.join(rd5, "attempts", op_aid5), "door.json")["sock"] is True
               and not [e for e in run_mod.read_events(rd5) if e["kind"] == EVENT_KIND],
               "FL5 the door was up in that turn, and nothing was asked of it")
+
+        # FL5b a report echoes a door reply and adds a distinct follow-up.
+        rd_mix, _, _ = spawn_mod._world(home, "flmixed", {"src/a.py": "v=1\n"})
+        runs.append(rd_mix)
+        _seed(rd_mix, prog, "flmixed")
+        mixed = json.dumps({"actions": [{"task": "t1", "note": "first", "verb": "reply"},
+                                        {"verb": "reply", "task": "t1", "note": "second"}]})
+        stubop(TURN % ('out["reply"] = ctl("reply", "task=t1", "note=first")\n'
+                       "open('/w/repo/report-out.json', 'w').write(%r)" % mixed))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run_mod.cmd_operate("flmixed", 90)
+        mix_events = run_mod.read_events(rd_mix)
+        check(rc == 0 and sum(e["kind"] == "reply" for e in mix_events) == 2
+              and sum(e["kind"] == "operate-duplicate" for e in mix_events) == 1
+              and "second" in text(rd_mix, "pending-notes/t1.md"),
+              "FL5b a repeated door reply runs once and a different report reply still runs")
 
         # FL7 plan.set through the operator's real bwrap jail: refused lint leaves no
         # plan directory; allowed plan lands hash-chained v0001 and reaches task_states

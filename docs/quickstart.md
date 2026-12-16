@@ -173,6 +173,13 @@ Before spending API credits on a real CLI run:
    - OpenAI: `OPERATOR_OPENAI_ORIGIN`, `OPERATOR_OPENAI_CREDENTIAL`
    - ZCode (`zcode`): `OPERATOR_ZAI_ORIGIN`, `OPERATOR_ZAI_CREDENTIAL`
    - Single-origin fallback: `OPERATOR_BROKER_ORIGIN`, `OPERATOR_BROKER_CREDENTIAL`
+   - The broker's wire identity, both off unless set:
+     `OPERATOR_BROKER_SESSION_HEADER` names a header the upstream wants on every
+     request; the broker drops the client's spelling and sets it to a stable id for
+     the conversation (`operator:<attempt>`, `operator:<seat>` for a seat-only
+     token, else `operator:anon`). `OPERATOR_BROKER_USER_AGENT` is the broker's own
+     user agent, one clean line, replacing the client's. A value that is not clean
+     wire text refuses at startup (exit 2).
 3. **Per-attempt turn ceilings:** Override the default host-side per-attempt
    broker limits if needed:
    - `OPERATOR_TURN_USD_CAP` (default `10.00`, estimated from `broker.py`'s model price table)

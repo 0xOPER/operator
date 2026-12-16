@@ -365,7 +365,9 @@ def report_of(adir):
     try:
         with open(p, encoding="utf-8") as f:
             docs = json.load(f)
-    except json.JSONDecodeError:
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(docs, list):
         return None
     for d in docs:
         if isinstance(d, dict) and d.get("file") == "report.json" and d.get("body"):
@@ -379,14 +381,16 @@ def report_of(adir):
 # --- task holds: a task's skip or defer, and the digest's row for it ------------------
 
 SKIP_FILE = "skips.tsv"     # <run>/skips.tsv: one row per skip or defer (verb, task, reason,
-                            # actor, time, the call log's receipt)
+                            # actor, time, the call log's receipt, and whether the hold answered
+                            # a red verdict -- the only hold that stands over one). A row an
+                            # older engine wrote carries six fields and answers no verdict
 SKIP_VERBS = ("task.skip", "task.defer")
 
 
 def skip_rows(rd):
     """The run's skips and defers, oldest first, each as a dict: (state, task, reason,
-    actor, ts, the call log's receipt). A `spawn` row lifts a task's deferral. A row
-    the engine cannot read is a Void, never a task that reads unskipped."""
+    actor, ts, the call log's receipt, over). A `spawn` row lifts a task's deferral. A
+    row the engine cannot read is a Void, never a task that reads unskipped."""
     p = os.path.join(rd, SKIP_FILE)
     if not os.path.isfile(p):
         return []
@@ -394,10 +398,11 @@ def skip_rows(rd):
     with open(p, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             parts = line.rstrip("\n").split("\t")
-            if len(parts) != 6 or parts[0] not in ("skipped", "deferred", "spawn"):
+            if len(parts) not in (6, 7) or parts[0] not in ("skipped", "deferred", "spawn"):
                 raise Void(f"{SKIP_FILE} line {n} is not a hold row; inspect {p} by hand")
             out.append({"state": parts[0], "task": parts[1], "reason": parts[2],
-                        "actor": parts[3], "ts": parts[4], "receipt": parts[5]})
+                        "actor": parts[3], "ts": parts[4], "receipt": parts[5],
+                        "over": parts[6] if len(parts) == 7 else "-"})
     return out
 
 
@@ -433,21 +438,34 @@ def closed_for_done(tasks):
 
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
-    call-log row, so it carries that row's receipt. The file law is note_claim's: a
-    symlink refuses, the write never follows a link, and the file is 0o600."""
+    call-log row, so it carries that row's receipt; returns the row as written. The row's
+    last field says whether the hold ANSWERED a red verdict (one on disk when the hold was
+    placed): only such a hold stands over it (task_states) and only such a hold archives
+    its file (_auto_resolve_on_hold); a verdict that lands after the hold wins whatever
+    the stamps say. The file law is note_claim's: a symlink refuses, the write never
+    follows a link, and the file is 0o600."""
     if verb not in SKIP_VERBS:
         raise Void(f"{verb!r} is no hold verb")
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     state = "skipped" if verb == "task.skip" else "deferred"
+    try:
+        import review as _rv
+        hit_v = _rv.latest(rd, task)
+    except (Void, OSError):
+        hit_v = None
+    over = "red" if hit_v and hit_v[1].get("verdict") == "red" else "-"
     p = os.path.join(rd, SKIP_FILE)
     if os.path.islink(p):
         raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")
     fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\t".join([state, task, reason[:500], actor, ts,
-                           receipt or "-"]) + "\n")
+                           receipt or "-", over]) + "\n")
+    row = {"state": state, "task": task, "reason": reason[:500], "actor": actor,
+           "ts": ts, "receipt": receipt or "-", "over": over}
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
               receipt=receipt or "-")
+    return row
 
 
 def task_hold(rd, run_name, verb, task, reason, prog):
@@ -456,8 +474,10 @@ def task_hold(rd, run_name, verb, task, reason, prog):
     a red verdict stays red in the receipts, the gate and the report. Never on a task
     the contract marks must (the owner's goal), never on a task that carries an
     owner-reserved question (a ruling row or a human seat: the question is the owner's
-    and goes by escalate.owner), never over a red review verdict (the reviewer's),
-    and the reason is required (the door bounds it: text, at most 500)."""
+    and goes by escalate.owner), and the reason is required (the door bounds it: text,
+    at most 500). A hold answers a red verdict only when one is on disk at its own act
+    (D3: the manager may skip past a red review); a verdict that lands after the hold
+    still wins (the C1b review's P2-1), which note_skip's own column records."""
     if verb not in SKIP_VERBS:
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import contract as contract_mod
@@ -481,17 +501,6 @@ def task_hold(rd, run_name, verb, task, reason, prog):
             "E_RESERVED", f"REFUSED {verb} {task}: the task carries the owner's reserved question "
                           f"({', '.join(reserved)}: a ruling row or a human seat); a hold closes no "
                           "question the owner reserves -- ask it with operator ctl escalate.owner")
-    try:
-        import review as _rv
-        hit = _rv.latest(rd, task)
-    except (Void, OSError):
-        hit = None
-    verdict = str(hit[1].get("verdict") or "") if hit else ""
-    if verdict == "red":
-        return _op_refusal(
-            "E_PROTECTED", f"REFUSED {verb} {task}: the task holds a red review verdict; a hold "
-                           "erases nothing and the verdict stands in the receipts, the gate and "
-                           "the report (rework it, or ask the owner)")
     states = {t["task"]: t for t in task_states(prog, rd)}
     cur = states.get(task)
     if cur is not None and cur["state"] == "reviewing":
@@ -512,10 +521,10 @@ def _open_reservations(rd):
 
 def concurrency_ceiling(doc):
     """The concurrency ceiling `spawn` and `rebudget` are bounded by, or (None, why)
-    when the program holds none. Until the purse (C2) the ceiling is team.toml's
-    max_parallel (the engine's default of 1 when it is absent, spawn._reserve_locked's
-    own law); a charter [purse].concurrency is C2's to enforce, and this verb names
-    the ceiling it reads rather than inventing one."""
+    when the program holds none: team.toml's max_parallel (the engine's default of 1
+    when it is absent, spawn._reserve_locked's own law). A charter's
+    [purse].concurrency narrows it at the reservation itself, where the next tick
+    waits for a slot; this verb names the ceiling it reads rather than inventing one."""
     v = doc.get("max_parallel") if isinstance(doc, dict) else None
     if not isinstance(v, int) or isinstance(v, bool) or v < 1:
         return None, ("team.toml holds no max_parallel (the concurrency ceiling this verb is bounded "
@@ -552,7 +561,9 @@ def spawn_task(rd, run_name, verb, task, prog):
         return _op_refusal(
             "E_ENGINE", f"REFUSED {verb} {task}: the task is {t['state']}, which a spawn does not dispatch "
                         "(it dispatches a ready task, or lifts a deferral)")
-    open_now = _open_reservations(rd)
+    # the asking manager's own turn holds a row; it settles before the next tick
+    # dispatches, so it never takes the slot it is asking for (finding of 2026-12-11)
+    open_now = [o for o in _open_reservations(rd) if o[2] != "operate"]
     if len(open_now) >= ceiling:
         return _op_refusal(
             "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "
@@ -561,27 +572,26 @@ def spawn_task(rd, run_name, verb, task, prog):
     # the run's lock, run.py _drive): spawn readies the task and records the request.
     # No reservation is claimed here (the next tick's _reserve_locked claims one), so
     # the answer says what it does and never that a slot has been taken.
-    if deferral and deferral["state"] == "deferred":
+    lifted = bool(deferral and deferral["state"] == "deferred")
+    if lifted:
         with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
             f.write("\t".join(["spawn", task, "dispatched", "op",
-                               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-"]) + "\n")
+                               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-", "-"]) + "\n")
     log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
-    return (f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
-            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
-            "dispatches it)")
+    # a ready task's spawn changes nothing (the next tick dispatches it anyway): it is
+    # still, and only lifting a deferral moves the run
+    return (str if lifted else Still)(
+        f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
+        f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
+        "dispatches it)")
 
 
 def rebudget(rd, run_name, verb, seat, usd, prog):
-    """`rebudget` (ruling 9): move allocation between seats and tasks inside the
-    ceilings. Until the purse (C2) the ceilings are team.toml's: a seat's allocation
-    cannot go above the ceiling the seat's own budget holds in team.toml, and an
-    allocation above it refuses with E_CEILING naming the ceiling. The comparison is
-    exact (decimal.Decimal from the argument's own text where the door passed text:
-    no float rounding lets a value above the ceiling compare at or below it -- the
-    review's P3-2). The answer says what happened: recorded, inside the ceiling; the
-    purse that enforces an allocation is the next stage's, and nothing enforces it
-    yet. No ceiling the verb needs exists -> E_CEILING naming it; no number is
-    invented."""
+    """Record a seat allocation within its signed team.toml USD ceiling.
+    A missing ceiling or a larger request returns E_CEILING. Decimal comparison
+    keeps the request exact even when the door passes it as text. The charter's
+    purse bounds the run. The allocation itself is a record only, so this verb
+    counts as quiet and does not reset backoff."""
     if verb != "rebudget":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
     import decimal
@@ -597,7 +607,7 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
     if ceiling is None:
         return _op_refusal(
             "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml's "
-                         "budget; C2's purse is the ceiling once it exists, and this verb "
+                         "budget; the charter's purse bounds the run, not a seat, and this verb "
                          "invents no number")
     # exact: a decimal word (the door passes it as its own text) is compared as
     # Decimal; a float ceiling is its own shortest repr (what team.toml holds),
@@ -615,7 +625,7 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
                          f"{ceiling} usd in team.toml; a raise is the owner's (no verb raises a ceiling)")
     log_event(rd, "rebudget", seat=seat, usd=str(usd), ceiling=ceiling)
     return (f"{verb} {seat}: {usd} of {ceiling} usd recorded, inside the ceiling "
-            "(the purse that enforces an allocation is the next stage's)")
+            "(a record: the charter's purse bounds the run, and nothing enforces a seat's allocation yet)")
 
 
 CLAIM_FILE = "evidence-claims.jsonl"    # <run>/evidence-claims.jsonl: manager-attached claims,
@@ -849,11 +859,10 @@ def request_review(rd, run_name, verb, task, prog):
                     f"REFUSED {verb} {task}: candidate {cand_sha[:12]} already holds a verified green verdict")
             if rseat.get("human") is True:
                 aid = os.path.basename(src_adir)
-                open_wait = _open_escalation(rd, "needs_input",
-                                             f"awaits {who}'s review verdict on {task}")
+                open_wait = _open_review_wait(rd, who, task)
                 if open_wait:
-                    return (f"{verb} {task}: a human review wait is already open: {open_wait} "
-                            "(nothing new written; the reviewer's verdict closes it)")
+                    return Still(f"{verb} {task}: a human review wait is already open: {open_wait} "
+                                 "(nothing new written; the reviewer's verdict closes it)")
                 log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who, source="op")
                 escalate_file(rd, "needs_input",
                               f"attempt {aid} awaits {who}'s review verdict on {task}",
@@ -969,6 +978,14 @@ def _owner_evidence_lines(prog, run_name, rd, ct):
     return lines
 
 
+def _open_review_wait(rd, who, task):
+    """The ladder files review_wait and the door files needs_input. Match
+    the whole task id at the end of the question in either form."""
+    needle = f"awaits {who}'s review verdict on {task}\n"
+    return (_open_escalation(rd, "review_wait", needle)
+            or _open_escalation(rd, "needs_input", needle))
+
+
 def _open_escalation(rd, kind, needle):
     """The name of an open escalation of `kind` whose body names `needle`, or None:
     one open question per kind and task (the review's P3-4)."""
@@ -1041,8 +1058,8 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
     # body's own line, so a signed extra never collapses into another one
     open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")
     if open_fn:
-        return (f"{verb} {kind}: an open question of this class already waits: {open_fn} "
-                "(nothing new written; the owner answers the open one)")
+        return Still(f"{verb} {kind}: an open question of this class already waits: {open_fn} "
+                     "(nothing new written; the owner answers the open one)")
     try:
         ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)
         clean_ask = _sanitize_owner_text(ask)
@@ -1299,7 +1316,7 @@ def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
 # --- task states (computed, never stored) ----------------------------------------------
 
 
-def _verdict_escalation(rd, parent, task):
+def _verdict_escalation(rd, parent, task, candidate=None):
     """The detail of the escalated state a red or changes verdict earns for `task`,
     or None: the verdict must be the adapter reviewer's own turn (a rev- attempt) or
     a human record that verifies against the current candidate. task_states and the
@@ -1310,6 +1327,10 @@ def _verdict_escalation(rd, parent, task):
     if not hit or hit[1].get("verdict") not in ("red", "changes"):
         return None
     is_rev = str(hit[1].get("attempt") or "").startswith("rev-")
+    # A retry retires the worker attempt but keeps the previous review for
+    # the digest. Its verdict cannot decide a different checked candidate.
+    if is_rev and candidate and hit[1].get("candidate") != candidate:
+        return None
     cur_ok, cur_c = (spawn_mod.egit_ok(
         parent, "rev-parse", "--verify",
         f"refs/heads/candidate/{task}")
@@ -1340,6 +1361,7 @@ def task_states(prog, rd):
     parent = os.path.join(rd, "parent")
     for (seat, stage, deps), trows in tasks.items():
         tid = trows[0].get("id")
+        candidate = None
         latest = latest_attempt(rd, seat, tid)
         st = "ready"
         detail = ""
@@ -1399,6 +1421,8 @@ def task_states(prog, rd):
                             cdoc = json.load(open(cpath, encoding="utf-8"))
                         except (ValueError, OSError):
                             cdoc = None
+                        if isinstance(cdoc, dict):
+                            candidate = cdoc.get("candidate")
                         if isinstance(cdoc, dict) and cdoc.get("ok") is False:
                             contract_red = True
                             st = "escalated"
@@ -1406,12 +1430,24 @@ def task_states(prog, rd):
                                       f"{str(cdoc.get('summary') or '')[:120]}")
                     if not contract_red:
                         try:
-                            v_earned = _verdict_escalation(rd, parent, tid)
+                            v_earned = _verdict_escalation(rd, parent, tid, candidate)
                             if v_earned:
                                 st = "escalated"
                                 detail = v_earned
                         except Exception:
                             pass
+                    if st == "reviewing" and os.path.isfile(os.path.join(adir, REVIEW_WAIT)):
+                        kind = (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0]
+                        if kind == "purse":
+                            detail = (f"attempt {latest}'s review waits for the charter's purse. "
+                                      "Raise the ceiling, re-sign, resolve widen_charter and resume")
+                        elif kind == "budget" and _has_active_budget_spent(rd, tid):
+                            detail = (f"attempt {latest}'s review is held on its reviewer's spent "
+                                      "budget: once the seat has room, resolve the task's "
+                                      "budget_spent and a later tick dispatches it")
+                        else:
+                            detail = (f"attempt {latest}'s review waits for its reviewer's slot or "
+                                      "budget; a later tick dispatches it")
             elif ast in ("timed-out",):
                 # a killed or timed-out turn is COUNTED (M4 C2, gap 5): it reads
                 # escalated, so the retry cap and the halt see it, and the fix
@@ -1436,10 +1472,13 @@ def task_states(prog, rd):
             # the task's own hold (task.skip or task.defer, section 6): its state is its
             # own, the reason rides it, and nothing it holds is erased -- a passed task
             # keeps passed (a skip of finished work erases nothing and changes no gate),
-            # and a hold never masks the state a red or changes verdict earned (the
-            # review's P2-1: the verdict is the reviewer's, and it wins over the hold)
-            v_earned = _verdict_escalation(rd, parent, tid)
-            if v_earned:
+            # and a hold never masks the state a red or changes verdict earned unless
+            # the hold ANSWERED that red verdict (its row's `over`, written when a red
+            # verdict was on disk at the hold's own act -- D3: the manager may skip past
+            # a review, and the verdict stays in the receipts and the digest; a hold
+            # placed before the verdict, the review's P2-1, never masks it)
+            v_earned = _verdict_escalation(rd, parent, tid, candidate)
+            if v_earned and held.get("over") != "red":
                 rec_t["state"], rec_t["detail"] = "escalated", v_earned
             elif st != "passed":
                 rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
@@ -1792,6 +1831,17 @@ RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report"
 MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
 OP_BACKOFF_MAX_S = 3600
+OP_QUIET_MAX = 3                          # operator turns in a row that move nothing, then the owner's halt
+QUIET_VERBS = ("reply", "evidence.attach", "env.run", "rebudget")  # they ride or probe a task, or
+#                                    record an allocation nothing enforces yet; nothing moves
+
+
+class Still(str):
+    """A verb's answer that ran and changed nothing (a duplicate question, a spawn of a
+    task the next tick dispatches anyway): the door counts it apart, so a manager that
+    repeats one is as quiet as one that only replies (Gemini's review of 2026-12-15)."""
+    still = True
+MANAGER_HALT = "@manager"                 # run.json halt's mark for a quiet manager: no task id matches it
 _RESIDUAL_TAG_RE = re.compile(r"</?\s*(?:span[-_\s]*)?un[-_\s]*trusted", re.I)
 
 
@@ -1866,6 +1916,73 @@ def _record_op_backoff(rd, failed):
     _try_lock_retry(rd, _upd)
 
 
+def _record_op_quiet(rd, run_name, moved):
+    """A manager that will not decide is the owner's (the live campaign of
+    2026-12-12, finding 7). A turn that moved nothing -- it failed, or ran only
+    verbs that ride a task without moving it (QUIET_VERBS) -- counts; a turn
+    that moved anything resets the count. At OP_QUIET_MAX in a row the run
+    pauses with a halt the owner clears, so an unattended run never spends on a
+    manager that answers nothing: the backoff only spaces those turns out."""
+    hit = []
+
+    def _upd():
+        try:
+            r = load_run(rd)
+        except (Refused, Void):
+            return
+        n = 0 if moved else int(r.get("op_quiet_streak") or 0) + 1
+        r["op_quiet_streak"] = n
+        if n >= OP_QUIET_MAX and r.get("state") in ("running", "paused") and not r.get("halt"):
+            hit.append(n)
+        _save_run(rd, r)
+    _try_lock_retry(rd, _upd)
+    if not hit:
+        return
+    esc_dir = os.path.join(rd, "escalations")
+    live = sorted(n for n in (os.listdir(esc_dir) if os.path.isdir(esc_dir) else [])
+                  if n.endswith(".md"))
+    # the page first, as every pause: it lands only through the pager, and a backend
+    # that refuses leaves the run where it was, with the count standing, so the next
+    # quiet turn sends it again (Gemini's review of 2026-12-15: the halt was written
+    # first, and a refused page was lost for good)
+    paged = _page(rd, f"run {run_name} halted: the manager made no move in {hit[0]} of its "
+                      f"turns in a row")
+    if not paged:
+        log_event(rd, "page-retry",
+                  reason="the pager refused the quiet manager's halt; the run did not pause, "
+                         "and the next quiet turn re-sends")
+        return
+    halted = []
+
+    def _halt():
+        try:
+            r = load_run(rd)
+        except (Refused, Void):
+            return
+        # Paging runs unlocked. A resume, a productive turn or STOP may have
+        # cancelled this halt while the pager was answering.
+        if (r.get("state") in ("running", "paused") and not r.get("halt")
+                and int(r.get("op_quiet_streak") or 0) >= OP_QUIET_MAX
+                and not os.path.exists(os.path.join(rd, "STOP"))):
+            r["state"] = "paused"
+            r["halt"] = [MANAGER_HALT]
+            if _save_run(rd, r):
+                halted.append(True)
+    if not _try_lock_retry(rd, _halt):
+        log_event(rd, "halt-pending", turns=hit[0],
+                  reason="the quiet manager's page was sent; the pause lands on the next quiet turn")
+    if not halted:
+        return
+    # the body never says "operator turn": cmd_tick reads that phrase as a failed turn's file
+    escalate_file(rd, "halt",
+                  f"the manager made no move in {hit[0]} of its turns in a row while "
+                  f"escalations stand: {', '.join(live)[:600] or '-'}",
+                  f"answer the escalations above (run.py resolve {run_name} <file>, or retry the "
+                  f"task), retire this halt file (run.py resolve {run_name} <its name>), then "
+                  f"run.py resume {run_name}")
+    log_event(rd, "operate-quiet-halt", turns=hit[0], escalations=len(live), paged=paged)
+
+
 def _fence_op_slice(text, cap):
     """Truncate untrusted text safely and neutralise both complete and
     truncation-bisected marker tags so compose-fence never DoSes on slices."""
@@ -1938,8 +2055,9 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         f"Run {run_name}. You are the OPERATOR: the run's escalations are "
         "yours to answer with ACTIONS, not words.",
         "",
-        "Your ONLY deliverable is a FILE: /w/repo/report-out.json (the one "
-        "file the engine mounted into your session) containing:",
+        "Use operator ctl to act now. A report is optional after a successful "
+        "call. Do not repeat completed calls in the report. To submit actions "
+        "by file, write /w/repo/report-out.json in this form:",
         '{"actions": [{"verb": "retry", "task": "<task-id>"},',
         '              {"verb": "reply", "task": "<task-id>", "note": "<one line to the worker>"},',
         '              {"verb": "resolve", "file": "<escalation filename>"},',
@@ -1947,7 +2065,7 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         '              {"verb": "stop", "reason": "<one line>"},',
         '              {"verb": "net.allow", "seat": "<seat>", "host": "<host>"}]}',
         "",
-        "THE LAW: only these verbs; only this run; retry answers an escalated "
+        "THE REPORT takes only these verbs on this run. Retry answers an escalated "
         "task with a fresh attempt (subject to the engine's per-task retry "
         "ceiling); resolve marks an escalation file whose cause is FIXED AND "
         "FOLDED (a bug already repaired, a duplicate) -- never resolve a live "
@@ -1974,10 +2092,9 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         "NOW, inside this turn. Every call answers in JSON: what ran, or a "
         "refusal with its code and its fix (`operator ctl why <code>` explains "
         "any code; `operator ctl help` lists the verbs and what each takes). "
-        "The same verbs, the same law, as the report above: "
+        "The full list of door commands includes the six report verbs. "
         f"{'; '.join(ctl_mod.VERBS[v].usage() for v in ctl_mod.VERBS)}. "
-        "A `stop` ends this turn with the run. A turn that acted through the "
-        "door may leave the report empty or write no report.",
+        "A stop through the door ends the turn and cancels any report actions.",
         "",
         "STATE VIEW: the engine wrote this run's state and evidence to "
         "/w/compiled/state.md before this turn (read-only). Its task details, "
@@ -2033,7 +2150,7 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
     lines.append("## escalations (live; resolved history sits under resolved/)")
     for name, body in escs[:32]:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))[:80]
-        f_body = _fence_op_slice(body, 600)
+        f_body = _fence_op_slice(body, 1600)
         lines.append(f"### {safe_name}")
         lines.append(f'<span-untrusted source="escalation:{safe_name}">'
                      f"{f_body}</span-untrusted>")
@@ -2167,6 +2284,72 @@ def _note_store(prog, seat, notes):
     return kept, dropped
 
 
+def _view_word(value):
+    """One word of the manager's view for a name, a path or a glob of the signed
+    program: its own characters on one line, bounded."""
+    return re.sub(r"\s+", " ", str(value if value is not None else "-")).strip()[:120] or "-"
+
+
+VIEW_ROW_CAP = 1200          # one row's JSON in the view; a longer one is marked, never cut silently
+VIEW_FACTS_BUDGET = 96 * 1024  # every task's facts together, well under BRIEF_CAP
+
+
+def _view_task_facts(rd, ct, t, tid, raw=None):
+    """What a manager needs to decide on one task (the live campaign of 2026-12-12,
+    finding 3: a red reached it as a row name and an exit code, and an attempt's
+    report and a row's format not at all): each row as the JSON `task.add` takes --
+    the plan's own row (`raw`, contract.raw_rows), never the loaded one, whose engine
+    keys the door refuses (Gemini's review of 2026-12-15) -- and for a task not passed, its latest attempt's red checks with their tails and
+    the worker's report. Every piece is fenced: a tail and a report are a worker's
+    output, and a row may be the manager's own."""
+    out = []
+    if ct is not None:
+        import contract as _ct_mod
+        for row in _ct_mod.task_rows_for(ct, t["task"])[:8]:
+            if isinstance(raw, dict) and row.get("id") in raw:
+                row = raw[row["id"]]
+            else:   # a row the engine derived: shown without the keys load filled in
+                row = {k: v for k, v in row.items() if k not in _ct_mod.ENGINE_ROW_KEYS}
+            body = json.dumps(row, sort_keys=True, default=str)
+            if len(body) > VIEW_ROW_CAP:
+                body = body[:VIEW_ROW_CAP] + " ...(truncated: the plan holds the whole row)"
+            out.append(f'  row: <span-untrusted source="row:{tid}">'
+                       f"{_fence_op_slice(body, VIEW_ROW_CAP + 64)}</span-untrusted>")
+    if t.get("state") in ("passed", "skipped"):
+        return out
+    # the newest attempt, retired ones included: a retry retires the newest, and the
+    # one before it is history, not the task's present (the review of 2026-12-15)
+    try:
+        newest = None
+        for r in read_ledger(rd):
+            if r[1] == t["seat"] and r[2] == t["task"] and (
+                    os.path.isdir(os.path.join(rd, "attempts", r[0]))
+                    or os.path.isdir(os.path.join(rd, "attempts", ".retired", r[0]))):
+                newest = r[0]
+    except (Void, OSError, ValueError, IndexError):
+        return out + ["  latest attempt: the ledger does not read"]
+    if not newest:
+        return out
+    if not os.path.isdir(os.path.join(rd, "attempts", newest)):
+        return out + [f"  latest attempt {newest}: retired (run.py retry); no live attempt"]
+    aid = newest
+    receipts, _why = _receipts_of(rd, t)
+    for r in [r for r in receipts if r.get("rc") not in (0, None)][:8]:
+        rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(r.get("id", "?")))[:64]
+        rc = r.get("rc") if type(r.get("rc")) is int else "?"
+        out.append(f"  red: {rid} rc={rc} ({_view_word(r.get('evidence'))}) in {aid}:")
+        out.append(f'  <span-untrusted source="tail:{tid}:{rid}">'
+                   f"{_fence_op_slice(str(r.get('tail') or ''), 400)}</span-untrusted>")
+    rep = report_of(os.path.join(rd, "attempts", aid))
+    if isinstance(rep, dict):
+        out.append(f"  report of {aid}: done={rep.get('done') is True}")
+        out.append(f'  <span-untrusted source="report:{tid}:{aid}">'
+                   f"{_fence_op_slice(str(rep.get('summary') or ''), 400)}</span-untrusted>")
+    else:
+        out.append(f"  report of {aid}: none collected")
+    return out
+
+
 def _manager_view(run_name, prog, rd, states, escs):
     """The manager's cell's read-only view: one page the engine writes before the
     operator's turn and binds at /w/compiled/state.md with the rest of compiled/.
@@ -2180,6 +2363,7 @@ def _manager_view(run_name, prog, rd, states, escs):
         ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run), run_dir=rd)
     except (_ct_mod.Void, _ct_mod.Finding):
         ct = None
+    raw = _ct_mod.raw_rows(prog, rd) if ct is not None else {}
     signed, _unverified = _signed_rows(prog, run_name, rd) if ct is not None else ({}, [])
     lines = [
         f"# run state: {run_name}",
@@ -2194,6 +2378,7 @@ def _manager_view(run_name, prog, rd, states, escs):
     ]
     passed_mix = None
     claim_budget = 32  # the page's whole claim allowance: 8 a task, 32 a page
+    facts_used = 0
     for t in states[:64]:
         tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(t.get("task", "?")))[:64]
         detail = str(t.get("detail") or "")[:200]
@@ -2203,6 +2388,13 @@ def _manager_view(run_name, prog, rd, states, escs):
         if detail:
             lines.append(f'  detail: <span-untrusted source="task-detail:{tid}">'
                          f"{_fence_op_slice(detail, 200)}</span-untrusted>")
+        facts = _view_task_facts(rd, ct, t, tid, raw=raw)
+        facts_used += sum(len(x) + 1 for x in facts)
+        if facts_used <= VIEW_FACTS_BUDGET:
+            lines.extend(facts)
+        else:
+            lines.append("  facts: not shown, the view's budget is spent (run.py status and "
+                         "the attempt's files hold them)")
         held = t.get("hold")
         if isinstance(held, dict):
             why_h = str(held.get("reason") or "")
@@ -2237,6 +2429,27 @@ def _manager_view(run_name, prog, rd, states, escs):
                     passed_mix[k] += mix.get(k, 0)
                 passed_mix["environment_receipts"] += mix.get("environment_receipts", 0)
         lines.append("")
+    # what each seat may change (2026-12-11: a manager that must choose a seat
+    # for work was shown the seat's name and not its grants): team.toml's own
+    # words, signed with the program, so outside every fence
+    lines.append("## seats (team.toml: what each one may change)")
+    try:
+        _team_doc, view_seats, _ = spawn_mod.load_team(prog)
+    except (Void, Refused, OSError) as e:
+        view_seats = {}
+        lines.append(f"(the team does not load: {str(e)[:160]})")
+    for s_name in list(view_seats)[:32]:
+        s_doc = view_seats[s_name] if isinstance(view_seats[s_name], dict) else {}
+        s_write = s_doc.get("write") if isinstance(s_doc.get("write"), list) else []
+        s_grants = ", ".join(_view_word(g) for g in s_write[:16])
+        s_budget = s_doc.get("budget") if isinstance(s_doc.get("budget"), dict) else {}
+        s_ceiling = s_budget.get("usd")
+        lines.append(f"- {_view_word(s_name)}: role={_view_word(s_doc.get('role'))} "
+                     f"adapter={_view_word(s_doc.get('adapter'))} "
+                     f"writes={_view_word(s_grants) if s_grants else '(no repo writes)'}"
+                     + (f" usd_ceiling={s_ceiling}" if isinstance(s_ceiling, (int, float))
+                        and not isinstance(s_ceiling, bool) else ""))
+    lines.append("")
     lines.append("## evidence mix (the tasks that passed)")
     if ct is None:
         lines.append("(the contract does not load; nothing is counted)")
@@ -2269,7 +2482,7 @@ def _manager_view(run_name, prog, rd, states, escs):
         kind = _escalation_kind(name, body)
         lines.append(f"### {safe_name} kind={kind}")
         lines.append(f'<span-untrusted source="escalation:{safe_name}">'
-                     f"{_fence_op_slice(body, 600)}</span-untrusted>")
+                     f"{_fence_op_slice(body, 1600)}</span-untrusted>")
         lines.append("")
     return _compose_fenced("\n".join(lines) + "\n", "the manager's state view")
 
@@ -2319,6 +2532,26 @@ def _has_active_budget_spent(rd, task):
     return False
 
 
+def _worker_ask(rep):
+    """What a worker that asks for input says: its question if it wrote one,
+    else its summary, else nothing. Only text counts."""
+    if not isinstance(rep, dict):
+        return ""
+    for key in ("question", "summary"):
+        val = rep.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _worker_asks(rd, run_name, task, aid, rep):
+    """A worker's turn asked for input: the event, and the question escalated
+    with the worker's own words, so the manager reads the ask and not only
+    that there is one."""
+    log_event(rd, "escalate", attempt=aid, task=task, detail="the turn asks for input")
+    return _escalate_situation(rd, run_name, "worker_question", task, aid, _worker_ask(rep))
+
+
 def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pack_p=None,
                         attempt=None, verdict_v=None):
     """One situation of the old `needs_input` name, as its own file (M4 C2, gap 3):
@@ -2338,8 +2571,15 @@ def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pa
     what it was (the kind stays in RESOLVABLE_ESC_KINDS)."""
     aid_s = str(aid or "-")
     if situation == "worker_question":
+        # the worker's own words ride the file (2026-12-11, the first run that
+        # needed a manager: its model rebuilt the ask from the repository,
+        # because the file named none): one paragraph, its whitespace folded,
+        # so no line of it poses as this file's own; the first line stays the
+        # situation's
+        ask = " ".join(str(detail or "").split())[:1000]
         return escalate_file(rd, "needs_input",
-                             f"attempt {aid_s} asks for input on {task}",
+                             f"attempt {aid_s} asks for input on {task}"
+                             + (f":\n\n{ask}" if ask else ""),
                              f"run.py reply {run_name} {task} --note F")
     if situation == "no_report":
         return escalate_file(rd, "needs_report",
@@ -2452,6 +2692,48 @@ def _auto_resolve_on_promote(rd, task):
             pass
 
 
+def _auto_resolve_on_hold(rd, task, receipt, answered_red):
+    """A hold that stands answers the task's open questions as the engine's own act, in
+    the form _auto_resolve_on_promote takes: every live file of THIS task whose kind is
+    in RESOLVABLE_ESC_KINDS is archived (the body names the task, as promotion's match
+    does), and its `review_red` file only when the hold ANSWERED that verdict (the hold
+    row's own `over`: a red verdict on disk at the hold's act -- the same presence test
+    that lets the hold stand; never the two stamps, because a verdict that lands later
+    can carry an older one, the C1b review's P2-1). One `auto-resolve` event per file,
+    carrying the hold's receipt. Never another task's file, and never halt, stop,
+    security, ruling, gate_refused, retry_cap or an owner-reserved kind: those stay. A
+    link or an unreadable file is left alone; a failed move leaves the file live and
+    never unwrites the hold."""
+    esc_dir = os.path.join(rd, "escalations")
+    try:
+        names = sorted(os.listdir(esc_dir))
+    except OSError:
+        return
+    pat = re.compile(rf"\b(?:on|task)\s+{re.escape(task)}(?![a-z0-9._-])")
+    res_dir = os.path.join(esc_dir, "resolved")
+    for fn in names:
+        if not fn.endswith(".md"):
+            continue
+        src_p = os.path.join(esc_dir, fn)
+        if os.path.islink(src_p) or not os.path.isfile(src_p):
+            continue
+        try:
+            body = open(src_p, encoding="utf-8", errors="replace").read(4096)
+        except OSError:
+            continue
+        ek = _escalation_kind(fn, body)
+        if not (ek in RESOLVABLE_ESC_KINDS or (ek == "review_red" and answered_red)):
+            continue
+        if not pat.search(body):
+            continue
+        try:
+            os.makedirs(res_dir, exist_ok=True)
+            os.replace(src_p, os.path.join(res_dir, fn))
+            log_event(rd, "auto-resolve", task=task, file=fn, receipt=receipt or "-")
+        except OSError:
+            continue
+
+
 class OpRefusal(str):
     """An operator verb's refusal: the engine's words as one string, which the
     report transport prints as it always did, that also names its code -- the
@@ -2496,6 +2778,10 @@ def _execute_operator_action(rd, run_name, act, prog):
     verb = act.get("verb")
     if verb not in OPERATOR_VERBS:
         return f"REFUSED unknown verb {verb!r}"
+    if verb != "stop" and os.path.exists(os.path.join(rd, "STOP")):
+        # STOP is one-way: a turn that began before it, or slipped in beside
+        # it, changes nothing a later resume would inherit
+        return _op_refusal("E_STOPPED", f"REFUSED {verb}: the run holds a STOP sentinel")
     try:
         if verb == "retry":
             task = act.get("task")
@@ -2609,20 +2895,42 @@ def _execute_operator_action(rd, run_name, act, prog):
 
 
 def _ctl_turn(adir):
-    """What the manager's door served in one operator turn, from the tally its
-    close wrote (bin/ctl.py Door.close): (a verb ran through it, one of them
-    was stop). (False, False) for a turn that opened no door: such a turn is
-    judged as it always was."""
+    """Return whether a door call ran, whether it stopped the turn, and the
+    digests of successful calls that can also arrive in the report."""
     try:
         with open(os.path.join(adir, "ctld", "tally.json"), encoding="utf-8") as f:
             tally = json.load(f)
     except (OSError, ValueError):
-        return False, False
+        return False, False, []
     if not isinstance(tally, dict):
-        return False, False
+        return False, False, []
     verbs = tally.get("verbs") if isinstance(tally.get("verbs"), dict) else {}
     ran = isinstance(tally.get("ran"), int) and tally["ran"] > 0
-    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0
+    served = tally.get("served") if isinstance(tally.get("served"), list) else []
+    return ran, isinstance(verbs.get("stop"), int) and verbs["stop"] > 0, served
+
+
+def _ctl_progress(adir):
+    """Return (moved, productive) for this turn's door calls. A reply, claim
+    or probe is useful enough to reset backoff even though it leaves the
+    manager's quiet count running. Repeated answers and a record-only
+    rebudget count toward neither measure."""
+    tally_p = os.path.join(adir, "ctld", "tally.json")
+    try:
+        with open(tally_p, encoding="utf-8") as f:
+            tally = json.load(f)
+    except (OSError, ValueError):
+        return False, False
+    verbs = tally.get("verbs") if isinstance(tally, dict) and isinstance(tally.get("verbs"), dict) else {}
+    still = tally.get("still") if isinstance(tally, dict) and isinstance(tally.get("still"), dict) else {}
+    acted = {v for v, n in verbs.items() if isinstance(n, int)
+             and n > (still.get(v) if isinstance(still.get(v), int) else 0)}
+    return bool(acted.difference(QUIET_VERBS)), bool(acted - {"rebudget"})
+
+
+def _report_actions(actions, ctl_stop):
+    """A stop through the door ends this turn, including any queued report."""
+    return [] if ctl_stop else actions[:8]
 
 
 def _turn_failed(rc, ctl_stop):
@@ -2644,6 +2952,9 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     prog = _prog_of(rd)
     if not prog:
         raise Refused(f"no run at {rd}")
+    stop_path = os.path.join(rd, "STOP")
+    if os.path.exists(stop_path):
+        raise Refused(f"the run holds a STOP sentinel; no operator turn (run.py resume {run_name} is the owner's)")
     import ctl as ctl_mod
     doc, seats, _ = spawn_mod.load_team(prog)
     op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)
@@ -2701,6 +3012,8 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
                   encoding="utf-8") as f:
             f.write(_operator_brief(run_name, states, escs, verdict_notes, _refused_egress(rd), prog=prog,
                                     op_seat=op_seat))
+        if os.path.exists(stop_path):   # placed while this turn was being built
+            raise Refused("the run took a STOP sentinel before the operator turn started")
         log_event(rd, "dispatch", attempt=aid, task="operate", seat=op_seat)
         state = spawn_mod.cmd_adapter(adir, timeout_s or TURN_TIMEOUT)
     except BaseException:
@@ -2719,12 +3032,14 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     # through it is judged on that too: its stop ends the jail that asked, so
     # the turn's own exit is no failure, and the report file is the other
     # transport, not a duty. A turn that opened no door reads as it always did.
-    ctl_ran, ctl_stop = _ctl_turn(adir)
+    ctl_ran, ctl_stop, served = _ctl_turn(adir)
+    moved, productive = _ctl_progress(adir)
     if _turn_failed(rc, ctl_stop):
         _record_op_backoff(rd, failed=True)
         escalate_file(rd, "episode",
                       f"the operator turn exited {rc}",
                       f"inspect {aid}; the next operate backs off exponentially")
+        _record_op_quiet(rd, run_name, moved)
         raise Refused(f"the operator turn exited {rc}; escalations stand")
     docs = spawn_mod.collect(adir)
     rep = None
@@ -2743,6 +3058,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
             escalate_file(rd, "episode",
                           f"the operator turn {aid} left no valid actions list",
                           f"inspect {aid}; the next operate backs off exponentially")
+            _record_op_quiet(rd, run_name, False)
             raise Refused("the operator's report carries no actions list; the "
                           "report channel's shape is the contract")
     out = []
@@ -2759,28 +3075,35 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
         note_drops = note_drops + store_drops
     for why_n in note_drops:
         log_event(rd, "operate-note-dropped", attempt=aid, detail=str(why_n)[:200])
-    for act in rep["actions"][:8]:
+    for act in _report_actions(rep["actions"], ctl_stop):
         if not isinstance(act, dict):
             out.append("REFUSED non-object action")
             continue
+        if served and ctl_mod.action_digest(act) in served:
+            log_event(rd, "operate-duplicate", attempt=aid, verb=act["verb"])
+            continue
         res = _execute_operator_action(rd, run_name, act, prog)
         out.append(res)
+        if not res.startswith("REFUSED") and getattr(res, "still", False) is not True:
+            productive = True
+            if act.get("verb") not in QUIET_VERBS:
+                moved = True
         log_event(rd, "operate", attempt=aid, verb=str(act.get("verb")),
                   detail=res[:200])
         if act.get("verb") == "stop" and not res.startswith("REFUSED"):
             break
-    productive = any(not r.startswith("REFUSED") for r in out) or ctl_ran
     if productive:
         _record_op_backoff(rd, failed=False)
     else:
         _record_op_backoff(rd, failed=True)
         log_event(rd, "operate-sterile", attempt=aid,
                   detail=f"0 productive actions (total={len(out)}); backing off")
+    _record_op_quiet(rd, run_name, moved)
     print("\n".join(out))
     return 0
 
 
-def _release_open_row(rd, aid):
+def _release_open_row(rd, aid, *, locked=False):
     """A dead turn releases its reservation (the review law's, the operator
     edition) -- atomically, under the run's lock, so a concurrent settle
     never reads a torn ledger."""
@@ -2793,7 +3116,10 @@ def _release_open_row(rd, aid):
                     r[4] = "refused"
                 f.write("\t".join(r) + "\n")
         os.replace(tmp, path)
-    _try_lock_retry(rd, _flip)
+    if locked:
+        _flip()
+    else:
+        _try_lock_retry(rd, _flip)
 
 
 def cmd_retry(run_name, task, as_json, source="human"):
@@ -3027,20 +3353,32 @@ def _managed_broker(rd):
 _managed_broker = contextlib.contextmanager(_managed_broker)
 
 
-def cmd_tick(prog, run_name):
-    rd = run_dir_of(run_name)
-    run = load_run(rd)
-    if os.path.exists(os.path.join(rd, "STOP")):
+def _pause_on_stop(rd, run_name):
+    # The owner can resume between the tick's first sight of STOP and this
+    # update. Observe the sentinel and commit the pause under the same lock
+    # that resume holds while removing it.
+    with _run_writer(rd):
+        if not os.path.exists(os.path.join(rd, "STOP")):
+            return
+        run = load_run(rd)
         was_running = run.get("state") == "running"
-        run["state"] = "paused"
-        _save_run(rd, run)
+        if was_running:
+            run["state"] = "paused"
+            _write_run(rd, run)
         log_event(rd, "stop", run=run_name, reason="STOP sentinel")
         if was_running:  # the transition alone writes; a held pause re-ticks quiet
             escalate_file(rd, "stop", "the run holds a STOP sentinel",
                           f"clear it: run.py resume {run_name}")
         die("the run holds a STOP sentinel", f"clear it: run.py resume {run_name}", 1)
+
+
+def cmd_tick(prog, run_name):
+    rd = run_dir_of(run_name)
+    load_run(rd)  # refuse an absent run before opening the broker or a lock
+    if os.path.exists(os.path.join(rd, "STOP")):
+        _pause_on_stop(rd, run_name)
     with _managed_broker(rd):
-        result = with_lock(rd, lambda: _tick(prog, run_name, rd, run))
+        result = with_lock(rd, lambda: _tick(prog, run_name, rd, load_run(rd)))
         # THE AUTONOMY LAYER, OUTSIDE the tick's lock: an unattended run with
         # live escalations hands them to the operator seat (the whole point --
         # escalations get answered, not parked). It MUST run after the lock is
@@ -3155,8 +3493,8 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
                     if r_cur.get("state") == "running" and not os.path.exists(os.path.join(rd, "STOP")):
                         r_cur["state"] = "done"
                         r_cur["finished_at"] = time.time()
-                        _save_run(rd, r_cur)
-                        log_event(rd, "done", run=run_name)
+                        if _save_run(rd, r_cur):
+                            log_event(rd, "done", run=run_name)
                 with_lock(rd, _mark_done)
                 if load_run(rd).get("state") == "done":
                     print(f"loop: done ({ticks} tick(s))")
@@ -3180,7 +3518,7 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
             # Terminal circuit breaker on multi-task DAGs where blocked
             # dependents sit behind an escalated task with an active unresolvable escalation.
             no_active = tasks_now and all(
-                t["state"] in ("escalated", "blocked", "passed") for t in tasks_now)
+                t["state"] in ("escalated", "blocked") + CLOSED_FOR_DONE for t in tasks_now)
             if st == "running" and no_active and _has_active_unresolvable(rd):
                 def _trip_breaker():
                     r_cur = load_run(rd)
@@ -3219,7 +3557,10 @@ def _tick(prog, run_name, rd, run):
                 "state": "done"}
     if run.get("state", "running") != "running":
         fix = f"resume it: run.py resume {run_name}"
-        if run.get("halt"):
+        if run.get("halt") == [MANAGER_HALT]:
+            fix = (f"the manager made no move: answer the run's escalations, retire the "
+                   f"halt file (run.py resolve {run_name} <file>), then run.py resume {run_name}")
+        elif run.get("halt"):
             fix = ("clear the halt: " + _halt_fix(run_name, rd))
         die(f"the run is {run.get('state')}, not running", fix)
     rows = settle(rd, prog)
@@ -3233,20 +3574,38 @@ def _tick(prog, run_name, rd, run):
     # a pause is a transition: it lands only through the pager, and a backend
     # that refuses leaves the run running to re-send on the next tick
     page_pending = None
-    if escalated and all(t["state"] in ("escalated", "passed") for t in tasks):
-        page_pending = f"run {run_name} paused: every task escalated or passed"
+    # a task the manager closed as a non-goal is closed here as it is for done:
+    # counting only `passed` left a run with one skip and one refused review
+    # running, its manager called turn after turn (the live campaign, p3e-1)
+    if escalated and all(t["state"] in ("escalated",) + CLOSED_FOR_DONE for t in tasks):
+        page_pending = f"run {run_name} paused: every task escalated or closed"
     # a task stuck at blocked or reviewing past the point where nothing else can
     # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
     # task, the tick has nothing left to do, and a run that never pauses on it
     # ticks clean forever
-    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]
+    # A review that can retry is active work for the entire graph, including
+    # any dependents blocked on its verdict.
+    purse_hit = spawn_mod.purse_spent(prog, rd)
+    retrying = any(t["state"] == "reviewing"
+                   and _review_can_retry(rd, t, _review_wait_doc(rd, t), purse_hit)
+                   for t in tasks)
+    stuck = not retrying and any(t["state"] in ("blocked", "reviewing") for t in tasks)
     if (not page_pending and stuck
             and not _has_active_unresolvable(rd)
-            and all(t["state"] in ("escalated", "blocked", "reviewing", "passed")
+            and all(t["state"] in ("escalated", "blocked", "reviewing") + CLOSED_FOR_DONE
                     for t in tasks)
             and not any(t["state"] in ("ready", "running") for t in tasks)):
         page_pending = (f"run {run_name} paused: every task is escalated, blocked, "
-                        f"reviewing or passed")
+                        f"reviewing or closed")
+    # the charter's purse spent is one clean pause and one exact ask, the owner's
+    # (charter section 7: "charter ceiling hit"); no verb raises a ceiling. It
+    # comes before the escalated and stuck pauses: with the purse spent no retry
+    # and no manager turn can reserve, so the ask is the owner's whatever else
+    # stands (Gemini's review of 2026-12-15: an escalated last task hid it)
+    purse_page = None
+    if purse_hit:
+        page_pending = purse_page = (f"run {run_name} paused: the charter's purse is spent "
+                                     f"({purse_hit[0]} {purse_hit[1]} of {purse_hit[2]})")
     halted = _no_progress_halt(rd, tasks)
     if halted:
         page_pending = f"run {run_name} halted: no diff and no report twice"
@@ -3267,6 +3626,16 @@ def _tick(prog, run_name, rd, run):
                       fix=_halt_fix(run_name, rd))
         elif page_pending:
             run["state"] = "paused"
+            if page_pending == purse_page and not _open_escalation(
+                    rd, "widen_charter", f"the charter's [purse] {purse_hit[0]} ceiling"):
+                escalate_file(rd, "widen_charter",
+                              f"the charter's [purse] {purse_hit[0]} ceiling of {purse_hit[2]} is spent "
+                              f"({purse_hit[1]}); the run is paused and nothing more is dispatched",
+                              f"raise [purse].{purse_hit[0]} in charter.toml and re-sign the program, "
+                              f"then run.py resolve {run_name} <this file> and run.py resume {run_name}; "
+                              "or leave the run where it stands")
+                log_event(rd, "purse-pause", dimension=purse_hit[0], spent=purse_hit[1],
+                          ceiling=purse_hit[2])
     # the episode counter: non-clean is what the tick OBSERVES
     # (escalated or halted work, and a run parked on blocked or reviewing tasks
     # with nothing ready or running: M4 C2's gap 6), not what it happens to log,
@@ -3290,7 +3659,9 @@ def _tick(prog, run_name, rd, run):
             log_event(rd, "page-retry",
                       reason=f"the notify page refused; run {run_name} stays "
                              f"un-notified at {run['nonclean']} non-clean ticks")
-    _save_run(rd, run)
+    if not _save_run(rd, run):
+        return {"settled": len(rows), "tasks": tasks, "dispatched": [],
+                "state": load_run(rd)["state"]}
     adapters = os.environ.get("OPERATOR_ADAPTERS") or os.path.join(ROOT, "config", "adapters")
     if not os.path.isdir(adapters) or not os.listdir(adapters):
         log_event(rd, "skip", reason="no adapter manifests; dispatch opens with them")
@@ -3299,10 +3670,18 @@ def _tick(prog, run_name, rd, run):
     rows = settle(rd, prog)  # the books close over what this tick drove
     tasks_after = task_states(prog, rd)
     if tasks_after and closed_for_done(tasks_after):
-        run["state"] = "done"
-        run["finished_at"] = time.time()
-        _save_run(rd, run)
-        log_event(rd, "done", run=run_name)
+        # done from the run as it stands now, never from the copy this tick read:
+        # a stop that landed while the tick drove keeps the run stopped (Gemini's
+        # review of 2026-12-15), as cmd_loop's own done does
+        # (a pause this tick wrote ends in done all the same: its last review closed)
+        run = load_run(rd)
+        if run.get("state") in ("running", "paused"):
+            run["state"] = "done"
+            run["finished_at"] = time.time()
+            if _save_run(rd, run):
+                log_event(rd, "done", run=run_name)
+            else:
+                run = load_run(rd)
     return {"settled": len(rows), "tasks": tasks_after, "dispatched": drove,
             "state": run.get("state", "running")}
 
@@ -3328,6 +3707,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
     doc, seats, _ = spawn_mod.load_team(prog)
     parent = os.path.join(rd, "parent")
     drove = []
+    waited = []
     # a verdict recorded but never consumed (the inline review's tick died,
     # or the dispatch door ran it out-of-band): consume it here, ONCE --
     # green promotes through the gate's own currency check, red/changes
@@ -3338,6 +3718,72 @@ def _drive(prog, run_name, rd, tasks, adapters):
     held_any = {t["task"] for t in tasks if t.get("hold") is not None}
     for t in [x for x in tasks if x["state"] == "reviewing"
               or (x["task"] in held_any and x["state"] not in ("passed",))]:
+        wait_doc = _review_wait_doc(rd, t) if t["state"] == "reviewing" else None
+        cand_w = None
+        if wait_doc is not None:
+            ok_w, out_w = spawn_mod.egit_ok(parent, "rev-parse", "--verify",
+                                            f"refs/heads/candidate/{t['task']}")
+            cand_w = out_w.strip() if ok_w else None
+        if wait_doc is not None and _review_answered(rd, t["task"], cand_w):
+            # a verdict for this candidate came by another road while the mark stood:
+            # the mark goes, and the verdict is consumed below like any other
+            w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
+            try:
+                os.unlink(os.path.join(w_dir, REVIEW_WAIT))
+            except OSError:
+                pass
+        elif wait_doc is not None:
+            # a review whose reviewer's reservation refused (a full slot, a spent
+            # budget, a stop) is dispatched again here, under the same waits as the
+            # first: no other road gives it a reviewer (Gemini's review). A spent
+            # budget waits for its budget_spent to be resolved first: nothing frees a
+            # budget by itself, and each try builds and packs an attempt
+            if not _review_can_retry(rd, t, wait_doc, spawn_mod.purse_spent(prog, rd)):
+                continue
+            w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
+            try:
+                settle(rd, prog)
+                review_mod.dispatch(run_name, t["task"], TURN_TIMEOUT, locked=True)
+                settle(rd, prog)
+                try:
+                    os.unlink(os.path.join(w_dir, REVIEW_WAIT))
+                except OSError:
+                    pass
+            except (spawn_mod.Refused, spawn_mod.Void, Refused,
+                    review_mod.Refused, review_mod.Void,
+                    contract_mod.Void, contract_mod.Finding,
+                    OSError, ValueError) as e:
+                spend = _spend_refusal(e)
+                if isinstance(spend, spawn_mod.Stopped):
+                    # the stop landed while the review was built: it waits for a resume
+                    _mark_review_wait(w_dir, spend)
+                    log_event(rd, "stop-drive", task=t["task"], phase="review", detail=str(e)[:200])
+                    break
+                if isinstance(spend, (spawn_mod.AtCapacity, spawn_mod.BudgetSpent)):
+                    _mark_review_wait(w_dir, spend)
+                    if isinstance(spend, spawn_mod.AtCapacity):
+                        log_event(rd, "wait", task=t["task"], seat=t["seat"], detail=str(e)[:200])
+                        waited.append(t["task"])
+                    elif spend.label == "charter":
+                        log_event(rd, "purse-spent", task=t["task"], seat=t["seat"],
+                                  detail=str(e)[:200])
+                    else:
+                        _file_budget_spent(rd, t["task"], t["seat"], spend, True)
+                    continue
+                try:
+                    os.unlink(os.path.join(w_dir, REVIEW_WAIT))
+                except OSError:
+                    pass
+                try:
+                    with open(os.path.join(w_dir, "drive_failed"), "w", encoding="utf-8") as f:
+                        f.write(str(e)[:200] + "\n")
+                except OSError:
+                    pass
+                log_event(rd, "escalate", task=t["task"], seat=t["seat"], detail=str(e)[:200])
+                escalate_file(rd, "episode",
+                              f"task {t['task']} ({t['seat']}) raised during its review: {e}"[:300],
+                              f"inspect events.jsonl, then run.py retry {run_name} {t['task']}")
+                continue
         hit = review_mod.latest(rd, t["task"])
         if not hit or not hit[1].get("verdict"):
             continue
@@ -3437,6 +3883,12 @@ def _drive(prog, run_name, rd, tasks, adapters):
     for t in tasks:
         if t["state"] != "ready":
             continue
+        if os.path.exists(os.path.join(rd, "STOP")):
+            # a stop that landed while this tick drove: the rest of it dispatches
+            # nothing (cmd_stop writes STOP before its first kill for this read)
+            log_event(rd, "stop-drive", task=t["task"], phase="queue",
+                      detail="STOP stands; the tick dispatches nothing more")
+            break
         seat, task = t["seat"], t["task"]
         if (seats.get(seat) or {}).get("human") is True:
             continue  # a ruling row waits for its signature; nothing spawns
@@ -3479,9 +3931,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                     json.dump(docs_nd, f, ensure_ascii=True, indent=1)
                 rep_nd = report_of(adir)
                 if rep_nd and rep_nd.get("needs_input"):
-                    log_event(rd, "escalate", attempt=aid, task=task,
-                              detail="the turn asks for input")
-                    _escalate_situation(rd, run_name, "worker_question", task, aid, "")
+                    _worker_asks(rd, run_name, task, aid, rep_nd)
                     continue
                 if rep_nd is not None:
                     log_event(rd, "escalate", attempt=aid, task=task,
@@ -3527,9 +3977,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 _escalate_situation(rd, run_name, "no_report", task, aid, "")
                 continue
             if rep.get("needs_input"):
-                log_event(rd, "escalate", attempt=aid, task=task,
-                          detail="the turn asks for input")
-                _escalate_situation(rd, run_name, "worker_question", task, aid, "")
+                _worker_asks(rd, run_name, task, aid, rep)
                 continue
             # the locked steps run under tick's own run lock: their
             # with_run_lock wrappers would deadlock against it, so the
@@ -3595,6 +4043,13 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # fired it live -- the reviewer IS part of this ladder step,
                 # not a second parallel attempt)
                 settle(rd, prog)
+                if os.path.exists(os.path.join(rd, "STOP")):
+                    # the worker's turn ended green as the run stopped: its review
+                    # waits, marked, for a resumed run's reviewing pass
+                    _mark_review_wait(adir, "the run stopped before its review")
+                    log_event(rd, "stop-drive", task=task, phase="review",
+                              detail="STOP stands; the review waits")
+                    break
                 _, verdict_v = review_mod.dispatch(run_name, task,
                                                    TURN_TIMEOUT, locked=True)
                 settle(rd, prog)
@@ -3627,8 +4082,43 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 review_mod.Refused, review_mod.Void,
                 contract_mod.Void, contract_mod.Finding,
                 OSError, ValueError) as e:
+            spend = _spend_refusal(e)
+            if isinstance(spend, spawn_mod.Stopped):
+                # the stop landed between the checks above and the reservation: the
+                # same quiet end, and a green worker's review waits for a resume
+                if spend is not e and adir is not None:
+                    _mark_review_wait(adir, "the run stopped before its review")
+                elif aid and adir:
+                    _release_open_row(rd, aid, locked=True)
+                    # The worker never read the reply consumed at build time.
+                    mail = os.path.join(adir, "inbox", "reply.md")
+                    pending = os.path.join(rd, "pending-notes", f"{task}.md")
+                    if os.path.isfile(mail) and not os.path.exists(pending):
+                        os.replace(mail, pending)
+                log_event(rd, "stop-drive", task=task, phase="reserve", detail=str(e)[:200])
+                break
+            # the reviewer's reservation refused after the worker's green turn: the
+            # worker attempt is whole and stays so (no drive_failed on it); it is
+            # marked, and the reviewing pass dispatches its review again once the
+            # slot or the budget is there (Gemini's review of 2026-12-15)
+            review_wait = (spend is not e and adir is not None
+                           and isinstance(spend, (spawn_mod.AtCapacity, spawn_mod.BudgetSpent)))
+            if review_wait:
+                _mark_review_wait(adir, spend)
+            if isinstance(spend, spawn_mod.AtCapacity):
+                # the concurrency ceiling is the stop table's AUTO class: the task
+                # stays ready and the next tick with a free slot dispatches it, so
+                # nothing is escalated (the live campaign's finding 2)
+                log_event(rd, "wait", task=task, seat=seat, detail=str(e)[:200])
+                waited.append(task)
+                continue
+            if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter":
+                # the charter's purse is run-wide: no other task can reserve either,
+                # and the next tick pauses the run with the owner's one ask
+                log_event(rd, "purse-spent", task=task, seat=seat, detail=str(e)[:200])
+                break
             adir_eff = adir or (os.path.join(rd, "attempts", aid) if aid else None)
-            if adir_eff and os.path.isdir(adir_eff):
+            if adir_eff and os.path.isdir(adir_eff) and not review_wait:
                 try:
                     with open(os.path.join(adir_eff, "drive_failed"), "w", encoding="utf-8") as f:
                         f.write(str(e)[:200] + "\n")
@@ -3648,25 +4138,151 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 os.replace(tmp_u, path_u)
             log_event(rd, "escalate", task=task, seat=seat,
                       detail=str(e)[:200])
-            if isinstance(e, spawn_mod.BudgetSpent):
+            if isinstance(spend, spawn_mod.BudgetSpent):
                 # a spent budget has its own kind (M4 C2, gap 2): the task never
                 # got an attempt and stays ready, so the next move is not a
                 # retry (it refuses a ready task) but room for the seat: the
                 # manager re-budgets inside the ceiling, and only the owner
-                # raises one (no verb does). One file per task, not one a tick
-                if not _has_active_budget_spent(rd, task):
-                    escalate_file(
-                        rd, "budget_spent",
-                        f"task {task} ({seat}) could not reserve: {e}"[:300],
-                        f"the {e.label} {e.dimension} budget is spent ({e.spent} of "
-                        f"{e.ceiling}); {task} stays ready and the next tick dispatches it "
-                        "once the seat has room -- re-budget the work inside the ceiling, or "
-                        "ask the owner to raise it (no verb raises a ceiling)")
+                # raises one (no verb does). One file per task, not one a tick.
+                # The reviewer's refusal arrives wrapped (review.Refused): its
+                # own budget is what is spent, and the task's review waits
+                _file_budget_spent(rd, task, seat, spend, review_wait)
                 continue
             escalate_file(rd, "episode",
                           f"task {task} ({seat}) raised during drive: {e}"[:300],
                           f"inspect events.jsonl, then run.py retry {run_name} {task}")
+    _note_cap_wait(rd, run_name, waited)
     return drove
+
+
+CAP_WAIT_MAX_S = 2 * float(os.environ.get("OPERATOR_TURN_TIMEOUT", "900"))
+
+
+REVIEW_WAIT = "review-wait"   # <attempt>/review-wait: its reviewer's reservation refused; the review waits
+
+
+def _mark_review_wait(adir, spend):
+    """Mark a green worker attempt whose reviewer's reservation refused (a full
+    slot, a spent budget): the reviewing pass of a later tick dispatches its
+    review again, once. Best-effort: a mark that cannot be written leaves the
+    task reviewing, as before."""
+    # the first word is the wait's kind: a full slot and a stop clear by themselves,
+    # a spent budget only by the owner's or the manager's hand
+    kind = ("capacity" if isinstance(spend, spawn_mod.AtCapacity)
+            else "purse" if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter"
+            else "budget" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")
+    try:
+        with open(os.path.join(adir, REVIEW_WAIT), "w", encoding="utf-8") as f:
+            f.write(f"{kind} {str(spend)[:200]}\n")
+    except OSError:
+        pass
+
+
+def _review_wait_doc(rd, t):
+    """(kind, reason) of a task's marked review wait, or None."""
+    aid = latest_attempt(rd, t.get("seat"), t.get("task"))
+    p = os.path.join(rd, "attempts", aid, REVIEW_WAIT) if aid else None
+    if not p or os.path.islink(p) or not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            text = f.read(240).strip()
+    except OSError:
+        return None
+    kind, _, why = text.partition(" ")
+    if kind not in ("capacity", "budget", "purse", "stop"):
+        kind, why = "budget", text   # an unreadable kind is read as the strictest
+    return kind, why or "the reviewer's reservation refused"
+
+
+def _review_can_retry(rd, task, wait_doc, purse_hit):
+    """A run-wide ceiling blocks every reservation, regardless of the first refusal."""
+    if wait_doc is None or purse_hit or os.path.exists(os.path.join(rd, "STOP")):
+        return False
+    return wait_doc[0] != "budget" or not _has_active_budget_spent(rd, task["task"])
+
+
+def _review_waits(rd, t):
+    """The reason a task's review waits for its reviewer's slot or budget, or None."""
+    doc = _review_wait_doc(rd, t)
+    return doc[1] if doc else None
+
+
+def _review_answered(rd, task, cur):
+    """True when the task's latest verdict is for its current candidate `cur` (the
+    sha _drive read, the seam that runs git): a review the manager's review.request
+    or review.py dispatch ran while the mark stood. The mark then has nothing left
+    to wait for, and a second paid turn would overwrite the verdict (the agent
+    review of 2026-12-16, P2-1)."""
+    import review as review_mod
+    hit = review_mod.latest(rd, task)
+    if not cur or not hit or not hit[1].get("verdict") or not hit[1].get("candidate"):
+        return False
+    return hit[1].get("candidate") == cur
+
+
+def _file_budget_spent(rd, task, seat, spend, review_wait=False):
+    """One budget_spent escalation a task (gap 2's file), naming whose budget."""
+    if _has_active_budget_spent(rd, task):
+        return
+    if review_wait:
+        # the review is held while this file stands (each try builds and packs an
+        # attempt, and nothing frees a budget by itself): resolving it is the release
+        run_name = os.path.basename(os.path.normpath(rd))
+        fix = (f"the {spend.label} {spend.dimension} budget is spent ({spend.spent} of "
+               f"{spend.ceiling}); {task}'s review is held while this file stands. Once the "
+               f"seat has room (the owner raises its ceiling: no verb raises one), resolve this "
+               f"file (run.py resolve {run_name} <this file>), then run.py resume {run_name} "
+               "if the run paused; the next tick dispatches the review")
+    else:
+        fix = (f"the {spend.label} {spend.dimension} budget is spent ({spend.spent} of "
+               f"{spend.ceiling}); {task} stays ready and the next tick dispatches it once the "
+               "seat has room -- re-budget the work inside the ceiling, or ask the owner to "
+               "raise it (no verb raises a ceiling)")
+    escalate_file(
+        rd, "budget_spent",
+        f"task {task} ({seat}) could not reserve: {spend}"[:300], fix)
+
+
+def _spend_refusal(e):
+    """The spawn refusal behind a drive error: the reviewer's turn wraps its own
+    reservation's refusal in review.Refused, and a full slot or a spent purse is
+    the same AUTO wait or owner's ask on that turn as on a worker's."""
+    import review as review_mod
+    if isinstance(e, review_mod.Refused) and isinstance(e.__context__, spawn_mod.Refused):
+        return e.__context__
+    return e
+
+
+def _note_cap_wait(rd, run_name, waited):
+    """A full slot is a wait, and a wait has an end: a reservation no settle
+    closes (its worker died before its record, or a release lost its lock) holds
+    the slot for good, and the run would wait in silence. A pass that waited
+    keeps the time the waiting began in <run>/cap-wait.json; a pass that did not
+    clears it; past CAP_WAIT_MAX_S (two turn timeouts) one episode names the open
+    reservations and the cancel that frees a dead one."""
+    p = os.path.join(rd, "cap-wait.json")
+    if not waited:
+        if os.path.exists(p):
+            os.unlink(p)
+        return
+    try:
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+        since, filed = float(doc["since"]), doc.get("filed") is True
+    except (OSError, ValueError, KeyError, TypeError):
+        since, filed = time.time(), False
+    if time.time() - since >= CAP_WAIT_MAX_S and not filed:
+        held = ", ".join(o[0] for o in _open_reservations(rd))[:300] or "-"
+        escalate_file(rd, "episode",
+                      f"{', '.join(sorted(set(waited)))[:200]} waited for a free slot "
+                      f"{int(time.time() - since)} s: the open reservations are {held}",
+                      f"a reservation whose worker died holds its slot: run.py cancel "
+                      f"{run_name} <attempt> frees it; a live worker frees it when its turn ends")
+        log_event(rd, "wait-long", tasks=sorted(set(waited)), held=held)
+        filed = True
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"since": since, "filed": filed}, f)
 
 
 def _page(rd, message):
@@ -3767,7 +4383,28 @@ def _no_progress_halt(rd, tasks):
     return halted
 
 
+def _run_writer(rd):
+    # The tick can hold .lock across an entire worker turn. STOP must be
+    # able to interrupt that turn and only wait for the short file update.
+    with open(os.path.join(rd, ".run-write.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+_run_writer = contextlib.contextmanager(_run_writer)
+
+
 def _save_run(rd, run):
+    """Return False if STOP superseded this writer's snapshot."""
+    with _run_writer(rd):
+        if run.get("state") != "stopped" and os.path.exists(os.path.join(rd, "STOP")):
+            if run.get("state") == "done" or load_run(rd).get("state") == "stopped":
+                return False
+        _write_run(rd, run)
+        return True
+
+
+def _write_run(rd, run):
     tmp = os.path.join(rd, "run.json") + ".tmp"
     with open(tmp, "w") as f:
         json.dump(run, f, indent=1, sort_keys=True)
@@ -4005,12 +4642,20 @@ def _run_of_program(prog):
 
 def cmd_stop(run_name, all_runs):
     rd = run_dir_of(run_name)
-    run = load_run(rd)
+    load_run(rd)
     stopped = []
     refusals = []
-    for adir in attempt_dirs(rd):
-        if attempt_state(adir, rd) != "started":
-            continue
+    live = [adir for adir in attempt_dirs(rd) if attempt_state(adir, rd) == "started"]
+    # the sentinel lands BEFORE the first kill: a tick waiting on a turn this
+    # stop kills reads STOP when that turn ends, and dispatches nothing under it
+    # (the live campaign of 2026-12-12 saw one manager turn slip in between)
+    if live or all_runs:
+        open(os.path.join(rd, "STOP"), "a").close()
+        # a dispatch that passed its own STOP check before the sentinel landed may
+        # have started since the first listing: list again, now that none can start
+        live += [adir for adir in attempt_dirs(rd)
+                 if adir not in live and attempt_state(adir, rd) == "started"]
+    for adir in live:
         sup = os.path.join(adir, "supervisor.json")
         with open(sup, encoding="utf-8") as f:
             try:
@@ -4028,10 +4673,14 @@ def cmd_stop(run_name, all_runs):
             continue
         stopped.append({"attempt": os.path.basename(adir), "pid": pid, "killed": killed})
         log_event(rd, "stop", attempt=os.path.basename(adir), pid=pid, killed=killed)
-    if stopped or all_runs:
-        open(os.path.join(rd, "STOP"), "w").close()
-    run["state"] = "stopped" if (stopped or all_runs) else run.get("state")
-    _save_run(rd, run)
+    if live or all_runs:
+        with _run_writer(rd):
+            # A concurrent resume may have cleared the first sentinel during the sweep.
+            open(os.path.join(rd, "STOP"), "a").close()
+            run = load_run(rd)
+            run["state"] = "stopped"
+            run.pop("finished_at", None)
+            _write_run(rd, run)
     doc = {"schema": JSON_SCHEMA, "run": run_name, "stopped": stopped,
            "refused": refusals,
            "stop_sentinel": os.path.exists(os.path.join(rd, "STOP"))}
@@ -4120,6 +4769,11 @@ def _stop_namespace(pid, ns, starttime=None):
 
 def cmd_resume(run_name):
     rd = run_dir_of(run_name)
+    load_run(rd)
+    return with_lock(rd, lambda: _resume_locked(rd, run_name))
+
+
+def _resume_locked(rd, run_name):
     run = load_run(rd)
     if run.get("state") not in ("paused", "stopped"):
         die(f"the run is {run.get('state')}, which doesn't resume",
@@ -4130,12 +4784,15 @@ def cmd_resume(run_name):
                       detail="unknown outcome; resume can't prove it safe")
             die(f"attempt {os.path.basename(adir)} is unknown",
                 "inspect its transcripts, then settle it by hand in the ledger", 1)
-    stop = os.path.join(rd, "STOP")
-    if os.path.exists(stop):
-        os.unlink(stop)
-    run["state"] = "running"
-    run.pop("halt", None)
-    _save_run(rd, run)
+    with _run_writer(rd):
+        run = load_run(rd)
+        stop = os.path.join(rd, "STOP")
+        if os.path.exists(stop):
+            os.unlink(stop)
+        run["state"] = "running"
+        run.pop("halt", None)
+        run.pop("op_quiet_streak", None)  # the owner's resume starts the manager's count afresh
+        _write_run(rd, run)
     log_event(rd, "resume", run=run_name)
     print(f"resumed {run_name}")
 
@@ -4645,10 +5302,15 @@ def cmd_report(prog, run_name, as_json):
             import team as _tm_mod
             import review as _rv_mod
             _, seats, _ = spawn_mod.load_team(prog)
-            # with the pin's record of the derived rows' hollow twins (see cmd_next)
-            ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
+            # with the pin's record of the derived rows' hollow twins (see cmd_next).
+            # A run whose first rows the owner's `start --goal` seeded holds none in
+            # the signed contract.toml (its v0001 is the run's plan): the plan is the
+            # contract the digest reads -- loaded unconditionally, the signed empty
+            # table refused the digest of every goal-started run
             if _ct_mod.has_plan(rd):
                 ct = _ct_mod.load(prog, run_dir=rd, hollow=_ct_mod.held_record(run))
+            else:
+                ct = _ct_mod.load(prog, hollow=_ct_mod.held_record(run))
             ts = task_states(prog, rd)
             n_done = sum(1 for t in ts if t["state"] == "passed")
             # the evidence mix (docs/charter.md section 8): the label each row's
@@ -5542,14 +6204,29 @@ def selftest():
         fake_attempt("r1-005", {"pid": child.pid, "rc": None, "cost": None,
                                 "pid_ns": os.readlink(f"/proc/{child.pid}/ns/pid")})
         ledger_row("r1-005")
+        seen_stop = []
+        _orig_sweep = _stop_namespace
+
+        def _spy_sweep(pid, ns, starttime=None):
+            seen_stop.append(os.path.exists(os.path.join(rd, "STOP")))
+            return _orig_sweep(pid, ns, starttime)
+        globals()["_stop_namespace"] = _spy_sweep
         try:
             cmd_stop("r1", False)
             check(False, "G a host-ns record refuses the stop")
         except SystemExit as e:
             check(e.code == 1, f"G a refused record exits named: {e.code}")
+        finally:
+            globals()["_stop_namespace"] = _orig_sweep
+        check(seen_stop == [True], f"G the sentinel lands before the first sweep: {seen_stop}")
+        alive = child.poll() is None
         os.kill(child.pid, signal.SIGKILL)
         child.wait()
-        check(load_run(rd)["state"] != "stopped", "G a refused stop stops nothing")
+        # a refused sweep kills nothing, and the run holds STOP all the same:
+        # the sentinel lands before any sweep, so nothing new is dispatched
+        check(alive and load_run(rd)["state"] == "stopped"
+              and os.path.exists(os.path.join(rd, "STOP")),
+              "G a refused stop kills nothing and the run holds STOP")
         # a forged namespace on a host-ns pid is exactly the stale-record shape:
         # it must refuse too, never fall through to the bare pid
         child_forge = subprocess.Popen(["sleep", "60"])
@@ -5904,7 +6581,8 @@ def selftest():
                                [("f.md", "the reviewer verdicted changes")], [])
         check("OPERATOR" in b_op and '"verb": "retry"' in b_op
               and "the reviewer verdicted changes" in b_op
-              and "only these verbs" in b_op
+              and "only these verbs" in b_op and "A report is optional" in b_op
+              and "Do not repeat completed calls" in b_op and "ONLY deliverable" not in b_op
               and "<uf-" in b_op and "<span-untrusted" not in b_op
               and "task-detail:t" in b_op and "ESC-untrusted-ESC" in b_op,
               "OP the brief carries the states, the escalation, nonce fences, and the law")
@@ -5922,9 +6600,12 @@ def selftest():
         check(not _turn_failed(1, True) and not _turn_failed(None, True) and not _turn_failed(0, True)
               and _turn_failed(1, False) and _turn_failed(None, False) and not _turn_failed(0, False),
               "OP a turn the door stopped is no failure, whatever its own exit; any other exit is")
-        check(_ctl_turn(base) == (False, False)
-              and _ctl_turn(os.path.join(base, "no-such-dir")) == (False, False),
+        check(_ctl_turn(base) == (False, False, [])
+              and _ctl_turn(os.path.join(base, "no-such-dir")) == (False, False, []),
               "OP a turn that opened no door reads as it always did")
+        queued = [{"verb": "stop", "reason": "earlier report"}] * 9
+        check(_report_actions(queued, True) == [] and _report_actions(queued, False) == queued[:8],
+              "OP a door stop cancels every queued report action, otherwise the report keeps its cap")
         # OP1b net.allow is the declared rule's verb: the charter bounds it
         # here exactly as at the door, and a refusal names the fix
         import reach as _reach_mod
@@ -6135,6 +6816,9 @@ def selftest():
         check(res_stp.startswith("stop:") and load_run(_op_rd)["state"] == "stopped"
               and "budget guard" in open(os.path.join(_op_rd, "STOP")).read(),
               f"OP2 op stop calls cmd_stop and seals reason: {res_stp}")
+        res_ust = _execute_operator_action(_op_rd, _op_run, {"verb": "reply", "task": "r1", "note": "x"}, prog)
+        check(res_ust.startswith("REFUSED") and getattr(res_ust, "code", "") == "E_STOPPED",
+              f"OP2 under STOP every operator verb but stop refuses E_STOPPED: {res_ust}")
         # exponential backoff increases and resets cleanly
         _record_op_backoff(_op_rd, failed=True)
         b1 = load_run(_op_rd)
@@ -6147,6 +6831,103 @@ def selftest():
         b3 = load_run(_op_rd)
         check(b3["op_fail_streak"] == 0 and b3["op_next_allowed_at"] == 0,
               "OP2 productive op turn resets backoff")
+        # a manager that moves nothing is the owner's: OP_QUIET_MAX quiet turns in a row
+        # pause the run with a halt the owner clears, and a turn that moved resets the count
+        rd_q = run_dir_of("opquiet")
+        os.makedirs(os.path.join(rd_q, "escalations"), exist_ok=True)
+        _save_run(rd_q, {"state": "running", "autonomy": "unattended", "program": prog,
+                         "run": "opquiet", "started_at": time.time()})
+        escalate_file(rd_q, "review_red", "t1: the reviewer refused the candidate", "")
+        for _ in range(OP_QUIET_MAX - 1):
+            _record_op_quiet(rd_q, "opquiet", False)
+        _record_op_quiet(rd_q, "opquiet", True)
+        q1 = load_run(rd_q)
+        for _ in range(OP_QUIET_MAX):
+            _record_op_quiet(rd_q, "opquiet", False)
+        q2 = load_run(rd_q)
+        _record_op_quiet(rd_q, "opquiet", False)
+        q_halts = [n for n in os.listdir(os.path.join(rd_q, "escalations")) if n.endswith("-halt.md")]
+        q_body = open(os.path.join(rd_q, "escalations", q_halts[0]), encoding="utf-8").read() if q_halts else ""
+        check(q1["op_quiet_streak"] == 0 and q1["state"] == "running"
+              and q2["state"] == "paused" and q2.get("halt") == [MANAGER_HALT]
+              and len(q_halts) == 1 and "review_red" in q_body and "no move" in q_body
+              and _escalation_kind(q_halts[0], q_body) in UNRESOLVABLE_ESC_KINDS
+              and sum(e.get("kind") == "operate-quiet-halt" for e in read_events(rd_q)) == 1
+              and "operator turn" not in q_body and "run.py resolve opquiet <its name>" in q_body
+              and "run opquiet halted: the manager made no move"
+              in open(os.path.join(rd_q, "pages.tsv"), encoding="utf-8").read(),
+              f"OP2 a quiet manager halts the run for the owner once, and pages: {q1} {q2} {q_halts}")
+        # the page comes first: a pager that refuses leaves the run running with the count
+        # standing, and the next quiet turn re-sends it and pauses
+        rd_qp = run_dir_of("opquietp")
+        os.makedirs(os.path.join(rd_qp, "escalations"), exist_ok=True)
+        _save_run(rd_qp, {"state": "running", "autonomy": "unattended", "program": prog,
+                          "run": "opquietp", "started_at": time.time()})
+        _pg_was = os.environ.get("OPERATOR_PAGER_COMMAND")
+        os.environ["OPERATOR_PAGER_COMMAND"] = "false"
+        try:
+            for _ in range(OP_QUIET_MAX):
+                _record_op_quiet(rd_qp, "opquietp", False)
+        finally:
+            if _pg_was is None:
+                os.environ.pop("OPERATOR_PAGER_COMMAND", None)
+            else:
+                os.environ["OPERATOR_PAGER_COMMAND"] = _pg_was
+        qp1 = load_run(rd_qp)
+        qp1_halts = [n for n in os.listdir(os.path.join(rd_qp, "escalations")) if n.endswith("-halt.md")]
+        _record_op_quiet(rd_qp, "opquietp", False)
+        qp2 = load_run(rd_qp)
+        check(qp1["state"] == "running" and not qp1.get("halt") and qp1_halts == []
+              and qp1["op_quiet_streak"] == OP_QUIET_MAX
+              and any(e.get("kind") == "page-retry" for e in read_events(rd_qp))
+              and qp2["state"] == "paused" and qp2.get("halt") == [MANAGER_HALT],
+              f"OP2 the quiet halt pages first, and a refused page leaves the run running: {qp1} {qp2}")
+        cmd_resume("opquiet")
+        _record_op_quiet(rd_q, "opquiet", False)
+        q3 = load_run(rd_q)
+        check(q3["state"] == "running" and q3["op_quiet_streak"] == 1,
+              f"OP2 the owner's resume starts the manager's count afresh: {q3}")
+        # The pager is outside the lock. Force each change before it returns.
+        _page_was = _page
+        try:
+            for change in ("resume", "move", "stop"):
+                _save_run(rd_qp, {**qp1, "state": "paused" if change == "resume" else "running"})
+
+                def _page_changed(rd_x, msg):
+                    if change == "resume":
+                        cmd_resume("opquietp")
+                    elif change == "move":
+                        _record_op_quiet(rd_x, "opquietp", True)
+                    else:
+                        open(os.path.join(rd_x, "STOP"), "w").close()
+                    return True
+
+                globals()["_page"] = _page_changed
+                _record_op_quiet(rd_qp, "opquietp", False)
+                after_page = load_run(rd_qp)
+                check(after_page["state"] == "running" and not after_page.get("halt")
+                      and sum(e["kind"] == "operate-quiet-halt" for e in read_events(rd_qp)) == 1,
+                      f"OP2 {change} cancelled the in-flight quiet halt: {after_page}")
+        finally:
+            globals()["_page"] = _page_was
+        _tq = os.path.join(rd_q, "attempts", "op-q", "ctld")
+        os.makedirs(_tq, exist_ok=True)
+        # The two counts differ for a useful quiet verb. A door call that ran
+        # also counts as productive if another call of the same verb was still.
+        for verbs_q, still_q, expected_q in (
+                ({"reply": 1}, {}, (False, True)),
+                ({"env.run": 1}, {}, (False, True)),
+                ({"evidence.attach": 1}, {}, (False, True)),
+                ({"reply": 1, "reassign": 1}, {}, (True, True)),
+                ({"rebudget": 2}, {}, (False, False)),
+                ({"spawn": 1, "escalate.owner": 1}, {"spawn": 1, "escalate.owner": 1}, (False, False)),
+                ({"review.request": 1, "rebudget": 1}, {"review.request": 1}, (False, False)),
+                ({"spawn": 2}, {"spawn": 1}, (True, True))):
+            with open(os.path.join(_tq, "tally.json"), "w", encoding="utf-8") as f:
+                json.dump({"ran": sum(verbs_q.values()), "verbs": verbs_q, "still": still_q}, f)
+            progress_q = _ctl_progress(os.path.dirname(_tq))
+            check(progress_q == expected_q,
+                  f"OP2 door movement and backoff for {verbs_q}, still={still_q}: {progress_q}")
         # cmd_loop validates interval / max_ticks, exits 1 on STOP and 0 on done,
         # and cmd_tick never invokes operate after done
         for bad_iv, bad_mt in ((float("nan"), 1), (0.05, -1)):
@@ -6202,6 +6983,450 @@ def selftest():
         check(rc_cb == 1 and load_run(rd_dag)["state"] == "paused"
               and any(e.get("kind") == "loop-circuit-breaker" for e in read_events(rd_dag)),
               f"OP2 cmd_loop trips circuit breaker on blocked DAG with retry_cap: rc={rc_cb}")
+        # a task the manager closed as a non-goal is closed for the pause as it is for done:
+        # one skip beside one refused task left the run running, its manager called turn
+        # after turn (the live campaign of 2026-12-12, p3e-1)
+        sk_row = ('[[row]]\nid = "{i}"\nstage = "{s}"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                  'reviewer = "r"\ncmd = "true"\n{d}')
+        sk_got = {}
+        for case, rows_k, unresolvable in (
+                ("a", (("t1", "s", ""), ("t2", "s2", "")), True),
+                ("b", (("t1", "s", ""), ("t2", "s", 'deps = ["t1"]\n'), ("t3", "s3", "")), True),
+                ("c", (("t1", "s", ""), ("t2", "s", 'deps = ["t1"]\n'), ("t3", "s3", "")), False)):
+            prog_sk = spawn_mod._program(home, f"psk{case}", contract_body="schema = 2\n" + "".join(
+                sk_row.format(i=i, s=st, d=dp) for i, st, dp in rows_k))
+            rn_sk = f"skcb{case}"
+            rd_sk = run_dir_of(rn_sk)
+            os.makedirs(os.path.join(rd_sk, "attempts", f"{rn_sk}-001"), exist_ok=True)
+            os.makedirs(os.path.join(rd_sk, "escalations"), exist_ok=True)
+            _save_run(rd_sk, {"state": "running", "autonomy": "unattended",
+                              "program": prog_sk, "run": rn_sk, "started_at": time.time()})
+            with open(os.path.join(rd_sk, "ledger.tsv"), "w") as f:
+                f.write(f"{rn_sk}-001\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+            with open(os.path.join(rd_sk, "attempts", f"{rn_sk}-001", "supervisor.json"), "w") as f:
+                json.dump({"rc": 0, "cost": 0.1}, f)
+            with open(os.path.join(rd_sk, "attempts", f"{rn_sk}-001", "drive_failed"), "w") as f:
+                f.write("the import gate refused: REFUSED out-of-grant\n")
+            with open(os.path.join(rd_sk, SKIP_FILE), "w") as f:
+                f.write("\t".join(["skipped", rows_k[-1][0], "cannot be done", "op",
+                                    "2026-01-01T00:00:00Z", "r-1"]) + "\n")
+            if unresolvable:
+                escalate_file(rd_sk, "retry_cap", "task t1 reached retry ceiling (3/3)",
+                              "human review required")
+            states_k = "".join(t["state"][0] for t in task_states(prog_sk, rd_sk))
+            rc_k = cmd_loop(prog_sk, rn_sk, interval=0.05, max_ticks=3)
+            try:
+                pages_k = open(os.path.join(rd_sk, "pages.tsv"), encoding="utf-8").read()
+            except OSError:
+                pages_k = ""
+            sk_got[case] = (states_k, rc_k, load_run(rd_sk)["state"],
+                            "every task escalated or closed" in pages_k,
+                            "every task is escalated, blocked" in pages_k,
+                            any(e.get("kind") == "loop-circuit-breaker" for e in read_events(rd_sk)))
+        check(sk_got == {"a": ("es", 1, "paused", True, False, False),
+                         "b": ("ebs", 1, "paused", False, False, True),
+                         "c": ("ebs", 1, "paused", False, True, False)},
+              f"OP2 a skipped task is closed for the pause, the breaker and the stuck page: {sk_got}")
+        # the charter's purse: run-wide ceilings every reservation meets, and a spent one is
+        # one pause and one owner's ask (charter section 7, "charter ceiling hit")
+        prog_pu = spawn_mod._program(home, "ppu", team_body=(
+            'schema = 1\nname = "t"\nmax_parallel = 2\n[seat.w]\nrole = "roles/w.md"\n'
+            'adapter = "stub"\nwrite = ["src/**"]\n[seat.w.budget]\nusd = 12.0\n'))
+        with open(os.path.join(prog_pu, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 1\nname = "pu"\n[purse]\nusd = 1.0\nconcurrency = 1\n')
+        rd_pu = run_dir_of("pu")
+        os.makedirs(os.path.join(rd_pu, "attempts"), exist_ok=True)
+        _save_run(rd_pu, {"state": "running", "autonomy": "unattended", "program": prog_pu,
+                          "run": "pu", "started_at": time.time()})
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-001\tw\tr1\t0.4000\tsettled\t2026-01-01T00:00:00Z\n")
+        _aid_pu, amt_pu = spawn_mod._reserve_locked(prog_pu, "pu", "w", "r1")
+        with open(os.path.join(prog_pu, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 1\nname = "pu"\n[purse]\nusd = 5.0\nconcurrency = 1\n')
+        try:
+            spawn_mod._reserve_locked(prog_pu, "pu", "w", "r1")
+            cap_pu = "reserved past the purse's concurrency"
+        except spawn_mod.AtCapacity as e:
+            cap_pu = str(e)
+        with open(os.path.join(prog_pu, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write('schema = 1\nname = "pu"\n[purse]\nusd = 1.0\nconcurrency = 1\n')
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-002\tw\tr1\t0.9000\trefused\t2026-01-01T00:00:00Z\n")
+            f.write("pu-001\tw\tr1\t0.9950\tsettled\t2026-01-01T00:00:00Z\n")
+        floor_pu = spawn_mod.purse_spent(prog_pu, rd_pu)
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-002\tw\tr1\t0.9000\trefused\t2026-01-01T00:00:00Z\n")
+            f.write("pu-001\tw\tr1\t0.5000\tsettled\t2026-01-01T00:00:00Z\n")
+        refused_pu = spawn_mod.purse_spent(prog_pu, rd_pu)
+        check(floor_pu == ("usd", 0.995, 1.0) and refused_pu is None,
+              f"OP2 the purse is spent with less than a cent left, and a refused row spent "
+              f"nothing: {floor_pu} {refused_pu}")
+        with open(os.path.join(rd_pu, "ledger.tsv"), "w") as f:
+            f.write("pu-001\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        try:
+            spawn_mod._reserve_locked(prog_pu, "pu", "w", "r1")
+            spent_pu = None
+        except spawn_mod.BudgetSpent as e:
+            spent_pu = (e.dimension, e.label, e.ceiling)
+        check(abs(amt_pu - 0.6) < 1e-9 and "[purse] concurrency 1" in cap_pu
+              and spent_pu == ("usd", "charter", 1.0),
+              f"OP2 every reservation meets the charter's purse: cap={amt_pu} conc={cap_pu} spent={spent_pu}")
+        n_led_pu = len(read_ledger(rd_pu))
+        try:
+            cmd_tick(prog_pu, "pu")
+        except SystemExit:
+            pass
+        try:
+            cmd_tick(prog_pu, "pu")
+        except SystemExit:
+            pass
+        # the ladder meets the spent purse too: it stops at the first refusal and files nothing
+        _drive(prog_pu, "pu", rd_pu, task_states(prog_pu, rd_pu), os.path.join(ROOT, "config", "adapters"))
+        esc_pu = [n for n in os.listdir(os.path.join(rd_pu, "escalations")) if n.endswith(".md")]
+        pages_pu = open(os.path.join(rd_pu, "pages.tsv"), encoding="utf-8").read()
+        check(load_run(rd_pu)["state"] == "paused" and len(read_ledger(rd_pu)) == n_led_pu
+              and [_escalation_kind(n) for n in esc_pu] == ["widen_charter"]
+              and "the charter's purse is spent (usd 1.0 of 1.0)" in pages_pu
+              and any(e.get("kind") == "purse-spent" for e in read_events(rd_pu)),
+              f"OP2 a spent purse pauses the run once, with one owner's ask, and reserves nothing: "
+              f"state={load_run(rd_pu)['state']} esc={esc_pu}")
+        # the purse comes first: a last task that ended escalated must not hide it behind
+        # the escalated pause (Gemini's review of 2026-12-15), and a second pause files
+        # no second ask
+        rd_pu2 = run_dir_of("pu2")
+        os.makedirs(os.path.join(rd_pu2, "attempts", "pu2-001"), exist_ok=True)
+        _pu2_run = {"state": "running", "autonomy": "unattended", "program": prog_pu,
+                    "run": "pu2", "started_at": time.time()}
+        _save_run(rd_pu2, dict(_pu2_run))
+        with open(os.path.join(rd_pu2, "ledger.tsv"), "w") as f:
+            f.write("pu2-001\tw\tr1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        with open(os.path.join(rd_pu2, "attempts", "pu2-001", "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 1.0}, f)
+        _st_pu2 = [t["state"] for t in task_states(prog_pu, rd_pu2)]
+        for _ in range(2):
+            try:
+                cmd_tick(prog_pu, "pu2")
+            except SystemExit:
+                pass
+            _save_run(rd_pu2, dict(_pu2_run))
+        esc_pu2 = [n for n in os.listdir(os.path.join(rd_pu2, "escalations")) if n.endswith(".md")]
+        pages_pu2 = open(os.path.join(rd_pu2, "pages.tsv"), encoding="utf-8").read()
+        check(_st_pu2 == ["escalated"]
+              and [_escalation_kind(n) for n in esc_pu2].count("widen_charter") == 1
+              and pages_pu2.count("the charter's purse is spent") == 2
+              and "every task escalated or closed" not in pages_pu2,
+              f"OP2 a spent purse comes before the escalated pause, its ask filed once: "
+              f"{_st_pu2} esc={esc_pu2} pages={pages_pu2[-200:]}")
+        # a full concurrency ceiling is the stop table's AUTO class: the ladder waits, and
+        # escalates nothing; the asking manager's own row never takes the slot it asks for
+        prog_cap = spawn_mod._program(home, "pcap", contract_body=(
+            'schema = 2\n[[row]]\nid = "t1"\nstage = "s"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+            'reviewer = "r"\ncmd = "true"\n'))
+        rd_cap = run_dir_of("capw")
+        os.makedirs(os.path.join(rd_cap, "attempts"), exist_ok=True)
+        _save_run(rd_cap, {"state": "running", "autonomy": "attended", "program": prog_cap,
+                           "run": "capw", "started_at": time.time()})
+        with open(os.path.join(rd_cap, "ledger.tsv"), "w") as f:
+            f.write("op-1\top\toperate\t0.5000\topen\t2026-01-01T00:00:00Z\n")
+        res_cap = spawn_task(rd_cap, "capw", "spawn", "t1", prog_cap)
+        drove_cap = _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                           os.path.join(ROOT, "config", "adapters"))
+        esc_cap = os.listdir(os.path.join(rd_cap, "escalations")) \
+            if os.path.isdir(os.path.join(rd_cap, "escalations")) else []
+        check(not res_cap.startswith("REFUSED") and isinstance(res_cap, Still)
+              and drove_cap == [] and esc_cap == []
+              and any(e.get("kind") == "wait" and e.get("task") == "t1" for e in read_events(rd_cap)),
+              f"OP2 a full slot waits without an escalation, and spawn does not count the manager's row: "
+              f"{res_cap[:60]} esc={esc_cap}")
+        with open(os.path.join(rd_cap, "cap-wait.json"), "w", encoding="utf-8") as f:
+            json.dump({"since": time.time() - CAP_WAIT_MAX_S - 1, "filed": False}, f)
+        for _ in range(2):
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+        esc_cw = [n for n in os.listdir(os.path.join(rd_cap, "escalations")) if n.endswith(".md")]
+        body_cw = open(os.path.join(rd_cap, "escalations", esc_cw[0]), encoding="utf-8").read() if esc_cw else ""
+        check(len(esc_cw) == 1 and _escalation_kind(esc_cw[0], body_cw) == "episode"
+              and "op-1" in body_cw and "run.py cancel capw <attempt>" in body_cw,
+              f"OP2 a slot held past two turn timeouts files one episode naming the cancel: {esc_cw}")
+        os.unlink(os.path.join(rd_cap, "ledger.tsv"))
+        _drive(prog_cap, "capw", rd_cap, [], os.path.join(ROOT, "config", "adapters"))
+        check(not os.path.exists(os.path.join(rd_cap, "cap-wait.json")),
+              "OP2 a pass that waits for nothing clears the wait's record")
+        # the reviewer's turn wraps its reservation's refusal: the drive reads the spawn one
+        import review as _rv_sp
+        try:
+            try:
+                raise spawn_mod.BudgetSpent("spent", "usd", "charter", 1.0, 1.0)
+            except spawn_mod.Refused as _e_in:
+                raise _rv_sp.Refused(f"the reviewer seat's budget refused the turn: {_e_in}")
+        except _rv_sp.Refused as _e_out:
+            _sp = _spend_refusal(_e_out)
+        check(isinstance(_sp, spawn_mod.BudgetSpent) and _sp.label == "charter"
+              and _spend_refusal(Refused("x")).__class__ is Refused,
+              f"OP2 a purse refusal on the reviewer's turn reaches the drive as itself: {_sp!r}")
+        # STOP mid-tick (Gemini's review of 2026-12-15): the drive dispatches nothing under
+        # it, the reservation refuses under it whoever asks, and a tick whose stop landed
+        # while it drove never writes done over the stopped run
+        rd_sd = run_dir_of("stopd")
+        os.makedirs(os.path.join(rd_sd, "attempts"), exist_ok=True)
+        _sd_run = {"state": "running", "autonomy": "attended", "program": prog_cap,
+                   "run": "stopd", "started_at": time.time()}
+        _save_run(rd_sd, dict(_sd_run))
+        open(os.path.join(rd_sd, "STOP"), "w").close()
+        drove_sd = _drive(prog_cap, "stopd", rd_sd, task_states(prog_cap, rd_sd),
+                          os.path.join(ROOT, "config", "adapters"))
+        try:
+            spawn_mod._reserve_locked(prog_cap, "stopd", "w", "t1")
+            res_sd = "reserved under STOP"
+        except spawn_mod.Stopped as e:
+            res_sd = str(e)
+        check(drove_sd == [] and read_ledger(rd_sd) == []
+              and [e.get("phase") for e in read_events(rd_sd) if e.get("kind") == "stop-drive"]
+              == ["queue"]
+              and not os.path.isdir(os.path.join(rd_sd, "escalations"))
+              and "is stopped" in res_sd,
+              f"OP2 under STOP the drive dispatches nothing and no reservation lands: "
+              f"{drove_sd} {read_ledger(rd_sd)} {res_sd[:80]}")
+        os.unlink(os.path.join(rd_sd, "STOP"))
+        _drive_was, _cfd_was = _drive, closed_for_done
+
+        def _drive_stops(prog_x, run_x, rd_x, tasks_x, adapters_x):
+            open(os.path.join(rd_x, "STOP"), "w").close()
+            r_x = load_run(rd_x)
+            r_x["state"] = "stopped"
+            _save_run(rd_x, r_x)
+            return []
+        globals()["_drive"] = _drive_stops
+        globals()["closed_for_done"] = lambda tasks_x: True
+        try:
+            cmd_tick(prog_cap, "stopd")
+            st_sd = load_run(rd_sd).get("state")
+            os.unlink(os.path.join(rd_sd, "STOP"))
+            _save_run(rd_sd, dict(_sd_run))
+            globals()["_drive"] = lambda *a: []
+            cmd_tick(prog_cap, "stopd")
+            st_sd2 = load_run(rd_sd).get("state")
+        finally:
+            globals()["_drive"], globals()["closed_for_done"] = _drive_was, _cfd_was
+        check(st_sd == "stopped" and st_sd2 == "done",
+              f"OP2 a stop that lands while the tick drives keeps the run stopped: {st_sd} {st_sd2}")
+        # Stop after the tick decided to finish but just before it commits done.
+        _save_run(rd_sd, dict(_sd_run))
+        _save_was = _save_run
+
+        def _stop_at_done(rd_x, r_x):
+            if r_x["state"] == "done":
+                cmd_stop("stopd", True)
+            return _save_was(rd_x, r_x)
+
+        globals()["_save_run"] = _stop_at_done
+        globals()["_drive"] = lambda *a: []
+        globals()["closed_for_done"] = lambda tasks_x: True
+        try:
+            cmd_tick(prog_cap, "stopd")
+        finally:
+            globals()["_save_run"] = _save_was
+            globals()["_drive"], globals()["closed_for_done"] = _drive_was, _cfd_was
+        check(load_run(rd_sd)["state"] == "stopped" and "finished_at" not in load_run(rd_sd)
+              and sum(e["kind"] == "done" for e in read_events(rd_sd)) == 1,
+              "OP2 stop wins at commit time and the interrupted tick records no completion")
+        _save_run(rd_sd, dict(_sd_run))
+        try:
+            cmd_tick(prog_cap, "stopd")
+        except SystemExit:
+            pass
+        check(load_run(rd_sd)["state"] == "stopped",
+              "OP2 a stale snapshot and a later tick both preserve the stopped state")
+        # A stop during adapter preparation leaves no process to sweep. The
+        # reservation and the reply must both be available after resume.
+        cmd_resume("stopd")
+        try:
+            _pause_on_stop(rd_sd, "stopd")  # a tick that saw STOP just before resume
+        except SystemExit:
+            pass
+        check(load_run(rd_sd)["state"] == "running" and not _open_escalation(
+            rd_sd, "stop", "STOP sentinel"), "OP2 a stale STOP observation cannot undo a resume")
+        os.makedirs(os.path.join(rd_sd, "pending-notes"), exist_ok=True)
+        saved_build = spawn_mod.build_attempt, spawn_mod.compose_brief, spawn_mod.cmd_adapter
+
+        def _pending_worker(rd_x, seat_x, grants_x, ref_x, aid_x, *rest):
+            attempt = os.path.join(rd_x, "attempts", aid_x)
+            os.makedirs(os.path.join(attempt, "inbox"))
+            with open(os.path.join(attempt, "inbox", "reply.md"), "w") as f:
+                f.write("answer")
+            return attempt
+
+        def _interrupt_launch(*args):
+            cmd_stop("stopd", True)
+            raise spawn_mod.Stopped("stop at launch")
+
+        try:
+            spawn_mod.build_attempt = _pending_worker
+            spawn_mod.compose_brief = lambda adir_x: None
+            spawn_mod.cmd_adapter = _interrupt_launch
+            cmd_tick(prog_cap, "stopd")
+        finally:
+            spawn_mod.build_attempt, spawn_mod.compose_brief, spawn_mod.cmd_adapter = saved_build
+        check([r[4] for r in read_ledger(rd_sd)] == ["released"]
+              and os.path.isfile(os.path.join(rd_sd, "pending-notes", "t1.md"))
+              and task_states(prog_cap, rd_sd)[0]["state"] == "ready",
+              "OP2 a worker stopped at launch releases its slot and keeps its pending reply")
+        # a review that waits for its reviewer's slot or budget (Gemini's review of
+        # 2026-12-15: the task stood at reviewing for good): the reviewing pass
+        # dispatches it again, under the same waits as the first; the worker attempt
+        # is a green one made here (the first-level arm FL2r drives the whole road)
+        _w_rw = "capw-009"
+        _a_rw = os.path.join(rd_cap, "attempts", _w_rw)
+        os.makedirs(_a_rw, exist_ok=True)
+        with open(os.path.join(rd_cap, "ledger.tsv"), "w") as f:
+            f.write(f"{_w_rw}\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        with open(os.path.join(_a_rw, "supervisor.json"), "w") as f:
+            json.dump({"rc": 0, "cost": 0.1}, f)
+        with open(os.path.join(_a_rw, "collected.json"), "w") as f:
+            json.dump([{"file": "report.json", "body": json.dumps({"done": True, "summary": "s"})}], f)
+        with open(os.path.join(_a_rw, "contract.json"), "w") as f:
+            json.dump({"ok": True, "candidate": "b" * 40}, f)
+        _rv_calls = []
+        _rv_raise = [None]
+
+        def _rv_fake(run_name_f, task_f, timeout_f, locked=False):
+            _rv_calls.append(task_f)
+            if _rv_raise[0] is not None:
+                try:
+                    raise _rv_raise[0]
+                except spawn_mod.Refused as _e_in2:
+                    raise _rv_sp.Refused(f"the reviewer seat's budget refused the turn: {_e_in2}")
+            return None, "pending"
+        _rv_was = _rv_sp.dispatch
+        _rv_sp.dispatch = _rv_fake
+        try:
+            _st0 = {t["task"]: t for t in task_states(prog_cap, rd_cap)}.get("t1") or {}
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _calls_0 = list(_rv_calls)   # no mark: the pass dispatches nothing
+            _mark_review_wait(_a_rw, "x")
+            _st1 = {t["task"]: t for t in task_states(prog_cap, rd_cap)}.get("t1") or {}
+            _rv_raise[0] = spawn_mod.AtCapacity("max_parallel 1 reached")
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _esc_0 = [n for n in os.listdir(os.path.join(rd_cap, "escalations")) if n.endswith(".md")]
+            _wait_1 = (_rv_calls == ["t1"] and os.path.exists(os.path.join(_a_rw, REVIEW_WAIT))
+                       and not os.path.exists(os.path.join(_a_rw, "drive_failed"))
+                       and any(e.get("kind") == "wait" and e.get("task") == "t1"
+                               and "max_parallel 1 reached" in str(e.get("detail"))
+                               for e in read_events(rd_cap)))
+            _rv_raise[0] = spawn_mod.BudgetSpent("spent", "usd", "seat r", 4.0, 4.0)
+            for _ in range(2):
+                _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                       os.path.join(ROOT, "config", "adapters"))
+            _esc_rb = [n for n in os.listdir(os.path.join(rd_cap, "escalations")) if n.endswith(".md")
+                       and n not in _esc_0]
+            # a spent budget is tried once and then held: nothing frees it by itself, so
+            # the pass waits for its budget_spent to be resolved before it builds again
+            _wait_2 = ([_escalation_kind(n) for n in _esc_rb] == ["budget_spent"]
+                       and _rv_calls == ["t1"] * 2 and os.path.exists(os.path.join(_a_rw, REVIEW_WAIT))
+                       and (_review_wait_doc(rd_cap, {"seat": "w", "task": "t1"}) or ("",))[0]
+                       == "budget")
+            _rv_raise[0] = None
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _held_rw = _rv_calls == ["t1"] * 2
+            cmd_resolve("capw", _esc_rb[0], False)
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _wait_3 = (_held_rw and _rv_calls == ["t1"] * 3
+                       and not os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)))
+            # a stop that lands while the review is built: the mark says stop, the
+            # worker attempt stays whole, and the drive ends quietly
+            _mark_review_wait(_a_rw, spawn_mod.AtCapacity("x"))
+            _rv_raise[0] = spawn_mod.Stopped("run capw is stopped")
+            _esc_s0 = sorted(os.listdir(os.path.join(rd_cap, "escalations")))
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            _wait_4 = (_rv_calls == ["t1"] * 4
+                       and (_review_wait_doc(rd_cap, {"seat": "w", "task": "t1"}) or ("",))[0] == "stop"
+                       and not os.path.exists(os.path.join(_a_rw, "drive_failed"))
+                       and sorted(os.listdir(os.path.join(rd_cap, "escalations"))) == _esc_s0
+                       and any(e.get("kind") == "stop-drive" and e.get("phase") == "review"
+                               for e in read_events(rd_cap)))
+            # a verdict for the current candidate that came by another road while the
+            # mark stood: the mark goes and nothing is dispatched a second time
+            _rv_raise[0] = None
+            _ans_was = _review_answered
+            globals()["_review_answered"] = lambda rd_x, task_x, cur_x: True
+            try:
+                _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                       os.path.join(ROOT, "config", "adapters"))
+            finally:
+                globals()["_review_answered"] = _ans_was
+            _wait_5 = (_rv_calls == ["t1"] * 4 and not os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)))
+            # Retry keeps the old review. Only the checked candidate can earn its verdict.
+            _latest_was = _rv_sp.latest
+            try:
+                verdict_states = []
+                for sha in ("a" * 40, "b" * 40):
+                    _rv_sp.latest = lambda rd_x, task_x: ("old.json", {
+                        "attempt": "rev-t1-1", "verdict": "changes", "candidate": sha})
+                    verdict_states.append(task_states(prog_cap, rd_cap)[0]["state"])
+                check(verdict_states == ["reviewing", "escalated"],
+                      f"OP2 a previous candidate's review cannot strand a retry: {verdict_states}")
+            finally:
+                _rv_sp.latest = _latest_was
+            # A blocked dependent must not park its upstream review. Let the
+            # first retry hit the charter ceiling, then widen it and resume.
+            with open(os.path.join(prog_cap, "contract.toml"), "a") as f:
+                f.write('[[row]]\nid = "t2"\nstage = "s2"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                        'reviewer = "r"\ndeps = ["t1"]\ncmd = "true"\n')
+            _mark_review_wait(_a_rw, spawn_mod.AtCapacity("slot"))
+            _rv_raise[0] = spawn_mod.BudgetSpent("spent", "usd", "charter", 1.0, 1.0)
+            cmd_tick(prog_cap, "capw")
+            held_tasks = task_states(prog_cap, rd_cap)
+            check([t["state"] for t in held_tasks] == ["reviewing", "blocked"]
+                  and load_run(rd_cap)["state"] == "running" and load_run(rd_cap)["nonclean"] == 0
+                  and "widen_charter" in held_tasks[0]["detail"]
+                  and "budget_spent" not in held_tasks[0]["detail"],
+                  f"OP2 a retryable review keeps its graph active and names the purse: {held_tasks}")
+            cap_charter = os.path.join(prog_cap, "charter.toml")
+            with open(cap_charter, "w") as f:
+                f.write('schema = 1\nname = "pcap"\n[purse]\nusd = 1.0\n')
+            _rv_raise[0] = None
+            cmd_tick(prog_cap, "capw")
+            asks = [n for n in os.listdir(os.path.join(rd_cap, "escalations"))
+                    if n.endswith("-widen_charter.md")]
+            check(_rv_calls == ["t1"] * 5 and load_run(rd_cap)["state"] == "paused"
+                  and len(asks) == 1 and not _has_active_budget_spent(rd_cap, "t1"),
+                  f"OP2 a spent purse holds review without rebuilding: {_rv_calls} {asks}")
+            with open(cap_charter, "w") as f:
+                f.write('schema = 1\nname = "pcap"\n[purse]\nusd = 10.0\n')
+            for ask in asks:
+                cmd_resolve("capw", ask, False)
+            cmd_resume("capw")
+            cmd_tick(prog_cap, "capw")
+            check(_rv_calls == ["t1"] * 6 and load_run(rd_cap)["state"] == "running"
+                  and not os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)),
+                  f"OP2 a widened purse releases the held review once: {_rv_calls}")
+        finally:
+            _rv_sp.dispatch = _rv_was
+        check(_st0.get("state") == "reviewing" and _calls_0 == []
+              and "review waits for its reviewer's slot or budget" in str(_st1.get("detail"))
+              and _wait_1 and _wait_2 and _wait_3 and _wait_4 and _wait_5,
+              f"OP2 a review that waits is dispatched again, under the same waits: {_st0.get('state')} "
+              f"{_calls_0} {str(_st1.get('detail'))[:80]} {_wait_1} {_wait_2} {_wait_3} {_wait_4} "
+              f"{_wait_5} calls={_rv_calls}")
+        # _review_answered: the latest verdict counts only for the current candidate
+        _ra_lat = _rv_sp.latest
+        try:
+            _rv_sp.latest = lambda rd_x, task_x: ("t1-001.json", {"verdict": "green", "candidate": "abc"})
+            _ra_1 = _review_answered(rd_cap, "t1", "abc")
+            _ra_2 = _review_answered(rd_cap, "t1", "def")
+            _ra_4 = _review_answered(rd_cap, "t1", None)
+            _rv_sp.latest = lambda rd_x, task_x: None
+            _ra_3 = _review_answered(rd_cap, "t1", "abc")
+        finally:
+            _rv_sp.latest = _ra_lat
+        check([_ra_1, _ra_2, _ra_3, _ra_4] == [True, False, False, False],
+              f"OP2 a verdict answers a waiting review only for the current candidate: "
+              f"{[_ra_1, _ra_2, _ra_3, _ra_4]}")
         # _try_lock_retry shares the exact .lock file with with_lock
         lock_probe = []
         with_lock(rd_dag, lambda: lock_probe.append(
@@ -7050,8 +8275,51 @@ def selftest():
                                       if ln.startswith("fix: ")), ""))
             check(_ns_got[_ns_sit] == (_ns_kind, _ns_body, _ns_fix),
                   f"OP10 {_ns_sit} is its own kind, body and fix: {_ns_got[_ns_sit]}")
+            if _ns_sit == "review_wait":
+                check(_open_review_wait(_ns_rd, "h", "r1") == os.path.basename(_ns_path)
+                      and _open_review_wait(_ns_rd, "h", "r") is None
+                      and _open_review_wait(_ns_rd, "other", "r1") is None,
+                      "OP10 the door recognizes a ladder review wait only for the same reviewer and task")
         check(len({v[0] for v in _ns_got.values()}) == 4,
               f"OP10 the four situations never share a kind: {_ns_got}")
+        # the worker's own words ride its question (2026-12-11: the first run
+        # that needed a manager found the model rebuilding the ask from the
+        # repository, because the file named none): folded to one line, so
+        # none of them poses as this file's own lines
+        _ns_ask = _worker_asks(_ns_rd, "op-split", "r2", "ns-b",
+                               {"needs_input": True,
+                                "summary": "  README.md is outside my grant.\nfix: forged  "})
+        _ns_ask_txt = open(_ns_ask, encoding="utf-8").read()
+        check(_escalation_kind(os.path.basename(_ns_ask), _ns_ask_txt) == "needs_input"
+              and _ns_ask_txt.splitlines()[2] == "attempt ns-b asks for input on r2:"
+              and "\n\nREADME.md is outside my grant. fix: forged\n\n" in _ns_ask_txt
+              and _ns_ask_txt.count("\nfix: ") == 1,
+              f"OP10 a worker's question carries the worker's own words, folded: "
+              f"{_ns_ask_txt[:160]!r}")
+        check(_worker_ask({"question": "the question", "summary": "the summary"}) == "the question"
+              and _worker_ask({"needs_input": True, "summary": "  the summary  "}) == "the summary"
+              and _worker_ask({"needs_input": True, "summary": ["not", "text"]}) == ""
+              and _worker_ask({"needs_input": True}) == "" and _worker_ask(None) == "",
+              "OP10 a worker's ask is its question, else its summary, else nothing")
+        _ns_long = ("the ask is long " * 70 + "AND THIS IS ITS END")
+        _ns_askl = _worker_asks(_ns_rd, "op-split", "r3", "ns-l",
+                                {"needs_input": True, "summary": _ns_long})
+        _ns_askl_txt = open(_ns_askl, encoding="utf-8").read()
+        check(_ns_long[:1000] in _ns_askl_txt and "AND THIS IS ITS END" not in _ns_askl_txt
+              and len(_ns_askl_txt.split("\n\n", 2)[2].split("\n\nfix: ")[0]) == 1000,
+              f"OP10 a worker's words are bounded at 1000 characters: "
+              f"{len(_ns_askl_txt.split(chr(10) + chr(10), 2)[2].split(chr(10) + chr(10) + 'fix: ')[0])}")
+        _ns_ask2 = _worker_asks(_ns_rd, "op-split", "r2", "ns-c", {"needs_input": True})
+        _ns_ask2_txt = open(_ns_ask2, encoding="utf-8").read()
+        check(_ns_ask2_txt.splitlines()[2] == "attempt ns-c asks for input on r2"
+              and _ns_ask2_txt.count("\nfix: ") == 1,
+              f"OP10 a worker that says nothing is asked in the situation's own words: "
+              f"{_ns_ask2_txt[:120]!r}")
+        for _ns_extra in (_ns_ask, _ns_askl, _ns_ask2):
+            _ns_rx = _execute_operator_action(
+                _ns_rd, "op-split", {"verb": "resolve", "file": os.path.basename(_ns_extra)},
+                prog)
+            check(_ns_rx.startswith("resolve"), f"OP10 the asked question resolves: {_ns_rx}")
         # an old `needs_input` file (a run in flight across the split) still
         # reads as what it was, and still resolves through the manager's door
         with open(os.path.join(_ns_esc, "20260101T000023Z-needs_input.md"), "w",
@@ -7343,6 +8611,18 @@ def selftest():
               and [t["task"] for t in task_states(_gt, _gtrd)] == ["goal"],
               f"C3 start --goal seeds the owner's one must row (v1) and nothing else: "
               f"rc={_code_g} err={_err_g[:120]} rows={list(_ct_g1['by_id'])}")
+        # the digest of a goal-started run reads the run's plan: the signed
+        # contract.toml holds no rows by design, and loading it first refused
+        # the digest of every run the owner started with --goal
+        _gjbuf_g = io.StringIO()
+        with contextlib.redirect_stdout(_gjbuf_g):
+            _grc_g = cmd_report(_gt, "rgoal", True)
+        _grep_g = json.loads(_gjbuf_g.getvalue())
+        check((_grep_g.get("tasks") or {}).get("total") == 1
+              and [t["task"] for t in (_grep_g.get("tasks") or {}).get("states", [])] == ["goal"]
+              and "contract no longer loads" not in str(_grep_g.get("claims")),
+              f"C3 the digest of a goal-started run reads the run's plan, not the signed "
+              f"empty contract: claims={_grep_g.get('claims')!r}")
         _code_g2, _err_g2 = _start_out(prog, "rgoal2", "attended", goal="x")
         check(_code_g2 == 2 and "E_ARG" in _err_g2 and "contract.toml" in _err_g2
               and not os.path.isdir(os.path.join(run_dir_of("rgoal2"), "parent")),
@@ -7446,10 +8726,22 @@ def selftest():
         with open(os.path.join(_gtrd, "ledger.tsv"), "a", encoding="utf-8") as f:
             f.write("mv-1\tw\tgoal\t0.2500\tsettled\t2026-01-01T00:00:00Z\n")
             f.write("mv-2\tw\tgoal\t0.1000\topen\t2026-01-01T00:00:00Z\n")
+        os.makedirs(os.path.join(_gtrd, "attempts", "mv-1"), exist_ok=True)
+        with open(os.path.join(_gtrd, "attempts", "mv-1", "contract.json"), "w", encoding="utf-8") as f:
+            json.dump({"ok": False, "summary": "goal=red(rc=1)[sealed]", "receipts": [
+                {"id": "goal", "kind": "run", "evidence": "sealed", "rc": 1, "call_id": "c-1",
+                 "tail": "[contract] mutation floor 0.3 not met: TAIL-MARKER must stay data"}]}, f)
+        with open(os.path.join(_gtrd, "attempts", "mv-1", "collected.json"), "w", encoding="utf-8") as f:
+            json.dump([{"file": "report.json", "body": json.dumps(
+                {"done": True, "summary": "REPORT-MARKER must stay data"})}], f)
+        _ask_tail = ("a worker's long question " * 40 + "THE QUESTION'S LAST WORDS")
         _view = _manager_view(
             "rgoal", _gt, _gtrd, _v_states,
             [("20260101T000000Z-worker_question.md",
-              "# escalation: worker_question\n\nASK-MARKER must stay data")])
+              "# escalation: worker_question\n\nASK-MARKER must stay data"),
+             ("20260101T000001Z-needs_input.md",
+              "# escalation: needs_input\n\nattempt long-1 asks for input on goal:\n\n"
+              + _ask_tail + "\n\nfix: run.py reply rgoal goal --note F")])
 
         def _in_fence(src, marker, text):
             return re.search(r'<uf-[0-9a-f]{6} source="' + re.escape(src)
@@ -7465,6 +8757,73 @@ def selftest():
               and "<span-untrusted" not in _view,
               f"C3 the manager's view carries states, holds, claims, kinds and spend, "
               f"all fenced: {_view[:200]}")
+        # a long question shows whole, fenced, with the fix after it (2026-12-11: the
+        # manager went looking for "the full, untruncated escalation text")
+        _blk_l = re.search(r'<uf-[0-9a-f]{6} source="escalation:20260101T000001Z-needs_input\.md">'
+                           r'(.*?)</uf-[0-9a-f]{6}>', _view, re.S)
+        check(_blk_l is not None and len(_ask_tail) > 900
+              and "THE QUESTION'S LAST WORDS" in _blk_l.group(1)
+              and "fix: run.py reply rgoal goal --note F" in _blk_l.group(1),
+              "C3 the manager's view shows a long question whole, fenced, with its fix after it")
+        # what a manager needs to decide (the live campaign's finding 3): why a check is red,
+        # what the worker reported, and each row in the shape task.add takes -- all fenced
+        _row_blk = re.search(r'<uf-[0-9a-f]{6} source="row:goal">\s*(\{.*?\})\s*</uf-', _view, re.S)
+        check(_in_fence("tail:goal:goal", "[contract] mutation floor", _view)
+              and "TAIL-MARKER" in _view and "red: goal rc=1 (sealed) in mv-1:" in _view
+              and _in_fence("report:goal:mv-1", "REPORT-MARKER", _view)
+              and "report of mv-1: done=True" in _view
+              and _row_blk is not None and json.loads(_row_blk.group(1)).get("must") is True
+              and json.loads(_row_blk.group(1)).get("id") == "goal",
+              f"C3 the manager's view names a red check's reason, the worker's report and each "
+              f"row as task.add takes it, fenced: {_view[:400]}")
+        # the row shown is the plan's own, not the loaded one: load fills in keys the
+        # door refuses (mutation_floor, pin_twin, a derived evidence class), so a row
+        # copied from the view into task.add must be the row as written
+        import contract as _ctm_v
+        _row_shown = json.loads(_row_blk.group(1)) if _row_blk is not None else {}
+        _row_raw = _ctm_v.raw_rows(_gt, _gtrd).get("goal")
+        check(_row_raw is not None and _row_shown == json.loads(json.dumps(_row_raw, default=str))
+              and not any(k in _row_shown for k in ("mutation_floor", "pin_twin"))
+              and ("evidence" in _row_shown) == ("evidence" in _row_raw),
+              f"C3 the view's row is the plan's own, without the keys load fills in: {_row_shown}")
+        # a row in no file (the engine derived it) is shown without those keys too
+        _raw_was = _ctm_v.raw_rows
+        _ctm_v.raw_rows = lambda *a, **k: {}
+        try:
+            _view_d = _manager_view("rgoal", _gt, _gtrd, _v_states, [])
+        finally:
+            _ctm_v.raw_rows = _raw_was
+        _row_d = re.search(r'<uf-[0-9a-f]{6} source="row:goal">\s*(\{.*?\})\s*</uf-', _view_d, re.S)
+        _row_dj = json.loads(_row_d.group(1)) if _row_d is not None else {"mutation_floor": "absent"}
+        check(_row_dj.get("id") == "goal"
+              and not any(k in _row_dj for k in ("mutation_floor", "pin_twin", "evidence")),
+              f"C3 a derived row is shown without the keys load fills in: {_row_dj}")
+        # a retry retires the newest attempt: the one before it is history, never the present
+        with open(os.path.join(_gtrd, "ledger.tsv"), "a", encoding="utf-8") as f:
+            f.write("mv-3\tw\tgoal\t0.1000\tsettled\t2026-01-01T00:00:00Z\n")
+        os.makedirs(os.path.join(_gtrd, "attempts", ".retired", "mv-3"), exist_ok=True)
+        _view_r = _manager_view("rgoal", _gt, _gtrd, _v_states, [])
+        _budget_was = VIEW_FACTS_BUDGET
+        globals()["VIEW_FACTS_BUDGET"] = 10
+        try:
+            _view_b = _manager_view("rgoal", _gt, _gtrd, _v_states, [])
+        finally:
+            globals()["VIEW_FACTS_BUDGET"] = _budget_was
+        check("latest attempt mv-3: retired (run.py retry); no live attempt" in _view_r
+              and "mutation floor 0.3" not in _view_r and "REPORT-MARKER" not in _view_r
+              and "facts: not shown, the view's budget is spent" in _view_b
+              and "mutation floor 0.3" not in _view_b,
+              f"C3 the view shows no retired attempt's reds as present, and keeps its budget: "
+              f"{[ln[:160] for ln in _view_r.splitlines() if 'attempt' in ln][:4]}")
+        check("## seats (team.toml: what each one may change)" in _view
+              and re.search(r"^- w: role=roles/w\.md adapter=stub writes=src/\*\* "
+                           r"usd_ceiling=6\.0$", _view, re.M) is not None
+              and re.search(r"^- r: role=roles/r\.md adapter=stub writes=\(no repo writes\) "
+                           r"usd_ceiling=3\.0$", _view, re.M) is not None
+              and not any(ln.startswith("- ") and "writes=" in ln
+                          for ln in _view.splitlines() if "<uf-" in ln),
+              f"C3 the manager's view names every seat with what it may change, "
+              f"outside every fence: {_view[:200]}")
         _fam = {"op": {"adapter": "claude-code", "model": "claude-sonnet"},
                 "w": {"adapter": "codex", "model": "gpt-5", "write": ["src/**"]},
                 "r": {"adapter": "codex", "model": "gpt-5"}}
@@ -7662,6 +9021,389 @@ def selftest():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def m4_synthetic(check):
+    """FL13 (M4 C4 turns 1 and 2): the five-task synthetic, the manager milestone's
+    exit test in miniature. A real run on the stub adapters: the owner's way in
+    (`start --charter charters/dev.toml --goal`), then `loop` alone. The stub
+    manager decomposes the goal into four more tasks THROUGH THE DOOR
+    (`operator ctl task.add`, `reply`, `task.skip` inside its jail, each call a
+    call-log row), the stub workers write the candidates and the stub reviewer
+    verdicts. Five tasks by construction: the goal, two that pass, one whose
+    machine check cannot go green, and one the reviewer verdicts red; the
+    impossible and the red one close as the manager's non-goals, with reasons,
+    the holds archive the questions they answered (no escalation is live and
+    nobody is paged), and the run ends `done` with the goal green.
+
+    The arm asserts the exit sentence by what the ENGINE counted (task states,
+    the digest's non_goals and reviews, autonomy_metrics, the call log), never
+    by what the stub wrote. The arm's own host verbs are only start, loop and
+    report; it counts them. Needs bwrap, so it lives at first level."""
+    import json as _json
+    import shutil as _sh
+    base = tempfile.mkdtemp(prefix="m4c4.")
+    keep = ("OPERATOR_HOME", "RULING_CORE_GIT", "OPERATOR_ADAPTERS", "CONTRACT_REPO",
+            "OPERATOR_PROG_ID")
+    old_env = {k: os.environ.get(k) for k in keep}
+    home = os.path.join(base, "home")
+    os.makedirs(os.path.join(home, "signers"), exist_ok=True)
+    os.environ["OPERATOR_HOME"] = home
+    host_verbs = []
+    try:
+        key = os.path.join(base, "k")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key,
+                        "-C", "t"], capture_output=True, check=True)
+        sf = os.path.join(home, "signers", "allowed_signers")
+        with open(sf, "w", encoding="utf-8") as f:
+            f.write(f'owner@fixture namespaces="operator-ruling" '
+                    f'{open(key + ".pub", encoding="utf-8").read().strip()}\n')
+        os.chmod(sf, 0o600)
+        core = os.path.join(base, "core")
+        os.makedirs(core)
+        with open(os.path.join(core, "V"), "w", encoding="utf-8") as f:
+            f.write("0.1\n")
+        # the fixtures' git goes through the engine's helper, as every arm's
+        # does: a raw git call in a function the seam's roster does not name
+        # is a stray road the scan refuses
+        for args in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "c")):
+            spawn_mod.egit(core, *args, commit=True)
+        os.environ["RULING_CORE_GIT"] = core
+
+        # the work repository: a green suite at the base (the goal's sealed
+        # baseline), no feature modules yet (the manager's four checks fail
+        # until their workers write them)
+        src = os.path.join(base, "src-synth")
+        os.makedirs(os.path.join(src, "tests"), exist_ok=True)
+        with open(os.path.join(src, "pytest.ini"), "w", encoding="utf-8") as f:
+            f.write("[pytest]\n")
+        with open(os.path.join(src, "app.py"), "w", encoding="utf-8") as f:
+            f.write("def value():\n    return 1\n")
+        with open(os.path.join(src, "tests", "test_app.py"), "w", encoding="utf-8") as f:
+            f.write("from app import value\n\n\ndef test_value():\n"
+                    "    assert value() == 1\n")
+        for a_g in (("init", "-q"), ("add", "-A"),
+                    ("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "t0")):
+            spawn_mod.egit(src, *a_g, commit=True)
+
+        # the program: the stub worker, reviewer and manager, cross-family
+        # where the law reads a family; the goal pair the start picks is (w, r)
+        team = ('schema = 1\nname = "tsyn"\nmax_parallel = 1\n'
+                '[seat.w]\nrole = "roles/w.md"\nadapter = "synthw"\n'
+                'model = "deepseek-v4.1-flash"\nwrite = ["src/**"]\n'
+                '[seat.w.budget]\nusd = 10.0\n'
+                '[seat.r]\nrole = "roles/r.md"\nadapter = "synthrev"\n'
+                'model = "gpt-5.4"\n[seat.r.budget]\nusd = 6.0\n'
+                '[seat.op]\nrole = "roles/op.md"\nadapter = "synthop"\n'
+                'model = "gpt-5.4"\n[seat.op.budget]\nusd = 6.0\n')
+        prog = spawn_mod._program(home, "psyn", team_body=team,
+                                  contract_body="schema = 2\n")
+        for rn_s in ("w", "r", "op"):
+            with open(os.path.join(prog, "roles", f"{rn_s}.md"), "w", encoding="utf-8") as f:
+                f.write(f"You are the {rn_s} seat of the five-task synthetic.\n")
+        # the order's start: `--charter charters/dev.toml`, and the program
+        # holds that exact file (the start refuses any other byte)
+        _sh.copyfile(os.path.join(ROOT, "charters", "dev.toml"),
+                     os.path.join(prog, "charter.toml"))
+
+        # the rows the manager adds through the door: two that pass, one whose
+        # machine check cannot go green (it exits 1 on any candidate), and one
+        # a green machine check lets the reviewer refuse. No oracle: a door row
+        # carries none, and the lint floors an expect_base_fail row the
+        # charter's mutation floor reaches -- so these read author-reachable.
+        rows = [
+            {"id": "feat.a", "stage": "work1", "desc": "feat.a delivers answer() = 42",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["goal"],
+             "cmd": "python3 -I -c \"import sys; sys.path.insert(0, 'src'); import a; "
+                    "raise SystemExit(0 if a.answer() == 42 else 1)\""},
+            {"id": "feat.b", "stage": "work2", "desc": "feat.b delivers seven() = 7",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["feat.a"],
+             "cmd": "python3 -I -c \"import sys; sys.path.insert(0, 'src'); import b; "
+                    "raise SystemExit(0 if b.seven() == 7 else 1)\""},
+            {"id": "impossible", "stage": "work3", "desc": "the check no candidate can satisfy",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["feat.b"],
+             "cmd": "python3 -I -c \"raise SystemExit(1)\""},
+            {"id": "redrev", "stage": "work4", "desc": "the candidate the reviewer refuses",
+             "kind": "run", "seat": "w", "reviewer": "r", "deps": ["impossible"],
+             "cmd": "python3 -I -c \"import sys; sys.path.insert(0, 'src'); import red; "
+                    "raise SystemExit(0 if red.ok() else 1)\""},
+        ]
+
+        # the manager: reads the engine's state view, calls the door inside its
+        # jail, and leaves its notes on the report channel. The first turn
+        # answers a worker's question with the decomposition; a later turn skips
+        # the impossible task; the last skips the task the reviewer refused.
+        op_src = '''import json, os, re, subprocess
+ROWS = %r
+
+def ctl(argv):
+    p = subprocess.run(["operator"] + argv, capture_output=True, text=True)
+    ans = {}
+    try:
+        ans = json.loads(p.stdout.strip() or "{}")
+    except ValueError:
+        ans = {}
+    print(json.dumps({"call": argv[:2], "rc": p.returncode, "ok": ans.get("ok"),
+                      "result": ans.get("result")}), flush=True)
+    return ans
+
+view = open("/w/compiled/state.md", encoding="utf-8").read()
+states = dict(re.findall(r"^- ([A-Za-z0-9._-]+) \\[(\\w+)\\]", view, re.M))
+kinds = set(re.findall(r"^### \\S+ kind=(\\S+)$", view, re.M))
+notes = []
+added = 0
+if "needs_input" in kinds:
+    for row in ROWS:
+        if row["id"] in states:
+            continue
+        open("/w/out/req.json", "w").write(json.dumps({"row": row}))
+        ans = ctl(["ctl", "task.add", "--json", "/w/out/req.json"])
+        added += 1 if ans.get("ok") is True else 0
+if added:
+    notes.append("M4C4-NOTE: the goal divides into four: feat.a and feat.b should pass, "
+                 "impossible cannot, redrev is the reviewer's to refuse")
+if states.get("goal") == "blocked" and "needs_input" in kinds:
+    ctl(["ctl", "reply", "task=goal",
+         "note=the goal divides into four: feat.a, feat.b, impossible and redrev"])
+if states.get("impossible") == "escalated" and "contract_red" in kinds:
+    ctl(["ctl", "task.skip", "task=impossible",
+         "reason=the machine check cannot go green for any candidate; reported as a non-goal"])
+    notes.append("M4C4-NOTE: impossible is a non-goal: its check fails on every candidate")
+if states.get("redrev") == "escalated" and "review_red" in kinds:
+    ctl(["ctl", "task.skip", "task=redrev",
+         "reason=the reviewer verdicts red; the work is not delivered and the verdict stands"])
+    notes.append("M4C4-NOTE: redrev is a non-goal: the reviewer verdicts red and the "
+                 "verdict stands in the digest")
+os.makedirs("/w/out", exist_ok=True)
+print(json.dumps({"cost": 0.01}), flush=True)
+open("/w/out/report.json", "w").write(json.dumps({"actions": [], "notes": notes}))
+''' % (rows,)
+        # the worker: the goal's first turn asks before it guesses; every later
+        # turn writes its file and reports
+        w_src = '''import json, os
+brief = open("/w/compiled/brief.md", encoding="utf-8").read()
+os.makedirs("/w/out", exist_ok=True)
+print(json.dumps({"cost": 0.01}), flush=True)
+
+def write(path, body):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(body)
+
+def report(d):
+    with open("/w/out/report.json", "w") as f:
+        json.dump(d, f)
+
+if "# row goal\\n" in brief:
+    if "task_attempts=1" in brief:
+        report({"needs_input": True, "question": "the goal holds five parts; which five?"})
+    else:
+        write("/w/repo/src/goal.py", "goal = True\\n")
+        report({"done": True, "summary": "the goal marker is in"})
+elif "# row feat.a\\n" in brief:
+    write("/w/repo/src/a.py", "def answer():\\n    return 42\\n")
+    report({"done": True, "summary": "feat.a delivered"})
+elif "# row feat.b\\n" in brief:
+    write("/w/repo/src/b.py", "def seven():\\n    return 7\\n")
+    report({"done": True, "summary": "feat.b delivered"})
+elif "# row impossible\\n" in brief:
+    write("/w/repo/src/impossible.py", "tried = True\\n")
+    report({"done": True, "summary": "the worker tried what cannot pass"})
+elif "# row redrev\\n" in brief:
+    write("/w/repo/src/red.py", "def ok():\\n    return True\\n")
+    report({"done": True, "summary": "redrev delivered"})
+'''
+        # the reviewer: green on every candidate but the one the synthetic is
+        # about; that one gets a red verdict with its own words
+        r_src = '''import json, os
+pack = open("/w/compiled/pack.md", encoding="utf-8").read()
+os.makedirs("/w/out", exist_ok=True)
+print(json.dumps({"cost": 0.01}), flush=True)
+if "# review pack: task redrev" in pack:
+    v = {"verdict": "red",
+         "reason": "src/red.py:1 the behavior does not hold: the check is green and the work is wrong",
+         "summary": "review of redrev"}
+else:
+    v = {"verdict": "green", "reason": "the candidate reads as the row asks", "summary": "review"}
+open("/w/out/report.json", "w").write(json.dumps(v))
+'''
+        adapters = os.path.join(base, "adapters")
+        os.makedirs(adapters)
+        for name, src_a in (("synthw", w_src), ("synthrev", r_src), ("synthop", op_src)):
+            with open(os.path.join(adapters, f"{name}.toml"), "w", encoding="utf-8") as f:
+                f.write('schema = 2\nname = %s\nversion_tested = "0"\nargv = %s\n'
+                        'engine_bins = []\n'
+                        % (_json.dumps(name),
+                           _json.dumps(["python3", "-I", "-c", src_a])))
+        os.environ["OPERATOR_ADAPTERS"] = adapters
+
+        r_sign = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "bin", "ruling.py"), "sign", prog,
+             "--kind", "arm", "--key", key],
+            capture_output=True, text=True, env={**os.environ, "CONTRACT_REPO": src})
+        check(r_sign.returncode == 0,
+              f"FL13 the synthetic program signs over its base: {r_sign.stderr[:120]}")
+
+        goal = ("ship the widget: two feature checks pass, and whatever cannot be "
+                "delivered is reported with its reason")
+        t_start = time.monotonic()
+        buf_start = io.StringIO()
+        host_verbs.append("start")
+        with contextlib.redirect_stdout(buf_start):
+            cmd_start(prog, "rsyn", "unattended", source=src,
+                      charter=os.path.join(ROOT, "charters", "dev.toml"), goal=goal)
+        rd = run_dir_of("rsyn")
+        host_verbs.append("loop")
+        rc_l = cmd_loop(prog, "rsyn", interval=0.05, max_ticks=16)
+        host_verbs.append("report")
+        buf_j, buf_t = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_j):
+            cmd_report(prog, "rsyn", True)
+        with contextlib.redirect_stdout(buf_t):
+            cmd_report(prog, "rsyn", False)
+        rep = _json.loads(buf_j.getvalue())
+        run_doc = load_run(rd)
+        states = {t["task"]: t["state"] for t in (rep.get("tasks") or {}).get("states", [])}
+        non_goals = rep.get("non_goals") or []
+        am = rep.get("autonomy_metrics") or {}
+        verdicts = (rep.get("reviews") or {}).get("verdicts") or {}
+        events = read_events(rd)
+        # the manager's door: every request one call-log row, every row ok, and
+        # no action of the manager's took the report-directive transport
+        tally_req = tally_ran = 0
+        att_dir = os.path.join(rd, "attempts")
+        for n_a in (os.listdir(att_dir) if os.path.isdir(att_dir) else []):
+            tpath = os.path.join(att_dir, n_a, "ctld", "tally.json")
+            if os.path.isfile(tpath):
+                with open(tpath, encoding="utf-8") as f:
+                    tally = _json.load(f)
+                tally_req += int(tally.get("requests") or 0)
+                tally_ran += int(tally.get("ran") or 0)
+        ctl_rows = []
+        log_p = os.path.join(home, "call-log.tsv")
+        if os.path.isfile(log_p):
+            with open(log_p, encoding="utf-8") as f:
+                for ln in f.read().splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) == 10 and parts[2] == "ctl":
+                        ctl_rows.append(parts)
+        # the door's rows are the ones carrying the attempt key; a successful hold
+        # adds its own task/reason row beside the request (bin/ctl.py _log_hold)
+        door_rows = [r for r in ctl_rows if "attempt=" in r[3]]
+        hold_rows = [r for r in ctl_rows if "attempt=" not in r[3]]
+        ctl_ok = all("result=ok" in r[3].split(",") for r in door_rows)
+        ctl_events = [e for e in events if e.get("kind") == "ctl"]
+        legacy = [e for e in events if e.get("kind") == "operate"]
+        # the plan: the owner's v1 (the goal and its derivation), then four
+        # manager versions, each chained
+        import contract as _ct_syn
+        ver_s, _sha_s, _path_s = _ct_syn.verify_plan_chain(prog, rd) \
+            if _ct_syn.has_plan(rd) else (-1, "", "")
+        ct_s = _ct_syn.load(prog, run_dir=rd)
+        with open(os.path.join(rd, "plan", "versions.tsv"), encoding="utf-8") as f:
+            vrows = [ln.split("\t") for ln in f.read().splitlines() if ln.strip()]
+        # the questions the holds answered are the engine's own archive now (in turn
+        # 1 the contract red and the red review stayed live and owed a person's
+        # resolve), and nobody was paged
+        esc_dir = os.path.join(rd, "escalations")
+        live_kinds = sorted({_escalation_kind(n, open(os.path.join(esc_dir, n),
+                                                      encoding="utf-8",
+                                                      errors="replace").read(800))
+                             for n in (os.listdir(esc_dir) if os.path.isdir(esc_dir) else [])
+                             if n.endswith(".md")})
+        resolved = os.listdir(os.path.join(esc_dir, "resolved")) \
+            if os.path.isdir(os.path.join(esc_dir, "resolved")) else []
+        res_kinds = {}
+        for n_r in resolved:
+            p_r = os.path.join(esc_dir, "resolved", n_r)
+            body_r = open(p_r, encoding="utf-8", errors="replace").read(1024) \
+                if os.path.isfile(p_r) else ""
+            res_kinds.setdefault(_escalation_kind(n_r, body_r), []).append(n_r)
+        hold_receipts = {r["task"]: r["receipt"] for r in skip_rows(rd)}
+        auto_res = [e for e in events if e.get("kind") == "auto-resolve"]
+        page_p = os.path.join(rd, "pages.tsv")
+        page_lines = 0
+        if os.path.isfile(page_p):
+            with open(page_p, encoding="utf-8", errors="replace") as f_p:
+                page_lines = len([ln_p for ln_p in f_p.read().splitlines() if ln_p.strip()])
+        wall = time.monotonic()
+        check(host_verbs == ["start", "loop", "report"],
+              f"FL13 the arm's only host verbs were start, loop and report: {host_verbs}")
+        check(rc_l == 0 and run_doc.get("state") == "done",
+              f"FL13 the run ends done under the loop alone: rc={rc_l} "
+              f"state={run_doc.get('state')} ticks<=16 live={live_kinds}")
+        check([r["id"] for r in ct_s["rows"]]
+              == ["goal", "tests.pytest", "feat.a", "feat.b", "impossible", "redrev"]
+              and ct_s["by_id"]["goal"].get("must") is True
+              and ver_s == 5 and [v[2] for v in vrows] == ["plan.set", "task.add",
+                                                            "task.add", "task.add", "task.add"],
+              f"FL13 start seeded the owner's goal (v0001) and the manager added four "
+              f"through the door (v0005): ver={ver_s} rows={[r['id'] for r in ct_s['rows']]} "
+              f"verbs={[v[2] if len(v) > 2 else '?' for v in vrows]}")
+        check(states.get("goal") == "passed" and states.get("feat.a") == "passed"
+              and states.get("feat.b") == "passed"
+              and states.get("impossible") == "skipped" and states.get("redrev") == "skipped",
+              f"FL13 the five tasks end as the synthetic builds them: {states} "
+              f"claims={rep.get('claims')!r} digest={rep.get('digest')!r}")
+        check(verdicts.get("goal") == "green"
+              and (rep.get("task_evidence", {}).get("goal") or {}).get("sealed", 0) >= 1,
+              f"FL13 the goal closes on its sealed baseline and a green verdict: "
+              f"verdict={verdicts.get('goal')} evidence={rep.get('task_evidence', {}).get('goal')}")
+        check(sorted(n.get("task") for n in non_goals) == ["impossible", "redrev"]
+              and all(n.get("why") for n in non_goals)
+              and "non-goals (2;" in buf_t.getvalue()
+              and "skipped: impossible --" in buf_t.getvalue()
+              and "skipped: redrev --" in buf_t.getvalue()
+              and verdicts.get("redrev") == "red",
+              f"FL13 the digest names the two non-goals with their reasons, and the red "
+              f"verdict stands: {[(n.get('task'), n.get('state')) for n in non_goals]} "
+              f"verdicts={verdicts}")
+        check(am.get("human_interventions") == 0
+              and not rep.get("unlogged_verbs")
+              and not any(e.get("kind") == "owner-resolve" for e in events),
+              f"FL13 no owner interrupt: human_interventions={am.get('human_interventions')} "
+              f"unlogged={rep.get('unlogged_verbs')} resolved={resolved} live={live_kinds}")
+        check(tally_req == len(door_rows) == len(ctl_events) and tally_req > 0
+              and tally_ran == tally_req and ctl_ok
+              and all(e.get("logged") is True and e.get("receipt") for e in ctl_events)
+              and len(hold_rows) == 2 and not legacy,
+              f"FL13 the manager acted through the door alone, every request one row: "
+              f"requests={tally_req} rows={len(door_rows)} events={len(ctl_events)} "
+              f"ran={tally_ran} rows_ok={ctl_ok} holds={len(hold_rows)} legacy={len(legacy)}")
+        notes_f = (rep.get("manager_notes") or {}).get("fenced") or ""
+        check("M4C4-NOTE" in notes_f and "M4C4-NOTE" in buf_t.getvalue(),
+              f"FL13 the manager's notes are in the digest, fenced: {notes_f[:120]!r}")
+        answered = [("impossible", "contract_red"), ("redrev", "review_red")]
+        hold_auto_ok = True
+        for t_a, k_a in answered:
+            files_a = res_kinds.get(k_a) or []
+            evs_a = [e for e in auto_res if e.get("task") == t_a]
+            hold_auto_ok = (hold_auto_ok and bool(files_a) and len(evs_a) == 1
+                            and evs_a[0].get("file") in files_a
+                            and evs_a[0].get("receipt") == hold_receipts.get(t_a))
+        check(not live_kinds and hold_auto_ok and page_lines == 0,
+              f"FL13 the holds answer the questions they close: no escalation is live "
+              f"({live_kinds}); the contract red and the red review sit under resolved/ "
+              f"with the hold's own receipt (resolved={sorted(res_kinds)} "
+              f"auto={[(e.get('task'), e.get('receipt')) for e in auto_res]}); "
+              f"pages.tsv has no line (pages={page_lines})")
+        print(f"first-level: the five-task synthetic closed in {wall - t_start:.1f}s: "
+              f"goal={states.get('goal')} "
+              f"sealed={(rep.get('task_evidence', {}).get('goal') or {}).get('sealed')} "
+              f"verdict={verdicts.get('goal')}; "
+              f"states={' '.join(f'{k}={v}' for k, v in sorted(states.items()))}; "
+              f"non_goals={[n.get('task') for n in non_goals]}; "
+              f"human={am.get('human_interventions')}; door={len(door_rows)} "
+              f"events={len(ctl_events)} holds={len(hold_rows)}; "
+              f"resolved={sorted(k for k in res_kinds if k in ('contract_red', 'review_red'))} "
+              f"pages={page_lines}")
+    finally:
+        for k_e, v_e in old_env.items():
+            if v_e is None:
+                os.environ.pop(k_e, None)
+            else:
+                os.environ[k_e] = v_e
+        _sh.rmtree(base, ignore_errors=True)
+
+
 def first_level():
     """The real-jail stop arm: the sweep against a genuinely distinct pid
     namespace, pinned by starttime, kills exactly its members and nothing of the
@@ -7838,6 +9580,65 @@ def first_level():
         check(out_l2["dispatched"] == [] and
               all(t["state"] == "passed" for t in out_l2["tasks"]),
               f"FL2 the passed task drives nothing more: {out_l2['tasks']}")
+        # FL2r the reviewer's own budget spent after a green worker turn (Gemini's review
+        # of 2026-12-15): the task waits at reviewing on the whole worker attempt, with
+        # one budget_spent file, and once the seat has room a later tick reviews and promotes
+        cmd_start(prog_l, "rl2", "attended")
+        rd_l2 = run_dir_of("rl2")
+        with open(os.path.join(rd_l2, "ledger.tsv"), "a") as f:
+            f.write("rx-1\tr\timpl\t3.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        try:
+            cmd_tick(prog_l, "rl2")
+        except SystemExit as e:
+            check(False, f"FL2r the first tick exited {e.code}")
+        st_r2 = {t["task"]: t for t in task_states(prog_l, rd_l2)}.get("impl") or {}
+        w_r2 = latest_attempt(rd_l2, "w", "impl")
+        esc_r2 = [n for n in os.listdir(os.path.join(rd_l2, "escalations")) if n.endswith(".md")] \
+            if os.path.isdir(os.path.join(rd_l2, "escalations")) else []
+        _bs_body_r2 = "".join(open(os.path.join(rd_l2, "escalations", n_), encoding="utf-8").read()
+                              for n_ in (os.listdir(os.path.join(rd_l2, "escalations"))
+                                         if os.path.isdir(os.path.join(rd_l2, "escalations")) else [])
+                              if n_.endswith(".md"))
+        check("review is held on its reviewer's spent budget" in str(st_r2.get("detail"))
+              and "run.py resolve rl2 <this file>" in _bs_body_r2 and "held while this file stands" in _bs_body_r2,
+              f"FL2r the held review and its budget_spent name the resolve that releases it: "
+              f"{st_r2.get('detail')!r} {_bs_body_r2[-300:]!r}")
+        check(st_r2.get("state") == "reviewing" and _review_waits(rd_l2, st_r2) is not None
+              and w_r2 is not None
+              and not os.path.exists(os.path.join(rd_l2, "attempts", w_r2, "drive_failed"))
+              and [_escalation_kind(n) for n in esc_r2] == ["budget_spent"]
+              and load_run(rd_l2).get("state") == "running",
+              f"FL2r a spent reviewer budget leaves the task waiting at reviewing, whole: "
+              f"{st_r2} esc={esc_r2}")
+        # nothing frees a budget by itself: the next tick pauses the run and pages, as a
+        # stuck review always did, and builds no second reviewer attempt
+        n_att_r2 = len(os.listdir(os.path.join(rd_l2, "attempts")))
+        try:
+            cmd_tick(prog_l, "rl2")
+        except SystemExit as e:
+            check(False, f"FL2r the pausing tick exited {e.code}")
+        pages_r2 = os.path.join(rd_l2, "pages.tsv")
+        check(load_run(rd_l2).get("state") == "paused"
+              and os.path.isfile(pages_r2)
+              and "every task is escalated, blocked, reviewing or closed"
+              in open(pages_r2, encoding="utf-8").read()
+              and len(os.listdir(os.path.join(rd_l2, "attempts"))) == n_att_r2,
+              f"FL2r a review held on a spent budget pauses the run and pages: "
+              f"{load_run(rd_l2).get('state')} {os.listdir(os.path.join(rd_l2, 'attempts'))}")
+        rows_r2 = [r_ for r_ in read_ledger(rd_l2) if r_[0] != "rx-1"]
+        with open(os.path.join(rd_l2, "ledger.tsv"), "w") as f:
+            f.write("".join("\t".join(r_) + "\n" for r_ in rows_r2))
+        for n_r2 in esc_r2:
+            cmd_resolve("rl2", n_r2, False)
+        cmd_resume("rl2")
+        try:
+            cmd_tick(prog_l, "rl2")
+        except SystemExit as e:
+            check(False, f"FL2r the second tick exited {e.code}")
+        check(load_run(rd_l2).get("state") == "done"
+              and all(t["state"] == "passed" for t in task_states(prog_l, rd_l2)),
+              f"FL2r with room, the waiting review runs and the task promotes: "
+              f"{load_run(rd_l2).get('state')} {task_states(prog_l, rd_l2)}")
         # FL2b the derived baseline at start (docs/charter.md section 8): the rows
         # `derive` finds in the tree run once at the base commit through the check
         # jail. A suite already red there is the known-red baseline, held in run.json
@@ -8216,6 +10017,43 @@ def first_level():
                                 r'FL6-NOTE-MARKER', brief2) is not None,
                   f"FL6b failing op settles honestly, backs off, and the next "
                   f"brief carries the note fenced: {op_rows2[-1]} {ro_after}")
+        # FL6d STOP holds against the manager: a run that holds the sentinel opens no
+        # operator turn, and a sentinel placed while the turn is built dispatches none
+        # (its reservation released); a failed turn counts as one that moved nothing
+        stop_o = os.path.join(rd_o, "STOP")
+        quiet_o = load_run(rd_o).get("op_quiet_streak")
+        n_disp_o = sum(e["kind"] == "dispatch" for e in read_events(rd_o))
+        n_rows_o = len(read_ledger(rd_o))
+        open(stop_o, "w").close()
+        try:
+            cmd_operate("ro", 90)
+            early_o = "no refusal"
+        except Refused as e:
+            early_o = str(e)
+        os.unlink(stop_o)
+        early_rows_o = len(read_ledger(rd_o)) - n_rows_o
+        _orig_brief_o = _operator_brief
+
+        def _brief_then_stop(*a, **kw):
+            open(stop_o, "w").close()
+            return _orig_brief_o(*a, **kw)
+        globals()["_operator_brief"] = _brief_then_stop
+        try:
+            cmd_operate("ro", 90)
+            late_o = "no refusal"
+        except Refused as e:
+            late_o = str(e)
+        finally:
+            globals()["_operator_brief"] = _orig_brief_o
+            if os.path.exists(stop_o):
+                os.unlink(stop_o)
+        op_rows3 = [r for r in read_ledger(rd_o) if r[1] == "op"]
+        check(quiet_o == 1 and "no operator turn" in early_o and early_rows_o == 0
+              and "before the operator turn started" in late_o
+              and op_rows3[-1][4] == "refused"
+              and sum(e["kind"] == "dispatch" for e in read_events(rd_o)) == n_disp_o,
+              f"FL6d no operator turn under STOP: quiet={quiet_o} early={early_o[:60]} "
+              f"late={late_o[:60]} last={op_rows3[-1:]}")
         # FL7 Ruling 1 Contract-First Fast-Fail + promote dual-gate: a candidate
         # whose code fails its machine-checkable contract row escalates
         # contract_red WITHOUT invoking the reviewer (0 review turns/spend),
@@ -8516,6 +10354,11 @@ def first_level():
               and spawn_mod.egit(os.path.join(rd_gl, "parent"), "show",
                                  "integration/R:src/goal.py").strip() == "goal = True",
               f"FL11 the first tick drives the goal task to promoted and done: {out_gl}")
+        # FL13 (C4 turn 1): the five-task synthetic, the manager milestone's exit
+        # test in miniature -- a real run the owner's way (start --charter --goal)
+        # whose manager decomposes through the door and whose impossible and
+        # red-reviewed tasks close as non-goals
+        m4_synthetic(check)
     finally:
         if old_home is None:
             os.environ.pop("OPERATOR_HOME", None)
