@@ -994,6 +994,17 @@ NEUTERS = [
 
     # --- R3 C2b: the report channel, adapter verdicts ---
     # the settings allow the report channel
+    ("SP-report-dynamic-edit", SP,
+     '        if report_mount == "/w/repo/report-out.json":\n'
+     '            mount_rules.append("Edit(//w/repo/report-out.json)")',
+     '        if report_mount:\n'
+     '            mount_rules.append(f"Edit(/{report_mount})")'),
+    ("SP-report-mounted-brief", SP,
+     '                report_path = m["report_mount"]',
+     '                report_path = "/w/out/report.json"'),
+    ("SP-report-mount-write", SP,
+     '        mount_rules = ([f"Write({p})" for p in',
+     '        mount_rules = ([f"Read({p})" for p in'),
     ("SP-report-allow", SP,
      '                          + mount_rules',
      '                          + []  # the report channel never allowed'),

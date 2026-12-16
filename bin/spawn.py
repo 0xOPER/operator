@@ -2475,9 +2475,8 @@ def adapter_prepare(attempt, manifest, broker):
         grants = meta.get("grants") or []
         # allow-only: claude's deny rules override allow rules, so a deny-
         # the-world entry would refuse EVERY write including the grants (the
-        # write-outside conformance cell caught exactly that). acceptEdits
-        # denies every unlisted write headless on its own (P5), and the jail
-        # is the outer floor.
+        # write-outside conformance cell caught exactly that). In default
+        # mode the headless worker refuses unlisted writes (P5).
         meta_r = meta_load(attempt)
         report_mount = manifest.get("report_mount", "")
         mount_rules = ([f"Write({p})" for p in
@@ -5782,18 +5781,20 @@ def selftest():
                 aw8, "compiled", "adapter-settings.json")))
             allow_cc = st_cc.get("permissions", {}).get("allow", [])
             check("Write(/w/out/report.json)" in allow_cc and
-                  any("report-out.json" in a for a in allow_cc),
+                  "Write(//w/repo/report-out.json)" in allow_cc,
                   "H3b the settings allow the report channel and its mount")
-            check({a for a in allow_cc if a.startswith("Edit(")} == {
-                      "Edit(src/**)", "Edit(/w/repo/src/**)", "Edit(//w/repo/report-out.json)"}
+            source_edits = {"Edit(src/**)", "Edit(/w/repo/src/**)"}
+            check({a for a in allow_cc if a.startswith("Edit(")} ==
+                  source_edits | {"Edit(//w/repo/report-out.json)"}
                   and not m_cc.get("permission_mode") and "--permission-mode" not in argv_cc,
                   "H3c the worker may edit only its grants and the existing report file")
             for other in ("", "/w/repo/another.json"):
                 adapter_prepare(aw8, dict(m_cc, report_mount=other), BROKER)
                 with open(os.path.join(aw8, "compiled", "adapter-settings.json")) as f:
                     other_rules = json.load(f)["permissions"]["allow"]
-                check(not any("report-out.json" in a for a in other_rules),
-                      f"H3c report-out.json has no grant under a different mount {other!r}")
+                check({a for a in other_rules if a.startswith("Edit(")} == source_edits
+                      and not any("report-out.json" in a for a in other_rules),
+                      f"H3c no extra edit grant or stale report path for mount {other!r}")
             try:
                 with contextlib_redirect():
                     real_brief = compose_brief(aw8)
@@ -5897,6 +5898,11 @@ def selftest():
                 shutil.rmtree(adir_sh, ignore_errors=True)
             adir_sh = shell_attempt("", 2)
             check(meta_load(adir_sh).get("shell") == [], "S-shell no grant, nothing rides")
+            with contextlib_redirect():
+                mounted_brief = compose_brief(adir_sh)
+            with open(mounted_brief, encoding="utf-8") as f:
+                check("object to /w/repo/report-out.json" in f.read(),
+                      "H3b the Claude worker brief names the mounted report file")
             shutil.rmtree(adir_sh, ignore_errors=True)
             # C1(b)/(e): the fence hook rides PostToolUse, its source binds,
             # and the manifest states hooked -- while a hooked claim without
