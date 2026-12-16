@@ -572,14 +572,18 @@ def spawn_task(rd, run_name, verb, task, prog):
     # the run's lock, run.py _drive): spawn readies the task and records the request.
     # No reservation is claimed here (the next tick's _reserve_locked claims one), so
     # the answer says what it does and never that a slot has been taken.
-    if deferral and deferral["state"] == "deferred":
+    lifted = bool(deferral and deferral["state"] == "deferred")
+    if lifted:
         with open(os.path.join(rd, SKIP_FILE), "a", encoding="utf-8") as f:
             f.write("\t".join(["spawn", task, "dispatched", "op",
                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "-", "-"]) + "\n")
     log_event(rd, "spawn", task=task, seat=t["seat"], ceiling=ceiling, open=len(open_now))
-    return (f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
-            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
-            "dispatches it)")
+    # a ready task's spawn changes nothing (the next tick dispatches it anyway): it is
+    # still, and only lifting a deferral moves the run
+    return (str if lifted else Still)(
+        f"{verb} {task}: request recorded for the next tick (seat {t['seat']}, inside "
+        f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "
+        "dispatches it)")
 
 
 def rebudget(rd, run_name, verb, seat, usd, prog):
@@ -590,8 +594,8 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
     exact (decimal.Decimal from the argument's own text where the door passed text:
     no float rounding lets a value above the ceiling compare at or below it -- the
     review's P3-2). The answer says what happened: recorded, inside the ceiling; the
-    purse that enforces an allocation is the next stage's, and nothing enforces it
-    yet. No ceiling the verb needs exists -> E_CEILING naming it; no number is
+    charter's purse bounds the whole run, and nothing enforces a seat's allocation
+    yet, so the verb is quiet (QUIET_VERBS). No ceiling the verb needs exists -> E_CEILING naming it; no number is
     invented."""
     if verb != "rebudget":
         return _op_refusal("E_VERB", f"REFUSED unknown verb {verb!r}")
@@ -608,7 +612,7 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
     if ceiling is None:
         return _op_refusal(
             "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml's "
-                         "budget; C2's purse is the ceiling once it exists, and this verb "
+                         "budget; the charter's purse bounds the run, not a seat, and this verb "
                          "invents no number")
     # exact: a decimal word (the door passes it as its own text) is compared as
     # Decimal; a float ceiling is its own shortest repr (what team.toml holds),
@@ -626,7 +630,7 @@ def rebudget(rd, run_name, verb, seat, usd, prog):
                          f"{ceiling} usd in team.toml; a raise is the owner's (no verb raises a ceiling)")
     log_event(rd, "rebudget", seat=seat, usd=str(usd), ceiling=ceiling)
     return (f"{verb} {seat}: {usd} of {ceiling} usd recorded, inside the ceiling "
-            "(the purse that enforces an allocation is the next stage's)")
+            "(a record: the charter's purse bounds the run, and nothing enforces a seat's allocation yet)")
 
 
 CLAIM_FILE = "evidence-claims.jsonl"    # <run>/evidence-claims.jsonl: manager-attached claims,
@@ -863,8 +867,8 @@ def request_review(rd, run_name, verb, task, prog):
                 open_wait = _open_escalation(rd, "needs_input",
                                              f"awaits {who}'s review verdict on {task}")
                 if open_wait:
-                    return (f"{verb} {task}: a human review wait is already open: {open_wait} "
-                            "(nothing new written; the reviewer's verdict closes it)")
+                    return Still(f"{verb} {task}: a human review wait is already open: {open_wait} "
+                                 "(nothing new written; the reviewer's verdict closes it)")
                 log_event(rd, "review-wait", attempt=aid, task=task, reviewer=who, source="op")
                 escalate_file(rd, "needs_input",
                               f"attempt {aid} awaits {who}'s review verdict on {task}",
@@ -1052,8 +1056,8 @@ def escalate_owner(rd, run_name, verb, kind, ask, recommendation, prog, actor="o
     # body's own line, so a signed extra never collapses into another one
     open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")
     if open_fn:
-        return (f"{verb} {kind}: an open question of this class already waits: {open_fn} "
-                "(nothing new written; the owner answers the open one)")
+        return Still(f"{verb} {kind}: an open question of this class already waits: {open_fn} "
+                     "(nothing new written; the owner answers the open one)")
     try:
         ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)
         clean_ask = _sanitize_owner_text(ask)
@@ -1810,7 +1814,15 @@ MAX_TASK_RETRIES = 3
 OP_BACKOFF_BASE_S = 60
 OP_BACKOFF_MAX_S = 3600
 OP_QUIET_MAX = 3                          # operator turns in a row that move nothing, then the owner's halt
-QUIET_VERBS = ("reply", "evidence.attach", "env.run")  # they ride or probe a task; nothing moves
+QUIET_VERBS = ("reply", "evidence.attach", "env.run", "rebudget")  # they ride or probe a task, or
+#                                    record an allocation nothing enforces yet; nothing moves
+
+
+class Still(str):
+    """A verb's answer that ran and changed nothing (a duplicate question, a spawn of a
+    task the next tick dispatches anyway): the door counts it apart, so a manager that
+    repeats one is as quiet as one that only replies (Gemini's review of 2026-12-15)."""
+    still = True
 MANAGER_HALT = "@manager"                 # run.json halt's mark for a quiet manager: no task id matches it
 _RESIDUAL_TAG_RE = re.compile(r"</?\s*(?:span[-_\s]*)?un[-_\s]*trusted", re.I)
 
@@ -2885,7 +2897,10 @@ def _ctl_moved(adir):
     except (OSError, ValueError):
         return False
     verbs = tally.get("verbs") if isinstance(tally, dict) and isinstance(tally.get("verbs"), dict) else {}
-    return any(v not in QUIET_VERBS and isinstance(n, int) and n > 0 for v, n in verbs.items())
+    still = tally.get("still") if isinstance(tally, dict) and isinstance(tally.get("still"), dict) else {}
+    return any(v not in QUIET_VERBS and isinstance(n, int)
+               and n - (still.get(v) if isinstance(still.get(v), int) else 0) > 0
+               for v, n in verbs.items())
 
 
 def _turn_failed(rc, ctl_stop):
@@ -3036,7 +3051,8 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
             continue
         res = _execute_operator_action(rd, run_name, act, prog)
         out.append(res)
-        if not res.startswith("REFUSED") and act.get("verb") not in QUIET_VERBS:
+        if (not res.startswith("REFUSED") and act.get("verb") not in QUIET_VERBS
+                and getattr(res, "still", False) is not True):
             moved = True
         log_event(rd, "operate", attempt=aid, verb=str(act.get("verb")),
                   detail=res[:200])
@@ -6708,6 +6724,18 @@ def selftest():
                 json.dump({"requests": 3, "ran": 3, "refused": 0, "verbs": verbs_q}, f)
             moved_q.append(_ctl_moved(os.path.dirname(_tq)))
         check(moved_q == [False, True], f"OP2 a reply, a claim or a probe moves nothing; a reassign does: {moved_q}")
+        # a verb that ran and changed nothing is still (Gemini's review of 2026-12-15): a
+        # rebudget records an allocation nothing enforces, and the door counts a spawn of a
+        # ready task or a repeated question apart; one real move among them still moves
+        moved_s = []
+        for tally_s in ({"verbs": {"rebudget": 2}}, {"verbs": {"spawn": 1, "escalate.owner": 1},
+                                                    "still": {"spawn": 1, "escalate.owner": 1}},
+                        {"verbs": {"spawn": 2}, "still": {"spawn": 1}}):
+            with open(os.path.join(_tq, "tally.json"), "w", encoding="utf-8") as f:
+                json.dump(dict(tally_s, requests=2, ran=2, refused=0), f)
+            moved_s.append(_ctl_moved(os.path.dirname(_tq)))
+        check(moved_s == [False, False, True],
+              f"OP2 a rebudget and a still answer move nothing; a real move among them does: {moved_s}")
         # cmd_loop validates interval / max_ticks, exits 1 on STOP and 0 on done,
         # and cmd_tick never invokes operate after done
         for bad_iv, bad_mt in ((float("nan"), 1), (0.05, -1)):
@@ -6913,7 +6941,8 @@ def selftest():
                            os.path.join(ROOT, "config", "adapters"))
         esc_cap = os.listdir(os.path.join(rd_cap, "escalations")) \
             if os.path.isdir(os.path.join(rd_cap, "escalations")) else []
-        check(not res_cap.startswith("REFUSED") and drove_cap == [] and esc_cap == []
+        check(not res_cap.startswith("REFUSED") and isinstance(res_cap, Still)
+              and drove_cap == [] and esc_cap == []
               and any(e.get("kind") == "wait" and e.get("task") == "t1" for e in read_events(rd_cap)),
               f"OP2 a full slot waits without an escalation, and spawn does not count the manager's row: "
               f"{res_cap[:60]} esc={esc_cap}")

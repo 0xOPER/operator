@@ -1197,8 +1197,30 @@ NEUTERS = [
      '        n = 0 if moved else int(r.get("op_quiet_streak") or 0) + 1',
      '        n = int(r.get("op_quiet_streak") or 0) + 1'),
     ("RN-quiet-verbs", RN,
-     '    return any(v not in QUIET_VERBS and isinstance(n, int) and n > 0 for v, n in verbs.items())',
-     '    return any(isinstance(n, int) and n > 0 for v, n in verbs.items())'),
+     '    return any(v not in QUIET_VERBS and isinstance(n, int)\n',
+     '    return any(isinstance(n, int)\n'),
+    ("RN-quiet-still", RN,
+     "               and n - (still.get(v) if isinstance(still.get(v), int) else 0) > 0",
+     "               and n > 0"),
+    ("RN-still-spawn", RN,
+     '    return (str if lifted else Still)(',
+     '    return (str)('),
+    ("RN-still-escalate", RN,
+     '        return Still(f"{verb} {kind}: an open question of this class already waits: {open_fn} "',
+     '        return (f"{verb} {kind}: an open question of this class already waits: {open_fn} "',
+     "bin/ctl.py --selftest"),
+    ("RN-still-review", RN,
+     '                    return Still(f"{verb} {task}: a human review wait is already open: {open_wait} "',
+     '                    return (f"{verb} {task}: a human review wait is already open: {open_wait} "',
+     "bin/ctl.py --selftest"),
+    ("CD-still-normalize", "bin/ctl.py",
+     '    if getattr(res, "still", False) is True:   # it ran and changed nothing (run.py Still)',
+     '    if False:',
+     "bin/ctl.py --selftest"),
+    ("CD-still-tally", "bin/ctl.py",
+     '            if ans.get("still") is True:   # ran, changed nothing: run.py\'s quiet count reads it',
+     '            if False:',
+     "bin/ctl.py --selftest"),
     ("RN-quiet-resume", RN,
      '    run.pop("op_quiet_streak", None)  # the owner\'s resume starts the manager\'s count afresh',
      '    pass'),
@@ -6605,11 +6627,11 @@ NEUTERS += [
 # dispatches it; no reservation is claimed (M4 C1b).
 NEUTERS += [
     ("CD-spawn-answer", RN,
-     '    return (f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
-     '            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
-     '            "dispatches it)")',
-     '    return (f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
-     '            f"{len(open_now) + 1}/{ceiling} open)")', CDS),
+     '        f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
+     '        f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
+     '        "dispatches it)")',
+     '        f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
+     '        f"{len(open_now) + 1}/{ceiling} open)")', CDS),
 ]
 
 # R12 (P3-5): the reviewer's law is one function both callers use (M4 C1b).

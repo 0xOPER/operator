@@ -963,8 +963,8 @@ VERBS = {
         call=_ctl_reassign),
     "rebudget": Verb(
         "rebudget", {"seat": Arg("id"), "usd": Arg("num")},
-        bound="an allocation at or below the seat's own usd ceiling in team.toml (until C2's purse "
-              "holds the ceilings); never above it",
+        bound="an allocation at or below the seat's own usd ceiling in team.toml, recorded (the "
+              "charter's purse bounds the run; nothing enforces a seat's allocation yet); never above it",
         never="raise a ceiling: a raise refuses with E_CEILING naming the ceiling, and a ceiling "
               "that does not exist is named, never invented",
         call=_ctl_rebudget),
@@ -1269,6 +1269,8 @@ def _normalize(res):
         return {"ok": False, "code": code, "result": text}
     if text.startswith("REFUSED"):
         return {"ok": False, "code": "E_ENGINE", "result": text}
+    if getattr(res, "still", False) is True:   # it ran and changed nothing (run.py Still)
+        return {"ok": True, "code": "OK", "result": text, "still": True}
     return {"ok": True, "code": "OK", "result": text}
 
 
@@ -1498,6 +1500,9 @@ class Door:
         if ans["ok"]:
             self.tally["ran"] += 1
             self.tally["verbs"][verb] = self.tally["verbs"].get(verb, 0) + 1
+            if ans.get("still") is True:   # ran, changed nothing: run.py's quiet count reads it
+                still = self.tally.setdefault("still", {})
+                still[verb] = still.get(verb, 0) + 1
         else:
             self.tally["refused"] += 1
         core = {"schema": SCHEMA, "ok": ans["ok"], "verb": _name(verb), "code": ans["code"],
@@ -3071,12 +3076,12 @@ def selftest():
 
         # C6 rebudget (ruling 9): an allocation at or below the seat's own usd ceiling in
         # team.toml lands; a raise refuses with E_CEILING naming the ceiling; a seat whose
-        # budget holds no usd ceiling is refused, named (the purse, C2, does not exist yet)
+        # budget holds no usd ceiling is refused, named (the charter's purse is the run's, not a seat's)
         rd_c6 = _fixture_run(prog, "c6-rebudget")
         d_c6 = Door(_op_attempt(rd_c6))
         ans = _ask(d_c6, {"verb": "rebudget", "seat": OP_SEAT, "usd": "4.5"})
         check(ran(ans, f"rebudget {OP_SEAT}: 4.5 of 6.0 usd recorded, inside the ceiling")
-              and "(the purse that enforces an allocation is the next stage's)" in ans["result"]
+              and "(a record: the charter's purse bounds the run, and nothing enforces a seat's allocation yet)" in ans["result"]
               and any(e["kind"] == "rebudget" and e.get("seat") == OP_SEAT for e in events(rd_c6)),
               f"C6 rebudget inside the ceiling lands and is an event: {_brief(ans)}")
         for req, needle in (({"verb": "rebudget", "seat": OP_SEAT, "usd": "6.5"},
@@ -5014,7 +5019,8 @@ def selftest():
         ans_r7a = _ask(Door(_op_attempt(rd_r7)), req_r7)
         fn_r7a = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
                         if n.endswith(".md"))[0]
-        ans_r7b = _ask(Door(_op_attempt(rd_r7)), req_r7)
+        _d_r7b = Door(_op_attempt(rd_r7))
+        ans_r7b = _ask(_d_r7b, req_r7)
         esc_r7 = sorted(n for n in os.listdir(os.path.join(rd_r7, "escalations"))
                         if n.endswith(".md"))
         # a different reserved class is a different question and still lands
@@ -5033,7 +5039,8 @@ def selftest():
         ans_r7h1 = _ask(Door(_op_attempt(rd_r7h)), {"verb": "review.request", "task": "t_hum"})
         waits_r7 = [n for n in os.listdir(os.path.join(rd_r7h, "escalations"))
                     if n.endswith(".md")]
-        ans_r7h2 = _ask(Door(_op_attempt(rd_r7h)), {"verb": "review.request", "task": "t_hum"})
+        _d_r7h2 = Door(_op_attempt(rd_r7h))
+        ans_r7h2 = _ask(_d_r7h2, {"verb": "review.request", "task": "t_hum"})
         waits_r7b = [n for n in os.listdir(os.path.join(rd_r7h, "escalations"))
                      if n.endswith(".md")]
         check(ran(ans_r7h1, "pack ready for human reviewer own")
@@ -5042,6 +5049,13 @@ def selftest():
               and waits_r7b == waits_r7,
               f"R7 one open human-review wait per task: the repeat names {waits_r7!r} and "
               f"writes nothing: {_brief(ans_r7h2)}")
+        # a repeat that writes nothing ran and changed nothing: the door counts it still, so
+        # the engine's quiet-manager count reads it as no move (Gemini's review of 2026-12-15)
+        check(_d_r7b.tally.get("still") == {"escalate.owner": 1}
+              and _d_r7h2.tally.get("still") == {"review.request": 1}
+              and "still" not in ans_r7b and "still" not in ans_r7h2,
+              f"R7 a repeated question is counted still in the tally, and the answer is as before: "
+              f"{_d_r7b.tally} {_d_r7h2.tally}")
     finally:
         VERBS.pop("__slow", None)
         VERBS.pop("__breaking", None)
