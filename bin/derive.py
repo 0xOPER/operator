@@ -203,7 +203,10 @@ def cargo_test_paths(manifest, files, dirs):
         return []
     out = []
     for table in ("test", "bench"):
-        for target in (doc.get(table) or []):
+        targets = doc.get(table)
+        if not isinstance(targets, list):
+            continue
+        for target in targets:
             path = target.get("path") if isinstance(target, dict) else None
             if not isinstance(path, str):
                 continue
@@ -288,9 +291,10 @@ def detect(files, read):
                               "what": f"the Makefile's {t} target"})
     if "package.json" in files:
         try:
-            scripts = (json.loads(read("package.json")) or {}).get("scripts") or {}
+            package = json.loads(read("package.json"))
         except ValueError:
-            scripts = {}
+            package = None
+        scripts = package.get("scripts") if isinstance(package, dict) else None
         if isinstance(scripts, dict):
             lock = [lk for lk in ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml",
                                   "yarn.lock") if lk in files]
@@ -507,14 +511,18 @@ def main(argv):
         else:
             print(to_toml(rows) if rows else "# derive: no runner this tool knows was found")
         return 0
-    if len(argv) >= 3 and argv[1] == "pin" and argv[2:]:
+    if len(argv) >= 4 and argv[1] == "pin":
+        import contract as contract_mod
         prog, parent, at = argv[2], argv[3], flag(argv, "--at")
         if not os.path.isdir(os.path.join(parent, ".git")):
             print("derive: VOID, the run parent must be an engine-initialized git tree", file=sys.stderr)
             return 2
         try:
             out = pin(prog, parent, at)
-        except Void as e:
+        except contract_mod.Finding as e:
+            print(f"derive: {e}", file=sys.stderr)
+            return 1
+        except (Void, contract_mod.Void) as e:
             print(f"derive: VOID, {e}", file=sys.stderr)
             return 2
         if "--json" in argv:
@@ -610,6 +618,8 @@ def selftest():
         # a broken package.json is no finding: nothing is derived from it
         r = repo_of({"package.json": "{not json"})
         check(ids(r) == [], "D a package.json that doesn't parse derives nothing")
+        r = repo_of({"package.json": "[1]", "go.mod": "module x\n"})
+        check(ids(r) == ["go.test", "vet.go"], "D a non-object package.json leaves the Go rows intact")
         # non-string or blank package.json scripts derive nothing
         r = repo_of({"package.json": json.dumps({"scripts": {"lint": 123}})})
         check(ids(r) == [], f"D a non-string package.json script derives nothing: {ids(r)}")
@@ -618,6 +628,8 @@ def selftest():
         # cargo and go: the suite, and the linter each toolchain ships
         r = repo_of({"Cargo.toml": "[package]\nname = 'x'\n"})
         check(ids(r) == ["cargo.test", "lint.cargo"], f"E a cargo tree: {ids(r)}")
+        targets = cargo_test_paths("test = true\n[[bench]]\npath = 'timing.rs'\n", {"timing.rs"}, set())
+        check(targets == ["timing.rs"], f"E a malformed test table leaves the bench target intact: {targets}")
         r = repo_of({"go.mod": "module x\n", "go.sum": ""})
         got = detect(*tree_of(r)[1:])
         check([g["id"] for g in got] == ["go.test", "vet.go"]
@@ -825,6 +837,16 @@ def selftest():
                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
         check(out.returncode == 0 and json.loads(out.stdout)["rows"][0]["seat"] == "w.1_x",
               f"J a well-formed seat name is taken as it is: rc={out.returncode}")
+        # J2 pin reports usage, missing input and invalid contracts before running any row.
+        bad_prog = os.path.join(base, "bad-prog")
+        write(bad_prog, "contract.toml", "schema = 2\n")
+        for args, rc, why in (([prog], 2, "usage: derive.py"),
+                              ([base, r], 2, "derive: VOID, no contract.toml"),
+                              ([bad_prog, r], 1, "derive: the contract names no rows")):
+            out = subprocess.run([sys.executable, "-I", me, "pin", *args],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            check(out.returncode == rc and out.stderr.startswith(why) and not out.stdout,
+                  f"J2 pin expected {why!r}: rc={out.returncode} {out.stderr.strip()[-120:]}")
         # K hollow_of and hollow_twin leave no derive-hollow.* temp dir on Void (M3-F28)
         k_tmp = os.path.join(base, "k-tmp")
         os.makedirs(k_tmp)
