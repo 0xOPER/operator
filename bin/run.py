@@ -3658,20 +3658,23 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
                 if load_run(rd).get("state") == "done":
                     print(f"loop: done ({ticks} tick(s))")
                     return 0
-            if (run_now.get("autonomy") == "unattended" and st == "paused"
-                    and not run_now.get("halt") and not _has_active_unresolvable(rd)
-                    and not os.path.exists(os.path.join(rd, "STOP"))
-                    and any(t["state"] == "ready" for t in tasks_now)):
-                # [seat.op] retried an escalated task during cmd_tick's
-                # post-lock operate pass: resume running under the run lock.
+            elif run_now.get("autonomy") == "unattended" and st == "paused":
+                # The post-tick manager can also finish a review or free a
+                # waiting one. Check the resulting work under the run lock.
                 def _auto_resume():
                     r_cur = load_run(rd)
-                    if (r_cur.get("state") == "paused" and not r_cur.get("halt")
-                            and not _has_active_unresolvable(rd)
-                            and not os.path.exists(os.path.join(rd, "STOP"))):
-                        r_cur["state"] = "running"
-                        _save_run(rd, r_cur)
-                        log_event(rd, "loop-resume", run=run_name, reason="op retried task")
+                    if (r_cur.get("state") != "paused" or r_cur.get("autonomy") != "unattended"
+                            or r_cur.get("halt") or _has_active_unresolvable(rd)
+                            or os.path.exists(os.path.join(rd, "STOP"))):
+                        return
+                    purse_hit = spawn_mod.purse_spent(prog, rd)
+                    if not any(t["state"] == "ready"
+                               or (t["state"] == "reviewing" and _review_can_progress(rd, t, purse_hit))
+                               for t in task_states(prog, rd)):
+                        return
+                    r_cur["state"] = "running"
+                    if _save_run(rd, r_cur):
+                        log_event(rd, "loop-resume", run=run_name, reason="work can proceed after the operator turn")
                 with_lock(rd, _auto_resume)
                 st = load_run(rd).get("state", st)
             # Terminal circuit breaker on multi-task DAGs where blocked
@@ -3917,33 +3920,23 @@ def _drive(prog, run_name, rd, tasks, adapters):
         if os.path.exists(os.path.join(rd, "STOP")):
             break  # even an already recorded verdict waits for resume
         wait_doc = _review_wait_doc(rd, t) if t["state"] == "reviewing" else None
-        cand_w = None
         if wait_doc is not None:
             ok_w, out_w = spawn_mod.egit_ok(parent, "rev-parse", "--verify",
                                             f"refs/heads/candidate/{t['task']}")
             cand_w = out_w.strip() if ok_w else None
-        if wait_doc is not None and _review_answered(rd, t["task"], cand_w):
-            # a verdict for this candidate came by another road while the mark stood:
-            # the mark goes, and the verdict is consumed below like any other
             w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
             try:
-                os.unlink(os.path.join(w_dir, REVIEW_WAIT))
-            except OSError:
-                pass
-        elif wait_doc is not None:
-            # a review whose reviewer's reservation refused (a full slot, a spent
-            # budget, a stop) is dispatched again here, under the same waits as the
-            # first: no other road gives it a reviewer (Gemini's review). A spent
-            # budget waits for its budget_spent to be resolved first: nothing frees a
-            # budget by itself, and each try builds and packs an attempt
-            if not _review_can_retry(rd, t, wait_doc, spawn_mod.purse_spent(prog, rd)):
-                continue
-            w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
-            try:
+                # Returning to a previous seat can expose its old wait. A
+                # verdict on the replacement candidate cannot answer it.
                 if not _retry_candidate_matches(w_dir, cand_w):
                     raise Refused("the checked candidate moved before its review retry")
-                settle(rd, prog)
-                _dispatch_review(rd, prog, run_name, t["task"], TURN_TIMEOUT)
+                # An owner can still obtain a verdict on the same worker
+                # after its automatic retries are exhausted.
+                if not _review_answered(rd, t["task"], cand_w):
+                    if not _review_can_retry(rd, t, wait_doc, spawn_mod.purse_spent(prog, rd)):
+                        continue
+                    settle(rd, prog)
+                    _dispatch_review(rd, prog, run_name, t["task"], TURN_TIMEOUT)
                 try:
                     os.unlink(os.path.join(w_dir, REVIEW_WAIT))
                 except OSError:
@@ -4882,7 +4875,9 @@ def cmd_next(prog, run_name, as_json):
             t["evidence"]["unverified_claims"] = len(t_claims)
             t["evidence"]["claims_by"] = sorted({c["by"] for c in t_claims})
             t["unverified_claims"] = t_claims
-    if closed_for_done(tasks):
+    if closed_for_done(tasks) and (load_run(rd).get("halt") or _has_active_unresolvable(rd)):
+        action, reason = "wait", "the owner must resolve outstanding questions or resume the halted run"
+    elif closed_for_done(tasks):
         n_skipped = sum(1 for t in tasks if t["state"] == "skipped")
         action, reason = "done", ("every task passed" if not n_skipped else
                                   f"every task is closed ({n_skipped} skipped with its reason)")
@@ -6802,7 +6797,8 @@ def selftest():
         rr = subprocess.run([sys.executable, os.path.abspath(__file__), "next", prog,
                              "--run", "r1"], capture_output=True, text=True,
                             env=dict(os.environ))
-        check("done" in rr.stdout, f"K next reaches done: {rr.stdout[:60]}")
+        check("next: wait" in rr.stdout and "owner" in rr.stdout,
+              f"K next respects the halt despite promotion: {rr.stdout[-140:]}")
         dead = next(p for p in range(999999, 1000100)
                     if not os.path.exists(f"/proc/{p}"))
         live9 = subprocess.Popen(["sleep", "30"])
@@ -7783,12 +7779,20 @@ def selftest():
                   and not any(e["kind"] == "done" for e in read_events(final_rd))
                   and [t["state"] for t in task_states(prog_dag, final_rd)] == ["passed", "skipped"],
                   f"OP2 the last promotion respects {final_case}: rc={rc_final} state={final_run['state']}")
+            next_out = io.StringIO()
+            with contextlib.redirect_stdout(next_out):
+                cmd_next(prog_dag, final_name, True)
+            check(json.loads(next_out.getvalue())["action"] == "wait",
+                  f"OP2 next must wait for the owner after {final_case}: {next_out.getvalue()[:100]}")
             if final_run["state"] == "paused":
                 if final_case == "cap":
                     cmd_resolve(final_name, os.path.basename(cap_final), False)
                 cmd_resume(final_name)
                 cmd_tick(prog_dag, final_name)
-                check(load_run(final_rd)["state"] == "done",
+                next_out = io.StringIO()
+                with contextlib.redirect_stdout(next_out):
+                    cmd_next(prog_dag, final_name, True)
+                check(load_run(final_rd)["state"] == "done" and json.loads(next_out.getvalue())["action"] == "done",
                       f"OP2 owner intervention permits completion after {final_case}")
         # A verdict can land between ticks, e.g. a dispatch after a reviewer
         # outage. The manager can ask to retry before the next tick, too.
@@ -10246,6 +10250,50 @@ def first_level():
               and [r[2] for r in read_ledger(green_rd)] == ["impl", "impl", "next", "next"]
               and not os.path.isfile(os.path.join(green_rd, "pages.tsv")),
               "FL2 resume consumes the green verdict once and runs its dependent without paging")
+        # FL2m The manager defers a blocked dependent on the first changes
+        # verdict. At the idle pause it skips that dependent and gets a green
+        # review on the checked worker. Only promotion is runnable now.
+        manage_src = '''import subprocess
+view = open("/w/compiled/state.md").read()
+if "state=paused " in view:
+    subprocess.run(["operator", "ctl", "task.skip", "task=next", "reason=out of scope"], check=True)
+    subprocess.run(["operator", "ctl", "review.request", "task=impl"], check=True)
+else:
+    subprocess.run(["operator", "ctl", "task.defer", "task=next", "reason=wait for impl"], check=True)
+'''
+        again_src = '''import json
+pack = open("/w/compiled/pack.md").read()
+verdict = "green" if "## prior round (verdict: changes)" in pack else "changes"
+open("/w/out/report.json", "w").write(json.dumps({"verdict": verdict, "reason": "src/feature.py:1"}))
+'''
+        for adapter, script in (("stubmanage", manage_src), ("stubagain", again_src)):
+            with open(os.path.join(stub_adapters, adapter + ".toml"), "w") as f:
+                f.write(f'schema = 2\nname = "{adapter}"\nversion_tested = "0"\n'
+                        f'argv = {json.dumps(["python3", "-I", "-c", script])}\nengine_bins = []\n')
+        # The nested reviewer reserves the second slot during the operator turn.
+        team_m = (team_l.replace("max_parallel = 1", "max_parallel = 2")
+                  .replace("stubrev", "stubagain").replace('write = ["docs/**"]\n', ""))
+        team_m += '[seat.op]\nrole = "roles/op.md"\nadapter = "stubmanage"\n[seat.op.budget]\nusd = 6.0\n'
+        prog_m = spawn_mod._program(home, "managed", team_body=team_m, contract_body=next_body)
+        _sh.copy(os.path.join(prog_l, "roles", "r.md"), os.path.join(prog_m, "roles"))
+        _sh.copytree(os.path.join(prog_l, "plans"), os.path.join(prog_m, "plans"))
+        with open(os.path.join(prog_m, "roles", "op.md"), "w") as f:
+            f.write("Manage the tasks through operator ctl.\n")
+        subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                        "sign", prog_m, "--kind", "arm", "--key", k], check=True)
+        cmd_start(prog_m, "managed", "unattended")
+        rd_m = run_dir_of("managed")
+        rc_m = cmd_loop(prog_m, "managed", interval=0.05, max_ticks=3)
+        ev_m = read_events(rd_m)
+        rows_m = read_ledger(rd_m)
+        states_m = [t["state"] for t in task_states(prog_m, rd_m)]
+        check(any(e["kind"] == "review-request" and e.get("verdict") == "green" for e in ev_m)
+              and [r[1] for r in rows_m] == ["w", "r", "op", "op", "r"]
+              and all(r[4] == "settled" for r in rows_m),
+              f"FL2m the paused manager obtained a green review on the original worker: {rows_m}")
+        check(rc_m == 0 and load_run(rd_m)["state"] == "done" and states_m == ["passed", "skipped"]
+              and sum(e["kind"] == "loop-resume" for e in ev_m) == 1,
+              f"FL2m a review completed by the paused manager resumes the loop: rc={rc_m} {states_m}")
         # FL2r the reviewer's own budget spent after a green worker turn (Gemini's review
         # of 2026-12-15): the task waits at reviewing on the whole worker attempt, with
         # one budget_spent file, and once the seat has room a later tick reviews and promotes
@@ -10361,9 +10409,67 @@ def first_level():
                           and os.path.isfile(os.path.join(rd_f, "pages.tsv"))
                           and not os.path.isfile(os.path.join(ad_f, "promoted")),
                           f"FL2f repeated no-verdict pauses without promotion: {after}")
+                    if "two reviewer turns" in after["detail"] and load_run(rd_f)["state"] == "paused":
+                        with open(rev_adapter, "w") as f:
+                            f.write(working_adapter)
+                        rv_stop.main(["review.py", "dispatch", name_f, "impl", "--timeout", "90"])
+                        cmd_resume(name_f)
+                        cmd_tick(prog_l, name_f)
+                        check(load_run(rd_f)["state"] == "done" and len(read_ledger(rd_f)) == 4
+                              and os.path.isfile(os.path.join(ad_f, "promoted")),
+                              "FL2f a manual review on the original candidate answers an exhausted wait")
         finally:
             with open(rev_adapter, "w") as f:
                 f.write(working_adapter)
+        # FL2w A second task's question brings in the manager while w awaits
+        # review. Reassigning back after alt gets changes exposes w's old wait.
+        move_src = '''import subprocess
+view = open("/w/compiled/state.md").read()
+if "- side [blocked]" in view:
+    subprocess.run(["operator", "ctl", "task.skip", "task=side", "reason=out of scope"], check=True)
+    subprocess.run(["operator", "ctl", "reassign", "task=impl", "seat=alt"], check=True)
+elif "- impl [escalated] seat=alt" in view:
+    subprocess.run(["operator", "ctl", "reassign", "task=impl", "seat=w"], check=True)
+elif "- impl [escalated] seat=w" in view:
+    subprocess.run(["operator", "ctl", "retry", "task=impl"], check=True)
+'''
+        moved_src = '''import json
+if " seat alt grants " not in open("/w/compiled/pack.md").read():
+    raise SystemExit(1)
+open("/w/out/report.json", "w").write(json.dumps({"verdict": "changes", "reason": "src/feature.py:1"}))
+'''
+        for adapter, script in (("stubmove", move_src), ("stubmoved", moved_src)):
+            with open(os.path.join(stub_adapters, adapter + ".toml"), "w") as f:
+                f.write(f'schema = 2\nname = "{adapter}"\nversion_tested = "0"\n'
+                        f'argv = {json.dumps(["python3", "-I", "-c", script])}\nengine_bins = []\n')
+        team_back = (team_l.replace("stubrev", "stubmoved").replace('write = ["docs/**"]\n', "")
+                     + '[seat.alt]\nrole = "roles/w.md"\nadapter = "stub"\nwrite = ["src/**"]\n'
+                     '[seat.alt.budget]\nusd = 6.0\n'
+                     '[seat.op]\nrole = "roles/op.md"\nadapter = "stubmove"\n[seat.op.budget]\nusd = 6.0\n')
+        back_body = next_body.replace("next", "side").replace('deps = ["impl"]\n', "")
+        prog_back = spawn_mod._program(home, "reviewback", team_body=team_back, contract_body=back_body)
+        _sh.copy(os.path.join(prog_l, "roles", "r.md"), os.path.join(prog_back, "roles"))
+        _sh.copytree(os.path.join(prog_l, "plans"), os.path.join(prog_back, "plans"))
+        with open(os.path.join(prog_back, "roles", "op.md"), "w") as f:
+            f.write("Manage the tasks through operator ctl.\n")
+        with open(os.path.join(prog_back, "plans", "side.json"), "w") as f:
+            _json.dump([{"do": "report", "json": {"needs_input": True, "question": "Is side needed?"}}], f)
+        subprocess.run([sys.executable, os.path.join(ROOT, "bin", "ruling.py"),
+                        "sign", prog_back, "--kind", "arm", "--key", k], check=True)
+        cmd_start(prog_back, "reviewback", "unattended")
+        rd_back = run_dir_of("reviewback")
+        rc_back = cmd_loop(prog_back, "reviewback", interval=0.05, max_ticks=3)
+        rows_back = [r for r in read_ledger(rd_back) if r[2] == "impl"]
+        task_back = task_states(prog_back, rd_back)[0]
+        ev_back = read_events(rd_back)
+        check([r[1] for r in rows_back] == ["w", "r", "alt", "r"] and task_back["seat"] == "w"
+              and any(e["kind"] == "review-retry" for e in ev_back)
+              and (rv_stop.latest(rd_back, "impl") or (None, {}))[1].get("verdict") == "changes",
+              f"FL2w the manager returned impl to w after alt received changes: {rows_back} {task_back}")
+        check(rc_back == 0 and task_back["state"] == "ready"
+              and any(e["kind"] == "retry" and e.get("source") == "op"
+                      and e.get("attempt") == rows_back[0][0] for e in ev_back),
+              f"FL2w the manager can retry w's stale attempt: rc={rc_back} {task_back}")
         # FL2b the derived baseline at start (docs/charter.md section 8): the rows
         # `derive` finds in the tree run once at the base commit through the check
         # jail. A suite already red there is the known-red baseline, held in run.json

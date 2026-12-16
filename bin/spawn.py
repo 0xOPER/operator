@@ -1502,6 +1502,13 @@ def supervise(argv, timeout, out_path, err_path, watch=None, parse=False, append
                 f.close()
                 continue
             (out if f is p.stdout else err).feed(chunk)
+    if not (state["timed_out"] or state["disk_stopped"]):
+        # Both pipes can close before the process exits. Bound its exit wait
+        # by the original deadline and record the timeout before reaping it.
+        try:
+            state["rc"] = p.wait(timeout=min(5, max(0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            state["timed_out"] = True
     if state["timed_out"] or state["disk_stopped"]:
         p.terminate()
         try:
@@ -1509,16 +1516,6 @@ def supervise(argv, timeout, out_path, err_path, watch=None, parse=False, append
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
-    else:
-        try:  # EOF on the pipes is not exit: it can still linger with them closed
-            state["rc"] = p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
     out.finish()
     err.finish()
     state["out_dropped"] = out.dropped
@@ -7073,10 +7070,10 @@ def selftest():
               f"dropped={st['out_dropped']} lines={st['out_lines']} t={tosz}")
         st = reader('import time\ntime.sleep(30)', 0.2 if _fast_mut else 2)
         check(st["timed_out"] and st["rc"] is None, "J the deadline kills")
-        if not _fast_mut:
-            t0 = time.monotonic()
-            st = reader('import os,time\nos.close(1); os.close(2); time.sleep(60)', 3)
-            check(time.monotonic() - t0 < 30, "J a pipe-closed lingerer still dies bounded")
+        t0 = time.monotonic()
+        st = reader('import os,time\nos.close(1); os.close(2); time.sleep(60)', 0.3 if _fast_mut else 3)
+        check(time.monotonic() - t0 < 30 and st["timed_out"] and st["rc"] is None,
+              f"J a process killed after both pipes close records a timeout: {st}")
         # an unjailed child shares the runner's namespace: recording it would aim
         # a later stop sweep at the desktop, so the record stays empty — the
         # real-jail recording is the first-level suite's arm

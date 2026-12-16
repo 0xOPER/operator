@@ -25,7 +25,6 @@ usage:
 exit: 0 ok, 1 refused, 2 usage or VOID
 """
 import base64
-import glob
 import json
 import os
 import re
@@ -905,11 +904,6 @@ def verify_record(doc, rd, task=None):
         return "no signer's key covers it (the signers file or its history)"
 
 
-def _run_dir(run_name):
-    import spawn as _sp
-    return _sp.run_dir_of(run_name)
-
-
 def dispatch(run_name, task, timeout_s, locked=False):
     """The reviewer seat's OWN adapter turn: it reads the pack (ro in its jail)
     and returns a verdict through the report channel -- an ADAPTER-PROVENANCED
@@ -1778,6 +1772,46 @@ def selftest():
             check(row_r[4] == ("settled" if ran else "released")
                   and (float(row_r[3]) > 0) == ran and not latest(rd, "lat"),
                   f"N14j a reviewer refused after launch still settles: ran={ran} row={row_r}")
+        # The documented manual recovery must free its own slot on both
+        # paths, even when the loop is paused and no tick will settle it.
+        import contextlib
+        import io
+        with patch.object(spawn_mod, "cmd_adapter", refuse_channel):
+            try:
+                main(["review.py", "dispatch", "w1", "lat"])
+                check(False, "N14k a rejected report cannot produce a manual verdict")
+            except spawn_mod.Refused:
+                pass
+        manual_row = run_mod.read_ledger(rd)[-1]
+        check(manual_row[4] == "settled" and float(manual_row[3]) > 0,
+              f"N14k the manual refusal settles under its own lock: {manual_row}")
+        run_mod.settle(rd, prog_lat)
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                run_mod.with_lock(rd, lambda: main(["review.py", "dispatch", "w1", "lat"]))
+                check(False, "N14k manual dispatch must acquire the run lock")
+            except SystemExit as e:
+                check(e.code == 3, "N14k a busy manual dispatch returns lock contention")
+            except (Refused, spawn_mod.Refused, spawn_mod.Void):
+                check(False, "N14k manual dispatch reached the adapter under another lock")
+        output = io.StringIO()
+        other = os.path.join(rd, "reviews", "lat-other-001.json")
+        with open(other, "w") as f:
+            json.dump({"task": "lat-other", "verdict": "green"}, f)
+        rc_r = 0
+        result = [{"file": "report.json", "body": '{"verdict":"green"}'}]
+        with (patch.object(spawn_mod, "cmd_adapter", turn),
+              patch.object(spawn_mod, "collect", return_value=result),
+              contextlib.redirect_stdout(output)):
+            main(["review.py", "dispatch", "w1", "lat"])
+        manual_row = run_mod.read_ledger(rd)[-1]
+        check(manual_row[4] == "settled"
+              and json.loads(output.getvalue().splitlines()[-1]).get("attempt") == manual_row[0],
+              "N14k the manual dispatch settles and reports its own record")
+        run_mod.settle(rd, prog_lat)
+        os.unlink(other)
+        os.unlink(os.path.join(rd, "reviews", "lat-001.json"))
+        seen_turns.clear()
         early_red = {"body": '{"verdict":"red"}'}
         cases = ((1, {}, "failed"),
                  (-15, early_red, "stopped"),
@@ -2291,13 +2325,22 @@ def main(argv):
         t = argv[3]
         to = next((argv[i + 1] for i, a in enumerate(argv)
                    if a == "--timeout" and i + 1 < len(argv)), "900")
-        dispatch(argv[2], t, float(to))
-        # the record FILE is the truth (dispatch returns a tuple); read the
-        # newest record for this task back and print its provenance fields
-        rd = _run_dir(argv[2])
-        revs = sorted(glob.glob(os.path.join(rd, "reviews",
-                                             f"{t}-*.json")))
-        doc = json.load(open(revs[-1])) if revs else {}
+        import run as run_mod
+        rd = run_dir_of(argv[2])
+
+        def manual_review():
+            # The loop may stay paused throughout manual recovery. Reclaim
+            # any finished slot and account for this turn even on refusal.
+            prog = _prog_of(rd, t)
+            run_mod.settle(rd, prog)
+            try:
+                return dispatch(argv[2], t, float(to), locked=True)
+            finally:
+                run_mod.settle(rd, prog)
+
+        path, _ = run_mod.with_lock(rd, manual_review)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
         print(json.dumps({k: doc.get(k) for k in
                           ("task", "run", "seat", "verdict", "provenance",
                            "attempt", "candidate")}, ensure_ascii=True,

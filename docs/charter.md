@@ -687,8 +687,12 @@ task and pages the owner; a live attempt never plants one.
 **The stuck pause.** A run whose every task is escalated, blocked, reviewing, passed or skipped,
 with nothing ready or running and no active protected escalation, pauses through the
 pager like an all-escalated run. The tick counts that state non-clean, so three such
-ticks notify once and turn status red (the breaker). A ready task or a review that
-can retry keeps the graph active, even when other tasks depend on that review.
+ticks notify once and turn status red (the breaker). A ready task, an available
+review retry or a verified green verdict awaiting promotion keeps the graph
+active, even when other tasks depend on that review. An unattended loop can
+resume if the manager secures that verdict after the tick paused. An owner
+halt or protected question still takes precedence over completion, and
+`run.py next` reports the wait.
 A spent charter purse holds the review until the owner raises the ceiling, signs
 the program again, resolves `widen_charter` and resumes the run.
 
@@ -698,7 +702,10 @@ more on the same checked candidate. The worker keeps its passing attempt.
 Each reviewer turn has its own reservation. A stop, capacity wait or spent
 budget still blocks dispatch. A second failure leaves the review pending
 and an idle run pages and pauses. Inspect the reviewer before using
-`review.py dispatch <run> <task>` and resuming. A red verdict, a request for
+`review.py dispatch <run> <task>` and resuming. This command locks the run,
+settles finished reservations and prints the record it just created. Even
+if the report is rejected, the reviewer turn is charged if it ran.
+A red verdict, a request for
 changes or a policy refusal does not grant an automatic review retry.
 The manager and the tick share this allowance. A stop that interrupts a
 review preserves the allowance until resume. A completed verdict waits for
