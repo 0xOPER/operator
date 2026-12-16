@@ -2870,7 +2870,7 @@ def selftest():
             return rd_cb
 
         _seed_closed("c4b-skip", "task.skip")
-        _seed_closed("c4b-defer", "task.defer")
+        rd_defer = _seed_closed("c4b-defer", "task.defer")
         _seed_closed("c4b-ready")
         # every task skipped, none passed: a contract with no must row (a must row cannot
         # be skipped, so only this shape can reach "all closed, none passed") does not
@@ -2917,7 +2917,7 @@ def selftest():
         with contextlib.redirect_stdout(rep_cb):
             run_mod.cmd_report(prog_sk, "c4b-skip", True)
         doc_cb = json.loads(rep_cb.getvalue())
-        check(ends == {"c4b-skip": "done", "c4b-defer": "running", "c4b-ready": "running",
+        check(ends == {"c4b-skip": "done", "c4b-defer": "paused", "c4b-ready": "running",
                        "c4b-allskip": "running"}
               and (nxt["c4b-allskip"]["action"], nxt["c4b-allskip"]["reason"])
               == ("wait", "every task is closed and none is passed: a run ends done only when the goal is green")
@@ -2936,6 +2936,13 @@ def selftest():
               f"{(nxt['c4b-skip']['action'], nxt['c4b-skip']['reason'])} "
               f"{(nxt['c4b-defer']['action'], nxt['c4b-defer']['reason'])} "
               f"{(nxt['c4b-ready']['action'], nxt['c4b-ready']['reason'])} {doc_cb.get('claims')}")
+
+        # A paused deferral can be lifted through the manager's own door.
+        ask_cb = run_mod._open_escalation(rd_defer, "needs_input", "task tfree is deferred")
+        lifted_cb = _ask(Door(_op_attempt(rd_defer)), {"verb": "spawn", "task": "tfree"})
+        check(ask_cb and lifted_cb.get("ok") is True
+              and _next_doc("c4b-defer")["action"] == "advance",
+              f"C4b the manager can lift the last deferral after the page: {ask_cb} {lifted_cb}")
 
         # C5 spawn and reassign (ruling 8): spawn dispatches inside max_parallel and changes
         # no row; a reviewer named on either is E_REVIEWER; reassign moves the row's seat
@@ -3417,6 +3424,43 @@ def selftest():
               and disp_calls == [("c8-ad", "t_ad", True)]
               and any(e["kind"] == "review-request" and e.get("verdict") == "green" for e in events(rd_c8a)),
               f"C8 review.request delegates to review.dispatch under the run lock: {_brief(ans_c8a)} {disp_calls}")
+        # The manager shares the tick's retry allowance. Simulate only the
+        # adapter exit so the real reservation, pack and settlement all run.
+        from unittest.mock import patch
+        rd_c8f, adir_c8f = _seed_c8("c8-failed", "t_ad")
+        cand_c8f = review_mod._ref_now(rd_c8f, "t_ad")
+        with open(os.path.join(adir_c8f, "contract.json"), "w", encoding="utf-8") as f:
+            json.dump({"ok": True, "candidate": cand_c8f, "receipts": []}, f)
+        with open(os.path.join(adir_c8f, "collected.json"), "w", encoding="utf-8") as f:
+            json.dump([{"file": "report.json", "body": '{"done": true}'}], f)
+
+        def _failed_review(adir, timeout):
+            with open(os.path.join(adir, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 1}, f)
+            return 1
+
+        req_c8f = {"verb": "review.request", "task": "t_ad"}
+        task_c8f = {"seat": "w", "task": "t_ad"}
+        with patch.object(spawn_mod, "cmd_adapter", _failed_review):
+            first_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
+            pending_c8f = run_mod._review_wait_doc(rd_c8f, task_c8f)
+            check(refused(first_c8f, "E_ENGINE") and pending_c8f and pending_c8f[0] == "retry"
+                  and run_mod._review_can_retry(rd_c8f, task_c8f, pending_c8f, None),
+                  f"C8 a failed manager request leaves one retry for the tick: {_brief(first_c8f)}")
+            with patch.object(review_mod, "_pack_candidate", return_value="a" * 40):
+                moved_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
+            check(refused(moved_c8f, "E_LINT") and "candidate moved" in moved_c8f["result"],
+                  f"C8 review.request cannot move the retry to a different candidate: {_brief(moved_c8f)}")
+            second_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
+            third_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
+        finished_c8f = run_mod._review_wait_doc(rd_c8f, task_c8f)
+        states_c8f = {t["task"]: t["state"] for t in run_mod.task_states(prog_c8, rd_c8f)}
+        check(refused(second_c8f, "E_ENGINE") and refused(third_c8f, "E_PROTECTED")
+              and finished_c8f and finished_c8f[0] == "failed"
+              and not run_mod._review_can_retry(rd_c8f, task_c8f, finished_c8f, None)
+              and states_c8f["t_ad"] == "reviewing"
+              and [r[4] for r in run_mod.read_ledger(rd_c8f) if r[1] == "r_cl"] == ["settled", "settled"],
+              f"C8 two failed requests leave the checked worker whole and stop both retries: {_brief(third_c8f)}")
         # refusal twins: reviewer key, unreviewed row, shell reviewer, same-family pair, contract red, red verdict, no candidate
         rd_c8_cre, _ = _seed_c8("c8-cred", "t_ad", ok_contract=False)
         rd_c8_noc, _ = _seed_c8("c8-nocand", "t_ad", make_cand=False)

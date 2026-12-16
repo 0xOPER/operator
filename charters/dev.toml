@@ -1,10 +1,8 @@
 # The `dev` charter (docs/charter.md section 9): registries, documentation hosts
 # and fetch-only forges, plus up to ten manager-declared hosts on 443.
 #
-# The purse is the owner's and is not shipped here. The purse is not built yet:
-# a program with this charter and no [purse] table runs on team.toml's seat
-# budgets, as today. Fill [purse] (usd, minutes, context, concurrency) before a
-# run that needs ceilings.
+# The team and seat budgets in team.toml apply. To add run-wide ceilings,
+# set usd, minutes, context or concurrency in [purse] before signing.
 schema = 1
 name = "dev"
 

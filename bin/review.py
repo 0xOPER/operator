@@ -54,6 +54,14 @@ class Refused(Exception):
     pass
 
 
+class ReviewTurnFailed(Refused):
+    """An adapter ran but gave no verdict on this candidate."""
+
+    def __init__(self, candidate, message):
+        super().__init__(message)
+        self.candidate = candidate
+
+
 class Void(Exception):
     pass
 
@@ -952,7 +960,9 @@ def dispatch(run_name, task, timeout_s, locked=False):
                 raise Refused(
                     f"candidate diff for {task!r} exceeds PACK_CAP ({PACK_CAP} bytes) and "
                     "was truncated; split the change or sign a human review verdict")
-    aid = f"rev-{task}-{int(time.time()) % 1000000}"
+    # Two dispatches in the same second each need their own evidence and
+    # reservation. Keep even the longest task's attempt id within 64 bytes.
+    aid = f"rev-{task[:43]}-{os.urandom(8).hex()}"
     adir = spawn_mod.build_attempt(rd, who, [], f"candidate/{task}", aid, task,
                                    prog, [who])
     # the review-channel marker: cmd_adapter gives this turn the layout root
@@ -1054,9 +1064,11 @@ def dispatch(run_name, task, timeout_s, locked=False):
             else:
                 os.environ[k] = v
     rc = state if isinstance(state, int) else (state or {}).get("rc")
+    if type(rc) is not int:
+        raise Refused("the review turn has no exit status")
     if rc != 0:
-        raise Refused(f"the review turn exited {rc}; no verdict comes from a "
-                      "failed turn")
+        raise ReviewTurnFailed(cand, f"the review turn exited {rc}; no verdict comes "
+                                     "from a failed turn")
     # the report may land one level deep inside the mount (models resolve the
     # relative spelling unpredictably): the engine normalizes, one file, named
     r0 = os.path.join(adir, "out", "report.json")
@@ -1076,17 +1088,18 @@ def dispatch(run_name, task, timeout_s, locked=False):
                 rep = json.loads(d["body"])
             except (ValueError, RecursionError):
                 rep = None
-    if rep is None:
-        # the collector may have refused it; say what it said
-        why = next((d.get("refused") for d in docs
-                    if isinstance(d, dict) and d.get("file") == "report.json"), "?")
-        raise Refused(f"the review turn's report carries no verdict (the "
-                      f"collector said: {why}); the report channel's shape is "
-                      "the contract")
-    v = (rep or {}).get("verdict")
+    if not isinstance(rep, dict):
+        # A missing or malformed report can be asked for again. A refusal
+        # by the collector's file or size guards is final.
+        why = next((d["refused"] for d in docs if isinstance(d, dict)
+                    and d.get("file") == "report.json" and d.get("refused")), None)
+        msg = f"the review turn's report carries no verdict ({why or 'missing or malformed report'})"
+        if why and why not in ("No such file or directory", "not strict json", "not utf-8"):
+            raise Refused(msg)
+        raise ReviewTurnFailed(cand, msg)
+    v = rep.get("verdict")
     if v not in VERDICTS:
-        raise Refused(f"the review turn's report carries no verdict (got "
-                      f"{v!r}); the report channel's shape is the contract")
+        raise ReviewTurnFailed(cand, f"the review turn's report carries no verdict (got {v!r})")
     why_moved = _moved_ref_why(task, cand, _ref_now(rd, task),
                                "while the review turn ran")
     if why_moved:
@@ -1134,6 +1147,12 @@ def _prog_of(rd, task):
 
 
 def _latest_attempt_dir(rd, task):
+    # A failed review has its own attempt on this task. Pack the worker's
+    # evidence, in ledger order, even if the review directory sorts later.
+    worker, _ = _latest_task_attempt(rd, task)
+    if worker:
+        return worker
+    # Standalone attempts built without a reservation have no ledger row.
     for n in sorted(os.listdir(os.path.join(rd, "attempts")), reverse=True):
         m = os.path.join(rd, "attempts", n, "attempt.json")
         if os.path.isfile(m):
@@ -1141,7 +1160,7 @@ def _latest_attempt_dir(rd, task):
                 d = json.load(open(m, encoding="utf-8"))
             except (ValueError, OSError):
                 continue
-            if d.get("task") == task:
+            if d.get("task") == task and not d.get("review_turn"):
                 return os.path.join(rd, "attempts", n)
     raise Refused(f"no attempt exists for task {task!r}; no pack to review")
 
@@ -1706,6 +1725,45 @@ def selftest():
               f"N14f the verb without --attempt reads the ledger's latest attempt: {lat_says}")
         if p_lat:
             os.unlink(p_lat)
+        check(_latest_attempt_dir(rd, "lat") == a1000,
+              "N14g adapter dispatch also takes the worker in ledger order")
+        # The same checked worker can have several reviewer attempts inside a
+        # second. Only the adapter and collector are simulated in this room.
+        from unittest.mock import patch
+        import run as run_mod
+        with open(os.path.join(prog_lat, "team.toml"), "a") as f:
+            f.write('[seat.owner]\nrole = "roles/w.md"\nadapter = "stub"\n')
+        seen_turns = []
+
+        def turn(adir_r, timeout):
+            with open(os.path.join(adir_r, "supervisor.json"), "w") as f:
+                json.dump({"rc": rc_r}, f)
+            with open(os.path.join(adir_r, "compiled", "pack.md"), encoding="utf-8") as f:
+                seen_turns.append((os.path.basename(adir_r), "attempt r-1000 seat w " in f.read()))
+            return rc_r
+
+        cases = ((1, {}, "failed"),
+                 (0, {"refused": "No such file or directory"}, "failed"),
+                 (0, {"refused": "not strict json"}, "failed"),
+                 (0, {"body": "[1]"}, "failed"),
+                 (0, {"body": '{"verdict":"maybe"}'}, "failed"),
+                 (0, {"refused": "not regular"}, "refused"),
+                 (0, {"body": '{"verdict":"red"}'}, "red"))
+        with patch.object(spawn_mod, "cmd_adapter", turn), patch.object(spawn_mod, "collect") as collect_r, \
+                patch.object(time, "time", return_value=1900000000):
+            for rc_r, result_r, expected_r in cases:
+                collect_r.return_value = [{"file": "report.json", **result_r}]
+                try:
+                    _, outcome = dispatch("w1", "lat", 90, locked=True)
+                except ReviewTurnFailed as e:
+                    outcome = "failed" if e.candidate == cand_lat else "wrong candidate"
+                except (Refused, spawn_mod.Refused):
+                    outcome = "refused"
+                run_mod.settle(rd, prog_lat)
+                check(outcome == expected_r and bool(latest(rd, "lat")) == (expected_r == "red"),
+                      f"N14h reviewer exit {rc_r} and {result_r} gave {outcome}, expected {expected_r}")
+        check(len({a for a, _ in seen_turns}) == len(cases) and all(p for _, p in seen_turns),
+              f"N14i repeat dispatches have distinct ids and the worker's pack: {seen_turns}")
         # N16 (the M3 verification's F30) a retired reviewer key's window carries
         # RETIRED_KEY_GRACE at its START and nothing at its end: a verdict stamped
         # one second before the window opened still verifies with the retired key,

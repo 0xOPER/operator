@@ -70,7 +70,7 @@ identity is computed, never authored.
 | `schema` | `1` | built |
 | `name` | the charter's name, `[a-z0-9][a-z0-9._-]{0,63}` | built |
 | `[standing]` | `not_after`. A charter is standing: one signature covers many runs until it expires | built: read at validate, a charter past it refuses and names the date (`bin/environment.py --selftest`, arm V18e; row `EN-standing`). The arm ruling's own `--not-after` stands beside it |
-| `[purse]` | ceilings: `usd`, `minutes`, `context`, `concurrency`. Ceilings only; allocation is the manager's | built (M4 C2): run-wide ceilings every reservation meets beside `team.toml`'s (`bin/spawn.py` `_reserve_locked`, `purse_spent`); a spent one pauses the run with one `widen_charter` escalation. A charter with no `[purse]` still runs on `team.toml`'s budgets |
+| `[purse]` | optional run-wide ceilings for `usd`, `minutes`, `context` and `concurrency` | built (M4 C2). `bin/spawn.py` checks the signed limits alongside `team.toml` at every reservation (`_reserve_locked`, `purse_spent`) |
 | `[reach]` | the network policy, and the host directories a seat may read (`read`, section 5) | built (M2) |
 | `[evidence]` | mutation floor, review law (section 8) | M3 |
 | `[reserved]` | questions the owner adds to the reserved list | M4 |
@@ -78,15 +78,20 @@ identity is computed, never authored.
 
 Write scopes do not move: they stay on seats, as `[seat.<name>].write`.
 
-An empty purse is not an unlimited purse. The purse is enforced: `usd` is every
-row of the run's ledger, `minutes` the run's wall time, `context` every input
-token its turns saw, and `concurrency` caps open reservations below
-`max_parallel`. Every reservation meets them, the manager's own turn included, and
-the tick that finds one spent pauses the run, pages, and writes one `widen_charter`
-escalation with the exact ask: raising a ceiling is the owner's. A charter without
-a `[purse]` table still runs on `team.toml`'s budgets; refusing it at validate (D8)
-waits for the owner's word, since the four default charters carry none. OPERATOR
-ships no default number: the ceiling is the owner's.
+The owner sets each ceiling for the whole run, including worker, reviewer and
+manager turns. `usd` counts open reservations and settled costs. With one cent
+or less left the engine treats the purse as spent. A turn's final cost can
+exceed its reservation. `minutes` counts wall time since the run started, and
+`context` counts input tokens across turns.
+
+When one of those three limits is spent, the engine refuses new reservations.
+The tick pages the owner, pauses the run and opens one `widen_charter` question
+for that limit (section 7). A full `concurrency` limit simply waits for a slot.
+The lower of `concurrency` and `team.toml`'s `max_parallel` applies.
+
+Decision D8 leaves the numbers to the owner. The validator still accepts a
+charter without `[purse]`. The team and seat budgets in `team.toml` still apply.
+Section 9 shows how to add run-wide limits.
 
 ## 4. Environments
 
@@ -221,8 +226,9 @@ way and capped, per turn, by the seat's `env_minutes`: each attempt's door
 starts with it whole (`bin/spawn.py --selftest`, arm S-env;
 `bin/spawn.py --first-level`, arm S-env (budget); rows `SP-env-budget-wiring`,
 `SP-env-budget-void`). A team that can't be read refuses the door rather than
-open it unbounded. A per-seat ceiling belongs to the purse (section 3, M4),
-which is not built. A seat names the environments it may call
+open it unbounded. The engine has no cumulative `env_minutes` ceiling across
+a seat's turns. The purse's `minutes` counts the whole run's wall time.
+A seat names the environments it may call
 with `env = ["tests"]`; the container sees only what the worker stages into its
 work directory, never the worker's repository. One request never ends the
 door for its turn: an argument that does not encode is refused, and a request
@@ -538,9 +544,8 @@ hides), written before any worker exists.
 
 ## 6. The manager
 
-The manager is any orchestrator: OPERATOR's own seat, or an external tool. It
-reaches the engine through exactly one door, `operator ctl`, a small CLI on its
-PATH, also exposed as an MCP server (the exposure is M5).
+OPERATOR's built-in manager uses `operator ctl`, a CLI on the operator seat's
+PATH. External orchestrators and an MCP server are planned for M5.
 
 | Verb | What it does | Bound | Never | Status |
 |---|---|---|---|---|
@@ -576,10 +581,11 @@ run, a reviewer, a verdict, a label, a grant, a mount, a ceiling or a test is
 refused by name, and `escalate.owner` can only draft the protected ask.
 `docs/authoring.md` has the grammar, the verbs and the refusal codes.
 
-**M4's state after this merge.** The door, with its seventeen verbs, is built and
-reviewed (stages C1 and C1b), the stop law's six gaps of section 7 are built (stage
-C2), and the owner's goal, the manager's cell and the digest are built (stage C3). The purse
-and the exit programs are not built.
+**Manager status (M4).** The engine implements all seventeen verbs (C1 and C1b),
+the stop law and the purse (C2), and the owner's goal, the manager's cell and
+the digest (C3). Every reservation must fit the signed ceilings in section 3.
+`rebudget` records a proposed seat allocation. It cannot change a budget or
+release a held review. Section 11 tracks the remaining M4 exit work.
 
 The manager may also hold a worker seat if it wants to write code. That seat
 passes the same gates as any worker.
@@ -653,7 +659,7 @@ Escalations are files under `<run>/escalations/`, named by kind.
 | `needs_report` | a turn leaves no report | the task escalates; the fix is inspect it, then `retry` | Manager |
 | `review_changes` | a verdict says "changes" | the task escalates; the fix is read `reviews/`, rework, then `retry` | Manager |
 | `review_wait` | a row waits for a human reviewer's verdict | the run lists it; the fix is the reviewer's `review.py verdict` on the pack | Manager, except a perceptual row: Owner |
-| `budget_spent` | a seat's usd, wall-time or context budget is spent at the reservation | the task stays ready; the manager re-budgets or moves the work, and the owner raises the ceiling | Manager |
+| `budget_spent` | a seat or team has spent its USD, wall-time or context budget at reservation time | a worker task stays ready. A held review keeps the green attempt and waits for resolution. Only the owner can raise the ceiling | Manager |
 | `conflict` | candidacy fails (merge, grant, embedded repository) | task escalates; operator retry | Manager |
 | `gate_refused` | the import gate refuses the delivery | protected; the operator seat may still retry | Manager |
 | `review_red` | the reviewer's verdict is red | a hold after the verdict stands and archives it (auto-resolve, the hold's receipt); protected otherwise: no operator resolve or retry; a `must` task's file is the owner's | Manager (owner for a `must` task at its cap) |
@@ -686,6 +692,27 @@ can retry keeps the graph active, even when other tasks depend on that review.
 A spent charter purse holds the review until the owner raises the ceiling, signs
 the program again, resolves `widen_charter` and resumes the run.
 
+**A review without a verdict.** If the reviewer exits unsuccessfully or
+returns a missing or malformed report, the next tick can try the review once
+more on the same checked candidate. The worker keeps its passing attempt.
+Each reviewer turn has its own reservation. A stop, capacity wait or spent
+budget still blocks dispatch. A second failure leaves the review pending
+and an idle run pages and pauses. Inspect the reviewer before using
+`review.py dispatch <run> <task>` and resuming. A red verdict, a request for
+changes or a policy refusal does not grant an automatic review retry.
+
+**Deferred work.** A deferral keeps the task open. When no task can run or
+retry and deferred work remains, the tick pages and pauses. Unless a protected
+question takes priority, it opens one `needs_input` question per deferred task
+so the manager can use `spawn` to lift the deferral or `task.skip` to close an
+eligible non-goal with a reason. A blocked dependent cannot keep this run
+ticking indefinitely.
+
+**The loop breaker.** When an idle graph waits on a protected escalation, the
+loop pages the owner before pausing. A refused page leaves the loop running
+to retry. A stop, a resume, newly runnable work or an answered escalation
+during the page cancels the pending pause.
+
 **A verdict on a moved candidate is refused.** The human verdict and the adapter review
 turn both read the candidate ref again after the pack was read and refuse the whole act
 when it differs, naming both ends: no verdict is recorded on bytes nobody reviewed, and
@@ -703,8 +730,9 @@ The first review of the stop law found these; M4 stage C2 closed each one.
 
 - A protected escalation file is never retired. Closed: `run.py resolve <run> <file>`
   is the owner's act that archives one, and the manager's door still refuses the kind.
-- A spent budget has no kind of its own. Closed: `budget_spent`, one file per task,
-  whose fix names the manager's re-budget and the owner's raise.
+- A spent seat or team budget now opens one `budget_spent` file per task.
+  The manager can move eligible work to another seat. Raising a ceiling
+  requires the owner.
 - `needs_input` covers five different situations with one name. Closed: a worker's
   question keeps `needs_input` (a file a run wrote before the split still reads as what
   it was), a missing report, a reviewer's changes and a human reviewer's wait have their
@@ -989,14 +1017,11 @@ everywhere evidence is shown and never counted as a receipt or a label.
 
 Four profiles share one schema. They ship as files a program can start from in
 `charters/` (`dev.toml`, `research.toml`, `closed.toml`, `standing.toml`), each
-passing the charter's lint. The purse is never defaulted: none of the shipped
-files carries a `[purse]` table -- the purse is the owner's, and until the
-purse is built a program with a charter and no purse runs on `team.toml`'s seat
-budgets, as today (each file says so in its comment). None declares a read
-path: a host directory a seat may read (`[reach].read`, section 5) is the
-owner's own addition to a charter. The examples below show numbers that are
-their owner's; copy a file into a program and sign the program, never edit the
-shipped file.
+passing the charter's lint. All four omit `[purse]` and `[reach].read`.
+Copy a file into the program as `charter.toml`. Add any run-wide ceilings
+(section 3) and host directories the seats may read (section 5), then sign
+the program. Without a purse the engine uses the team and seat budgets in
+`team.toml`. The numbers below are examples only.
 
 ### `dev`
 
@@ -1044,9 +1069,10 @@ program without a `charter.toml` is `closed`.
 
 ### Standing
 
-A charter used across many runs: the same file, a `[standing].not_after`, and
-a wider purse. Reach is the signed scope; `[reserved].extra` names anything
-the owner wants to be asked about beyond the six. The rules the owner writes
+The same signed charter can cover many runs until `[standing].not_after`.
+Any purse applies separately to each run. Reach is the signed scope.
+`[reserved].extra` names anything the owner wants to be asked about beyond
+the six. The rules the owner writes
 into the goal and the row descriptions are engine-trusted text and ride every
 brief and every review pack.
 

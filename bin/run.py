@@ -870,10 +870,27 @@ def request_review(rd, run_name, verb, task, prog):
                               f"{task} --by {who} --green|--red|--changes --key K "
                               f"--attempt {src_adir}")
                 return f"{verb} {task}: pack ready for human reviewer {who} ({os.path.basename(pack_p)})"
+            # The manager and the tick share the checked worker's one retry.
+            # Only an owner can request a new turn after both attempts failed.
+            wait_doc = _review_wait_doc(rd, {"seat": trows[0].get("seat"), "task": task})
+            if wait_doc and wait_doc[0] == "failed":
+                return _op_refusal(
+                    "E_PROTECTED", f"REFUSED {verb} {task}: two reviewer turns returned no verdict. "
+                    "The owner must inspect the reviewer before another dispatch")
+            try:
+                if not _retry_candidate_matches(src_adir, cand_sha):
+                    return _op_refusal("E_LINT", f"REFUSED {verb} {task}: the checked candidate moved "
+                                       "before its review retry")
+            except (OSError, ValueError) as e:
+                return _op_refusal("E_VOID", f"REFUSED {verb}: VOID unreadable review retry ({e})")
             try:
                 rec_p, verdict_v = review_mod.dispatch(
                     run_name, task, min(TURN_TIMEOUT, 50.0), locked=True)
                 settle(rd, prog)
+            except review_mod.ReviewTurnFailed as e:
+                settle(rd, prog)
+                _hold_failed_review(rd, task, src_adir, e)
+                return _op_refusal("E_ENGINE", f"REFUSED {verb}: {e}")
             except review_mod.Refused as e:
                 msg = str(e)
                 if "budget refused" in msg or "max_parallel" in msg:
@@ -1438,7 +1455,14 @@ def task_states(prog, rd):
                             pass
                     if st == "reviewing" and os.path.isfile(os.path.join(adir, REVIEW_WAIT)):
                         kind = (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0]
-                        if kind == "purse":
+                        if kind == "failed":
+                            detail = (f"attempt {latest} passed its checks but two reviewer turns "
+                                      f"returned no verdict. Inspect the reviewer, then use "
+                                      f"review.py dispatch {os.path.basename(rd)} {tid} and resume")
+                        elif kind == "retry":
+                            detail = (f"attempt {latest} passed its checks. Its reviewer returned "
+                                      "no verdict. The next tick retries the review once")
+                        elif kind == "purse":
                             detail = (f"attempt {latest}'s review waits for the charter's purse. "
                                       "Raise the ceiling, re-sign, resolve widen_charter and resume")
                         elif kind == "budget" and _has_active_budget_spent(rd, tid):
@@ -3443,6 +3467,44 @@ def cmd_tick(prog, run_name):
     return result
 
 
+def _breaker_pending(rd, tasks_now):
+    """An idle graph with a protected escalation still waiting on the owner."""
+    return (bool(tasks_now)
+            and all(
+                t["state"] in ("escalated", "blocked") + CLOSED_FOR_DONE
+                or (t["state"] == "reviewing" and not _review_can_retry(rd, t, _review_wait_doc(rd, t), None))
+                for t in tasks_now)
+            and not os.path.exists(os.path.join(rd, "STOP"))
+            and _has_active_unresolvable(rd))
+
+
+def _trip_breaker(prog, run_name, rd):
+    # Page unlocked. The run file is replaced on every write. Holding its old
+    # descriptor detects even a stop and resume back to the same running state.
+    path = os.path.join(rd, "run.json")
+    with open(path, "rb") as snapshot:
+        if not _page(rd, f"run {run_name} paused: a protected escalation needs the owner. "
+                         "See run.py approvals"):
+            log_event(rd, "page-retry", reason="the pager refused the circuit breaker pause. "
+                                               "The loop will retry on its next tick")
+            return False
+
+        def _pause():
+            if not os.path.samefile(snapshot.fileno(), path):
+                return False
+            run = load_run(rd)
+            if run.get("state") != "running" or not _breaker_pending(rd, task_states(prog, rd)):
+                return False
+            run["state"] = "paused"
+            if not _save_run(rd, run):
+                return False
+            log_event(rd, "loop-circuit-breaker", run=run_name,
+                      reason="blocked/escalated DAG with active unresolvable escalation")
+            return True
+
+        return with_lock(rd, _pause)
+
+
 def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
     """Unattended daemon loop: drives ticks on an interval until the run
     reaches done, hits a terminal pause/halt/STOP/retry-cap circuit breaker,
@@ -3518,19 +3580,11 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
                 st = load_run(rd).get("state", st)
             # Terminal circuit breaker on multi-task DAGs where blocked
             # dependents sit behind an escalated task with an active unresolvable escalation.
-            no_active = tasks_now and all(
-                t["state"] in ("escalated", "blocked") + CLOSED_FOR_DONE for t in tasks_now)
-            if st == "running" and no_active and _has_active_unresolvable(rd):
-                def _trip_breaker():
-                    r_cur = load_run(rd)
-                    if r_cur.get("state") == "running":
-                        r_cur["state"] = "paused"
-                        _save_run(rd, r_cur)
-                        log_event(rd, "loop-circuit-breaker", run=run_name,
-                                  reason="blocked/escalated DAG with active unresolvable escalation")
-                with_lock(rd, _trip_breaker)
-                print("loop: terminal circuit breaker (paused)")
-                return 1
+            if st == "running" and _breaker_pending(rd, tasks_now):
+                if _trip_breaker(prog, run_name, rd):
+                    print("loop: terminal circuit breaker (paused)")
+                    return 1
+                st = load_run(rd).get("state", st)
             if st in ("paused", "stopped") or os.path.exists(os.path.join(rd, "STOP")):
                 print(f"loop: terminal state={st}")
                 return 1
@@ -3590,6 +3644,13 @@ def _tick(prog, run_name, rd, run):
     retrying = any(t["state"] == "reviewing"
                    and _review_can_retry(rd, t, _review_wait_doc(rd, t), purse_hit)
                    for t in tasks)
+    # A deferred prerequisite can also leave all its dependents blocked.
+    deferred_page = None
+    if (not retrying and any(t["state"] == "deferred" for t in tasks)
+            and all(t["state"] in ("deferred", "blocked", "reviewing", "escalated") + CLOSED_FOR_DONE
+                    for t in tasks)):
+        page_pending = deferred_page = (f"run {run_name} paused: deferred work remains and nothing "
+                                       "can run. The manager can lift a deferral with operator ctl spawn")
     stuck = not retrying and any(t["state"] in ("blocked", "reviewing") for t in tasks)
     if (not page_pending and stuck
             and not _has_active_unresolvable(rd)
@@ -3627,6 +3688,18 @@ def _tick(prog, run_name, rd, run):
                       fix=_halt_fix(run_name, rd))
         elif page_pending:
             run["state"] = "paused"
+            if page_pending == deferred_page and not _has_active_unresolvable(rd):
+                # A hold can archive the last live question. Without one the
+                # manager never gets a turn in which to lift the deferral.
+                for task in tasks:
+                    if task["state"] != "deferred":
+                        continue
+                    tid = task["task"]
+                    ask = f"task {tid} is deferred and no other work can run"
+                    if not _open_escalation(rd, "needs_input", ask):
+                        escalate_file(rd, "needs_input", ask,
+                                      f"lift the deferral with operator ctl spawn task={tid} "
+                                      "or close an eligible non-goal with a reason")
             if page_pending == purse_page and not _open_escalation(
                     rd, "widen_charter", f"the charter's [purse] {purse_hit[0]} ceiling"):
                 escalate_file(rd, "widen_charter",
@@ -3694,6 +3767,13 @@ JUDGMENT_TURN_CAP_USD = 1.0  # op and review turns are frequent but cheap;
 # their reservations cap here, not at a blunt seat-third
 
 
+def _promote_checked(parent, task):
+    result = spawn_mod._promote(parent, task)
+    if result == "stale":
+        raise Refused(f"integration advanced during review of {task}. Retry against the new base")
+    return result
+
+
 def _drive(prog, run_name, rd, tasks, adapters):
     """The spawn ladder, one pass per ready task, under the run's lock tick
     already holds: reserve -> attempt -> compose -> the seat's adapter turn
@@ -3743,6 +3823,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 continue
             w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
             try:
+                if not _retry_candidate_matches(w_dir, cand_w):
+                    raise Refused("the checked candidate moved before its review retry")
                 settle(rd, prog)
                 review_mod.dispatch(run_name, t["task"], TURN_TIMEOUT, locked=True)
                 settle(rd, prog)
@@ -3754,6 +3836,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
                     review_mod.Refused, review_mod.Void,
                     contract_mod.Void, contract_mod.Finding,
                     OSError, ValueError) as e:
+                if isinstance(e, review_mod.ReviewTurnFailed) and _hold_failed_review(rd, t["task"], w_dir, e):
+                    continue
                 spend = _spend_refusal(e)
                 if isinstance(spend, spawn_mod.Stopped):
                     # the stop landed while the review was built: it waits for a resume
@@ -3836,7 +3920,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
         try:
             ev_aid = hit[1].get("attempt") or w_aid
             if v == "green":
-                r = spawn_mod._promote(parent, t["task"])
+                r = _promote_checked(parent, t["task"])
                 if str(r) == "promoted":
                     # the marker lands in the WORKER attempt's dir (what
                     # task_states reads), never the record's filename -- the
@@ -4069,7 +4153,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                     _escalate_situation(rd, run_name, "review_changes", task, aid, "",
                                         verdict_v=verdict_v)
                 continue
-            r = spawn_mod._promote(parent, task)
+            r = _promote_checked(parent, task)
             if str(r) == "promoted":
                 # the CLI's promote writes the marker; the ladder writes its
                 # own here, same file, same meaning
@@ -4083,6 +4167,8 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 review_mod.Refused, review_mod.Void,
                 contract_mod.Void, contract_mod.Finding,
                 OSError, ValueError) as e:
+            if isinstance(e, review_mod.ReviewTurnFailed) and _hold_failed_review(rd, task, adir, e):
+                continue
             spend = _spend_refusal(e)
             if isinstance(spend, spawn_mod.Stopped):
                 # the stop landed between the checks above and the reservation: the
@@ -4159,7 +4245,51 @@ def _drive(prog, run_name, rd, tasks, adapters):
 CAP_WAIT_MAX_S = 2 * float(os.environ.get("OPERATOR_TURN_TIMEOUT", "900"))
 
 
-REVIEW_WAIT = "review-wait"   # <attempt>/review-wait: its reviewer's reservation refused; the review waits
+REVIEW_WAIT = "review-wait"
+REVIEW_RETRY = "review-retry"
+
+
+def _retry_candidate_matches(adir, current):
+    """An extra review turn is only for the exact checked worker revision."""
+    marker = os.path.join(adir, REVIEW_RETRY)
+    if not os.path.lexists(marker):
+        return True
+    if not current or os.path.islink(marker):
+        return False
+    with open(marker, encoding="ascii") as f:
+        return f.read(80).strip() == current
+
+
+def _hold_failed_review(rd, task, adir, failure):
+    """A failed adapter turn is not a worker failure. Keep the checked attempt
+    for one more review. The allowance is per worker attempt and survives
+    changes to the wait reason, including capacity and budget refusals."""
+    import review as review_mod
+    if not adir or not failure.candidate:
+        return False
+    receipt = os.path.join(adir, "contract.json")
+    if os.path.islink(receipt):
+        return False
+    try:
+        with open(receipt, encoding="utf-8") as f:
+            checked = json.load(f)
+        if not isinstance(checked, dict) or checked.get("ok") is not True:
+            return False
+        if checked.get("candidate") != failure.candidate or review_mod._ref_now(rd, task) != failure.candidate:
+            return False
+        try:
+            with open(os.path.join(adir, REVIEW_RETRY), "x", encoding="ascii") as f:
+                f.write(failure.candidate + "\n")
+            kind = "retry"
+        except FileExistsError:
+            kind = "failed"
+        with open(os.path.join(adir, REVIEW_WAIT), "w", encoding="utf-8") as f:
+            f.write(f"{kind} {str(failure)[:200]}\n")
+    except (OSError, ValueError):
+        return False
+    log_event(rd, "review-" + kind, attempt=os.path.basename(adir), task=task,
+              candidate=failure.candidate, detail=str(failure)[:200])
+    return True
 
 
 def _mark_review_wait(adir, spend):
@@ -4191,7 +4321,7 @@ def _review_wait_doc(rd, t):
     except OSError:
         return None
     kind, _, why = text.partition(" ")
-    if kind not in ("capacity", "budget", "purse", "stop"):
+    if kind not in ("capacity", "budget", "purse", "stop", "retry", "failed"):
         kind, why = "budget", text   # an unreadable kind is read as the strictest
     return kind, why or "the reviewer's reservation refused"
 
@@ -4199,6 +4329,8 @@ def _review_wait_doc(rd, t):
 def _review_can_retry(rd, task, wait_doc, purse_hit):
     """A run-wide ceiling blocks every reservation, regardless of the first refusal."""
     if wait_doc is None or purse_hit or os.path.exists(os.path.join(rd, "STOP")):
+        return False
+    if wait_doc[0] == "failed":
         return False
     return wait_doc[0] != "budget" or not _has_active_budget_spent(rd, task["task"])
 
@@ -6978,12 +7110,97 @@ def selftest():
               and "import gate refused" in dag_ts["t1"]["detail"]
               and dag_ts["t2"]["state"] == "blocked",
               f"OP2 drive_failed takes precedence without collected.json: {dag_ts}")
-        escalate_file(rd_dag, "retry_cap", "task t1 reached retry ceiling (3/3)",
-                      "human review required")
+        cap_path = escalate_file(rd_dag, "retry_cap", "task t1 reached retry ceiling (3/3)",
+                                 "human review required")
+        # A refused page leaves the breaker armed for the next loop tick.
+        os.environ["OPERATOR_PAGER_COMMAND"] = "false"
+        try:
+            rc_rf = cmd_loop(prog_dag, "dagcb", interval=0.05, max_ticks=1)
+        finally:
+            if _pg_was is None:
+                os.environ.pop("OPERATOR_PAGER_COMMAND", None)
+            else:
+                os.environ["OPERATOR_PAGER_COMMAND"] = _pg_was
+        check(rc_rf == 0 and load_run(rd_dag)["state"] == "running"
+              and any(e["kind"] == "page-retry" for e in read_events(rd_dag))
+              and not any(e["kind"] == "loop-circuit-breaker" for e in read_events(rd_dag)),
+              f"OP2 the breaker cannot pause on a refused page: rc={rc_rf}")
         rc_cb = cmd_loop(prog_dag, "dagcb", interval=0.05, max_ticks=3)
+        pages_cb = os.path.join(rd_dag, "pages.tsv")
         check(rc_cb == 1 and load_run(rd_dag)["state"] == "paused"
-              and any(e.get("kind") == "loop-circuit-breaker" for e in read_events(rd_dag)),
+              and os.path.isfile(pages_cb)
+              and open(pages_cb, encoding="utf-8").read().count("protected escalation") == 1
+              and sum(e["kind"] == "loop-circuit-breaker" for e in read_events(rd_dag)) == 1,
               f"OP2 cmd_loop trips circuit breaker on blocked DAG with retry_cap: rc={rc_cb}")
+        # A page can race a stop, a resume, new ready work or the owner's resolution.
+        cmd_resume("dagcb")
+        cb_stop = os.path.join(rd_dag, "STOP")
+        cb_pass = os.path.join(rd_dag, "attempts", "dagcb-001", "promoted")
+        try:
+            for change in ("stop", "resume", "ready", "resolve"):
+                def _breaker_page_changed(rd_x, msg):
+                    if change == "stop":
+                        open(cb_stop, "w").close()
+                    elif change == "resume":
+                        cmd_stop("dagcb", True)
+                        cmd_resume("dagcb")
+                    elif change == "ready":
+                        open(cb_pass, "w").close()
+                    else:
+                        cmd_resolve("dagcb", os.path.basename(cap_path), False)
+                    return True
+
+                globals()["_page"] = _breaker_page_changed
+                tripped = _trip_breaker(prog_dag, "dagcb", rd_dag)
+                check(not tripped and load_run(rd_dag)["state"] == "running"
+                      and sum(e["kind"] == "loop-circuit-breaker" for e in read_events(rd_dag)) == 1,
+                      f"OP2 {change} cancelled the in-flight breaker pause")
+                if change == "stop":
+                    os.unlink(cb_stop)
+                if change == "ready":
+                    os.unlink(cb_pass)
+        finally:
+            globals()["_page"] = _page_was
+
+        # A deferral still owes work. It waits quietly while another task can
+        # run, and pages once the other task passes (live campaign, ph2e-1).
+        rd_df = run_dir_of("deferonly")
+        adir_df = os.path.join(rd_df, "attempts", "df-001")
+        os.makedirs(adir_df)
+        _save_run(rd_df, {"state": "running", "autonomy": "unattended", "program": prog_dag,
+                          "run": "deferonly", "started_at": time.time()})
+        note_skip(rd_df, "task.defer", "t2", "waiting for the API", "r-2")
+        pages_df = os.path.join(rd_df, "pages.tsv")
+        cmd_tick(prog_dag, "deferonly")
+        check(load_run(rd_df)["state"] == "running" and not os.path.exists(pages_df),
+              "OP2 a deferral leaves a ready task free to run")
+        with open(os.path.join(rd_df, "ledger.tsv"), "w") as f:
+            f.write("df-001\tw\tt1\t1.0000\tsettled\t2026-01-01T00:00:00Z\n")
+        open(os.path.join(adir_df, "promoted"), "w").close()
+        rc_df = cmd_loop(prog_dag, "deferonly", interval=0.05, max_ticks=1)
+        check(rc_df == 1 and load_run(rd_df)["state"] == "paused"
+              and [t["state"] for t in task_states(prog_dag, rd_df)] == ["passed", "deferred"]
+              and os.path.isfile(pages_df)
+              and "operator ctl spawn" in open(pages_df, encoding="utf-8").read(),
+              f"OP2 only deferred work remains, so the loop pauses and pages: rc={rc_df}")
+        ask_df = "task t2 is deferred and no other work can run"
+        check(bool(_open_escalation(rd_df, "needs_input", ask_df)),
+              "OP2 the manager gets a question it can answer to lift a deferral")
+        cmd_resume("deferonly")
+        cmd_tick(prog_dag, "deferonly")
+        check(len([n for n in os.listdir(os.path.join(rd_df, "escalations"))
+                   if n.endswith("-needs_input.md") or "-needs_input-" in n]) == 1,
+              "OP2 a resume never duplicates the deferral question")
+        rd_wait = run_dir_of("deferdep")
+        os.makedirs(os.path.join(rd_wait, "attempts"))
+        _save_run(rd_wait, {"state": "running", "autonomy": "attended", "program": prog_dag,
+                            "run": "deferdep", "started_at": time.time()})
+        note_skip(rd_wait, "task.defer", "t1", "waiting for input", "r-1")
+        cmd_tick(prog_dag, "deferdep")
+        check(load_run(rd_wait)["state"] == "paused"
+              and [t["state"] for t in task_states(prog_dag, rd_wait)] == ["deferred", "blocked"]
+              and _open_escalation(rd_wait, "needs_input", "task t1 is deferred"),
+              "OP2 a deferred prerequisite cannot strand a blocked dependent")
         # a task the manager closed as a non-goal is closed for the pause as it is for done:
         # one skip beside one refused task left the run running, its manager called turn
         # after turn (the live campaign of 2026-12-12, p3e-1)
@@ -7414,6 +7631,44 @@ def selftest():
               f"OP2 a review that waits is dispatched again, under the same waits: {_st0.get('state')} "
               f"{_calls_0} {str(_st1.get('detail'))[:80]} {_wait_1} {_wait_2} {_wait_3} {_wait_4} "
               f"{_wait_5} calls={_rv_calls}")
+        # The retry follows only the checked worker and its current candidate.
+        failure = _rv_sp.ReviewTurnFailed("b" * 40, "no verdict")
+        old_ref = _rv_sp._ref_now
+        try:
+            for sha, passed_check, current in (("a", True, "b"), ("b", False, "b"), ("b", True, "a")):
+                with open(os.path.join(_a_rw, "contract.json"), "w") as f:
+                    json.dump({"ok": passed_check, "candidate": sha * 40}, f)
+                _rv_sp._ref_now = lambda rd_x, task_x: current * 40
+                check(not _hold_failed_review(rd_cap, "t1", _a_rw, failure),
+                      f"OP2 no reviewer retry on a stale or red check: {sha} {passed_check} {current}")
+            _rv_sp._ref_now = lambda rd_x, task_x: "b" * 40
+            check(_hold_failed_review(rd_cap, "t1", _a_rw, failure)
+                  and _retry_candidate_matches(_a_rw, "b" * 40)
+                  and not _retry_candidate_matches(_a_rw, "c" * 40),
+                  "OP2 a marked retry applies only to the checked candidate")
+            # A second task needs an owner. A real retry can still progress.
+            cap_guard = escalate_file(rd_cap, "retry_cap", "task t2 at cap", "ask owner")
+            reviews = [{"seat": "w", "task": "t1", "state": "reviewing"}, {"state": "escalated"}]
+            check(not _breaker_pending(rd_cap, reviews), "OP2 do not trip the breaker before review retry")
+            _mark_review_wait(_a_rw, spawn_mod.AtCapacity("busy"))
+            check(_hold_failed_review(rd_cap, "t1", _a_rw, failure)
+                  and _review_wait_doc(rd_cap, {"seat": "w", "task": "t1"})[0] == "failed",
+                  "OP2 a capacity wait cannot replenish the review retry")
+            check(_breaker_pending(rd_cap, reviews), "OP2 exhausted review cannot hide another owner ask")
+            os.unlink(cap_guard)
+            # Simulate the ref moving after the failure and before the next tick.
+            with open(os.path.join(_a_rw, REVIEW_WAIT), "w") as f:
+                f.write("retry no verdict\n")
+            with open(os.path.join(_a_rw, REVIEW_RETRY), "w") as f:
+                f.write("c" * 40 + "\n")
+            _rv_sp.dispatch = _rv_fake
+            _drive(prog_cap, "capw", rd_cap, task_states(prog_cap, rd_cap),
+                   os.path.join(ROOT, "config", "adapters"))
+            check(len(_rv_calls) == 6 and os.path.isfile(os.path.join(_a_rw, "drive_failed")),
+                  "OP2 a moved ref refuses dispatch instead of reviewing the wrong candidate")
+        finally:
+            _rv_sp._ref_now = old_ref
+            _rv_sp.dispatch = _rv_was
         # _review_answered: the latest verdict counts only for the current candidate
         _ra_lat = _rv_sp.latest
         try:
@@ -9640,6 +9895,64 @@ def first_level():
               and all(t["state"] == "passed" for t in task_states(prog_l, rd_l2)),
               f"FL2r with room, the waiting review runs and the task promotes: "
               f"{load_run(rd_l2).get('state')} {task_states(prog_l, rd_l2)}")
+        # FL2f a provider turn that exits without a verdict leaves the checked
+        # worker whole. A second failure must stop spending and ask for help.
+        rev_adapter = os.path.join(stub_adapters, "stubrev.toml")
+        with open(rev_adapter) as rf:
+            working_adapter = rf.read()
+        failing_adapter = working_adapter.replace(json.dumps(inner), json.dumps("raise SystemExit(1)"))
+        try:
+            for name_f, recover in (("reviewrecover", True), ("reviewhold", False), ("reviewstale", True)):
+                with open(rev_adapter, "w") as f:
+                    f.write(failing_adapter)
+                cmd_start(prog_l, name_f, "attended")
+                rd_f = run_dir_of(name_f)
+                cmd_tick(prog_l, name_f)
+                w_f = latest_attempt(rd_f, "w", "impl")
+                ad_f = os.path.join(rd_f, "attempts", w_f)
+                before = task_states(prog_l, rd_f)[0]
+                check(before["state"] == "reviewing" and "retries the review once" in before["detail"]
+                      and not os.path.exists(os.path.join(ad_f, "drive_failed")),
+                      f"FL2f a failed review waits on the green worker: {before}")
+                if name_f == "reviewstale":
+                    # An independent task has advanced integration while this review waited.
+                    parent_f = os.path.join(rd_f, "parent")
+                    ref_f = "refs/heads/integration/R"
+                    other = spawn_mod.egit(parent_f, "commit-tree", ref_f + "^{tree}", "-p",
+                                           ref_f, "-m", "another task", commit=True).strip()
+                    spawn_mod.egit(parent_f, "update-ref", ref_f, other)
+                if recover:
+                    with open(rev_adapter, "w") as f:
+                        f.write(working_adapter)
+                cmd_tick(prog_l, name_f)
+                cmd_tick(prog_l, name_f)
+                rows_f = read_ledger(rd_f)
+                check([r[1] for r in rows_f] == ["w", "r", "r"]
+                      and len({r[0] for r in rows_f}) == 3
+                      and all(r[4] == "settled" for r in rows_f),
+                      f"FL2f one worker and two accounted reviewer turns: {rows_f}")
+                after = task_states(prog_l, rd_f)[0]
+                if name_f == "reviewstale":
+                    check(after["state"] == "escalated" and "integration advanced" in after["detail"]
+                          and spawn_mod.egit(parent_f, "rev-parse", ref_f).strip() == other
+                          and not os.path.isfile(os.path.join(ad_f, "promoted")),
+                          f"FL2f a stale review needs new work on the new base: {after}")
+                    cmd_retry(name_f, "impl", False)
+                    check(task_states(prog_l, rd_f)[0]["state"] == "ready",
+                          "FL2f the stale worker can be retried")
+                elif recover:
+                    check(load_run(rd_f)["state"] == "done" and after["state"] == "passed"
+                          and os.path.isfile(os.path.join(ad_f, "promoted")),
+                          f"FL2f the repeat review promotes the original worker: {after}")
+                else:
+                    check(load_run(rd_f)["state"] == "paused" and after["state"] == "reviewing"
+                          and "two reviewer turns" in after["detail"]
+                          and os.path.isfile(os.path.join(rd_f, "pages.tsv"))
+                          and not os.path.isfile(os.path.join(ad_f, "promoted")),
+                          f"FL2f repeated no-verdict pauses without promotion: {after}")
+        finally:
+            with open(rev_adapter, "w") as f:
+                f.write(working_adapter)
         # FL2b the derived baseline at start (docs/charter.md section 8): the rows
         # `derive` finds in the tree run once at the base commit through the check
         # jail. A suite already red there is the known-red baseline, held in run.json
