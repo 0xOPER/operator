@@ -545,7 +545,8 @@ hides), written before any worker exists.
 ## 6. The manager
 
 OPERATOR's built-in manager uses `operator ctl`, a CLI on the operator seat's
-PATH. External orchestrators and an MCP server are planned for M5.
+PATH. M5 has exercised external tools as workers. An external manager and
+an MCP server remain planned.
 
 | Verb | What it does | Bound | Never | Status |
 |---|---|---|---|---|
@@ -1240,7 +1241,7 @@ each row by delegation.
 | M2 | Reach | network, shell, read | built: a seat's network from the charter, through the egress proxy; a credential shape refused on the wire; `shell` on the three adapters, the jail the law, the key a declaration (its cell's no-grant twin not yet green in CI); `read`: host directories the charter lists, bound read-only at their own path, with the signed `rule-of-two` waiver beside `network`, asked for the older key `ro` too; the `declared` rule and the operator's `net.allow`, its brief naming the hosts the charter refused; the writable clone for `shell` seats, with the delivery invariant whole behind it (section 5); the clone's conformance cells are CI's to confirm |
 | M3 | Evidence | contract authoring as a precondition | built: `operator derive`, the hollow twins (every body emptied, every body one line of text, and on a row with an oracle the oracle bodies one line of text: a green that stays green there never read what the seal pins, so `sealed` means the check was shown to read the pinned oracle) and the `reviewed-only` label, the measured lint against existence-class anchors, the mutation floor, the evidence mix in the digest and on each task's line, the derived baseline measured at start and named in the digest, the templates, linters and type checks as their own derived rows; the pin runs each derived row on a hollow twin of the commit, prints which stay green, and the label reads that record (`hollow_green`): one that stayed green is `reviewed-only` at most, and one whose twin did not run is named unknown on every line that shows the evidence; a known red is still a red at the gate (any red keeps the goal open: fix it, or the owner takes the row out of the contract); a receipt beats a note (`evidence.attach`, M4 stage C1) |
 | M4 | The manager | triage seat becomes executive | in progress, stages C1 to C4 built so far: the door with its seventeen verbs, built and reviewed (C1 and C1b: every verb through `operator ctl` on the operator seat's turns alone, eight requests a turn, refusals counted, one row of the call log per request, twenty-seven stable refusal codes (`ctl why`)); the stop law's six gaps (C2); the owner's goal, `run.py start --goal` seeding the must goal and the base commit's derivation as the run's first plan version (C3 turn 1); the manager's cell (C3 turn 2): the read-only fenced `/w/compiled/state.md` view written before each operator turn, `operator ctl` first on the jail's PATH, SELF-scope program memory written from the report's `notes` list, the charter's reach over `[seat.op]` unchanged, and `[seat.op]`'s model family apart from every worker's by default; the digest with its non-goals, its spend and the manager's own notes, and the four default charters (C3 turn 3); C4 turn 1: the five-task synthetic as a first-level arm (a run started the owner's way, the stub manager decomposing the goal into four tasks through the door, one impossible task and one red review closing as non-goals with their reasons, the run ending `done` with no hand verb), and the manager's hold past a red review (decision D3: a hold with the verdict on disk at its own act stands and the verdict stays in the receipts and the digest, and a hold placed before a verdict that lands later never masks it). C4 turn 2: a hold that stands archives the task's open resolvable questions and its `review_red` when the hold answered it, one `auto-resolve` event per file with the hold's receipt, so the run ends with no escalation live and nobody paged (the synthetic asserts it). The purse (C2): the charter's run-wide ceilings on every reservation and the pause with one owner's ask when one is spent. The revised control and pilot ran unattended on 2026-12-16 (below). |
-| M5 | Enclose | external orchestrators as workers or managers | open, gated on probes |
+| M5 | Enclose | external orchestrators as workers or managers | in progress. Two worker probes passed on fixed tasks. External management is open. |
 | M6 | Scale and prove | serial dispatch; the claim | open |
 
 Order: M0, then M1 and M2, then M3, M4, M5, M6. M3 comes before M4 because
@@ -1255,6 +1256,27 @@ task to a worker with the required write grant and resolved the original
 question. Both runs finished with passing sealed checks, green cross-family
 reviews, zero human interventions and no open escalations. This exercises
 a source repair. Running the application itself belongs to M5.
+
+**M5 worker probes, 2026-12-16.** In two Linux comparisons, a standalone
+run and a supervised run used the same task and the same brokered model.
+Both supervised runs finished with a sealed check, a green cross-family
+review and zero human interventions.
+
+- Claude Code 2.1.318 ran a named workflow with two child agents on a
+  six-item packing calculation. Both runs produced identical code. The
+  supervised worker initially completed the edit but could not deliver its
+  report. At `3136d16` its settings allow Edit on the pre-created report
+  file alone in addition to the seat's grants. The worker's default
+  permission mode is unchanged.
+- Local Deep Research at `835e4c4` ran its source-based `quick_summary`
+  pipeline over two pinned installation excerpts. Both runs returned
+  identical port numbers and source citations. The fixed retriever
+  supplied both excerpts for every query. Open-web retrieval remains
+  untested.
+
+These probes used local adapter configurations for a saved workflow and a
+fixed corpus. They establish completion on those tasks. Running an external
+manager or shipping general-purpose adapters requires separate work.
 
 The owner's goal is the one `must` task, and no model writes it.
 `run.py start --goal "<text>"` writes it, with the derivation's sealed rows
