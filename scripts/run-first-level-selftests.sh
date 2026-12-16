@@ -9,9 +9,22 @@
 # room-safe, so the in-room battery covers it.
 # usage: run-first-level-selftests.sh | --selftest     exit: 0 all ok, 1 a tool failed, 2 VOID
 set -uo pipefail
-# this runner works outside the room, so it carries its own ceiling down to every
-# tool: nothing it starts can outgrow the host, whatever the tool forgets
-ulimit -v 1048576 2>/dev/null || true
+# this runner works outside the room, so it carries its own ceiling down: 1 GiB of
+# address space for itself and for every tool it starts, so nothing can outgrow the
+# host, whatever the tool forgets. It is soft here only so that a tool ceiling_of
+# names can be handed a higher one; that tool is the one exception.
+ulimit -Sv 1048576 2>/dev/null || true
+# The ceiling each tool runs under, in KiB of address space. One exception by
+# name: bin/environment.py talks to a real container daemon, and the docker
+# client reserves about 2 GiB of address space before it does anything (VmPeak,
+# measured on one host); under 1 GiB it died in about 1 start in 10 there, and
+# the live container arms with it.
+ceiling_of() {
+  case "$1" in
+    bin/environment.py) echo 4194304 ;;
+    *) echo 1048576 ;;
+  esac
+}
 ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)
 FLOOR=${FIRST_LEVEL_FLOOR:-7}
 T=$(mktemp -d) || exit 2
@@ -32,7 +45,18 @@ selftest() {
   printf '#!/bin/sh\n# --first-level\nexit 1\n' > "$T/fx/scripts/t1"; run; { [ "$r" = 1 ] && printf '%s' "$out" | grep -q '^FAIL scripts/t1'; } || { echo "D failing tool: rc=$r $out"; rc=1; }
   printf '#!/bin/sh\n# --first-level\nexit 0\n' > "$T/fx/scripts/t1"; run
   [ "$r" = 1 ] || { echo "E a tool with no OK line passed: rc=$r"; rc=1; }
-  if [ $rc = 0 ]; then echo "selftest: OK (green, floor, listed tools, failing, mute)"; else echo "selftest: FAIL"; fi
+  # the ceiling is per tool: every tool's is 1 GiB, the one that talks to a real daemon gets 4
+  { [ "$(ceiling_of bin/spawn.py)" = 1048576 ] && [ "$(ceiling_of bin/environment.py)" = 4194304 ]; } \
+    || { echo "F the ceiling is per tool, 1 GiB but for the daemon's client: $(ceiling_of bin/spawn.py) $(ceiling_of bin/environment.py)"; rc=1; }
+  cat > "$T/fx/scripts/t1" <<'SH'
+#!/bin/sh
+# --first-level
+echo "first-level: OK v=$(ulimit -v)"
+SH
+  chmod +x "$T/fx/scripts/t1"; run
+  { [ "$r" = 0 ] && printf '%s\n' "$out" | awk '$1 == "OK" && $NF == "v=1048576"' | grep -q .; } \
+    || { echo "G a tool runs under its ceiling: rc=$r $out"; rc=1; }
+  if [ $rc = 0 ]; then echo "selftest: OK (green, floor, listed tools, failing, mute, ceiling)"; else echo "selftest: FAIL"; fi
   exit $rc
 }
 [ "${1:-}" = --selftest ] && selftest
@@ -46,8 +70,10 @@ for f in "$ROOT"/bin/* "$ROOT"/scripts/*; do
 done
 for rel in "${tools[@]}"; do
   ran=$((ran+1))
-  # To a file: a child left holding stdout must not outlast the timeout.
-  timeout -k 5 300 "$ROOT/$rel" --first-level >"$T/out" 2>&1 </dev/null; rc=$?
+  # To a file: a child left holding stdout must not outlast the timeout. Each
+  # tool runs under its own ceiling; a host whose hard limit is lower keeps it.
+  ( ulimit -v "$(ceiling_of "$rel")" 2>/dev/null || true
+    exec timeout -k 5 300 "$ROOT/$rel" --first-level ) >"$T/out" 2>&1 </dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -q ': OK' "$T/out"; then
     printf 'OK   %-28s %s\n' "$rel" "$(tail -1 "$T/out" | cut -c1-90)"; ok=$((ok+1))
   else

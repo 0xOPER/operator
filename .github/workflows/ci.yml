@@ -21,11 +21,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install bubblewrap and pytest
+      - name: Install bubblewrap, pytest and a static busybox
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap python3-pytest
+          sudo apt-get install -y -qq bubblewrap python3-pytest busybox-static
       - name: Clean-clone battery
         run: |
           git clone --quiet . "$RUNNER_TEMP/clone"
@@ -34,8 +34,6 @@ jobs:
           test/cleanroom.sh test/panel-check.sh
           test/cleanroom.sh test/plan-template-check.sh
           test/cleanroom.sh test/citation-seal-check.sh
-      - name: Neuter ratchet
-        run: cd "$RUNNER_TEMP/clone" && test/cleanroom.sh test/neuter.py
       - name: Gate selftests
         run: |
           cd "$RUNNER_TEMP/clone"
@@ -45,7 +43,12 @@ jobs:
           test/cleanroom.sh test/topology-drill.sh --selftest
           test/cleanroom.sh test/fence-placement.sh --selftest
           test/cleanroom.sh test/planted-hook-walk.sh --selftest
+          test/cleanroom.sh test/neuter.py --selftest
       - name: First-level selftests, hollow-battery, and sealed probes (outside the room)
+        env:
+          # the container door's live arms may not skip here: the runner has a
+          # daemon, so bin/environment.py --first-level exits 2 instead of passing
+          OPERATOR_REQUIRE_LIVE: "1"
         run: |
           cd "$RUNNER_TEMP/clone"
           scripts/run-first-level-selftests.sh
@@ -63,6 +66,30 @@ jobs:
           h=$HOME
           test/cleanroom.sh sh -c "test ! -e \"$h\" && echo inside" | grep -q inside
           test -e "$h"
+
+  ratchet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install bubblewrap and pytest
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap python3-pytest
+      - name: Neuter ratchet
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          git clone --quiet . "$RUNNER_TEMP/clone"
+          cd "$RUNNER_TEMP/clone"
+          test/cleanroom.sh test/neuter.py --shard "$SHARD"
 
   lint:
     runs-on: ubuntu-24.04

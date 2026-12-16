@@ -30,6 +30,16 @@ r2 = subprocess.run([sys.executable, "-I",
                     capture_output=True, text=True)
 assert r2.returncode == 0, f"sealed body refused: {r2.stderr}"
 print("citation-seal: OK (unsealed red, sealed green)")
+# a report with nothing to verify is red: an emptied one would otherwise be green
+open(os.path.join(T, "report.md"), "w").write("T\n\n1. https://planted.example.com/x\n")
+r3 = subprocess.run([sys.executable, "-I",
+                     os.path.join(os.environ["ROOT"],
+                                  "profiles/templates/research/checks/citations.py"),
+                     os.path.join(T, "report.md"), src],
+                    capture_output=True, text=True)
+assert r3.returncode == 1 and "no quote to verify" in r3.stderr, \
+    "a quote-less report verified: " + r3.stdout + r3.stderr
+print("citation-nothing: OK (a report with no quote is red)")
 PY
 # an unparseable quote line (trailing text the regex can't hold) reds
 T2=$(mktemp -d)

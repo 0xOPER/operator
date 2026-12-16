@@ -13,7 +13,9 @@ takes the SIMPLE contract: every [n] marker in the report must have (a) a
 saved source for the URL it refers to (same order as the URL list at the
 end) and (b) the sentence IMMEDIATELY BEFORE the marker, when it is a
 '>'-quoted line, present verbatim in that source. Claims without quotes pass
-unchallenged -- the row's label is author-reachable and the matrix says so.
+unchallenged -- the row's label is author-reachable and the matrix says so --
+but a report with no quote at all is red: nothing verified is nothing proved,
+and a check that any text passes would stay green on a hollow twin.
 
 usage: citations.py <report.md> <sources-dir>
 exit: 0 all checked quotes verify, 1 a citation fails, 2 usage
@@ -83,6 +85,8 @@ def main(argv):
             return 1
         print(f"citations: structure verified ({len(cites)} citation(s), {len(listed)} listed URL(s))")
         return 0
+    if not QUOTE_RE.search(text):
+        bad.append("no quote to verify: a report with no '>' quote line cites nothing")
     for m in QUOTE_RE.finditer(text):
         quote, n = m.group(1).strip(), int(m.group(2))
         want = listed.get(n)

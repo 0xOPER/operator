@@ -76,6 +76,7 @@ docs/charter.md
 docs/quickstart.md
 keep-list
 profiles/migration/contract.toml
+profiles/templates/feature/checks/docs_check.py
 profiles/templates/feature/contract.toml
 profiles/templates/feature/roles/reviewer.md
 profiles/templates/feature/roles/writer.md
@@ -108,6 +109,7 @@ test/cleanroom.sh
 test/cli-pins/package-lock.json
 test/cli-pins/package.json
 test/conformance.sh
+test/evidence-check.py
 test/fence-placement.sh
 test/forge/hollow.py
 test/forge/sealed.py

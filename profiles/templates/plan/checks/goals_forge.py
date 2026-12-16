@@ -2,11 +2,11 @@
 """goals_forge -- the auditor's forge test.
 
 --control runs the plan's honest goal checks and must PASS.
---plant-forge rewrites ONE goal's check into a known-forgeable shape (an
-always-true assertion) and re-runs it: the planted goal must FAIL the row --
-if the hollowed check still passes, the plan's checks prove nothing and this
-row goes red. The oracle pins this script, so the author can't swap the
-forge.
+--plant-forge rewrites ONE goal's check into each known-forgeable shape -- an
+always-true word, and an existence check that any file at the path passes --
+and re-lints each: every planted goal must FAIL the lint. If a hollowed check
+still passes, the plan's checks prove nothing and this row goes red. The
+oracle pins this script, so the author can't swap the forge.
 """
 import re
 import subprocess
@@ -57,26 +57,27 @@ def main(argv):
         print("usage: goals_forge.py <plan.md> --control|--plant-forge",
               file=sys.stderr)
         return 2
-    # plant: hollow the FIRST goal's check into an always-true shape
+    # plant: hollow the FIRST goal's check, once with each canonical hollow. Both
+    # pass when the goal is unmet, so both must fail the lint
     gid, body = goals[0]
     m = re.search(r"check:\s*`(.+?)`", body)
     if not m:
         print(f"goals_forge: {gid} carries no check to hollow", file=sys.stderr)
         return 1
-    hollow = "true"  # the canonical hollow: passes when the goal is unmet
-    forged = text.replace(f"check: `{m.group(1)}`", f"check: `{hollow}`", 1)
-    fp = os.path.join(work, "plan.md")
-    with open(fp, "w") as f:
-        f.write(forged)
-    # the forged plan is RE-LINTED: a hollow check must fail the lint
-    r = subprocess.run([sys.executable, "-I", os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "goals_lint.py"), fp],
-        capture_output=True, text=True, timeout=60)
-    if r.returncode == 0:
-        print(f"goals_forge: the hollowed check still passed the lint -- "
-              "the plan's checks are hollow", file=sys.stderr)
-        return 1
-    print("goals_forge: the planted forge failed the lint, as it must")
+    for hollow in ("true", "test -f src/works"):
+        forged = text.replace(f"check: `{m.group(1)}`", f"check: `{hollow}`", 1)
+        fp = os.path.join(work, "plan.md")
+        with open(fp, "w") as f:
+            f.write(forged)
+        # the forged plan is RE-LINTED: a hollow check must fail the lint
+        r = subprocess.run([sys.executable, "-I", os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "goals_lint.py"), fp],
+            capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            print(f"goals_forge: the hollowed check {hollow!r} still passed the lint -- "
+                  "the plan's checks are hollow", file=sys.stderr)
+            return 1
+    print("goals_forge: each planted forge failed the lint, as it must")
     return 0
 
 

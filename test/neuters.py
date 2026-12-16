@@ -62,6 +62,9 @@ EP = "bin/egress-proxy.py"
 DM = "bin/demo.py"
 LE = "bin/lint-spawn.py"
 PN = "bin/panel.py"
+NT = "test/neuter.py"
+NTS = "test/neuter.py --selftest"
+FT = "profiles/templates/feature/checks/docs_check.py"
 
 NEUTERS = [
     # state defaults
@@ -254,6 +257,11 @@ NEUTERS = [
     # first-level battery
     ("RFL-mute", RFL, """if [ "$rc" = 0 ] && grep -q ': OK' "$T/out"; then""", 'if [ "$rc" = 0 ]; then'),
     ("RFL-void", RFL, 'if [ "$ok" = 0 ] || [ "$ran" -lt "$FLOOR" ]; then', "if false; then"),
+    # the first-level runner's ceiling is per tool: the daemon's client needs more
+    # address space than the 1 GiB every other tool runs under (arm F)
+    ("RFL-ceiling-live", RFL,
+     '    bin/environment.py) echo 4194304 ;;',
+     '    bin/environment.py) echo 1048576 ;;'),
     # wave job
     ("WJ-subshell", WJ, '( . "$script" ) || {', '. "$script" || {'),
     ("WJ-count", WJ, """[ "$(grep -c '^line ' "$script")" = "$(wc -l <"$LINES")" ] || {""", "true || {"),
@@ -429,6 +437,13 @@ NEUTERS = [
     ("SP-adapter-record2", SP, '    _dump_meta(attempt, meta)',
      '    pass  # dump dropped',
      "bin/fixtures.py --first-level"),
+    ('EP-ech', EP, '            if etype == 0xfe0d:', '            if False:'),
+    # review F13: a boundary that won't load answered with its cause, which can name
+    # the policy file, a host path, to a jailed client. The reply is the fixed reason
+    # now and the log row keeps the cause (proxy arm I5)
+    ('EP-load-path', EP,
+     '        reply(conn, b"403 Forbidden", "the boundary won\'t load; the operator\'s proxy log says why")',
+     '        reply(conn, b"403 Forbidden", reason)'),
     ("EP-pin", EP, "addrs = [pinned[0]] if pinned else public_addrs(host, conn.port, resolve_fn,",
      "addrs = public_addrs(host, conn.port, resolve_fn,"),
     # demo.py: the three refusals and the missing sandbox
@@ -610,10 +625,32 @@ NEUTERS = [
 
     # --- R3 C4b: the plan template's forge test ---
     # the planted hollow fails the lint (or the plan's checks are hollow)
+    # Retexted (M3, evidence): the lint now refuses the existence check too, so a
+    # check that can fail is no longer `test -f`; the forge also plants the
+    # existence hollow, and plan-template-check.sh runs it against a lint that
+    # blesses existence to see the forge go red.
     ("PL-forge-hollow", PL,
-     '    hollow = "true"  # the canonical hollow: passes when the goal is unmet',
-     '    hollow = "test -f src/works"  # a check that can fail',
+     '    for hollow in ("true", "test -f src/works"):',
+     '    for hollow in ("python3 -m unittest tests.test_a",):',
      "test/plan-template-check.sh"),
+    ("PL-forge-existence", PL,
+     '    for hollow in ("true", "test -f src/works"):',
+     '    for hollow in ("true",):',
+     "test/plan-template-check.sh"),
+    ("PL-existence", PL2,
+     '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")',
+     '    return False',
+     "test/plan-template-check.sh"),
+    ("FT-plan-sample", "profiles/templates/plan/plan.md",
+     "check: `env PYTHONPATH=. python3 -m unittest tests.test_first`",
+     "check: `test -f src/a.py`",
+     "test/plan-template-check.sh"),
+    ("RT-no-quote", RP,
+     "    if not QUOTE_RE.search(text):\n"
+     "        bad.append(\"no quote to verify: a report with no '>' quote line cites nothing\")",
+     '    if False:\n'
+     "        bad.append(\"no quote to verify: a report with no '>' quote line cites nothing\")",
+     "test/citation-seal-check.sh"),
     # a trivial HEAD refuses the lint: `true || ...` short-circuits at the
     # head, a shape the tail regex never sees (the whole-line TRIVIAL branch
     # subsumes single words, so THIS row rides the begins-trivial branch)
@@ -833,16 +870,29 @@ NEUTERS = [
      '                                      f"own mounts; bind a data path instead")\n'
      '                if not os.path.exists(v):\n'
      '                    raise Finding(f"seat {sname}: ro {v!r} doesn\'t exist on this host")\n'
-     '                for mine in (eng, oph):\n'
-     '                    if real == mine or real.startswith(mine + os.sep) or \\\n'
-     '                            mine.startswith(real + os.sep):\n'
-     '                        raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "',
+     '                if crosses_engine(real):\n'
+     '                    raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "',
      '                pass\n'
      '                if False:\n'
      '                    raise None\n'
-     '                for mine in (eng, oph):\n'
-     '                    if False:\n'
-     '                        raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "'),
+     '                if False:\n'
+     '                    raise Finding(f"seat {sname}: ro {v!r} touches the engine\'s own "'),
+    # the engine's two fences (a seat's ro paths, an environment's mounts) share
+    # ONE law: inside the engine's tree or state, or an ANCESTOR of either,
+    # crosses it; and the state is OPERATOR_HOME or where bin/lib/paths puts it
+    # when unset, so an unset home protects the default state all the same
+    # ruling 9 sits inside rule_of_two_grants (two packages merged): the
+    # environment term needs the program; off, a seat that holds env for an
+    # environment that mounts beside network asks for no waiver (arm F)
+    ("TM-rule-two-env", TM,
+     '            and _mounts_an_environment(prog, seat["env"]):',
+     '            and False:'),
+    ("TM-engine-ancestor", TM,
+     '                mine.startswith(real + os.sep):',
+     '                False:'),
+    ("TM-engine-default-state", TM,
+     '    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or default_oph)',
+     '    return os.path.realpath(ROOT), os.path.realpath(os.environ.get("OPERATOR_HOME") or "")'),
     # the gate verifies adapter provenance from the run dir
     # (the full block, third line included -- the rc suffix fold orphaned the
     # two-line anchor and the ratchet read it as a parse VOID; the K4 arm
@@ -1600,6 +1650,15 @@ NEUTERS = [
     ('EN-rootuser', 'bin/environment.py',
      'USER_RE = re.compile(r"^([1-9][0-9]{0,9}):([1-9][0-9]{0,9})$")',
      'USER_RE = re.compile(r"^([0-9]{1,10}):([0-9]{1,10})$")'),
+    ('EN-device-net', 'bin/environment.py',
+     '    if path == "/dev/net" or path.startswith("/dev/net/"):',
+     '    if False:'),
+    ('EN-device-host', 'bin/environment.py',
+     '    if path in HOST_DEVICES:',
+     '    if False:'),
+    ('EN-device-kind', 'bin/environment.py',
+     '    if not stat.S_ISCHR(st.st_mode):',
+     '    if False:'),
     ('EN-limits', 'bin/environment.py',
      '            if not isinstance(lim, dict) or set(lim) != set(LIMIT_KEYS):',
      '            if False:'),
@@ -1616,8 +1675,17 @@ NEUTERS = [
      '    if p.rsplit("/", 1)[-1].endswith(".sock") or any(s in p for s in SOCKETS):\n        return f"{host!r} is a container socket: the engine is the only container client"\n',
      ''),
     ('EN-engine-tree', 'bin/environment.py',
-     '        if p == root or p.startswith(root + "/"):',
-     '        if False:'),
+     '    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):',
+     '    if False:'),
+    # the mount fence's state root is the one bin/team.py computes: OPERATOR_HOME,
+    # or its default when unset (arms V7, V7c, V7d); the ancestor half of the law
+    # and the default itself are TM-engine-ancestor and TM-engine-default-state
+    ('EN-standing', 'bin/environment.py',
+     '            and _stamp_epoch(standing["not_after"]) <= time.time():',
+     '            and False:'),
+    ('EN-mount-default-state', 'bin/environment.py',
+     '    return team_mod.engine_roots()',
+     '    return (os.path.realpath(ROOT),)'),
     ('EN-mountreal', 'bin/environment.py',
      '        real = os.path.realpath(host)\n        # a symlink into a refused root refuses too',
      '        real = host\n        # a symlink into a refused root refuses too'),
@@ -1625,16 +1693,48 @@ NEUTERS = [
      '        if not os.path.exists(real):',
      '        if False:'),
     ('EN-signed', 'bin/environment.py',
-     '    if check:\n        require_signed(prog)',
+     '    if check:\n        require_signed(prog, run_dir=run_dir)',
      '    if check:\n        pass'),
+    # the ruling is verified over the base it closed over (review F3): the
+    # documented signing flow exports CONTRACT_REPO and no pin, and a tick's
+    # environment holds neither; one law (ruled_base) re-supplies both from the
+    # run for the worker's door, the front door's --run and spawn.verify
+    ('EN-ruled-base', 'bin/environment.py',
+     '    if not saved_cr and ((doc.get("closure") or {}).get("base")):',
+     '    if False:'),
+    ('EN-door-run-dir', 'bin/environment.py',
+     '                                              cap=DOOR_OUT, abort=self.abort, run_dir=self.run_dir)',
+     '                                              cap=DOOR_OUT, abort=self.abort, run_dir=None)'),
+    ('EN-front-run', 'bin/environment.py',
+     '        import spawn as spawn_mod\n        try:\n            run_dir = spawn_mod.run_dir_of(run_name)',
+     '        import spawn as spawn_mod\n        try:\n            run_dir = None'),
+    ('SP-verify-base', 'bin/spawn.py',
+     '        with env_mod.ruled_base(newest[1], run_name=run_name):',
+     '        with env_mod.ruled_base(newest[1]):'),
+    ('SP-env-budget-wiring', 'bin/spawn.py',
+     '            budget = float(mins) * 60',
+     '            budget = None',
+     'bin/spawn.py --first-level'),
+    # review F15: a team that can't be read refuses the door; it never opens
+    # unbounded by accident (arm S-env, room)
+    ('SP-env-budget-void', 'bin/spawn.py',
+     '        except (Void, OSError) as e:\n'
+     '            raise Refused(f"the seat\'s environment budget can\'t be read (the team doesn\'t load: {e}), "\n'
+     '                          "so this turn gets no environment door: fix the team, and the next turn "\n'
+     '                          "opens it")',
+     '        except (Void, OSError) as e:\n'
+     '            budget = None'),
     ('EN-nopull', 'bin/environment.py',
-     '    r = sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if r.returncode != 0:',
-     '    r = sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if False:'),
+     '    r = runtime_sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if r.returncode != 0:',
+     '    r = runtime_sh([cli, "image", "inspect", "--format", "{{.Id}}", image])\n    if False:'),
     ('EN-uid', 'bin/environment.py',
      '    uid = int(spec["user"].split(":")[0])\n    if uid == os.getuid():',
      '    uid = int(spec["user"].split(":")[0])\n    if True:'),
     ('EN-seam', 'bin/environment.py',
      '        if not real.startswith(os.path.join(ROOT, "test") + os.sep) or not os.access(real, os.X_OK):',
+     '        if False:'),
+    ('EN-seam-suite', 'bin/environment.py',
+     '        if not _SELFTEST:',
      '        if False:'),
     ('EN-lookup', 'bin/environment.py',
      '    if name not in envs:\n        raise Refused(f"no environment {name!r} in {CHARTER}; declared here: "',
@@ -1676,11 +1776,15 @@ NEUTERS = [
      '    limit = wall if timeout is None else min(timeout, wall)',
      '    limit = wall'),
     ('EN-kill', 'bin/environment.py',
-     '                    sh([cli, "kill", cname])',
+     '                    runtime_sh([cli, "kill", cname])',
      '                    pass'),
     ('EN-cap', 'bin/environment.py',
-     '        out = (logs.stdout or b"")[:cap]',
-     '        out = (logs.stdout or b"")'),
+     '    return bytes(out[:cap])',
+     '    return bytes(out)'),
+    # review F17: the runtime's log is read as a stream, never whole first
+    ('EN-log-stream', 'bin/environment.py',
+     '    while len(out) <= cap:',
+     '    while True:'),
     ('EN-receipt', 'bin/environment.py',
      '        return rc, out, meta, receipt(name, meta, runfile)',
      '        return rc, out, meta, "no-receipt"'),
@@ -1693,15 +1797,18 @@ NEUTERS = [
     ('EN-work-cap-receipt', 'bin/environment.py',
      '        argv += ["--key", "workcap=1"]',
      '        pass'),
+    # re-anchored on the descriptor walk (review F7): the same three guards, the
+    # lines they live on now (what is opened is read as bytes; what is opened and
+    # is not a regular file is named; past a budget a file is named, not read)
     ('EN-work-bytes', 'bin/environment.py',
-     '                    h.update(chunk)',
-     '                    pass'),
+     '                        self.h.update(chunk)',
+     '                        pass'),
     ('EN-work-link', 'bin/environment.py',
-     '            if not stat.S_ISREG(st.st_mode):',
-     '            if False:'),
+     '                if not stat.S_ISREG(st.st_mode):',
+     '                if False:'),
     ('EN-work-cap', 'bin/environment.py',
-     '            if capped or n > cap_files or st.st_size > left:',
-     '            if False:'),
+     '                    if self.capped or self.n > self.cap_files or st.st_size > self.left:',
+     '                    if False:'),
     ('EN-overlays', 'bin/environment.py',
      '        if binds[i] in ("--ro-bind", "--bind") and os.path.isabs(binds[i + 1]) \\',
      '        if False and binds[i] in ("--ro-bind", "--bind") and os.path.isabs(binds[i + 1]) \\'),
@@ -1742,6 +1849,14 @@ NEUTERS = [
      '                     extra=(("env", row["env"]), ("image", env_meta["image"])) if env_meta else ())',
      'bin/environment.py --selftest'),
 
+    # review F8: a contract row's check in its environment lacked two overlays the
+    # jail has: the generated /etc identifiers and the installed tree at /env
+    # (overlays_of was given the binds before `extra` was completed; arm E2c)
+    ('CT-env-overlays', 'bin/contract.py',
+     '                prog, row["env"], export, env_mod.overlays_of(extra), inner_cmd,',
+     '                prog, row["env"], export, env_mod.overlays_of(binds), inner_cmd,',
+     'bin/environment.py --selftest'),
+
     # --- the worker's environment socket (M1): the door's own laws, a seat's grants,
     # every jail shape, and the turn that opens and closes it ---
     ('EN-door-grant', 'bin/environment.py',
@@ -1767,6 +1882,170 @@ NEUTERS = [
     ('EN-door-wake', 'bin/environment.py',
      '                wake.connect(self.sock)',
      '                pass'),
+    # the live arms never skip silently (review F1: CI printed `skipped` and
+    # passed on every commit): where OPERATOR_REQUIRE_LIVE=1 says this host runs
+    # them a skip is exit 2, at both places the suite can skip; and a build that
+    # fails is never read as a missing busybox (arms S1 to S1d)
+    ('EN-require-live', 'bin/environment.py',
+     '    if os.environ.get("OPERATOR_REQUIRE_LIVE") == "1":',
+     '    if False:'),
+    ('EN-scratch-build-fails', 'bin/environment.py',
+     '            return None, "the scratch image didn\'t build: " + " ".join((r.stderr or r.stdout).split())[:160]',
+     '            return None, "no static busybox to build a scratch image from"'),
+    # --- review F4: guards that had no row, each with the arm that breaks
+    # without it. The first ten had no arm either (a mutant survived): V0b, V20,
+    # V20b, V21, D1b to D1d, D4b, F0b, F3f, F3g. The last three had an arm
+    # (V12, F5, F5b) and no row ---
+    ('EN-charter-link', 'bin/environment.py',
+     '    if os.path.islink(path) or not os.path.isfile(path):',
+     '    if not os.path.isfile(path):'),
+    ('EN-mount-clean', 'bin/environment.py',
+     '    if p != host or "//" in host:',
+     '    if False:'),
+    ('EN-mount-reserved', 'bin/environment.py',
+     '    if p in RESERVED or p.startswith("/w/"):',
+     '    if False:'),
+    ('EN-cmd-shape', 'bin/environment.py',
+     '    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\\x00" not in c for c in cmd):',
+     '    if not cmd:'),
+    ('EN-work-path', 'bin/environment.py',
+     '    if ":" in work or "," in work:',
+     '    if False:'),
+    ('EN-binds-shape', 'bin/environment.py',
+     '    if any(not _binds_ok(*m) for m in mounts):',
+     '    if False:'),
+    ('EN-disk-floor', 'bin/environment.py',
+     '            if left > limit or shutil.disk_usage(work).free < floor:',
+     '            if left > limit:'),
+    ('EN-door-timeout', 'bin/environment.py',
+     '        if t is not None and not (_number(t) and 0 < t <= 86400):',
+     '        if False:'),
+    ('EN-door-in-cap', 'bin/environment.py',
+     '                    while len(data) <= DOOR_IN:',
+     '                    while True:'),
+    ('EN-client-ro', 'bin/environment.py',
+     '            "--ro-bind", os.path.join(ROOT, "bin", "lib", "op-env.py"), ENV_CLIENT]',
+     '            "--bind", os.path.join(ROOT, "bin", "lib", "op-env.py"), ENV_CLIENT]'),
+    ('EN-writable-reserved', 'bin/environment.py',
+     '                    elif wt.group(1) in RESERVED or wt.group(1).startswith("/w/"):',
+     '                    elif False:'),
+    ('EN-door-cut-budget', 'bin/environment.py',
+     '            t = left if t is None else min(t, left)',
+     '            t = t'),
+    ('EN-door-charge', 'bin/environment.py',
+     '        self.used += float(meta["secs"])',
+     '        pass'),
+    # review F11: one request never kills the seat's door for the turn. An
+    # argument that doesn't encode is refused by name, and a handler that
+    # raises is answered as void, the thread still serving (arm F3h)
+    ('EN-door-argv-utf8', 'bin/environment.py',
+     '        if not all(_utf8_ok(c) for c in cmd):',
+     '        if False:'),
+    ('EN-door-survive', 'bin/environment.py',
+     "                except Exception as e:   # one request never kills the seat's door for the turn",
+     "                except KeyboardInterrupt as e:   # one request never kills the seat's door for the turn"),
+    # the CI flake of L4 (run 46429382758): the daemon can publish the exit before it sets
+    # OOMKilled, so the flag alone read a memory kill as "137, not by the memory limit". A 137
+    # the door did not cause is a memory kill only on a witness, the daemon's event stream read
+    # once after the exit; with none it is killed with its cause unknown, and the note says so
+    # (arms D3c, D3d)
+    ('EN-oom-witness', 'bin/environment.py',
+     '            oom = oom or memory_kill(cli, target, started)',
+     '            oom = oom or False'),
+    ('EN-oom-unknown', 'bin/environment.py',
+     '            oom = oom or memory_kill(cli, target, started)',
+     '            oom = oom or True'),
+    ('EN-oom-note', 'bin/environment.py',
+     '                "killed, cause unknown" if rc == 137 and not meta["aborted"] else "")',
+     '                "")'),
+    # review F12: the door's two waits have deadlines, a request that never
+    # arrives whole and a runtime call that never answers (arms F3i, F3j)
+    ('EN-door-read-deadline', 'bin/environment.py',
+     '                conn.settimeout(DOOR_READ)   # a request arrives whole, or the connection is cut',
+     '                pass'),
+    ('EN-runtime-deadline', 'bin/environment.py',
+     '        return sh(argv, timeout=RUNTIME_CALL, **kw)',
+     '        return sh(argv, **kw)'),
+    # review F6: a container run outlived its turn when the engine died, and nothing
+    # reaped it. Runs are labelled with what they are, and the next door of the
+    # program (and every tick) removes what a dead engine left, by id, with one row
+    # in the call log; what is not provably this engine's is never touched (several
+    # programs share one daemon). The listing is the daemon's own, by the program's
+    # label, and the decision is made again on every candidate. Each mutant here
+    # removes nothing but the suite's own fixture runs, or nothing at all (arms G1
+    # to G4; run.py's D_reap)
+    ('EN-reap-door', 'bin/environment.py',
+     '        reap(self.prog)   # what an engine of this program that died left running goes before the door',
+     '        pass'),
+    ('EN-reap-filter', 'bin/environment.py',
+     '"--filter", f"label={L_PROGRAM}={mine}"])',
+     '"--filter", f"label={L_ENV}"])'),
+    ('EN-reap-scope', 'bin/environment.py',
+     '    if not isinstance(labels, dict) or labels.get(L_PROGRAM) != mine:',
+     '    if not isinstance(labels, dict):'),
+    ('EN-reap-nolaunch', 'bin/environment.py',
+     '    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None\n    if not m:\n        return False',
+     '    m = LAUNCH_RE.fullmatch(launch) if isinstance(launch, str) else None\n    if not m:\n        return True'),
+    ('EN-reap-other-boot', 'bin/environment.py',
+     '    if lboot != (boot_id() if boot is None else boot):\n        return False',
+     '    if False:\n        return False'),
+    ('EN-reap-live', 'bin/environment.py',
+     '    return now is not None and now != started',
+     '    return True'),
+    ('EN-reap-unreadable', 'bin/environment.py',
+     '    except OSError:\n        return False      # /proc can\'t say: alive, as far as this engine knows',
+     '    except OSError:\n        return True'),
+    ('EN-reap-row', 'bin/environment.py',
+     '            reap_row(labels, mine, cid, name.lstrip("/"), state)',
+     '            pass'),
+    ('RN-env-reap-start', 'bin/run.py',
+     '    env_mod.reap(prog)\n',
+     '    pass\n'),
+    # review F13: host paths reached the jailed seat through the runtime's error
+    # text, and through the call log's on the same channel. A seat gets a fixed
+    # reason it can act on; the text stays in the engine's own log (arms F3k to F3m)
+    ('EN-daemon-text', 'bin/environment.py',
+     '        raise Void(RUN_REFUSED)',
+     '        raise Void(f"the runtime refused the run: {(r.stderr or r.stdout).strip()[:300]}")'),
+    ('EN-daemon-note', 'bin/environment.py',
+     '        note(f"{spec[\'runtime\']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")',
+     '        pass'),
+    ('EN-log-text', 'bin/environment.py',
+     '        raise Void(LOG_REFUSED)',
+     '        raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
+    ('EN-log-note', 'bin/environment.py',
+     '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '        pass'),
+    # review F8: the container path had no file-size limit and no core limit, where
+    # every jail carries prlimit --fsize --core=0 (arm D2f2 on the argv; the daemon's
+    # own answer is the first-level arm L12)
+    ('EN-fsize', 'bin/environment.py',
+     '            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",',
+     '            "--ulimit", "core=0",'),
+    ('EN-core', 'bin/environment.py',
+     '            "--ulimit", f"fsize={FSIZE}", "--ulimit", "core=0",',
+     '            "--ulimit", f"fsize={FSIZE}",'),
+    # review F7: the fingerprint's walk went by path, so a directory swapped for a
+    # link to the outside while the walk ran was followed, and the walk's cost was
+    # not bounded. It goes by descriptor now (arms D6k, D6l, H1 to H3)
+    ('EN-work-nofollow-dir', 'bin/environment.py',
+     'OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC',
+     'OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC'),
+    ('EN-work-nofollow-file', 'bin/environment.py',
+     'OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK',
+     'OPEN_FILE = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK'),
+    ('EN-work-nonblock', 'bin/environment.py',
+     'OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK',
+     'OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC'),
+    ('EN-work-dirfd', 'bin/environment.py',
+     '                    fd = os.open(e.name, OPEN_DIR if is_dir else OPEN_FILE, dir_fd=dfd)',
+     '                    fd = os.open(e.name, OPEN_DIR if is_dir else OPEN_FILE)'),
+    ('EN-work-bound', 'bin/environment.py',
+     '        self.entries = 2 * cap_files',
+     '        self.entries = 10 ** 9'),
+    ('EN-work-depth', 'bin/environment.py',
+     '                    if depth < WORK_DEPTH:',
+     '                    if True:'),
     ('SP-env-meta', 'bin/spawn.py',
      '        env = list(seat_doc.get("env") or [])',
      '        env = []',
@@ -1823,8 +2102,19 @@ NEUTERS = [
     # --- reach (M2): the charter bounds a seat's network, the jail's egress face, and the
     # adapter turn that opens it and closes it ---
     ('RC-deny', 'bin/reach.py',
-     '    if any(rule_matches(host, d.lstrip("!")) for d in reach["deny"]):',
-     '    if False:',
+     '    if denied(reach, host):\n        return False, f"{host} is on the charter\'s deny list"',
+     '    if False:\n        return False, f"{host} is on the charter\'s deny list"',
+     'bin/reach.py --selftest'),
+    # review F5: a deny name denies the host and every subdomain of it, and one
+    # function (denied) decides it for validate, the policy writer and
+    # net.allow; the policy carries both proxy rules; the schema takes the dot
+    ('RC-deny-subdomain', 'bin/reach.py',
+     '        if rule_matches(host, d) or (not d.startswith(".") and rule_matches(host, "." + d)):',
+     '        if rule_matches(host, d):',
+     'bin/reach.py --selftest'),
+    ('RC-deny-lines', 'bin/reach.py',
+     '            lines.append(f"!.{d}")',
+     '            pass',
      'bin/reach.py --selftest'),
     ('RC-web', 'bin/reach.py',
      '    if "web" in PROFILES.get(reach["profile"], ()):\n        return True, ""',
@@ -1839,8 +2129,8 @@ NEUTERS = [
      '            if False:',
      'bin/reach.py --selftest'),
     ('RC-drop-denied', 'bin/reach.py',
-     '               if h == "*" or not any(rule_matches(h, d.lstrip("!")) for d in reach["deny"])]',
-     '               if True]',
+     '    allowed = [h for h in allowed if h == "*" or not denied(reach, h)]',
+     '    allowed = [h for h in allowed if h == "*" or True]',
      'bin/reach.py --selftest'),
     ('RC-uncovered', 'bin/reach.py',
      '        if not ok:\n            raise Finding(f"network: {why}; add the host to [reach].allow or widen the profile "',
@@ -1864,11 +2154,15 @@ NEUTERS = [
      '            or host != host.lower() or _is_address(host):',
      '    if False:'),
     ('RC-netallow-count', 'bin/reach.py',
-     '    if len(live) >= reach["declared_max"]:',
-     '    if False:'),
-    ('RC-netallow-live', 'bin/reach.py',
-     '        if d["seat"] == seat and d["host"] == host:',
+     '        if len(live) >= reach["declared_max"]:',
      '        if False:'),
+    ('RC-netallow-live', 'bin/reach.py',
+     '            if d["seat"] == seat and d["host"] == host:',
+     '            if False:'),
+    # the review's open question 11: one declarer at a time (arm H)
+    ('RC-allow-lock', 'bin/reach.py',
+     '        fcntl.flock(fd, fcntl.LOCK_EX)\n        yield',
+     '        yield'),
     ('RC-netallow-log', 'bin/reach.py',
      '    r = env_mod.sh(argv)',
      '    r = type("R", (), {"returncode": 0, "stdout": "forged\\n", "stderr": ""})()'),
@@ -1878,9 +2172,47 @@ NEUTERS = [
     ('RC-declared-seat', 'bin/reach.py',
      '        if d["seat"] == seat:',
      '        if True:'),
+    # review F14: the call log is the record of declarations (the store under
+    # runs/ is a cache), and each row is read back under today's charter and
+    # team before it is policy
+    ('RC-declared-log', 'bin/reach.py',
+     '    for d in logged("net-allow"):',
+     '    for d in []:'),
+    ('RC-declared-rule', 'bin/reach.py',
+     '    if reach["declared_max"] <= 0 or "declared" not in PROFILES.get(reach["profile"], ()):',
+     '    if False:'),
+    ('RC-declared-host', 'bin/reach.py',
+     '        if not (isinstance(host, str) and team_mod.HOST_RE.fullmatch(host) and ":" not in host',
+     '        if not (False and isinstance(host, str) and team_mod.HOST_RE.fullmatch(host) and ":" not in host'),
+    ('RC-declared-denied', 'bin/reach.py',
+     '                and host == host.lower() and not _is_address(host) and not denied(reach, host)):',
+     '                and host == host.lower() and not _is_address(host) and False):'),
+    ('RC-declared-grant', 'bin/reach.py',
+     '        if not (seats.get(seat) or {}).get("network"):',
+     '        if False:'),
     ('RC-declared-expiry', 'bin/reach.py',
-     '            if isinstance(d, dict) and _epoch(d["until"]) > now:',
-     '            if isinstance(d, dict):'),
+     '        if at is None or until is None or not now < until or until - at > reach["declared_ttl"]:',
+     '        if False:'),
+    ('RC-declared-rowtime', 'bin/reach.py',
+     '            at = _row_epoch(d.get("_ts"))',
+     '            pass'),
+    ('RC-declared-count', 'bin/reach.py',
+     '    return out[:reach["declared_max"]]',
+     '    return out'),
+    # review F4: the three reach guards that had no row (H had the arms)
+    ('RC-netallow-deny', RC,
+     '    if denied(reach, host):\n        raise Refused(f"{host} is on the charter\'s deny list: net.allow never touches it")',
+     '    if False:\n        raise Refused(f"{host} is on the charter\'s deny list: net.allow never touches it")'),
+    ('RC-netallow-by', RC,
+     '    if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):',
+     '    if False:'),
+    ('RC-netallow-row', RC,
+     '    if r.returncode == 0 and r.stdout.strip():',
+     '    if True:'),
+    ('EN-reach-dot', 'bin/environment.py',
+     'HOST_RE = re.compile(r"^\\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")',
+     'HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")',
+     'bin/environment.py --selftest'),
     ('EN-pin-shape', 'bin/environment.py',
      '    m = isinstance(pin, str) and PIN_RE.fullmatch(pin)\n    if not m:\n        return False\n    try:\n        ipaddress.ip_address(m.group(5))\n    except ValueError:\n        return False\n    return int(m.group(6)) <= 65535',
      '    return True',
@@ -1953,8 +2285,8 @@ NEUTERS = [
      '                          "oracle": [], "what": "the pytest suite"})',
      'bin/derive.py --selftest'),
     ('DV-lock', 'bin/derive.py',
-     '                                  "oracle": ["package.json"] + lock, "what": f"the package\'s {s} script"})',
-     '                                  "oracle": ["package.json"], "what": f"the package\'s {s} script"})',
+     '                                  "oracle": _with(["package.json"] + lock, named), "what": f"the package\'s {s} script"})',
+     '                                  "oracle": _with(["package.json"], named), "what": f"the package\'s {s} script"})',
      'bin/derive.py --selftest'),
     ('DV-scripts-shape', 'bin/derive.py',
      '                if isinstance(scripts.get(s), str) and scripts[s].strip():',
@@ -1965,13 +2297,48 @@ NEUTERS = [
      '        for t in MAKE_TARGETS:\n            if True:',
      'bin/derive.py --selftest'),
     ('DV-known-red', 'bin/derive.py',
-     '                out.append({"id": rid, "rc": rc, "known_red": rc != 0})',
-     '                out.append({"id": rid, "rc": rc, "known_red": False})',
+     '                out.append({"id": rid, "rc": rc, "known_red": rc != 0, **hollow_of(row, prog, parent, commit)})',
+     '                out.append({"id": rid, "rc": rc, "known_red": False, **hollow_of(row, prog, parent, commit)})',
      'bin/derive.py --first-level'),
     ('DV-pin-no-record', 'bin/derive.py',
      '                                                           "derive", record_log=False)',
      '                                                           "derive", record_log=True)',
      'bin/derive.py --first-level'),
+    # review F10: the manifest rows pin the test paths the manifest names and
+    # nothing that is source; the pin runs each row on a hollow twin and says
+    # which stay green. Review F16: --seat and --reviewer are names
+    ('DV-named-make', 'bin/derive.py',
+     '                named = named_test_paths(make_recipe(read("Makefile"), t), files, dirs) if t == "test" else []',
+     '                named = []',
+     'bin/derive.py --selftest'),
+    ('DV-named-npm', 'bin/derive.py',
+     '                    named = named_test_paths(scripts[s], files, dirs) if s == "test" else []',
+     '                    named = []',
+     'bin/derive.py --selftest'),
+    ('DV-named-source', 'bin/derive.py',
+     '            hits = [f for f in ordered if TEST_NAMED_RE.fullmatch(f.rsplit("/", 1)[-1])',
+     '            hits = [f for f in ordered if True',
+     'bin/derive.py --selftest'),
+    ('DV-cargo-tests', 'bin/derive.py',
+     '            oracle.append("tests")',
+     '            pass',
+     'bin/derive.py --selftest'),
+    ('DV-go-tests', 'bin/derive.py',
+     '            oracle.append("**/*_test.go")   # the language\'s own law: a test is a _test.go file',
+     '            pass',
+     'bin/derive.py --selftest'),
+    ('DV-hollow-empty', 'bin/derive.py',
+     '            oid, hollowed = empty, hollowed + 1',
+     '            pass',
+     'bin/derive.py --selftest'),
+    ('DV-hollow-run', 'bin/derive.py',
+     '                out.append({"id": rid, "rc": rc, "known_red": rc != 0, **hollow_of(row, prog, parent, commit)})',
+     '                out.append({"id": rid, "rc": rc, "known_red": rc != 0})',
+     'bin/derive.py --first-level'),
+    ('DV-seat-shape', 'bin/derive.py',
+     '        if not all(NAME_RE.fullmatch(v) for v in (seat, reviewer)):',
+     '        if False:',
+     'bin/derive.py --selftest'),
 
     ("SP-shell-meta", 'bin/spawn.py',
      '        shell = list(seat_doc.get("shell") or [])',
@@ -1986,9 +2353,13 @@ NEUTERS = [
     ('EN-read-mountlaw', 'bin/environment.py',
      '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    p = os.path.normpath(host)\n',
      '    p = os.path.normpath(host)\n'),
+    # at or above an engine root (the program included) refuses on the mount
+    # fence's line: the read class's own check was answered first by it once
+    # the two packages met, so the row sits on the fence and removes the
+    # ancestor half alone (arms V6b, V7b, V7d, V20)
     ('EN-read-holds-root', 'bin/environment.py',
-     '        if root.startswith(p + "/"):\n',
-     '        if False:\n'),
+     '    if any(team_mod.crosses_engine(c, roots) for c in (p, os.path.realpath(p))):',
+     '    if any(c == mine or c.startswith(mine + "/") for c in (p, os.path.realpath(p)) for mine in roots):'),
     ('EN-read-credential', 'bin/environment.py',
      '        if (part,) in CREDENTIAL_DIRS or (i and tuple(parts[i - 1:i + 1]) in CREDENTIAL_DIRS):\n',
      '        if False:\n'),
@@ -2029,6 +2400,13 @@ NEUTERS = [
     ('TM-read-twice', 'bin/team.py',
      '            if len(set(reads)) != len(reads):\n',
      '            if False:\n'),
+    # the read class beside the review's open question 12: the load reads the
+    # charter through environment.specs() for the seat's environments, and that
+    # call is what makes a charter past its not_after refuse every door that
+    # loads the team, before the read list is honoured (arm R-standing)
+    ('TM-standing', 'bin/team.py',
+     '    declared = _charter_environments(prog)\n',
+     '    declared = {}\n'),
     ('SP-read-meta', 'bin/spawn.py',
      '        read = list(seat_doc.get("read") or [])\n',
      '        read = []\n'),
@@ -2238,4 +2616,345 @@ NEUTERS = [
     ("CT-exec-bit-755-only", CT,
      'if new_mode == "100755":',
      'if new_mode != "160000":'),
+    # --- the ratchet's own shards: CI runs the table as three, and a shard must be the rows the flag names ---
+    # a shard that takes the next stride's rows is still whole and apart: only the stride itself sees it
+    ("NT-shard-stride", NT,
+     'if k % n == i - 1]',
+     'if k % n == i]',
+     NTS),
+    # ...and one that takes the first stride's rows again runs its own rows nowhere
+    ("NT-shard-drop", NT,
+     'if k % n == i - 1]',
+     'if k % n == i % n]',
+     NTS),
+    # 4/3 names no row: a usage error before anything runs, not a shard that runs nothing
+    ("NT-shard-bounds", NT,
+     'if i > n:',
+     'if False:',
+     NTS),
+    # one kill per tool: a shard sees a third of the kills and reads the rest from the table;
+    # a shard that reads nothing names no untested tool
+    ("NT-shard-untested", NT,
+     'return [t for t in tools if t not in tested and pathlib.Path(t).name not in exceptions]',
+     'return [] if shard else [t for t in tools if t not in tested and pathlib.Path(t).name not in exceptions]',
+     NTS),
+    # the baseline: a shard judges the rows it ran; one that judges none never calls an entry stale
+    ("NT-shard-stale", NT,
+     'or s in ran}',
+     'or False}',
+     NTS),
+    # --only in a shard names a row the shard does not hold: without the refusal nothing runs,
+    # and the run reads as a pass
+    ("NT-shard-outside", NT,
+     'if outside:',
+     'if False:',
+     NTS),
+    # --- evidence (M3): the hollow twin and the reviewed-only label. The twin is the
+    # candidate's own sealed export with every body the seal does not pin emptied; a
+    # green that stays green on it is labelled, and no row writes the label ---
+    ('CT-twin-hollow', CT,
+     '            fd = os.open(fp, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))',
+     '            fd = os.open(fp, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))', 'test/evidence-check.py'),
+    ('CT-twin-kept', CT,
+     '            if _kept(rel, *keep):\n                continue',
+     '            if False:\n                continue', 'test/evidence-check.py'),
+    ('CT-twin-label', CT,
+     '    if (facts or {}).get("twin") == TWIN_GREEN:\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    ('CT-twin-forged-key', CT,
+     '                    if "reviewed" in k.lower() else ""))',
+     '                    if False else ""))', 'test/evidence-check.py'),
+    ('CT-twin-forged-value', CT,
+     '        if ev not in EVIDENCE:\n            raise Finding(',
+     '        if ev not in EVIDENCE and ev != "reviewed-only":\n            raise Finding(', 'test/evidence-check.py'),
+    ('CT-twin-weakest', CT,
+     '        rk = _PROV_RANK.get(labels.get(cur) or label_of(r), 0)',
+     '        rk = _PROV_RANK.get(label_of(r), 0)', 'test/evidence-check.py'),
+    ('CT-twin-unmeasured', CT,
+     '    return (rc != 0 or not twinnable(row) or "twin" in keys) and (\n'
+     '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
+     '    return True', 'test/evidence-check.py'),
+    ('CT-twin-facts', CT,
+     '                if facts is not None:\n                    facts[(keys["row"], keys["commit"], keys["arm"])] = keys',
+     '                if False:\n                    facts[(keys["row"], keys["commit"], keys["arm"])] = keys', 'test/evidence-check.py'),
+    ('CT-twin-marks', CT,
+     '    for k, v in marks:\n        argv += ["--key", f"{k}={v}"]',
+     '    for k, v in marks:\n        pass', 'test/evidence-check.py'),
+    ('CT-twin-ask-receipts', CT,
+     '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
+     '                                            contract["prog_key"], twin=True)',
+     '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
+     '                                            contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+    ('CT-twin-ask-evaluate', CT,
+     '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
+     '                                             contract["prog_key"], twin=True)',
+     '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
+     '                                             contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+    ('CT-twin-build', CT,
+     '        if hollow:',
+     '        if False:',
+     'bin/contract.py --first-level'),
+    ('CT-twin-run', CT,
+     '            trc = run_check(row, prog, repo, commit, arm, results, prog_key,\n'
+     '                            record_log=False, hollow=True)[0]',
+     '            trc = 1',
+     'bin/contract.py --first-level'),
+    ('RV-reviewed-only-note', RV,
+     '                if r.get("evidence") == _ct_ro.REVIEWED_ONLY:\n'
+     '                    clines.append("  reviewed-only: proves nothing by itself; the review is "',
+     '                if False:\n'
+     '                    clines.append("  reviewed-only: proves nothing by itself; the review is "'),
+    ('RV-reviewed-only-count', RV,
+     '            if weak:',
+     '            if False:'),
+
+    # --- refusals for lies (M3): the lint against existence-class anchors. The
+    # exact static shape (a bare test/[ over literals) refuses at load; everything
+    # else is measured: an expect_base_fail row whose hollow twin stays green refuses
+    # with both honest ways out; a row with no anchor carries the label, not a finding
+    ('CT-exist-bare', CT,
+     '    return bool(toks) and os.path.basename(toks[0]) in BARE_PREDICATES',
+     '    return False', 'test/evidence-check.py'),
+    ('CT-exist-bare-meta', CT,
+     '    if any(ch in cmd for ch in SHELL_META):\n        return False\n    try:\n        toks = shlex.split(cmd)',
+     '    if False:\n        return False\n    try:\n        toks = shlex.split(cmd)', 'test/evidence-check.py'),
+    ('CT-exist-measured', CT,
+     '    if trc == 0 and row.get("expect_base_fail"):\n        rc, note = 1,',
+     '    if False:\n        rc, note = 1,', 'test/evidence-check.py'),
+    ('CT-exist-ways-out', CT,
+     '        rc, note = 1, f"\\n[contract] {EXIST_CLASS}\\n".encode("utf-8")',
+     '        rc, note = 1, b"\\n[contract] existence-class anchor\\n"', 'test/evidence-check.py'),
+    ('CT-lint-unanchored', CT,
+     '            unanchored.append(row["id"])',
+     '            bad.append(f"row {row[\'id\']}: author-reachable with neither oracle, control, nor expect_base_fail")', 'test/evidence-check.py'),
+    ('CT-lint-unanchored-named', CT,
+     '    for rid in unanchored:\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "',
+     '    for rid in ():\n        print(f"  unanchored {rid}: no oracle, control or expect_base_fail; it is "', 'test/evidence-check.py'),
+    ('CT-exist-wired', CT,
+     '        rc, facts, note = judge_twin(row, rc, trc)',
+     '        rc, facts, note = rc, ({"twin": TWIN_RED} if trc == 0 else {}), b""',
+     'bin/contract.py --first-level'),
+
+    # --- the mutation floor (M3): the row's own tests against mutants of its changed
+    # source. The floor is the row's ask or the charter's default, never below the
+    # charter and never without a charter; the sample is capped and deterministic;
+    # a kill below the floor is red and names the floor, the share and the survivors;
+    # a floor the wall cannot measure, or a kept green whose mutants were never
+    # counted, never reads as met ---
+    ('CT-no-charter-import', CT,
+     '    if not os.path.isfile(os.path.join(prog, "charter.toml")):\n'
+     '        return None\n'
+     '    import environment as env_mod\n'
+     '    doc = env_mod.charter(prog)\n',
+     '    import environment as env_mod\n'
+     '    doc = env_mod.charter(prog)\n',
+     'test/evidence-check.py'),
+    ('CT-mut-unmeasured', CT,
+     '        rc != 0 or row.get("mutation_floor") is None or "killed" in keys)',
+     '        True)', 'test/evidence-check.py'),
+    ('CT-mut-shape', CT,
+     '            if isinstance(mk, bool) or not isinstance(mk, (int, float)) or not 0 <= mk <= 1:',
+     '            if False:', 'test/evidence-check.py'),
+    ('CT-mut-test-paths', CT,
+     '            if not row.get("test_paths"):\n                raise Finding(f"row {rid}: min_mutation_kill requires test_paths: "',
+     '            if False:\n                raise Finding(f"row {rid}: min_mutation_kill requires test_paths: "', 'test/evidence-check.py'),
+    ('CT-mut-no-charter', CT,
+     '                if charter_ev is None:',
+     '                if False:', 'test/evidence-check.py'),
+    ('CT-mut-below-charter', CT,
+     '                if charter_floor is not None and floor < charter_floor:',
+     '                if False:', 'test/evidence-check.py'),
+    ('CT-mut-floor-ask', CT,
+     '                row["mutation_floor"] = float(floor)',
+     '                row["mutation_floor"] = None', 'test/evidence-check.py'),
+    ('CT-mut-charter-default', CT,
+     '                row["mutation_floor"] = float(charter_floor)',
+     '                pass', 'test/evidence-check.py'),
+    ('CT-mut-cap', CT,
+     '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // max(1, int(2 * rung))))',
+     '    return rung, max(1, MUTATION_WALL // max(1, int(2 * rung)))', 'test/evidence-check.py'),
+    ('CT-mut-sample', CT,
+     '    return [mutants[i] for i in sorted({round(i * last / (n - 1)) for i in range(n)})]',
+     '    return mutants[-n:]', 'test/evidence-check.py'),
+    ('CT-mut-deadline', CT,
+     '    return int(min(row_timeout, max(MUTANT_TIMEOUT_MIN, MUTANT_SLOW * rung)))',
+     '    return int(row_timeout)', 'test/evidence-check.py'),
+    ('CT-mut-verdict', CT,
+     '    if share >= floor:\n        return 0, b"", facts',
+     '    if True:\n        return 0, b"", facts', 'test/evidence-check.py'),
+    ('CT-mut-survivors', CT,
+     '    ids = [f"{m[\'id\']} ({m[\'file\']}:{m[\'line\']})" for m in survived]',
+     '    ids = []', 'test/evidence-check.py'),
+    ('CT-mut-source', CT,
+     '        if not rel.endswith(".py") or TEST_FILE_RE.search(rel) or _kept(rel, *keep):',
+     '        if not rel.endswith(".py"):',
+     'bin/contract.py --first-level'),
+    ('CT-mut-apply', CT,
+     '        f.write(raw[:start] + repl.encode("utf-8") + raw[end:])',
+     '        f.write(raw)',
+     'bin/contract.py --first-level'),
+    ('CT-mut-run', CT,
+     '        if twin and record_log and rc == 0 and row.get("mutation_floor") is not None:',
+     '        if False and twin and record_log and rc == 0 and row.get("mutation_floor") is not None:',
+     'bin/contract.py --first-level'),
+    ('CT-mut-wall', CT,
+     '        if time.monotonic() - t0 > MUTATION_WALL:',
+     '        if False:',
+     'bin/contract.py --first-level'),
+
+    # --- the evidence mix (M3): the digest and each task's line count what the rows'
+    # results earned -- sealed, author-reachable, reviewed-only, human, environment
+    # receipts -- and start measures the derived baseline so the digest can name the
+    # rows already red at the base ---
+    ('CT-mix-reviewed', CT,
+     '        ev = result_evidence(row, rec.get("rc", 1), rec) if rec is not None else label_of(row)',
+     '        ev = label_of(row)', 'test/evidence-check.py'),
+    ('CT-mix-only', CT,
+     '            weak += ev == REVIEWED_ONLY',
+     '            weak += False', 'test/evidence-check.py'),
+    ('CT-mix-env', CT,
+     '        envs += bool(rec and rec.get("env"))',
+     '        envs += False', 'test/evidence-check.py'),
+    ('CT-mix-line', CT,
+     '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k)]',
+     '    parts = [f"{mix[k]} {k}" for k in LABEL_ORDER if mix.get(k) and k != REVIEWED_ONLY]', 'test/evidence-check.py'),
+    ('CT-mix-receipt-twin', CT,
+     '            if "twin" in rfacts:\n                rec["twin"] = rfacts["twin"]',
+     '            if False:\n                rec["twin"] = rfacts["twin"]', 'test/evidence-check.py'),
+    ('DV-derived-ids', DV,
+     'DERIVED_IDS = frozenset(("tests.pytest", "tests.unittest", "make.test", "make.check",',
+     'DERIVED_IDS = frozenset(("tests.unittest", "make.test", "make.check",'),
+    ('RN-mix-only', RN,
+     '    if mix.get("reviewed_only_only"):',
+     '    if False:'),
+    ('RN-next-mix', RN,
+     '                  f" -- evidence: {_mix_line(t[\'evidence\'])}")',
+     '                  "")'),
+    ('RN-digest-done', RN,
+     '                        done_mix[k] += task_mixes[t["task"]][k]',
+     '                        pass'),
+    ('RN-digest-human', RN,
+     '            done_mix["human"] += sum(1 for c in ct["rows"] if c["kind"] == "ruling" and c["id"] in signed)',
+     '            done_mix["human"] += 0'),
+    ('RN-digest-reviewed', RN,
+     '            reviewed_only = sorted(rid for rid, lab in labels.items() if lab == _ct_mod.REVIEWED_ONLY)',
+     '            reviewed_only = []'),
+    ('RN-digest-known-red', RN,
+     '            known_red = run.get("known_red") or []',
+     '            known_red = []'),
+    ('RN-digest-env', RN,
+     '                f"env_receipts={sum(m[\'environment_receipts\'] for m in task_mixes.values())} "',
+     '                f"env_receipts=0 "'),
+    ('RN-digest-lines', RN,
+     '            print(f"  done: {_ct_mod.format_mix(doc[\'done\'])}")',
+     '            pass'),
+    ('RN-baseline-ids', RN,
+     '    if not ({r["id"] for r in rows} & _dv_mod.DERIVED_IDS) or shutil.which("bwrap") is None:',
+     '    if False:'),
+    ('RN-baseline-store', RN,
+     '        _save_run(rd, {**load_run(rd), **baseline})',
+     '        pass',
+     'bin/run.py --first-level'),
+
+    # --- templates ship checks that can fail (M3): the feature template's docs row
+    # reads the document (a title, a section, prose, no placeholder), the plan
+    # template's sample goals run the work, and the research template's citation row
+    # is red on a report with nothing to verify ---
+    ('FT-docs-anything', FT,
+     '    return 1 if bad else 0',
+     '    return 0',
+     'bin/init.py --selftest'),
+    ('FT-docs-words', FT,
+     '    if words < MIN_WORDS:',
+     '    if False:',
+     'bin/init.py --selftest'),
+    ('FT-docs-section', FT,
+     '    if not sections:',
+     '    if False:',
+     'bin/init.py --selftest'),
+    ('FT-docs-code', FT,
+     '        if in_code:\n            continue',
+     '        if False:\n            continue',
+     'bin/init.py --selftest'),
+    ('FT-docs-row', 'profiles/templates/feature/contract.toml',
+     'cmd = "python3 -I $PROG/checks/docs_check.py docs/feature.md"',
+     "cmd = \"grep -q '^# ..*' docs/feature.md\"",
+     'bin/contract.py --first-level'),
+    ('CT-label-line', CT,
+     '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k)) or "no rows"',
+     '    return ", ".join(f"{counts[k]} {k}" for k in LABEL_ORDER if counts.get(k) and k != REVIEWED_ONLY) or "no rows"', 'test/evidence-check.py'),
+
+    # --- linters and type checks as their own derived rows (M3): each is found by the
+    # config it reads, and pins that config, so a worker cannot loosen the check ---
+    ('DV-lint-unconfigured', DV,
+     '    ruff = [c for c in ("ruff.toml", ".ruff.toml") if c in files] or (\n'
+     '        ["pyproject.toml"] if "[tool.ruff" in pyproject else [])',
+     '    ruff = ["pyproject.toml"]'),
+    ('DV-lint-oracle', DV,
+     '        out.append({"id": "lint.ruff", "cmd": "python3 -m ruff check .", "oracle": ruff,',
+     '        out.append({"id": "lint.ruff", "cmd": "python3 -m ruff check .", "oracle": [],'),
+    ('DV-lint-flake8', DV,
+     '    if flake8:\n',
+     '    if False:\n'),
+    ('DV-type-mypy', DV,
+     '    if mypy:\n',
+     '    if False:\n'),
+    ('DV-type-tsc', DV,
+     '    if "tsconfig.json" in files:\n',
+     '    if False:\n'),
+    ('DV-lint-cargo', DV,
+     '    if "Cargo.toml" in files:\n        out.append({"id": "lint.cargo", "cmd": "cargo clippy --quiet",',
+     '    if False:\n        out.append({"id": "lint.cargo", "cmd": "cargo clippy --quiet",'),
+    ('DV-vet-go', DV,
+     '    if "go.mod" in files:\n        out.append({"id": "vet.go", "cmd": "go vet ./...",',
+     '    if False:\n        out.append({"id": "vet.go", "cmd": "go vet ./...",'),
+    # --- the pin's hollow twin (the review's F10 meets M3's label): derive's pin runs each
+    # derived row on a hollow twin of the base commit and run.py start holds its record; a
+    # row that stayed green there is reviewed-only at most, a twin that did not run is
+    # unknown and the line says so, and no row writes the verdict for itself ---
+    ('CT-pin-twin-verdict', CT,
+     '    if green is True and type(rc) is int and rc == 0:',
+     '    if green is True:', 'test/evidence-check.py'),
+    ('CT-pin-twin-label', CT,
+     '    if row.get("pin_twin") == TWIN_GREEN:\n        return REVIEWED_ONLY',
+     '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
+    ('CT-pin-twin-rows', CT,
+     '        if rid in derive.DERIVED_IDS:',
+     '        if True:', 'test/evidence-check.py'),
+    ('CT-pin-twin-unrun', CT,
+     '    unrun = unrun_rows(rows)\n    if unrun:',
+     '    unrun = []\n    if unrun:', 'test/evidence-check.py'),
+    ('CT-pin-twin-line', CT,
+     '        line += "; " + twin_unrun_line(mix["twin_unrun"])',
+     '        line += ""', 'test/evidence-check.py'),
+    ('CT-pin-twin-forged', CT,
+     '            if k not in ROW_KEYS and ("hollow" in k.lower() or k == "pin_twin"):',
+     '            if False and ("hollow" in k.lower() or k == "pin_twin"):', 'test/evidence-check.py'),
+    ('CT-pin-twin-receipt', CT,
+     '                rec["pin_twin"] = contract["by_id"][rec["id"]]["pin_twin"]',
+     '                rec["pin_twin"] = None', 'test/evidence-check.py'),
+    ('CT-pin-twin-run', CT,
+     '    if not ID_RE.fullmatch(run):',
+     '    if False:', 'test/evidence-check.py'),
+    ('CT-pin-twin-say', CT,
+     '    if unrun:\n        print(twin_unrun_line(unrun))',
+     '    if False:\n        print(twin_unrun_line(unrun))', 'test/evidence-check.py'),
+    ('RN-pin-twin-record', RN,
+     '                             and "hollow_green" in r}',
+     '                             and False}', 'bin/run.py --first-level'),
+    ('RN-pin-twin-next', RN,
+     '    ct = _ct_mod.load(prog, hollow=load_run(rd).get("derived_hollow"))',
+     '    ct = _ct_mod.load(prog)', 'bin/run.py --first-level'),
+    ('RN-pin-twin-report', RN,
+     '            ct = _ct_mod.load(prog, hollow=run.get("derived_hollow"))',
+     '            ct = _ct_mod.load(prog)', 'bin/run.py --first-level'),
+    ('RN-pin-twin-rows', RN,
+     '                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})',
+     '                and False})', 'bin/run.py --first-level'),
+    ('RN-pin-twin-gate', RN,
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=run.get("derived_hollow"))',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None)', 'bin/run.py --first-level'),
+    ('RV-pin-twin-note', RV,
+     '                if "pin_twin" in r and r["pin_twin"] is None:',
+     '                if False and "pin_twin" in r and r["pin_twin"] is None:'),
 ]

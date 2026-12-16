@@ -168,7 +168,7 @@ def selftest():
         # A the feature template lands and validates through both loaders
         d = os.path.join(base, "prog")
         doc = cmd_init(d, "feature", None, None)
-        check(sorted(doc["wrote"]) == ["contract.toml", "roles", "team.toml"],
+        check(sorted(doc["wrote"]) == ["checks", "contract.toml", "roles", "team.toml"],
               f"A template files: {doc['wrote']}")
         import team as team_mod
         import contract as contract_mod
@@ -176,8 +176,47 @@ def selftest():
         contract_mod.load(d)
         rl_f = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "contract.py"), "lint", d],
                               capture_output=True, text=True)
-        check(rl_f.returncode == 0,
-              f"A the feature template validates and passes contract lint: {rl_f.stdout}{rl_f.stderr}")
+        check(rl_f.returncode == 0 and "findings=0 unanchored=0" in rl_f.stdout,
+              "A the feature template validates and passes contract lint, every row anchored: "
+              f"{rl_f.stdout}{rl_f.stderr}")
+        # A2 the template's docs check can fail: green on a document that says
+        # something, red on the four bytes the old row went green on
+        dc = os.path.join(d, "checks", "docs_check.py")
+        import contextlib
+        import importlib.util
+        import io
+        spec_dc = importlib.util.spec_from_file_location("docs_check", dc)
+        dc_mod = importlib.util.module_from_spec(spec_dc)
+        spec_dc.loader.exec_module(dc_mod)
+
+        def docs_rc(body):
+            doc_md = os.path.join(base, "doc.md")
+            with open(doc_md, "w", encoding="utf-8") as f:
+                f.write(body)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = dc_mod.main(["docs_check.py", doc_md])
+            return rc, err.getvalue()
+
+        real_doc = ("# The feature\n\n## What it does\n\nIt adds the thing to the other thing and "
+                    "returns the sum, and it does so without changing the order of the "
+                    "arguments, the type of the result or the errors a bad call raises. "
+                    "The old behaviour is kept for every caller that passed two numbers, and "
+                    "the function is pure: it reads nothing and writes nothing.\n\n"
+                    "## How to call it\n\nCall `add(a, b)` with two numbers; the result is their "
+                    "sum. Anything else raises `TypeError`, as before.\n")
+        rc_real, err_real = docs_rc(real_doc)
+        check(rc_real == 0, f"A2 the docs check greens a document with a title, sections and prose: {err_real}")
+        rc_four, err_four = docs_rc("# ab")
+        check(rc_four == 1 and "no section" in err_four and "words of prose" in err_four,
+              f"A2 the docs check reds four bytes with a heading: rc={rc_four} {err_four}")
+        rc_todo, err_todo = docs_rc(real_doc + "\nTODO: write the rest\n")
+        rc_code, err_code = docs_rc("```\n# not a title\n```\n")
+        rc_none, err_none = docs_rc("")
+        check(rc_todo == 1 and "placeholder" in err_todo and rc_code == 1 and "no title" in err_code
+              and rc_none == 1 and "empty" in err_none,
+              f"A2 a placeholder, a heading that is only code, and nothing at all are red: "
+              f"{err_todo} {err_code} {err_none}")
 
         # B a second init over the same dir writes nothing, loses nothing
         doc2 = cmd_init(d, "feature", None, None)

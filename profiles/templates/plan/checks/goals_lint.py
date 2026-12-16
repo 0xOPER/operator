@@ -2,14 +2,37 @@
 """goals_lint -- a plan's goals can all FAIL.
 
 A goal row that can't fail is a rubber stamp: trivial cmds, scaffold descs,
-and checks that mirror the plan's own words all pass hollow. This lints the
-plan's goal list (one '## <id>' section per goal, each naming its check
-command) and refuses what contract.py's own lint would refuse.
+checks that mirror the plan's own words, and checks that only ask whether a
+path exists all pass hollow. This lints the plan's goal list (one '## <id>'
+section per goal, each naming its check command) and refuses what
+contract.py's own lint would refuse, and the existence check with it: a goal
+whose check is `test -f src/new.py` is met by any file at that path.
+
+A plan has no candidate yet when it is linted, so this is the exact shape
+alone (one `test` or `[` over literal operands). The engine measures the rest
+where a row runs: a green contract row also runs against a hollow twin of the
+candidate (docs/charter.md, section 8).
 """
+import os
 import re
+import shlex
 import sys
 
 TRIVIAL = {"true", "false", ":", "pass", "exit 0", "exit 1", "echo ok"}
+SHELL_META = (";", "|", "&", "(", ")", "<", ">", "$", "`", "\n", "\r")
+
+
+def existence_class(cmd):
+    """One `test`/`[` over literal operands: it asks whether a path exists, so any
+    file at that path meets the goal. A substitution, a chain or another tool is
+    not this shape."""
+    if any(ch in cmd for ch in SHELL_META):
+        return False
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return False
+    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")
 
 
 def main(argv):
@@ -42,6 +65,9 @@ def main(argv):
             bad.append(f"{gid}: check short-circuits true ({cmd!r})")
         if low.split() and low.split()[0].rstrip(";") in TRIVIAL:
             bad.append(f"{gid}: check begins trivial ({cmd!r})")
+        if existence_class(cmd):
+            bad.append(f"{gid}: check only asks that a path exists ({cmd!r}); run the "
+                       "goal's work instead, its tests or its command")
         _t = re.fullmatch(r"(test|\[)\s+(.*)", cmd)
         if _t:
             _ops = re.sub(r"^[A-Za-z]+\s+", "", _t.group(2))

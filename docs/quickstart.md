@@ -84,7 +84,9 @@ Stay in the repository root and pass `myteam` positionally to every verb (`init`
 - `contract.toml`: rows naming `cmd` checks. **A check that cannot fail is a
   lie**; `bin/operator.sh contract lint` refuses trivial commands, `|| true` / `true ||`
   short-circuits, dummy `test -f` stats on unsealed paths, and unanchored
-  `control` twins. Rows with the same seat, stage and deps form one task.
+  `control` twins, and when a row runs the engine runs it once more against a
+  hollow twin of the candidate and labels `reviewed-only` a green that stays
+  green. Rows with the same seat, stage and deps form one task.
 
 ```bash
 bin/operator.sh team validate myteam

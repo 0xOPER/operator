@@ -174,7 +174,11 @@ def connect(addrs, port):
 
 
 def sni(record):
-    """The host name in a TLS ClientHello record, or None."""
+    """The host name in a TLS ClientHello record, or None. The whole extension
+    list is read first: a ClientHello carrying the ECH extension (0xfe0d) is
+    refused by name wherever it sits, because it would hide the real name
+    behind an allowed front (review, open question 10)."""
+    name = None
     try:
         if record[0] != 0x16 or record[5] != 0x01:
             return None
@@ -187,26 +191,30 @@ def sni(record):
         while p + 4 <= end:
             etype = int.from_bytes(record[p:p + 2], "big")
             elen = int.from_bytes(record[p + 2:p + 4], "big")
-            if etype == 0:
+            if etype == 0xfe0d:
+                raise Refused("the ClientHello carries encrypted ClientHello (ECH): "
+                              "the name it shows is not the name it reaches")
+            if etype == 0 and name is None:
                 body = record[p + 4:p + 4 + elen]
                 if body[2] != 0:
                     return None
                 n = int.from_bytes(body[3:5], "big")
-                return body[5:5 + n].decode("ascii")
+                name = body[5:5 + n].decode("ascii")
             p += 4 + elen
     except (IndexError, UnicodeDecodeError):
         return None
-    return None
+    return name
 
 
-def hello(name):
-    """A TLS ClientHello record naming `name` (or no SNI when None)."""
+def hello(name, before=b"", after=b""):
+    """A TLS ClientHello record naming `name` (or no SNI when None), with
+    `before` and `after` as extensions around the SNI one."""
     ext = b""
     if name is not None:
         n = name.encode()
         entry = b"\x00" + len(n).to_bytes(2, "big") + n
         sni_body = len(entry).to_bytes(2, "big") + entry
-        ext = b"\x00\x00" + len(sni_body).to_bytes(2, "big") + sni_body
+        ext = before + b"\x00\x00" + len(sni_body).to_bytes(2, "big") + sni_body + after
     body = (b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01"
             + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext)
     hs = b"\x01" + len(body).to_bytes(3, "big") + body
@@ -424,8 +432,10 @@ def one_connection(sock, policy_path, log_path, resolve_fn, connect_fn, local):
         verdict, reason = "refused", str(e)
         reply(conn, b"403 Forbidden", reason)
     except Void as e:
+        # the cause can name a host path (the policy file): the log row keeps it, and
+        # a jailed client reads the fixed reason (review F13)
         verdict, reason = "refused", f"the boundary won't load: {e}"
-        reply(conn, b"403 Forbidden", reason)
+        reply(conn, b"403 Forbidden", "the boundary won't load; the operator's proxy log says why")
     except Exception as e:  # every connection gets its log row, whatever broke
         verdict, reason = "error", type(e).__name__
         reply(conn, b"502 Bad Gateway", reason)
@@ -653,6 +663,22 @@ def selftest():
           f"A a ClientHello naming another host: {v}")
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello(None))
     check(v[0] == "refused", f"A a ClientHello naming nothing: {v}")
+
+    # K encrypted ClientHello is refused (the review's open question 10): it
+    # would hide the real name behind an allowed front. Wherever the extension
+    # sits, and before anything reaches the upstream
+    ech = b"\xfe\x0d\x00\x02\x00\x00"
+    upstream_before = len(got)
+    v, rep = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello("ok.test", after=ech))
+    check(v[0] == "refused" and "encrypted ClientHello" in v[1] and not rep.endswith(b"PONG"),
+          f"K a ClientHello carrying ECH after its SNI: {v}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n" + hello("ok.test", before=ech))
+    check(v[0] == "refused" and "encrypted ClientHello" in v[1],
+          f"K a ClientHello carrying ECH before its SNI: {v}")
+    check(len(got) == upstream_before, "K neither reached the upstream")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n"
+               + hello("ok.test", before=b"\x00\x17\x00\x02\x00\x00"))   # an ordinary extension
+    check(v[0] == "allowed", f"K an ordinary extension before the SNI changes nothing: {v}")
 
     # a credential shape in the request head refuses before anything connects:
     # a harvested or forged key riding a header or a query is never forwarded.
@@ -926,6 +952,38 @@ def selftest():
             sb.close()
             check(slot_rep.startswith(b"HTTP/1.1 403") and b"too many connections" in slot_rep,
                   f"I4b exhausted SLOTS refuses excess connection: {slot_rep[:80]!r}")
+            # I5 a boundary that won't load answers a fixed reason: the cause can name
+            # the policy file, a host path, and stays in the log row alone, flattened
+            # as every reason there is (review F13)
+            f13_dir = os.path.join(base, "f13-sub")
+            os.makedirs(f13_dir, exist_ok=True)
+            fa, fb = socket.socketpair()
+            fb.sendall(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\n")
+            fb.shutdown(socket.SHUT_WR)
+            one_connection(fa, os.path.join(f13_dir, "no-such-policy"), os.path.join(f13_dir, "f13.log"),
+                           fake_resolve, fake_connect, lambda _a: False)
+            f13_rep = b""
+            fb.settimeout(10)
+            try:
+                while True:
+                    chunk = fb.recv(4096)
+                    if not chunk:
+                        break
+                    f13_rep += chunk
+            except OSError:
+                pass
+            fb.close()
+            with open(os.path.join(f13_dir, "f13.log"), encoding="ascii") as f:
+                f13_row = f.read()
+            # the row keeps the cause as it keeps every reason (letters, digits and
+            # .:-_, 120 characters at most), so what is asked of it is the errno
+            # class, never the path: where the path sits depends on TMPDIR's length
+            check(f13_rep.startswith(b"HTTP/1.1 403") and b"the boundary won't load; the operator's proxy log" in f13_rep
+                  and b"won't read" not in f13_rep and b"Errno" not in f13_rep and b"No such file" not in f13_rep
+                  and "refused" in f13_row and "No such file or directory" in f13_row and "won t load" in f13_row
+                  and "proxy log" not in f13_row,
+                  f"I5 a boundary that won't load answers a fixed reason, its cause in the log row alone: "
+                  f"{f13_rep[-90:]!r} row={f13_row[-90:]!r}")
         finally:
             for fd_s in held_fds:
                 os.close(fd_s)

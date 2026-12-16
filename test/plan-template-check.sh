@@ -34,5 +34,33 @@ if python3 -I "$ROOT/profiles/templates/plan/checks/goals_lint.py" \
      "$B/plan.md" 2>/dev/null; then
   echo "plan-bypass: the trivial head passed"; rm -rf "$B"; exit 1
 fi
+# a check that only asks that a path exists is met by any file at that path
+TICK='`'
+for hollow in 'test -f src/x.py' '[ -e src/x.py ]'; do
+  printf '# P\n\n## g\n\ndesc: x\ncheck: %s%s%s\n' "$TICK" "$hollow" "$TICK" > "$B/plan.md"
+  if python3 -I "$ROOT/profiles/templates/plan/checks/goals_lint.py" \
+       "$B/plan.md" 2>/dev/null; then
+    echo "plan-bypass: the existence check passed ($hollow)"; rm -rf "$B"; exit 1
+  fi
+done
 rm -rf "$B"
-echo "plan-bypass: OK (short-circuit, bare literals, trivial checks and heads refuse)"
+echo "plan-bypass: OK (short-circuits, bare literals, trivial checks, heads and existence checks refuse)"
+
+# the forge has teeth for each hollow it plants: against a copy of the lint that
+# blesses an existence check, the planted existence check must still fail the forge
+S=$(mktemp -d)
+cp "$ROOT/profiles/templates/plan/checks/"*.py "$S/"
+python3 -I - "$S/goals_lint.py" <<'PY' || { echo "plan-forge: the sabotage did not take"; rm -rf "$S"; exit 1; }
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+line = '    return bool(toks) and os.path.basename(toks[0]) in ("test", "[")\n'
+assert text.count(line) == 1
+open(path, "w", encoding="utf-8").write(text.replace(line, "    return False\n"))
+PY
+if python3 -I "$S/goals_forge.py" "$ROOT/profiles/templates/plan/plan.md" --plant-forge \
+     2>/dev/null; then
+  echo "plan-forge: an existence hollow passed a lint that blesses it"; rm -rf "$S"; exit 1
+fi
+rm -rf "$S"
+echo "plan-forge: OK (each planted hollow fails the lint; the forge goes red when one passes)"
