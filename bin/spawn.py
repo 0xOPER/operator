@@ -2800,6 +2800,10 @@ def cmd_adapter(attempt, timeout):
         full = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
                 bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +
                 prl_inner + list(argv))
+        # Preparing an adapter can outlast a stop sweep. A reserved turn
+        # has no live supervisor for that sweep to find.
+        if os.path.exists(os.path.join(os.path.dirname(parent_of(attempt)), "STOP")):
+            raise Stopped("the run stopped while the adapter was being prepared")
         state = supervise(full, timeout,
                           os.path.join(attempt, "transcript.out"),
                           os.path.join(attempt, "transcript.err"),
@@ -5237,6 +5241,15 @@ def selftest():
                                       for av in seen_argv for x in av),
                           f"S-net2 cmd_adapter builds a networkless jail when egress_plan "
                           f"returns None: rc=({rc_none},{rc_plain})")
+                    stop_file = os.path.join(os.path.dirname(parent_of(a_plain)), "STOP")
+                    open(stop_file, "w").close()
+                    try:
+                        cmd_adapter(a_plain, 30)
+                        check(False, "S-net2 a stopped adapter launched")
+                    except Stopped:
+                        check(len(seen_argv) == 2, "S-net2 STOP before launch keeps the adapter idle")
+                    finally:
+                        os.unlink(stop_file)
                 finally:
                     globals()["supervise"] = real_sup
                     if keep_brk is not None:

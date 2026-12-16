@@ -1316,7 +1316,7 @@ def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
 # --- task states (computed, never stored) ----------------------------------------------
 
 
-def _verdict_escalation(rd, parent, task):
+def _verdict_escalation(rd, parent, task, candidate=None):
     """The detail of the escalated state a red or changes verdict earns for `task`,
     or None: the verdict must be the adapter reviewer's own turn (a rev- attempt) or
     a human record that verifies against the current candidate. task_states and the
@@ -1327,6 +1327,10 @@ def _verdict_escalation(rd, parent, task):
     if not hit or hit[1].get("verdict") not in ("red", "changes"):
         return None
     is_rev = str(hit[1].get("attempt") or "").startswith("rev-")
+    # A retry retires the worker attempt but keeps the previous review for
+    # the digest. Its verdict cannot decide a different checked candidate.
+    if is_rev and candidate and hit[1].get("candidate") != candidate:
+        return None
     cur_ok, cur_c = (spawn_mod.egit_ok(
         parent, "rev-parse", "--verify",
         f"refs/heads/candidate/{task}")
@@ -1357,6 +1361,7 @@ def task_states(prog, rd):
     parent = os.path.join(rd, "parent")
     for (seat, stage, deps), trows in tasks.items():
         tid = trows[0].get("id")
+        candidate = None
         latest = latest_attempt(rd, seat, tid)
         st = "ready"
         detail = ""
@@ -1416,6 +1421,8 @@ def task_states(prog, rd):
                             cdoc = json.load(open(cpath, encoding="utf-8"))
                         except (ValueError, OSError):
                             cdoc = None
+                        if isinstance(cdoc, dict):
+                            candidate = cdoc.get("candidate")
                         if isinstance(cdoc, dict) and cdoc.get("ok") is False:
                             contract_red = True
                             st = "escalated"
@@ -1423,14 +1430,18 @@ def task_states(prog, rd):
                                       f"{str(cdoc.get('summary') or '')[:120]}")
                     if not contract_red:
                         try:
-                            v_earned = _verdict_escalation(rd, parent, tid)
+                            v_earned = _verdict_escalation(rd, parent, tid, candidate)
                             if v_earned:
                                 st = "escalated"
                                 detail = v_earned
                         except Exception:
                             pass
                     if st == "reviewing" and os.path.isfile(os.path.join(adir, REVIEW_WAIT)):
-                        if (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0] == "budget":
+                        kind = (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0]
+                        if kind == "purse":
+                            detail = (f"attempt {latest}'s review waits for the charter's purse. "
+                                      "Raise the ceiling, re-sign, resolve widen_charter and resume")
+                        elif kind == "budget" and _has_active_budget_spent(rd, tid):
                             detail = (f"attempt {latest}'s review is held on its reviewer's spent "
                                       "budget: once the seat has room, resolve the task's "
                                       "budget_spent and a later tick dispatches it")
@@ -1466,7 +1477,7 @@ def task_states(prog, rd):
             # verdict was on disk at the hold's own act -- D3: the manager may skip past
             # a review, and the verdict stays in the receipts and the digest; a hold
             # placed before the verdict, the review's P2-1, never masks it)
-            v_earned = _verdict_escalation(rd, parent, tid)
+            v_earned = _verdict_escalation(rd, parent, tid, candidate)
             if v_earned and held.get("over") != "red":
                 rec_t["state"], rec_t["detail"] = "escalated", v_earned
             elif st != "passed":
@@ -3085,7 +3096,7 @@ def cmd_operate(run_name, timeout_s=None, as_json=False):
     return 0
 
 
-def _release_open_row(rd, aid):
+def _release_open_row(rd, aid, *, locked=False):
     """A dead turn releases its reservation (the review law's, the operator
     edition) -- atomically, under the run's lock, so a concurrent settle
     never reads a torn ledger."""
@@ -3098,7 +3109,10 @@ def _release_open_row(rd, aid):
                     r[4] = "refused"
                 f.write("\t".join(r) + "\n")
         os.replace(tmp, path)
-    _try_lock_retry(rd, _flip)
+    if locked:
+        _flip()
+    else:
+        _try_lock_retry(rd, _flip)
 
 
 def cmd_retry(run_name, task, as_json, source="human"):
@@ -3551,12 +3565,13 @@ def _tick(prog, run_name, rd, run):
     # move is a pause that pages too (M4 C2, gap 6): with no ready and no running
     # task, the tick has nothing left to do, and a run that never pauses on it
     # ticks clean forever
-    # (a review that waits for its reviewer's slot is not stuck: the reviewing pass
-    # dispatches it again once the slot settles. One that waits on a spent budget
-    # is: nothing frees a budget by itself, so the run pauses and pages as before)
-    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")
-             and not (t["state"] == "reviewing"
-                      and (_review_wait_doc(rd, t) or ("",))[0] in ("capacity", "stop"))]
+    # A review that can retry is active work for the entire graph, including
+    # any dependents blocked on its verdict.
+    purse_hit = spawn_mod.purse_spent(prog, rd)
+    retrying = any(t["state"] == "reviewing"
+                   and _review_can_retry(rd, t, _review_wait_doc(rd, t), purse_hit)
+                   for t in tasks)
+    stuck = not retrying and any(t["state"] in ("blocked", "reviewing") for t in tasks)
     if (not page_pending and stuck
             and not _has_active_unresolvable(rd)
             and all(t["state"] in ("escalated", "blocked", "reviewing") + CLOSED_FOR_DONE
@@ -3569,7 +3584,6 @@ def _tick(prog, run_name, rd, run):
     # comes before the escalated and stuck pauses: with the purse spent no retry
     # and no manager turn can reserve, so the ask is the owner's whatever else
     # stands (Gemini's review of 2026-12-15: an escalated last task hid it)
-    purse_hit = spawn_mod.purse_spent(prog, rd)
     purse_page = None
     if purse_hit:
         page_pending = purse_page = (f"run {run_name} paused: the charter's purse is spent "
@@ -3706,8 +3720,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
             # first: no other road gives it a reviewer (Gemini's review). A spent
             # budget waits for its budget_spent to be resolved first: nothing frees a
             # budget by itself, and each try builds and packs an attempt
-            if (os.path.exists(os.path.join(rd, "STOP"))
-                    or (wait_doc[0] == "budget" and _has_active_budget_spent(rd, t["task"]))):
+            if not _review_can_retry(rd, t, wait_doc, spawn_mod.purse_spent(prog, rd)):
                 continue
             w_dir = os.path.join(rd, "attempts", latest_attempt(rd, t["seat"], t["task"]))
             try:
@@ -4057,6 +4070,13 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # same quiet end, and a green worker's review waits for a resume
                 if spend is not e and adir is not None:
                     _mark_review_wait(adir, "the run stopped before its review")
+                elif aid and adir:
+                    _release_open_row(rd, aid, locked=True)
+                    # The worker never read the reply consumed at build time.
+                    mail = os.path.join(adir, "inbox", "reply.md")
+                    pending = os.path.join(rd, "pending-notes", f"{task}.md")
+                    if os.path.isfile(mail) and not os.path.exists(pending):
+                        os.replace(mail, pending)
                 log_event(rd, "stop-drive", task=task, phase="reserve", detail=str(e)[:200])
                 break
             # the reviewer's reservation refused after the worker's green turn: the
@@ -4131,6 +4151,7 @@ def _mark_review_wait(adir, spend):
     # the first word is the wait's kind: a full slot and a stop clear by themselves,
     # a spent budget only by the owner's or the manager's hand
     kind = ("capacity" if isinstance(spend, spawn_mod.AtCapacity)
+            else "purse" if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter"
             else "budget" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")
     try:
         with open(os.path.join(adir, REVIEW_WAIT), "w", encoding="utf-8") as f:
@@ -4151,9 +4172,16 @@ def _review_wait_doc(rd, t):
     except OSError:
         return None
     kind, _, why = text.partition(" ")
-    if kind not in ("capacity", "budget", "stop"):
+    if kind not in ("capacity", "budget", "purse", "stop"):
         kind, why = "budget", text   # an unreadable kind is read as the strictest
     return kind, why or "the reviewer's reservation refused"
+
+
+def _review_can_retry(rd, task, wait_doc, purse_hit):
+    """A run-wide ceiling blocks every reservation, regardless of the first refusal."""
+    if wait_doc is None or purse_hit or os.path.exists(os.path.join(rd, "STOP")):
+        return False
+    return wait_doc[0] != "budget" or not _has_active_budget_spent(rd, task["task"])
 
 
 def _review_waits(rd, t):
@@ -7185,6 +7213,34 @@ def selftest():
             pass
         check(load_run(rd_sd)["state"] == "stopped",
               "OP2 a stale snapshot and a later tick both preserve the stopped state")
+        # A stop during adapter preparation leaves no process to sweep. The
+        # reservation and the reply must both be available after resume.
+        cmd_resume("stopd")
+        os.makedirs(os.path.join(rd_sd, "pending-notes"), exist_ok=True)
+        saved_build = spawn_mod.build_attempt, spawn_mod.compose_brief, spawn_mod.cmd_adapter
+
+        def _pending_worker(rd_x, seat_x, grants_x, ref_x, aid_x, *rest):
+            attempt = os.path.join(rd_x, "attempts", aid_x)
+            os.makedirs(os.path.join(attempt, "inbox"))
+            with open(os.path.join(attempt, "inbox", "reply.md"), "w") as f:
+                f.write("answer")
+            return attempt
+
+        def _interrupt_launch(*args):
+            cmd_stop("stopd", True)
+            raise spawn_mod.Stopped("stop at launch")
+
+        try:
+            spawn_mod.build_attempt = _pending_worker
+            spawn_mod.compose_brief = lambda adir_x: None
+            spawn_mod.cmd_adapter = _interrupt_launch
+            cmd_tick(prog_cap, "stopd")
+        finally:
+            spawn_mod.build_attempt, spawn_mod.compose_brief, spawn_mod.cmd_adapter = saved_build
+        check([r[4] for r in read_ledger(rd_sd)] == ["released"]
+              and os.path.isfile(os.path.join(rd_sd, "pending-notes", "t1.md"))
+              and task_states(prog_cap, rd_sd)[0]["state"] == "ready",
+              "OP2 a worker stopped at launch releases its slot and keeps its pending reply")
         # a review that waits for its reviewer's slot or budget (Gemini's review of
         # 2026-12-15: the task stood at reviewing for good): the reviewing pass
         # dispatches it again, under the same waits as the first; the worker attempt
@@ -7199,7 +7255,7 @@ def selftest():
         with open(os.path.join(_a_rw, "collected.json"), "w") as f:
             json.dump([{"file": "report.json", "body": json.dumps({"done": True, "summary": "s"})}], f)
         with open(os.path.join(_a_rw, "contract.json"), "w") as f:
-            json.dump({"ok": True}, f)
+            json.dump({"ok": True, "candidate": "b" * 40}, f)
         _rv_calls = []
         _rv_raise = [None]
 
@@ -7274,6 +7330,51 @@ def selftest():
             finally:
                 globals()["_review_answered"] = _ans_was
             _wait_5 = (_rv_calls == ["t1"] * 4 and not os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)))
+            # Retry keeps the old review. Only the checked candidate can earn its verdict.
+            _latest_was = _rv_sp.latest
+            try:
+                verdict_states = []
+                for sha in ("a" * 40, "b" * 40):
+                    _rv_sp.latest = lambda rd_x, task_x: ("old.json", {
+                        "attempt": "rev-t1-1", "verdict": "changes", "candidate": sha})
+                    verdict_states.append(task_states(prog_cap, rd_cap)[0]["state"])
+                check(verdict_states == ["reviewing", "escalated"],
+                      f"OP2 a previous candidate's review cannot strand a retry: {verdict_states}")
+            finally:
+                _rv_sp.latest = _latest_was
+            # A blocked dependent must not park its upstream review. Let the
+            # first retry hit the charter ceiling, then widen it and resume.
+            with open(os.path.join(prog_cap, "contract.toml"), "a") as f:
+                f.write('[[row]]\nid = "t2"\nstage = "s2"\ndesc = "d"\nkind = "run"\nseat = "w"\n'
+                        'reviewer = "r"\ndeps = ["t1"]\ncmd = "true"\n')
+            _mark_review_wait(_a_rw, spawn_mod.AtCapacity("slot"))
+            _rv_raise[0] = spawn_mod.BudgetSpent("spent", "usd", "charter", 1.0, 1.0)
+            cmd_tick(prog_cap, "capw")
+            held_tasks = task_states(prog_cap, rd_cap)
+            check([t["state"] for t in held_tasks] == ["reviewing", "blocked"]
+                  and load_run(rd_cap)["state"] == "running" and load_run(rd_cap)["nonclean"] == 0
+                  and "widen_charter" in held_tasks[0]["detail"]
+                  and "budget_spent" not in held_tasks[0]["detail"],
+                  f"OP2 a retryable review keeps its graph active and names the purse: {held_tasks}")
+            cap_charter = os.path.join(prog_cap, "charter.toml")
+            with open(cap_charter, "w") as f:
+                f.write('schema = 1\nname = "pcap"\n[purse]\nusd = 1.0\n')
+            _rv_raise[0] = None
+            cmd_tick(prog_cap, "capw")
+            asks = [n for n in os.listdir(os.path.join(rd_cap, "escalations"))
+                    if n.endswith("-widen_charter.md")]
+            check(_rv_calls == ["t1"] * 5 and load_run(rd_cap)["state"] == "paused"
+                  and len(asks) == 1 and not _has_active_budget_spent(rd_cap, "t1"),
+                  f"OP2 a spent purse holds review without rebuilding: {_rv_calls} {asks}")
+            with open(cap_charter, "w") as f:
+                f.write('schema = 1\nname = "pcap"\n[purse]\nusd = 10.0\n')
+            for ask in asks:
+                cmd_resolve("capw", ask, False)
+            cmd_resume("capw")
+            cmd_tick(prog_cap, "capw")
+            check(_rv_calls == ["t1"] * 6 and load_run(rd_cap)["state"] == "running"
+                  and not os.path.exists(os.path.join(_a_rw, REVIEW_WAIT)),
+                  f"OP2 a widened purse releases the held review once: {_rv_calls}")
         finally:
             _rv_sp.dispatch = _rv_was
         check(_st0.get("state") == "reviewing" and _calls_0 == []

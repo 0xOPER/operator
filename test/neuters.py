@@ -1322,8 +1322,8 @@ NEUTERS = [
      '    return hit[1].get("candidate") == cur',
      '    return True'),
     ("RN-review-budget-held", RN,
-     '                    or (wait_doc[0] == "budget" and _has_active_budget_spent(rd, t["task"]))):',
-     '                    or False):'),
+     '            if not _review_can_retry(rd, t, wait_doc, spawn_mod.purse_spent(prog, rd)):',
+     '            if False:'),
     ("RN-review-pass-stopped", RN,
      '                    log_event(rd, "stop-drive", task=t["task"], phase="review", detail=str(e)[:200])\n'
      '                    break',
@@ -1334,8 +1334,8 @@ NEUTERS = [
      '            else "capacity" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")',
      "bin/run.py --first-level"),
     ("RN-review-held-detail", RN,
-     '                        if (_review_wait_doc(rd, {"seat": seat, "task": tid}) or ("",))[0] == "budget":',
-     '                        if False:',
+     '                        elif kind == "budget" and _has_active_budget_spent(rd, tid):',
+     '                        elif False:',
      "bin/run.py --first-level"),
     ("RN-budget-held-fix", RN,
      '    if review_wait:\n'
@@ -1344,9 +1344,21 @@ NEUTERS = [
      '        # the review is held while this file stands',
      "bin/run.py --first-level"),
     ("RN-stuck-budget", RN,
-     '                      and (_review_wait_doc(rd, t) or ("",))[0] in ("capacity", "stop"))]',
-     '                      and (_review_wait_doc(rd, t) or ("",))[0] in ("capacity", "stop", "budget"))]',
+     '    return wait_doc[0] != "budget" or not _has_active_budget_spent(rd, task["task"])',
+     '    return True',
      "bin/run.py --first-level"),
+    ("RN-review-purse-kind", RN,
+     '            else "purse" if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter"',
+     '            else "purse" if False'),
+    ("RN-review-purse-held", RN,
+     '    if wait_doc is None or purse_hit or os.path.exists(os.path.join(rd, "STOP")):',
+     '    if wait_doc is None or os.path.exists(os.path.join(rd, "STOP")):'),
+    ("RN-review-retry-dag", RN,
+     '    stuck = not retrying and any(',
+     '    stuck = any('),
+    ("RN-review-prior-candidate", RN,
+     '    if is_rev and candidate and hit[1].get("candidate") != candidate:',
+     '    if False:'),
     ("RN-spawn-own-row", RN,
      '    open_now = [o for o in _open_reservations(rd) if o[2] != "operate"]',
      '    open_now = _open_reservations(rd)'),
@@ -1381,6 +1393,15 @@ NEUTERS = [
      '    if False:\n'
      '        raise Stopped(',
      "bin/run.py --selftest"),
+    ("SP-adapter-stopped", SP,
+     '        if os.path.exists(os.path.join(os.path.dirname(parent_of(attempt)), "STOP")):',
+     '        if False:'),
+    ("RN-stop-release", RN,
+     '                    _release_open_row(rd, aid, locked=True)',
+     '                    pass'),
+    ("RN-stop-reply", RN,
+     '                        os.replace(mail, pending)',
+     '                        pass'),
     ("RN-done-not-stopped", RN,
      '            if run.get("state") == "done" or load_run(rd).get("state") == "stopped":',
      '            if False:'),
@@ -1931,8 +1952,8 @@ NEUTERS = [
     # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
     # so the breaker's page lands (RN-stuck-nonclean)
     ("RN-stuck-pause", RN,
-     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")\n',
-     '    stuck = [t for t in tasks if False\n'),
+     '    stuck = not retrying and any(t["state"] in ("blocked", "reviewing") for t in tasks)',
+     '    stuck = False'),
     ("RN-stuck-nonclean", RN,
      '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
      '                                                 for t in tasks)):',
@@ -6566,9 +6587,9 @@ NEUTERS += [
      '    cur = states.get(task)\n'
      '    if False:', CDS),
     ("CD-hold-masks-verdict", RN,
-     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            v_earned = _verdict_escalation(rd, parent, tid, candidate)\n'
      '            if v_earned and held.get("over") != "red":',
-     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            v_earned = _verdict_escalation(rd, parent, tid, candidate)\n'
      '            if v_earned and False:', CDS),
     ("CD-hold-consume", RN,
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
