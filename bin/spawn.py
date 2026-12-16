@@ -133,6 +133,13 @@ class BudgetSpent(Refused):
         self.spent, self.ceiling = spent, ceiling
 
 
+class Stopped(Refused):
+    """A reservation refused because the run's STOP sentinel stands: nothing is
+    dispatched under STOP, whichever road asks (a tick's ladder, its reviewer,
+    the manager's turn). Gemini's review of 2026-12-15: a stop that landed
+    mid-tick let the same tick dispatch the next ready task."""
+
+
 class AtCapacity(Refused):
     """A reservation refused because the concurrency ceiling is full: the stop
     table's AUTO class. The task stays ready and the next tick with a free slot
@@ -523,6 +530,8 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
     if s is None:
         raise Refused(f"seat {seat!r} isn't on the team")
     rd = run_dir_of(run_name)
+    if os.path.exists(os.path.join(rd, "STOP")):
+        raise Stopped(f"run {run_name} is stopped (its STOP sentinel stands): nothing is reserved")
     rows, path = read_ledger(rd)
     run_json = os.path.join(rd, "run.json")
     if os.path.isfile(run_json):

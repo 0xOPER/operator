@@ -3580,10 +3580,17 @@ def _tick(prog, run_name, rd, run):
     rows = settle(rd, prog)  # the books close over what this tick drove
     tasks_after = task_states(prog, rd)
     if tasks_after and closed_for_done(tasks_after):
-        run["state"] = "done"
-        run["finished_at"] = time.time()
-        _save_run(rd, run)
-        log_event(rd, "done", run=run_name)
+        # done from the run as it stands now, never from the copy this tick read:
+        # a stop that landed while the tick drove keeps the run stopped (Gemini's
+        # review of 2026-12-15), as cmd_loop's own done does
+        # (a pause this tick wrote ends in done all the same: its last review closed)
+        r_now = load_run(rd)
+        if r_now.get("state") in ("running", "paused") and not os.path.exists(os.path.join(rd, "STOP")):
+            run = r_now
+            run["state"] = "done"
+            run["finished_at"] = time.time()
+            _save_run(rd, run)
+            log_event(rd, "done", run=run_name)
     return {"settled": len(rows), "tasks": tasks_after, "dispatched": drove,
             "state": run.get("state", "running")}
 
@@ -3757,6 +3764,11 @@ def _drive(prog, run_name, rd, tasks, adapters):
     for t in tasks:
         if t["state"] != "ready":
             continue
+        if os.path.exists(os.path.join(rd, "STOP")):
+            # a stop that landed while this tick drove: the rest of it dispatches
+            # nothing (cmd_stop writes STOP before its first kill for this read)
+            log_event(rd, "stop-drive", task=t["task"], detail="STOP stands; the tick dispatches nothing more")
+            break
         seat, task = t["seat"], t["task"]
         if (seats.get(seat) or {}).get("human") is True:
             continue  # a ruling row waits for its signature; nothing spawns
@@ -3911,6 +3923,12 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 # fired it live -- the reviewer IS part of this ladder step,
                 # not a second parallel attempt)
                 settle(rd, prog)
+                if os.path.exists(os.path.join(rd, "STOP")):
+                    # the worker's turn ended green as the run stopped: its review
+                    # waits, marked, for a resumed run's reviewing pass
+                    _mark_review_wait(adir, "the run stopped before its review")
+                    log_event(rd, "stop-drive", task=task, detail="STOP stands; the review waits")
+                    break
                 _, verdict_v = review_mod.dispatch(run_name, task,
                                                    TURN_TIMEOUT, locked=True)
                 settle(rd, prog)
@@ -3944,6 +3962,13 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 contract_mod.Void, contract_mod.Finding,
                 OSError, ValueError) as e:
             spend = _spend_refusal(e)
+            if isinstance(spend, spawn_mod.Stopped):
+                # the stop landed between the checks above and the reservation: the
+                # same quiet end, and a green worker's review waits for a resume
+                if spend is not e and adir is not None:
+                    _mark_review_wait(adir, "the run stopped before its review")
+                log_event(rd, "stop-drive", task=task, detail=str(e)[:200])
+                break
             # the reviewer's reservation refused after the worker's green turn: the
             # worker attempt is whole and stays so (no drive_failed on it); it is
             # marked, and the reviewing pass dispatches its review again once the
@@ -6871,6 +6896,52 @@ def selftest():
         check(isinstance(_sp, spawn_mod.BudgetSpent) and _sp.label == "charter"
               and _spend_refusal(Refused("x")).__class__ is Refused,
               f"OP2 a purse refusal on the reviewer's turn reaches the drive as itself: {_sp!r}")
+        # STOP mid-tick (Gemini's review of 2026-12-15): the drive dispatches nothing under
+        # it, the reservation refuses under it whoever asks, and a tick whose stop landed
+        # while it drove never writes done over the stopped run
+        rd_sd = run_dir_of("stopd")
+        os.makedirs(os.path.join(rd_sd, "attempts"), exist_ok=True)
+        _sd_run = {"state": "running", "autonomy": "attended", "program": prog_cap,
+                   "run": "stopd", "started_at": time.time()}
+        _save_run(rd_sd, dict(_sd_run))
+        open(os.path.join(rd_sd, "STOP"), "w").close()
+        drove_sd = _drive(prog_cap, "stopd", rd_sd, task_states(prog_cap, rd_sd),
+                          os.path.join(ROOT, "config", "adapters"))
+        try:
+            spawn_mod._reserve_locked(prog_cap, "stopd", "w", "t1")
+            res_sd = "reserved under STOP"
+        except spawn_mod.Stopped as e:
+            res_sd = str(e)
+        check(drove_sd == [] and read_ledger(rd_sd) == []
+              and any(e.get("kind") == "stop-drive" and "dispatches nothing more" in str(e.get("detail"))
+                      for e in read_events(rd_sd))
+              and not os.path.isdir(os.path.join(rd_sd, "escalations"))
+              and "is stopped" in res_sd,
+              f"OP2 under STOP the drive dispatches nothing and no reservation lands: "
+              f"{drove_sd} {read_ledger(rd_sd)} {res_sd[:80]}")
+        os.unlink(os.path.join(rd_sd, "STOP"))
+        _drive_was, _cfd_was = _drive, closed_for_done
+
+        def _drive_stops(prog_x, run_x, rd_x, tasks_x, adapters_x):
+            open(os.path.join(rd_x, "STOP"), "w").close()
+            r_x = load_run(rd_x)
+            r_x["state"] = "stopped"
+            _save_run(rd_x, r_x)
+            return []
+        globals()["_drive"] = _drive_stops
+        globals()["closed_for_done"] = lambda tasks_x: True
+        try:
+            cmd_tick(prog_cap, "stopd")
+            st_sd = load_run(rd_sd).get("state")
+            os.unlink(os.path.join(rd_sd, "STOP"))
+            _save_run(rd_sd, dict(_sd_run))
+            globals()["_drive"] = lambda *a: []
+            cmd_tick(prog_cap, "stopd")
+            st_sd2 = load_run(rd_sd).get("state")
+        finally:
+            globals()["_drive"], globals()["closed_for_done"] = _drive_was, _cfd_was
+        check(st_sd == "stopped" and st_sd2 == "done",
+              f"OP2 a stop that lands while the tick drives keeps the run stopped: {st_sd} {st_sd2}")
         # a review that waits for its reviewer's slot or budget (Gemini's review of
         # 2026-12-15: the task stood at reviewing for good): the reviewing pass
         # dispatches it again, under the same waits as the first; the worker attempt

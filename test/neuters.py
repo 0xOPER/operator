@@ -1281,6 +1281,20 @@ NEUTERS = [
      '            if page_pending == purse_page and not _open_escalation(\n'
      '                    rd, "widen_charter", f"the charter\'s [purse] {purse_hit[0]} ceiling"):',
      '            if page_pending == purse_page:'),
+    ("RN-stop-drive", RN,
+     '        if os.path.exists(os.path.join(rd, "STOP")):\n'
+     '            # a stop that landed while this tick drove: the rest of it dispatches',
+     '        if False:\n'
+     '            # a stop that landed while this tick drove: the rest of it dispatches'),
+    ("SP-reserve-stopped", "bin/spawn.py",
+     '    if os.path.exists(os.path.join(rd, "STOP")):\n'
+     '        raise Stopped(',
+     '    if False:\n'
+     '        raise Stopped(',
+     "bin/run.py --selftest"),
+    ("RN-done-not-stopped", RN,
+     '        if r_now.get("state") in ("running", "paused") and not os.path.exists(os.path.join(rd, "STOP")):',
+     '        if True:'),
     ("RN-view-raw", RN,
      '            if isinstance(raw, dict) and row.get("id") in raw:',
      '            if False:'),
