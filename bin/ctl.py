@@ -3436,6 +3436,28 @@ def selftest():
                 f.write("You are a seat.\n")
         with open(os.path.join(retry_prog, "charter.toml"), "w", encoding="utf-8") as f:
             f.write(CHARTER)
+        # A paused loop may exit immediately after this request. The next
+        # tick must neither be needed to raise the verdict nor duplicate it.
+        for decision in ("red", "changes"):
+            neg_name = f"c8-request-{decision}"
+            rd_neg, _ = _seed_c8(neg_name, "t_ad", fixture=retry_prog)
+
+            def _negative_review(adir, timeout, verdict=decision):
+                with open(os.path.join(adir, "supervisor.json"), "w", encoding="utf-8") as f:
+                    json.dump({"rc": 0}, f)
+                with open(os.path.join(adir, "out", "report.json"), "w", encoding="utf-8") as f:
+                    json.dump({"verdict": verdict, "reason": "requires rework"}, f)
+                return 0
+
+            with patch.object(spawn_mod, "cmd_adapter", _negative_review):
+                ans_neg = _ask(Door(_op_attempt(rd_neg)), {"verb": "review.request", "task": "t_ad"})
+            active = run_mod._open_escalation(rd_neg, f"review_{decision}", "on t_ad\n")
+            rec_neg = "t_ad-001.json"
+            run_mod._file_review_verdict(rd_neg, neg_name, "t_ad", "w-t_ad", rec_neg, decision)
+            check(ran(ans_neg, f"verdicted {decision}") and active
+                  and sum(e["kind"] == "escalate" and e.get("record") == rec_neg for e in events(rd_neg)) == 1,
+                  f"C8 the manager's {decision} is filed immediately and only once: {_brief(ans_neg)}")
+
         rd_c8f, adir_c8f = _seed_c8("c8-failed", "t_ad", fixture=retry_prog)
         cand_c8f = review_mod._ref_now(rd_c8f, "t_ad")
         with open(os.path.join(adir_c8f, "contract.json"), "w", encoding="utf-8") as f:

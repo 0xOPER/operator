@@ -928,6 +928,9 @@ def request_review(rd, run_name, verb, task, prog):
                 return _op_refusal(code, f"REFUSED {verb}: {msg}")
             except (review_mod.Void, spawn_mod.Void) as e:
                 return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {e}")
+            if verdict_v in ("red", "changes"):
+                _file_review_verdict(rd, run_name, task, os.path.basename(src_adir),
+                                     os.path.basename(rec_p), verdict_v)
             log_event(rd, "review-request", task=task, reviewer=who, verdict=verdict_v,
                       record=os.path.basename(rec_p), source="op")
             return f"{verb} {task}: reviewer {who} verdicted {verdict_v} ({os.path.basename(rec_p)})"
