@@ -65,12 +65,17 @@ STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # A credential shape in a request head (the request line, the headers): no
 # seat holds a usable key, so one riding a request is harvested or forged,
 # and it is refused before anything is resolved or connected. The shapes are
-# the release lint's `secret-shape` rule's; keep the two in step. The reason
+# the release lint's `secret-shape` rule's (test/lint/tier-a.tsv): every one of
+# its alternatives is here, a Telegram bot token and a JWT among them, and the
+# private key's as a prefix. The selftest reads that rule, splits it into its
+# alternatives and refuses one missing here, so the two stay in step. The reason
 # never carries the bytes.
 SECRET_SHAPE = re.compile(
     rb"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     rb"|A(?:KIA|SIA)[0-9A-Z]{16}|\bsk-[A-Za-z0-9_-]{20,}"
-    rb"|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY)")
+    rb"|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY"
+    rb"|\b\d{8,10}:[A-Za-z0-9_-]{35}"
+    rb"|eyJ[A-Za-z0-9_-]{20,}\.eyJ)")
 
 
 class Refused(Exception):
@@ -1523,6 +1528,52 @@ def selftest():
           f"G a key shape in the request line is refused: {v}")
     v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\nX-Note: sk-short-note\r\n\r\n" + hello("ok.test"))
     check(v[0] == "allowed", f"G a short token-like string is not a key shape: {v}")
+    # the lint's two other shapes, a Telegram bot token and a JWT, refuse the same way
+    v, rep = run(b"CONNECT ok.test:443 HTTP/1.1\r\nX-Bot: " + b"1234" + b"56789:" + b"c" * 35
+                 + b"\r\n\r\n" + hello("ok.test"))
+    check(v[0] == "refused" and "credential shape" in v[1] and b"c" * 35 not in rep,
+          f"G a bot-token shape in a header is refused, its bytes never echoed: {v}")
+    v, _ = run(b"GET http://ok.test/cb?jwt=" + b"ey" + b"J" + b"d" * 24 + b".ey" + b"J" + b"e" * 8
+               + b" HTTP/1.1\r\n\r\n", setup=True)
+    check(v[0] == "refused" and "credential shape" in v[1],
+          f"G a JWT shape in the request line is refused: {v}")
+    v, _ = run(b"CONNECT ok.test:443 HTTP/1.1\r\nX-Note: 12345678:short\r\n\r\n" + hello("ok.test"))
+    check(v[0] == "allowed", f"G a number and a short word are not a bot-token shape: {v}")
+    # the shape's bounds: eight digits at least, and 35 characters after the colon
+    for _near in (b"1234" + b"5678:" + b"c" * 34, b"123" + b"4567:" + b"c" * 35):
+        check(SECRET_SHAPE.search(b"X-Note: " + _near) is None,
+              f"G {len(_near.split(b':')[0])} digits and {len(_near.split(b':')[1])} characters are not a bot token")
+    # the two lists in step: one sample of every shape the lint's secret-shape rule
+    # names, each matched by that rule (read from the tree) and by this one
+    _lint = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                         "test", "lint", "tier-a.tsv")
+    with open(_lint, encoding="utf-8") as _f:
+        _rule = [ln.split("\t") for ln in _f.read().splitlines() if ln.startswith("secret-shape\t")]
+    check(len(_rule) == 1 and len(_rule[0]) == 3, f"G the lint holds one secret-shape rule: {_rule!r:.80}")
+    _lint_rx = re.compile(_rule[0][1].encode(), re.ASCII)
+    # every top-level alternative of the lint's rule is in this pattern (the private
+    # key's without its closing dashes, which this one leaves out): a shape added to
+    # the lint and not here fails, whatever samples the loop below knows
+    _alts, _depth, _cur = [], 0, ""
+    for _ch in _rule[0][1]:
+        if _ch == "|" and _depth == 0:
+            _alts.append(_cur)
+            _cur = ""
+            continue
+        _depth += {"(": 1, ")": -1}.get(_ch, 0)
+        _cur += _ch
+    _alts.append(_cur)
+    _mine = SECRET_SHAPE.pattern.decode()
+    check(len(_alts) >= 8, f"G the lint's secret-shape rule splits into its shapes: {len(_alts)}")
+    for _a in _alts:
+        _a = re.sub(r"(?:\(\?: BLOCK\)\?)?-----$", "", _a) if _a.startswith("-----BEGIN") else _a
+        check(_a in _mine, f"G the lint's shape {_a[:12]!r}... is in the proxy's pattern")
+    for _s in (b"gh" + b"p_" + b"f" * 24, b"github" + b"_pat_" + b"f" * 24, b"AK" + b"IA" + b"F" * 16,
+               b"AS" + b"IA" + b"F" * 16, b"s" + b"k-" + b"f" * 24, b"xo" + b"xb-" + b"f" * 12,
+               b"-----BEGIN RSA PRI" + b"VATE KEY-----", b"-----BEGIN PRI" + b"VATE KEY BLOCK-----",
+               b"1234" + b"56789:" + b"f" * 35, b"ey" + b"J" + b"f" * 24 + b".ey" + b"J"):
+        check(_lint_rx.search(_s) is not None and SECRET_SHAPE.search(_s) is not None,
+              f"G the shape {_s[:6]!r}... is in both the lint's rule and the proxy's")
 
     # the port rule
     v, rep = run(b"CONNECT ok.test:22 HTTP/1.1\r\n\r\n")

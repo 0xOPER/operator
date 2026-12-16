@@ -863,6 +863,15 @@ NEUTERS = [
      '            if False:', "bin/contract.py --first-level"),
     # a blockquote's marker verifies every line of its block: the per-line verbatim
     # check is the block law's deciding line (WP-P, the second review's M3-F20)
+    ("RT-quote-groups", RP,
+     '        for end, n in markers[:-1]:',
+     '        for end, n in ():', "test/citation-seal-check.sh"),
+    ("RT-quote-empty", RP,
+     '        if not any(line_quote(ln) for ln in block):',
+     '        if False:', "test/citation-seal-check.sh"),
+    ("RT-quote-multiple", RP,
+     '            elif len(CITE_RE.findall(ln)) > 1:',
+     '            elif False:', "test/citation-seal-check.sh"),
     ("RT-quote-block", RP,
      "        for ln in block:\n            q = line_quote(ln)",
      "        for ln in ():\n            q = None", "bin/contract.py --first-level"),
@@ -1057,13 +1066,9 @@ NEUTERS = [
      '    try:\n'
      '        import run as _run_mod\n'
      '        spawn_mod._reserve_locked(prog, run_name, who, task, aid=aid,\n'
-     '                                  hint_cap=_run_mod.JUDGMENT_TURN_CAP_USD)\n'
-     '    except spawn_mod.Refused as e:\n'
-     '        raise Refused(f"the reviewer seat\'s budget refused the turn: {e}")',
+     '                                  hint_cap=_run_mod.JUDGMENT_TURN_CAP_USD)\n',
      '    try:\n'
-     '        pass  # the reviewer rides unmetered\n'
-     '    except spawn_mod.Refused as e:\n'
-     '        raise Refused(f"the reviewer seat\'s budget refused the turn: {e}")',
+     '        pass  # the reviewer rides unmetered\n',
      "bin/review.py --first-level"),
     ("SP-broker-alt", SP,
      '    benv = manifest.get("broker_sock_env") or "OPERATOR_BROKER"',
@@ -1201,17 +1206,61 @@ NEUTERS = [
      '        n = 0 if moved else int(r.get("op_quiet_streak") or 0) + 1',
      '        n = int(r.get("op_quiet_streak") or 0) + 1'),
     ("RN-quiet-verbs", RN,
-     '    return any(v not in QUIET_VERBS and isinstance(n, int) and n > 0 for v, n in verbs.items())',
-     '    return any(isinstance(n, int) and n > 0 for v, n in verbs.items())'),
+     '    return bool(acted.difference(QUIET_VERBS)),',
+     '    return bool(acted),'),
+    ("RN-quiet-still", RN,
+     '             and n > (still.get(v) if isinstance(still.get(v), int) else 0)}',
+     '             and n > 0}'),
+    ("RN-backoff-rebudget", RN,
+     'bool(acted - {"rebudget"})',
+     'bool(acted)'),
+    ("RN-backoff-quiet", RN,
+     'bool(acted - {"rebudget"})',
+     'bool(acted.difference(QUIET_VERBS))'),
+    ("RN-backoff-report", RN,
+     '            productive = True',
+     '            productive = False', CDF),
+    ("RN-still-spawn", RN,
+     '    return (str if lifted else Still)(',
+     '    return (str)('),
+    ("RN-still-escalate", RN,
+     '        return Still(f"{verb} {kind}: an open question of this class already waits: {open_fn} "',
+     '        return (f"{verb} {kind}: an open question of this class already waits: {open_fn} "',
+     "bin/ctl.py --selftest"),
+    ("RN-still-review", RN,
+     '                    return Still(f"{verb} {task}: a human review wait is already open: {open_wait} "',
+     '                    return (f"{verb} {task}: a human review wait is already open: {open_wait} "',
+     "bin/ctl.py --selftest"),
+    ("CD-still-normalize", "bin/ctl.py",
+     '    if getattr(res, "still", False) is True:   # it ran and changed nothing (run.py Still)',
+     '    if False:',
+     "bin/ctl.py --selftest"),
+    ("CD-still-tally", "bin/ctl.py",
+     '            if ans.get("still") is True:   # ran, changed nothing: run.py\'s quiet count reads it',
+     '            if False:',
+     "bin/ctl.py --selftest"),
     ("RN-quiet-resume", RN,
-     '    run.pop("op_quiet_streak", None)  # the owner\'s resume starts the manager\'s count afresh',
-     '    pass'),
+     '        run.pop("op_quiet_streak", None)  # the owner\'s resume starts the manager\'s count afresh',
+     '        pass'),
+    ("RN-quiet-recheck", RN,
+     '                and int(r.get("op_quiet_streak") or 0) >= OP_QUIET_MAX',
+     '                and True'),
+    ("RN-quiet-stop", RN,
+     '                and not os.path.exists(os.path.join(rd, "STOP"))):\n            r["state"] = "paused"',
+     '                and True):\n            r["state"] = "paused"'),
     ("RN-quiet-page", RN,
      '    paged = _page(rd, f"run {run_name} halted: the manager made no move in {hit[0]} of its "\n'
      '                      f"turns in a row")',
      '    paged = False'),
+    ("RN-quiet-page-first", RN,
+     '    if not paged:\n'
+     '        log_event(rd, "page-retry",\n'
+     '                  reason="the pager refused the quiet manager\'s halt; the run did not pause, "',
+     '    if False:\n'
+     '        log_event(rd, "page-retry",\n'
+     '                  reason="the pager refused the quiet manager\'s halt; the run did not pause, "'),
     ("RN-quiet-failed", RN,
-     '        _record_op_quiet(rd, run_name, _ctl_moved(adir))\n        raise',
+     '        _record_op_quiet(rd, run_name, moved)\n        raise',
      '        raise',
      "bin/run.py --first-level"),
 
@@ -1230,17 +1279,86 @@ NEUTERS = [
      '        raise AtCapacity(f"max_parallel {max_parallel} reached with {len(open_now)} open")',
      '        raise Refused(f"max_parallel {max_parallel} reached with {len(open_now)} open")', "bin/run.py --selftest"),
     ("RN-purse-pause", RN,
-     '    if purse_hit and not page_pending:',
-     '    if False:'),
+     '    if purse_hit:\n'
+     '        page_pending = purse_page = (',
+     '    if False:\n'
+     '        page_pending = purse_page = ('),
     ("RN-purse-ask", RN,
-     '            if page_pending == purse_page:',
-     '            if False:'),
+     '            if page_pending == purse_page and not _open_escalation(',
+     '            if False and not _open_escalation('),
     ("RN-purse-break", RN,
      '            if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter":',
      '            if False:'),
     ("RN-wait-capacity", RN,
+     '                _mark_review_wait(adir, spend)\n'
      '            if isinstance(spend, spawn_mod.AtCapacity):',
+     '                _mark_review_wait(adir, spend)\n'
      '            if False:'),
+    ("RN-review-wait-mark", RN,
+     '            if review_wait:\n'
+     '                _mark_review_wait(adir, spend)',
+     '            if False:\n'
+     '                _mark_review_wait(adir, spend)',
+     "bin/run.py --first-level"),
+    ("RN-review-wait-whole", RN,
+     '            if adir_eff and os.path.isdir(adir_eff) and not review_wait:',
+     '            if adir_eff and os.path.isdir(adir_eff):',
+     "bin/run.py --first-level"),
+    ("RN-review-redispatch", RN,
+     '        elif wait_doc is not None:\n'
+     '            # a review whose reviewer',
+     '        elif False:\n'
+     '            # a review whose reviewer',
+     "bin/run.py --first-level"),
+    ("RN-review-wait-again", RN,
+     '                if isinstance(spend, (spawn_mod.AtCapacity, spawn_mod.BudgetSpent)):\n'
+     '                    _mark_review_wait(w_dir, spend)',
+     '                if isinstance(spend, (spawn_mod.AtCapacity, spawn_mod.BudgetSpent)):\n'
+     '                    pass'),
+    ("RN-review-answered", RN,
+     '        if wait_doc is not None and _review_answered(rd, t["task"], cand_w):',
+     '        if False:'),
+    ("RN-review-answered-candidate", RN,
+     '    return hit[1].get("candidate") == cur',
+     '    return True'),
+    ("RN-review-budget-held", RN,
+     '            if not _review_can_retry(rd, t, wait_doc, spawn_mod.purse_spent(prog, rd)):',
+     '            if False:'),
+    ("RN-review-pass-stopped", RN,
+     '                    log_event(rd, "stop-drive", task=t["task"], phase="review", detail=str(e)[:200])\n'
+     '                    break',
+     '                    log_event(rd, "stop-drive", task=t["task"], phase="review", detail=str(e)[:200])\n'
+     '                    raise'),
+    ("RN-review-wait-kind", RN,
+     '            else "budget" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")',
+     '            else "capacity" if isinstance(spend, spawn_mod.BudgetSpent) else "stop")',
+     "bin/run.py --first-level"),
+    ("RN-review-held-detail", RN,
+     '                        elif kind == "budget" and _has_active_budget_spent(rd, tid):',
+     '                        elif False:',
+     "bin/run.py --first-level"),
+    ("RN-budget-held-fix", RN,
+     '    if review_wait:\n'
+     '        # the review is held while this file stands',
+     '    if False:\n'
+     '        # the review is held while this file stands',
+     "bin/run.py --first-level"),
+    ("RN-stuck-budget", RN,
+     '    return wait_doc[0] != "budget" or not _has_active_budget_spent(rd, task["task"])',
+     '    return True',
+     "bin/run.py --first-level"),
+    ("RN-review-purse-kind", RN,
+     '            else "purse" if isinstance(spend, spawn_mod.BudgetSpent) and spend.label == "charter"',
+     '            else "purse" if False'),
+    ("RN-review-purse-held", RN,
+     '    if wait_doc is None or purse_hit or os.path.exists(os.path.join(rd, "STOP")):',
+     '    if wait_doc is None or os.path.exists(os.path.join(rd, "STOP")):'),
+    ("RN-review-retry-dag", RN,
+     '    stuck = not retrying and any(',
+     '    stuck = any('),
+    ("RN-review-prior-candidate", RN,
+     '    if is_rev and candidate and hit[1].get("candidate") != candidate:',
+     '    if False:'),
     ("RN-spawn-own-row", RN,
      '    open_now = [o for o in _open_reservations(rd) if o[2] != "operate"]',
      '    open_now = _open_reservations(rd)'),
@@ -1255,6 +1373,54 @@ NEUTERS = [
     ("RN-view-retired", RN,
      '    if not os.path.isdir(os.path.join(rd, "attempts", newest)):',
      '    if False:'),
+    ("RN-purse-first", RN,
+     '    if purse_hit:\n'
+     '        page_pending = purse_page = (f"run {run_name} paused: the charter\'s purse is spent "',
+     '    if purse_hit and not page_pending:\n'
+     '        page_pending = purse_page = (f"run {run_name} paused: the charter\'s purse is spent "'),
+    ("RN-purse-ask-once", RN,
+     '            if page_pending == purse_page and not _open_escalation(\n'
+     '                    rd, "widen_charter", f"the charter\'s [purse] {purse_hit[0]} ceiling"):',
+     '            if page_pending == purse_page:'),
+    ("RN-stop-drive", RN,
+     '        if os.path.exists(os.path.join(rd, "STOP")):\n'
+     '            # a stop that landed while this tick drove: the rest of it dispatches',
+     '        if False:\n'
+     '            # a stop that landed while this tick drove: the rest of it dispatches'),
+    ("SP-reserve-stopped", "bin/spawn.py",
+     '    if os.path.exists(os.path.join(rd, "STOP")):\n'
+     '        raise Stopped(',
+     '    if False:\n'
+     '        raise Stopped(',
+     "bin/run.py --selftest"),
+    ("SP-adapter-stopped", SP,
+     '        if os.path.exists(os.path.join(os.path.dirname(parent_of(attempt)), "STOP")):',
+     '        if False:'),
+    ("RN-stop-release", RN,
+     '                    _release_open_row(rd, aid, locked=True)',
+     '                    pass'),
+    ("RN-stop-reply", RN,
+     '                        os.replace(mail, pending)',
+     '                        pass'),
+    ("RN-done-not-stopped", RN,
+     '            if run.get("state") == "done" or load_run(rd).get("state") == "stopped":',
+     '            if False:'),
+    ("RN-stop-snapshot", RN,
+     '            if run.get("state") == "done" or load_run(rd).get("state") == "stopped":',
+     '            if run.get("state") == "done":'),
+    ("RN-stop-resumed", RN,
+     '    with _run_writer(rd):\n        if not os.path.exists(os.path.join(rd, "STOP")):',
+     '    with _run_writer(rd):\n        if False:'),
+    ("RN-view-raw", RN,
+     '            if isinstance(raw, dict) and row.get("id") in raw:',
+     '            if False:'),
+    ("RN-view-strip", RN,
+     '                row = {k: v for k, v in row.items() if k not in _ct_mod.ENGINE_ROW_KEYS}',
+     '                pass'),
+    ("CT-raw-rows", "bin/contract.py",
+     '    return {r["id"]: r for r in (rows if isinstance(rows, list) else [])',
+     '    return {} and {r["id"]: r for r in (rows if isinstance(rows, list) else [])',
+     "bin/run.py --selftest"),
     ("RN-cap-wait-long", RN,
      '    if time.time() - since >= CAP_WAIT_MAX_S and not filed:',
      '    if False:'),
@@ -1732,11 +1898,13 @@ NEUTERS = [
     # filed once per task and not once a tick (RN-budget-spent-dedupe), and the
     # reservation names the class so the ladder can (RN-budget-spent-raise)
     ("RN-budget-spent-kind", RN,
-     '            if isinstance(e, spawn_mod.BudgetSpent):',
+     '            if isinstance(spend, spawn_mod.BudgetSpent):',
      '            if False:'),
     ("RN-budget-spent-dedupe", RN,
-     '                if not _has_active_budget_spent(rd, task):',
-     '                if True:'),
+     '    if _has_active_budget_spent(rd, task):\n'
+     '        return',
+     '    if False:\n'
+     '        return'),
     ("RN-budget-spent-raise", SP,
      '            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",\n'
      '                              "usd", label, spent, budget)',
@@ -1787,8 +1955,8 @@ NEUTERS = [
     # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
     # so the breaker's page lands (RN-stuck-nonclean)
     ("RN-stuck-pause", RN,
-     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]',
-     '    stuck = []'),
+     '    stuck = not retrying and any(t["state"] in ("blocked", "reviewing") for t in tasks)',
+     '    stuck = False'),
     ("RN-stuck-nonclean", RN,
      '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
      '                                                 for t in tasks)):',
@@ -2166,6 +2334,18 @@ NEUTERS = [
     ('EN-device-host', 'bin/environment.py',
      '    if path in HOST_DEVICES:',
      '    if False:'),
+    ('EN-device-normal', EN,
+     '    if os.path.normpath(path) != path or "//" in path:',
+     '    if False:'),
+    ('EN-device-real', EN,
+     '    why = _device_name_refusal(path) or _device_name_refusal(real)',
+     '    why = _device_name_refusal(path)'),
+    ('EN-device-root', EN,
+     '    if path.startswith("/dev/") and not real.startswith("/dev/"):',
+     '    if False:'),
+    ('EN-device-recheck', EN,
+     '        why = device_refusal(d)\n        if why:',
+     '        why = None\n        if why:'),
     ('EN-device-kind', 'bin/environment.py',
      '    if not stat.S_ISCHR(st.st_mode):',
      '    if False:'),
@@ -2789,6 +2969,12 @@ NEUTERS = [
     ("PX-secret-shape", EP,
      '    if SECRET_SHAPE.search(head):',
      '    if False and SECRET_SHAPE.search(head):'),
+    ("PX-secret-bot-token", EP,
+     r'    rb"|\b\d{8,10}:[A-Za-z0-9_-]{35}"',
+     r'    rb""'),
+    ("PX-secret-jwt", EP,
+     r'    rb"|eyJ[A-Za-z0-9_-]{20,}\.eyJ)")',
+     r'    rb")")'),
 
     # --- derive (M3): a baseline found in the tree, its rows pinned to what they read,
     # and a pin that reports the known red without filing it ---
@@ -3715,6 +3901,22 @@ NEUTERS = [
      '    ".flake8", "mypy.ini", ".mypy.ini", "clippy.toml", ".clippy.toml",\n'
      '    ".cargo/config.toml", ".cargo/config", "**/tsconfig.json",',
      '    ".mypy.ini",', 'test/evidence-check.py'),
+    # Malformed manifests leave other runners intact. Pin preserves the CLI's exit codes.
+    ('DV-package-object', DV,
+     '        scripts = package.get("scripts") if isinstance(package, dict) else None',
+     '        scripts = (package or {}).get("scripts")'),
+    ('DV-cargo-target-list', DV,
+     '        if not isinstance(targets, list):',
+     '        if not targets:'),
+    ('DV-pin-arity', DV,
+     '    if len(argv) >= 4 and argv[1] == "pin":',
+     '    if len(argv) >= 3 and argv[1] == "pin":'),
+    ('DV-pin-finding', DV,
+     '        except contract_mod.Finding as e:',
+     '        except Finding as e:'),
+    ('DV-pin-void', DV,
+     '        except (Void, contract_mod.Void) as e:',
+     '        except Void as e:'),
     ('DV-lint-twin', DV,
      '        body = b"" if "twin" in contract_mod.twin_marks(row) else contract_mod.HOLLOW_LINE',
      '        body = b""', 'bin/derive.py --first-level'),
@@ -3963,10 +4165,10 @@ NEUTERS = [
      '        elif rc_m in (124, 125):',
      '        elif False:', 'test/evidence-check.py'),
     ('CT-mut-no-runner', CT,
-     '        elif rc_m in (126, 127) or rc_m < 0:',
+     '        elif _twin_unmeasured(rc_m):',
      '        elif False:', 'test/evidence-check.py'),
     ('CT-guard-keeps-clock', CT,
-     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
+     '            if not g_ok and not _twin_unmeasured(rc):',
      '            if not g_ok:', 'test/evidence-check.py'),
     ('CT-mut-budget-deadline', CT,
      '    return rung, max(1, min(MUTANT_CAP, MUTATION_WALL // mutant_deadline(row_timeout or TIMEOUT_DEFAULT, rung)))',
@@ -4595,6 +4797,21 @@ NEUTERS = [
      '        f"{\'; \'.join(ctl_mod.VERBS[v].usage() for v in ctl_mod.VERBS)}. "',
      '        "(no verbs). "'),
     # the turn is judged on what the door served (first level: the turn needs a real jail)
+    ("RN-report-optional", RN,
+     '        "Use operator ctl to act now. A report is optional after a successful "',
+     '        "Use operator ctl to act now. A report is required after a successful "'),
+    ("RN-report-stop", RN,
+     '    return [] if ctl_stop else actions[:8]',
+     '    return actions[:8]'),
+    ("CD-served", CD,
+     '        if entry.legacy and doc["ok"]:',
+     '        if entry.legacy:', CDF),
+    ("RN-report-echo", RN,
+     '        if served and ctl_mod.action_digest(act) in served:',
+     '        if False:', CDF),
+    ("CD-report-args", CD,
+     'json.dumps([verb, args], sort_keys=True)',
+     'json.dumps([verb], sort_keys=True)', CDF),
     ('CD-tally-read', RN,
      '        with open(os.path.join(adir, "ctld", "tally.json"), encoding="utf-8") as f:',
      '        with open(os.path.join(adir, "ctld", "no-tally.json"), encoding="utf-8") as f:',
@@ -4607,8 +4824,8 @@ NEUTERS = [
      '        if False:\n            rep = {"actions": []}',
      CDF),
     ('CD-tally-productive', RN,
-     '    productive = any(not r.startswith("REFUSED") for r in out) or ctl_ran',
-     '    productive = any(not r.startswith("REFUSED") for r in out)',
+     '    moved, productive = _ctl_progress(adir)',
+     '    moved, productive = _ctl_progress(adir)\n    productive = False',
      CDF),
     # the seat that holds the door: the role captured at build, held again where the jail is built
     ('CD-role-meta', SP,
@@ -4910,25 +5127,33 @@ NEUTERS = [
      'test/evidence-check.py'),
     # CT-mut-no-runner dropped 126, 127 and negative signal rc together; isolate each
     ('CT-mut-no-runner-127', CT,
-     '        elif rc_m in (126, 127) or rc_m < 0:',
-     '        elif rc_m in (126,) or rc_m < 0:',
+     '        elif _twin_unmeasured(rc_m):',
+     '        elif _twin_unmeasured(rc_m) and rc_m != 127:',
      'test/evidence-check.py'),
     ('CT-mut-no-runner-126', CT,
-     '        elif rc_m in (126, 127) or rc_m < 0:',
-     '        elif rc_m in (127,) or rc_m < 0:',
+     '        elif _twin_unmeasured(rc_m):',
+     '        elif _twin_unmeasured(rc_m) and rc_m != 126:',
      'test/evidence-check.py'),
     ('CT-mut-no-runner-sig', CT,
-     '        elif rc_m in (126, 127) or rc_m < 0:',
-     '        elif rc_m in (126, 127):',
+     '        elif _twin_unmeasured(rc_m):',
+     '        elif _twin_unmeasured(rc_m) and rc_m >= 0:',
+     'test/evidence-check.py'),
+    ('CT-mut-no-runner-oom', CT,
+     '        elif _twin_unmeasured(rc_m):',
+     '        elif _twin_unmeasured(rc_m) and rc_m < 128:',
      'test/evidence-check.py'),
     # CT-guard-keeps-clock dropped NOT_A_KILL and rc >= 0 together; isolate each
     ('CT-guard-keeps-clock-code', CT,
-     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
-     '            if not g_ok and rc >= 0:',
+     '            if not g_ok and not _twin_unmeasured(rc):',
+     '            if not g_ok and (not _twin_unmeasured(rc) or rc in NOT_A_KILL):',
      'test/evidence-check.py'),
     ('CT-guard-keeps-clock-sig', CT,
-     '            if not g_ok and rc not in NOT_A_KILL and rc >= 0:',
-     '            if not g_ok and rc not in NOT_A_KILL:',
+     '            if not g_ok and not _twin_unmeasured(rc):',
+     '            if not g_ok and (not _twin_unmeasured(rc) or rc < 0):',
+     'test/evidence-check.py'),
+    ('CT-guard-keeps-clock-oom', CT,
+     '            if not g_ok and not _twin_unmeasured(rc):',
+     '            if not g_ok and (not _twin_unmeasured(rc) or rc >= 128):',
      'test/evidence-check.py'),
     # CT-basefail-codes dropped 2 and 4 together; isolate each
     ('CT-basefail-codes-2', CT,
@@ -6224,6 +6449,14 @@ NEUTERS += [
      '    ceiling, why = concurrency_ceiling(team_doc)\n'
      '    if ceiling is None:\n'
      '        ceiling = 1', CDS),
+    ("CD-reassign-lock", CD,
+     '            return _apply_plan_rows_locked(rd, prog, verb, raw_rows)',
+     '            if verb == "reassign":\n'
+     '                fcntl.flock(lf, fcntl.LOCK_UN)\n'
+     '            return _apply_plan_rows_locked(rd, prog, verb, raw_rows)', CDS),
+    ("CD-reassign-current", CD,
+     '        raw_rows = _reassigned_rows(cur, cur_raw, seats, move["id"], move["seat"])',
+     '        raw_rows = _reassigned_rows(cur, signed_raw, seats, move["id"], move["seat"])', CDS),
     ("CD-reassign-pair", CD,
      '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
      '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))', CDS),
@@ -6392,9 +6625,9 @@ NEUTERS += [
      '    cur = states.get(task)\n'
      '    if False:', CDS),
     ("CD-hold-masks-verdict", RN,
-     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            v_earned = _verdict_escalation(rd, parent, tid, candidate)\n'
      '            if v_earned and held.get("over") != "red":',
-     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            v_earned = _verdict_escalation(rd, parent, tid, candidate)\n'
      '            if v_earned and False:', CDS),
     ("CD-hold-consume", RN,
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
@@ -6501,12 +6734,16 @@ NEUTERS += [
      '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
      '    if False:', CDS),
     ("CD-review-wait-dedup", RN,
-     '                open_wait = _open_escalation(rd, "needs_input",\n'
-     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                open_wait = _open_review_wait(rd, who, task)\n'
      '                if open_wait:',
-     '                open_wait = _open_escalation(rd, "needs_input",\n'
-     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                open_wait = _open_review_wait(rd, who, task)\n'
      '                if False:', CDS),
+    ("RN-review-wait-ladder", RN,
+     '    return (_open_escalation(rd, "review_wait", needle)',
+     '    return (None'),
+    ("RN-review-wait-task", RN,
+     '    needle = f"awaits {who}\'s review verdict on {task}\\n"',
+     '    needle = f"awaits {who}\'s review verdict on {task}"'),
 ]
 
 # R8 (P3-2): rebudget compares exactly and says what it does (M4 C1b).
@@ -6540,11 +6777,11 @@ NEUTERS += [
 # dispatches it; no reservation is claimed (M4 C1b).
 NEUTERS += [
     ("CD-spawn-answer", RN,
-     '    return (f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
-     '            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
-     '            "dispatches it)")',
-     '    return (f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
-     '            f"{len(open_now) + 1}/{ceiling} open)")', CDS),
+     '        f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
+     '        f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
+     '        "dispatches it)")',
+     '        f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
+     '        f"{len(open_now) + 1}/{ceiling} open)")', CDS),
 ]
 
 # R12 (P3-5): the reviewer's law is one function both callers use (M4 C1b).

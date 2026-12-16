@@ -453,8 +453,8 @@ def judge_mutants(floor, killed, total, survived, timeouts=0, sampled="", not_ru
     """(rc, note, facts). Below the floor is red, and the note names the floor, the
     share and the surviving mutants' ids; at or above it is green with the count
     filed. A mutant is killed by a test that fails on it, never by the clock: a run
-    that timed out (`timeouts`) or found no runner (`not_run`) kills nothing and is
-    no survivor either; it is reported, and it stays in the total."""
+    that timed out (`timeouts`), lacked a runner or ended by signal (`not_run`)
+    counts only towards the total."""
     facts = {"mutants": str(total), "killed": str(killed)}
     if timeouts:
         facts["timeouts"] = str(timeouts)
@@ -470,8 +470,8 @@ def judge_mutants(floor, killed, total, survived, timeouts=0, sampled="", not_ru
             f"{killed} of {total} mutants ({share:.2f})"
             + ("; survived: " + ", ".join(ids[:12]) + (f" (+{len(ids) - 12} more)" if len(ids) > 12 else "")
                if ids else "")
-            + (f"; {timeouts} timed out and {not_run} found no runner: the clock and a "
-               "missing runner kill nothing, and survive nothing" if (timeouts or not_run) else "")
+            + (f"; {timeouts} timed out and {not_run} lacked a runner or ended by signal"
+               if (timeouts or not_run) else "")
             + (f"; sampled {sampled.replace('of', ' of ')}, evenly spaced by position"
                if sampled else "") + "\n")
     return 1, note.encode("utf-8"), facts
@@ -543,7 +543,7 @@ def _mutation_floor(row, prog, repo, commit, arm, results, prog_key, base, keep,
             survived.append(m)
         elif rc_m in (124, 125):
             timeouts += 1          # the clock is no test: a timeout kills nothing
-        elif rc_m in (126, 127) or rc_m < 0:
+        elif _twin_unmeasured(rc_m):
             not_run += 1            # no runner, or a death by signal: nothing was tested
         else:
             killed += 1
@@ -730,6 +730,27 @@ def load(prog, hollow=None, run_dir=None):
     except OSError as e:
         raise Void(f"contract.toml can't be read: {e}")
     return _validate_loaded(prog, doc, hashlib.sha256(raw).hexdigest()[:16], hollow)
+
+
+def raw_rows(prog, run_dir=None):
+    """The rows as the plan (or contract.toml) holds them, by id, before load
+    validates them: load fills engine keys into each row (mutation_floor, a
+    derived row's pin_twin, a derived evidence class) that the door's plan.set
+    and task.add refuse, so what a manager is shown to copy is this. {} when the
+    file does not read; a row the engine derived is in no file and not here."""
+    try:
+        src = (verify_plan_chain(prog, run_dir)[2] if has_plan(run_dir)
+               else os.path.join(prog, "contract.toml"))
+        with open(src, "rb") as f:
+            doc = tomllib.loads(f.read().decode("utf-8"))
+    except (Finding, Void, OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    rows = doc.get("row") if isinstance(doc, dict) else None
+    return {r["id"]: r for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("id"), str)}
+
+
+ENGINE_ROW_KEYS = ("mutation_floor", "pin_twin", "evidence")   # load writes these; no door verb takes them
 
 
 def load_candidate(prog, toml_bytes):
@@ -2318,9 +2339,9 @@ def run_check(row, prog, repo, commit, arm, results, prog_key, record_log=True, 
             rc, kept = run_capped(argv, row["timeout"], OUT_CAP)
         if guard_key is not None:
             g_ok, g_why = _verify_pytest_receipt(rec_host, guard_key, row.get("min_tests", 1), pin_unskipped)
-            if not g_ok and rc not in NOT_A_KILL and rc >= 0:
-                # the guard's refusal is rc 1, but the clock's and the runner's own codes
-                # stay what they were: a timeout is no kill (the M3 review's N6)
+            if not g_ok and not _twin_unmeasured(rc):
+                # A missing receipt after a timeout or signal (including shell
+                # status 137) leaves the original unmeasured exit code intact.
                 rc = 1
                 kept = (kept + f"\n[pytest-guard] {g_why}\n".encode("utf-8"))[-OUT_CAP:]
         t_c = time.monotonic() - t_run   # the candidate's own run, before any twin (M3 review, F8)
@@ -2794,7 +2815,8 @@ def measured_receipt(rec, facts):
                            + (f" (sampled {facts['sampled'].replace('of', ' of ')})"
                               if facts.get("sampled") else "")
                            + (f"; {facts['timeouts']} timed out" if facts.get("timeouts") else "")
-                           + (f"; {facts['not_run']} found no runner" if facts.get("not_run") else ""))
+                           + (f"; {facts['not_run']} lacked a runner or ended by signal"
+                              if facts.get("not_run") else ""))
     elif facts.get("unmeasured") == "no-mutant":
         rec["mutation"] = "unmeasured: the generator makes no mutant of this source"
     elif facts.get("unmeasured") == "sample-too-small":

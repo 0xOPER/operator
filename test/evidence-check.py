@@ -1269,7 +1269,7 @@ def main():
     rc_f, note_f, facts_f = judge_mutants(0.5, 1, 4, surv, 1, "4of40")
     check(rc_f == 1 and b"mutation floor 0.5 not met" in note_f
           and b"killed 1 of 4 mutants (0.25)" in note_f and b"AM-calc-0001 (src/calc.py:2)" in note_f
-          and b"1 timed out and 0 found no runner" in note_f
+          and b"1 timed out and 0 lacked a runner or ended by signal" in note_f
           and b"sampled 4 of 40, evenly spaced by position" in note_f
           and facts_f == {"mutants": "4", "killed": "1", "timeouts": "1", "sampled": "4of40"}
           and judge_mutants(0.25, 1, 4, surv) == (0, b"", {"mutants": "4", "killed": "1"})
@@ -1320,11 +1320,12 @@ def main():
         rcD, _noteD, factsD = floor_of([125, 0, 1])
         rcE, _noteE, factsE = floor_of([126, 1, 1])
         rcF, _noteF, factsF = floor_of([-9, 1, 1])
+        rc_oom, note_oom, facts_oom = floor_of([137, 0, 1])
     finally:
         ct.changed_source, ct.mutants_of, ct.run_check = real_source8, real_mut6, real_check8
     check(rcA == 1 and factsA == {"mutants": "3", "killed": "1", "timeouts": "1"}
           and b"survived: AM-1 (src/a.py:1)" in noteA
-          and b"1 timed out and 0 found no runner: the clock and a missing runner kill nothing" in noteA,
+          and b"1 timed out and 0 lacked a runner or ended by signal" in noteA,
           f"N6a a timed-out mutant kills nothing and survives nothing: {factsA} {noteA!r}")
     check(rcB == 0 and factsB == {"mutants": "3", "killed": "2", "not_run": "1"}
           and rcC == 1 and factsC == {"mutants": "3", "killed": "2", "timeouts": "1"},
@@ -1335,6 +1336,9 @@ def main():
           f"N6a rc 126 is not_run, never a kill: {factsE}")
     check(rcF == 0 and factsF == {"mutants": "3", "killed": "2", "not_run": "1"},
           f"N6a negative signal rc is not_run, never a kill: {factsF}")
+    check(rc_oom == 1 and facts_oom == {"mutants": "3", "killed": "1", "not_run": "1"}
+          and b"1 lacked a runner or ended by signal" in note_oom,
+          f"N6a a shell-reported SIGKILL cannot satisfy the mutation floor: {facts_oom}")
     # N6c the wall: a mutant starts only with room to be stopped inside the wall, its deadline
     # cut to that room (a row timeout of 119 s on a 32 s rung: five mutants of 119 s, and the
     # fifth, launched at 476 s, gets the 118 s that fit); and the wall is read after the loop
@@ -1519,10 +1523,14 @@ def main():
         rcG = ct.run_check(rc_rows["by_id"]["sealed.pytest"], rc_prog, rc_repo, rc_sha, "rc", {}, "k")[0]
         ct.run_capped = lambda _argv, _timeout, _cap: (-9, b"")
         rcGs = ct.run_check(rc_rows["by_id"]["sealed.pytest"], rc_prog, rc_repo, rc_sha, "rc", {}, "k")[0]
+        ct.run_capped = lambda _argv, _timeout, _cap: (137, b"")
+        rc_goom = ct.run_check(rc_rows["by_id"]["sealed.pytest"], rc_prog, rc_repo, rc_sha,
+                               "rc", {}, "k", record_log=False, hollow=True)[0]
         ct.run_capped = rc_jail
         check(rcG == 124, f"N6a the guard does not overwrite the clock: a timed-out sealed pytest "
               f"row is rc 124, not 1: {rcG}")
         check(rcGs == -9, f"N6a the guard does not overwrite a signal kill: a negative rc stays -9, not 1: {rcGs}")
+        check(rc_goom == 137, f"N6a a sealed pytest twin killed without a receipt keeps rc 137: {rc_goom}")
         # N7 (the third review) a row with deps measures its step's own diff: in a chain
         # T0 -> C1 -> C2 the second step's floor is diffed from C1, the step's parent, as a
         # sealed row's is; a row without deps keeps the pin. Before: diffed from the pin

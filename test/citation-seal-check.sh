@@ -76,6 +76,36 @@ r5 = subprocess.run([sys.executable, "-I",
 assert r5.returncode == 1, \
     "an unfetched URL verified: " + r5.stdout + r5.stderr
 print("citation-unfetched: OK (an unfetched URL refuses)")
+# Adjacent quotations each name their own source. Only the second source
+# contains "other words", so checking every line against it gives both a
+# false rejection and a false acceptance.
+second = b"<html>other words after</html>"
+h2 = hashlib.sha256(second).hexdigest()[:16]
+open(os.path.join(src, h2 + ".body"), "wb").write(second)
+with open(os.path.join(src, "sources.manifest"), "a") as f:
+    f.write(f"{h2}\thttps://second.example.com/y\n")
+
+def cited(lines):
+    report = os.path.join(T, "report.md")
+    with open(report, "w") as f:
+        f.write(lines + "\n\n1. https://planted.example.com/x\n2. https://second.example.com/y\n")
+    return subprocess.run([sys.executable, "-I",
+                           os.path.join(os.environ["ROOT"], "profiles/templates/research/checks/citations.py"),
+                           report, src], capture_output=True, text=True)
+
+valid = cited("> planted\n> words [1]\n> other words [2]\n> after")
+assert valid.returncode == 0 and "4 quote line(s)" in valid.stdout, valid.stderr
+wrong = cited("> other words [1]\n> after [2]")
+assert wrong.returncode == 1 and "[1] quote not verbatim in https://planted.example.com/x" in wrong.stderr, \
+    wrong.stdout + wrong.stderr
+trailing = cited("> planted words [1]\n> other words [2]\n> planted")
+assert trailing.returncode == 1 and "[2] quote not verbatim" in trailing.stderr, trailing.stdout + trailing.stderr
+for empty in ("> [1]", "> [1]\n> other words [2]"):
+    r_empty = cited(empty)
+    assert r_empty.returncode == 1 and "empty quote" in r_empty.stderr, r_empty.stdout + r_empty.stderr
+multiple = cited("> planted words [1][2]")
+assert multiple.returncode == 1 and "multiple citation markers" in multiple.stderr, multiple.stdout + multiple.stderr
+print("citation-groups: OK (each quote matches its own source, empty and ambiguous quotes refuse)")
 PY
 # an unparseable quote line (trailing text the regex can't hold) reds
 T2=$(mktemp -d)

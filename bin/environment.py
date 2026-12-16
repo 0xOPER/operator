@@ -755,6 +755,14 @@ def _mount_unescape(text):
     return "".join(out)
 
 
+def _device_name_refusal(path):
+    if path == "/dev/net" or path.startswith("/dev/net/"):
+        return f"{path!r} is the network stack's own control node: a program gets its network from [reach], never from a device"
+    if path in HOST_DEVICES:
+        return f"{path!r} is the host itself, not a device for a program"
+    return None
+
+
 def device_refusal(path):
     """Why an environment may not bind this /dev path, or None when it may.
     The host's own memory, log and console and the network stack's control
@@ -762,10 +770,14 @@ def device_refusal(path):
     be a character device (a block device is the host's disk, a directory or a
     file under /dev is not a device). One that doesn't exist here is the run's
     Void, since it may exist on the host that runs the environment."""
-    if path == "/dev/net" or path.startswith("/dev/net/"):
-        return f"{path!r} is the network stack's own control node: a program gets its network from [reach], never from a device"
-    if path in HOST_DEVICES:
-        return f"{path!r} is the host itself, not a device for a program"
+    if os.path.normpath(path) != path or "//" in path:
+        return f"{path!r} must be a normalized device path"
+    real = os.path.realpath(path)
+    why = _device_name_refusal(path) or _device_name_refusal(real)
+    if why:
+        return why
+    if path.startswith("/dev/") and not real.startswith("/dev/"):
+        return f"{path!r} resolves outside /dev"
     try:
         st = os.stat(path)
     except OSError:
@@ -1146,7 +1158,12 @@ def run_env(prog, name, work, cmd, envs=(), mounts=(), cwd=None, timeout=None,
         if not os.path.exists(real):
             raise Refused(f"environment {name!r} mounts {host!r}, which doesn't exist on this host")
     for d in spec["devices"]:
-        if d != "gpu" and not os.path.exists(d):
+        if d == "gpu":
+            continue
+        why = device_refusal(d)
+        if why:
+            raise Refused(f"environment {name!r}: device {why}")
+        if not os.path.exists(d):
             raise Void(f"environment {name!r} names device {d}, which this host doesn't have; "
                        "run it on the host that does, or drop the device")
     if "gpu" in spec["devices"]:
@@ -2141,6 +2158,13 @@ def selftest():
         for dev in ("/dev/mem", "/dev/kmem", "/dev/kmsg", "/dev/console", "/dev/net", "/dev/net/tun"):
             validates("is the host itself" if not dev.startswith("/dev/net") else "network stack",
                       f"V15b {dev} is refused", charter_text(devices=f'["{dev}"]'))
+        for dev in ("/dev/./null", "/dev//null"):
+            validates("normalized device path", "V15b device names must be normalized",
+                      charter_text(devices=f'["{dev}"]'))
+        dev_alias = os.path.join(base, "dev-alias")
+        os.symlink("/dev/console", dev_alias)
+        check("host itself" in (device_refusal(dev_alias) or ""),
+              "V15b the device rule also checks the resolved name")
         validates("not a character device", "V15c a directory under /dev is refused",
                   charter_text(devices='["/dev/shm"]'))
         notdev = os.path.join(base, "not-a-device")
@@ -3151,6 +3175,20 @@ def selftest():
         sys.path.insert(0, os.path.join(ROOT, "bin", "lib"))
         from jail import nvidia_nodes  # noqa: E402
         swap(charter_text(devices='["gpu", "/dev/null"]'))
+        # The resolved name can change between loading a spec and launching it.
+        original_user_check, original_realpath = require_user, os.path.realpath
+
+        def _changed_after_load(spec):
+            original_user_check(spec)
+            os.path.realpath = lambda p, **kw: notdev if p == "/dev/null" else original_realpath(p, **kw)
+
+        globals()["require_user"] = _changed_after_load
+        try:
+            refused(lambda: run(["true"]), "resolves outside /dev",
+                    "D14 recheck the device at launch after the spec was read")
+        finally:
+            globals()["require_user"] = original_user_check
+            os.path.realpath = original_realpath
         if nvidia_nodes():
             (rc, out, meta, cid), d = recorded(["true"])
             check(d.get("gpus") == "all" and d.get("devices") == ["/dev/null:/dev/null"],

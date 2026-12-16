@@ -133,6 +133,13 @@ class BudgetSpent(Refused):
         self.spent, self.ceiling = spent, ceiling
 
 
+class Stopped(Refused):
+    """A reservation refused because the run's STOP sentinel stands: nothing is
+    dispatched under STOP, whichever road asks (a tick's ladder, its reviewer,
+    the manager's turn). Gemini's review of 2026-12-15: a stop that landed
+    mid-tick let the same tick dispatch the next ready task."""
+
+
 class AtCapacity(Refused):
     """A reservation refused because the concurrency ceiling is full: the stop
     table's AUTO class. The task stays ready and the next tick with a free slot
@@ -523,6 +530,8 @@ def _reserve_locked(prog, run_name, seat, task, aid=None, hint_cap=None):
     if s is None:
         raise Refused(f"seat {seat!r} isn't on the team")
     rd = run_dir_of(run_name)
+    if os.path.exists(os.path.join(rd, "STOP")):
+        raise Stopped(f"run {run_name} is stopped (its STOP sentinel stands): nothing is reserved")
     rows, path = read_ledger(rd)
     run_json = os.path.join(rd, "run.json")
     if os.path.isfile(run_json):
@@ -2791,6 +2800,10 @@ def cmd_adapter(attempt, timeout):
         full = (["prlimit", f"--fsize={FSIZE}", "--core=0"] +
                 bwrap_args(binds=binds, setenvs=setenvs, chdir="/w/repo", etc=False) +
                 prl_inner + list(argv))
+        # Preparing an adapter can outlast a stop sweep. A reserved turn
+        # has no live supervisor for that sweep to find.
+        if os.path.exists(os.path.join(os.path.dirname(parent_of(attempt)), "STOP")):
+            raise Stopped("the run stopped while the adapter was being prepared")
         state = supervise(full, timeout,
                           os.path.join(attempt, "transcript.out"),
                           os.path.join(attempt, "transcript.err"),
@@ -5228,6 +5241,15 @@ def selftest():
                                       for av in seen_argv for x in av),
                           f"S-net2 cmd_adapter builds a networkless jail when egress_plan "
                           f"returns None: rc=({rc_none},{rc_plain})")
+                    stop_file = os.path.join(os.path.dirname(parent_of(a_plain)), "STOP")
+                    open(stop_file, "w").close()
+                    try:
+                        cmd_adapter(a_plain, 30)
+                        check(False, "S-net2 a stopped adapter launched")
+                    except Stopped:
+                        check(len(seen_argv) == 2, "S-net2 STOP before launch keeps the adapter idle")
+                    finally:
+                        os.unlink(stop_file)
                 finally:
                     globals()["supervise"] = real_sup
                     if keep_brk is not None:
