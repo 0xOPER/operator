@@ -5786,13 +5786,14 @@ def selftest():
                   "H3b the settings allow the report channel and its mount")
             check({a for a in allow_cc if a.startswith("Edit(")} == {
                       "Edit(src/**)", "Edit(/w/repo/src/**)", "Edit(//w/repo/report-out.json)"}
-                  and "--permission-mode" not in argv_cc,
+                  and not m_cc.get("permission_mode") and "--permission-mode" not in argv_cc,
                   "H3c the worker may edit only its grants and the existing report file")
-            adapter_prepare(aw8, dict(m_cc, report_mount=""), BROKER)
-            with open(os.path.join(aw8, "compiled", "adapter-settings.json")) as f:
-                without_mount = json.load(f)["permissions"]["allow"]
-            check(not any("report-out.json" in a for a in without_mount),
-                  "H3c an absent report mount grants no file in the work tree")
+            for other in ("", "/w/repo/another.json"):
+                adapter_prepare(aw8, dict(m_cc, report_mount=other), BROKER)
+                with open(os.path.join(aw8, "compiled", "adapter-settings.json")) as f:
+                    other_rules = json.load(f)["permissions"]["allow"]
+                check(not any("report-out.json" in a for a in other_rules),
+                      f"H3c report-out.json has no grant under a different mount {other!r}")
             try:
                 with contextlib_redirect():
                     real_brief = compose_brief(aw8)
