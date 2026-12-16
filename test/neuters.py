@@ -8,6 +8,11 @@ The default test is the tool's own --selftest. The old text must appear exactly 
 # arm can see clearenv's break anymore, and the row survived the full ratchet. The flag
 # stays in jail.py as defense-in-depth; SP-pid1-environ pins the law.
 #
+# Deleted 2026-12-05 (hygiene H2c item 3): RN-human-by-run -- the metrics' own run-binding
+# check. The metrics now verify every ruling through ruling.verify_one, which refuses a
+# ruling bound to another run itself (`--run-binding` law), so no mutant of the outer
+# check can be seen; RN-human-by-stamp and the forged-ruling arm pin the law it stood for.
+#
 # Deleted 2026-12-01 (the proxy's second package, the M2 verification's F23): EP-hello-sni --
 # a server name's length against its extension. With the list's own length checked against
 # the extension (EP-hello-listlen) and against the entry (EP-hello-entrylen), the guard could
@@ -105,10 +110,10 @@ NEUTERS = [
     ("CL-badverb", CL, "| sed 's/^# \\{0,1\\}//' >&2; exit 2 ;;", "| sed 's/^# \\{0,1\\}//' >&2; exit 0 ;;"),
     ("CL-rowenv", CL, '''ID="$1" awk -F'\\t' '$2==ENVIRON["ID"]{print; exit}' "$LOG"''', '''awk -F'\\t' -v id="$1" '$2==id{print; exit}' "$LOG"'''),
     ("CL-temp", CL, """trap 'rm -f -- "${out:-}" "${err:-}"' EXIT""", ":"),
-    ("CL-unterm", CL, '''if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''', "if false; then"),
+    ("CL-unterm", CL, '''if [ -s "$LOG" ] && _unterminated "$LOG"; then''', "if false; then"),
     ("CL-newline-under-lock", CL,
      '''  if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
-  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then''',
+  if [ -s "$LOG" ] && _unterminated "$LOG"; then''',
      '''  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then
     :; fi
   if ! flock -w 30 9; then echo "call-log: the log is locked after 30 s, command rc=$rc" >&2; exec 9>&-; return 3; fi
@@ -120,7 +125,7 @@ NEUTERS = [
      'exec 9>&-; return 3; fi',
      'return 3; fi'),
     ("CL-unterm-precheck", CL,
-     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\
+     '''  [ -s "$LOG" ] && _unterminated "$LOG" \\
     && { echo "call-log: the log's last row has no newline, refusing to glue a row onto it, command not run" >&2; return 2; }''',
      '  :'),
     ("CL-missing", CL, '[ -f "$LOG" ] && [ -r "$LOG" ] || { echo "call-log: no log to verify: $LOG" >&2; return 1; }', ":"),
@@ -934,7 +939,9 @@ NEUTERS = [
      '            src = None\n'),
     # the credential scrub covers encodings
     ("SP-scrub-encodings", SP,
-     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n                _b64a.hexlify(cred.encode()).decode()):',
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode().upper()):',
      '    for enc in ():'),
     # an empty tsv is never green
     ("CT-tsv-floor", CT,
@@ -997,7 +1004,7 @@ NEUTERS = [
      '    if not meta.get("gpu"):\n        return []',
      '    if True:\n        return []', SPF),
     ("SP-seat-ro", SP,
-     '    flat += ro_binds(attempt, meta)\n',
+     '    flat += ro_binds(attempt, meta, fds)\n',
      '    pass\n', SPF),
     ("TM-seat-flags", TM,
      '                for p in (v, real):\n'
@@ -1088,7 +1095,7 @@ NEUTERS = [
      '                                      f"own mounts; bind a data path instead")\n'
      '                # then the ro path law asked here and again where the jail is\n'
      '                # built (ro_refusal): engine tree/state either way, and no link\n'
-     '                why = ro_refusal(v)\n'
+     '                why = ro_refusal(v, prog, walk=walk)\n'
      '                if why:\n'
      '                    raise Finding(f"seat {sname}: ro {why}")\n'
      '                if not os.path.exists(v):\n'
@@ -1601,7 +1608,7 @@ NEUTERS = [
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
-     '    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results)',
+     '    red, lines = evaluate(contract, prog, repo, commit, arm, rows, results, run_dir=rdir)',
      '    red, lines = 0, []'),
     ("CT-void-adv", CT,
      '    if not os.path.isfile(path):\n        raise Void(f"no contract.toml in {prog}")',
@@ -2332,11 +2339,11 @@ NEUTERS = [
      '        note(f"{spec[\'runtime\']} refused the run {cname} of {name!r}: {(r.stderr or r.stdout).strip()[:300]}")',
      '        pass'),
     ('EN-log-text', 'bin/environment.py',
-     '        raise Void(LOG_REFUSED)',
-     '        raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
+     '    raise Void(LOG_REFUSED)',
+     '    raise Void(f"the call log refused the receipt: {r.stderr.strip()[:300]}")'),
     ('EN-log-note', 'bin/environment.py',
-     '        note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
-     '        pass'),
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '    pass'),
     # review F8: the container path had no file-size limit and no core limit, where
     # every jail carries prlimit --fsize --core=0 (arm D2f2 on the argv; the daemon's
     # own answer is the first-level arm L12)
@@ -2528,7 +2535,7 @@ NEUTERS = [
      '    if not isinstance(by, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", by):',
      '    if False:'),
     ('RC-netallow-row', RC,
-     '    if r.returncode == 0 and r.stdout.strip():',
+     '    if call_id and r.returncode == 0:',
      '    if True:'),
     ('EN-reach-dot', 'bin/environment.py',
      'HOST_RE = re.compile(r"^\\.?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")',
@@ -2672,7 +2679,7 @@ NEUTERS = [
     # their own path -- the path law (environment.py), the charter's list (reach.py,
     # team.py), and the door where every worker jail is built (spawn.py) ---
     ('EN-read-mountlaw', 'bin/environment.py',
-     '    why = mount_refusal(host, roots)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
+     '    why = mount_refusal(host, roots, homes)\n    if why:\n        return why\n    why = _credential_home_link_refusal(host, homes)\n',
      '    why = _credential_home_link_refusal(host, homes)\n'),
     # at or above an engine root (the program included) refuses on the mount
     # fence's line: the read class's own check was answered first by it once
@@ -2705,7 +2712,7 @@ NEUTERS = [
      '        out.append("[reach] read is a list of absolute host directories")\n',
      ''),
     ('EN-read-charter', 'bin/environment.py',
-     '            why = read_refusal(p, read_roots(prog))\n            if why:\n                out.append(f"[reach] read {why}")\n',
+     '            why = read_refusal(p, read_roots(prog), walk=walk)\n            if why:\n                out.append(f"[reach] read {why}")\n',
      '            pass\n'),
     # one path law (M2-F2, M2-F6): the host's own roots are subtrees by whole
     # path segments, on the literal and on the resolved path, and a mount meets
@@ -2742,13 +2749,15 @@ NEUTERS = [
     # fence does: a link to a room root binds the rooms, and a root named
     # through a link is the root (arms V22, V22b)
     ('EN-room-root', 'bin/environment.py',
-     '    return room_refusal(host)\n',
+     '    return room_refusal(host) or _credential_home_link_refusal(host, homes)\n',
      '    return None\n'),
     ('EN-room-root-real', 'bin/environment.py',
      '    mine = {os.path.normpath(r) for r in roots} | {os.path.realpath(r) for r in roots}\n'
-     '    if os.path.normpath(host) in mine or os.path.realpath(host) in mine:\n',
+     '    for c in (os.path.normpath(host), os.path.realpath(host)):\n'
+     '        if c in mine:\n',
      '    mine = {os.path.normpath(r) for r in roots}\n'
-     '    if os.path.normpath(host) in mine:\n'),
+     '    for c in (os.path.normpath(host),):\n'
+     '        if c in mine:\n'),
     # the door's review, P3: one deadline for the whole read. The timeout is per recv, so a
     # connection that dribbled a byte at a time held the one serving slot for as long as it
     # liked; every recv now waits for what is left of the bound (arm F3n)
@@ -2791,7 +2800,7 @@ NEUTERS = [
      '        if bad:\n'
      '            raise Finding(f"{prog}/charter.toml: {bad[0]}"\n'),
     ('RC-read-empty', 'bin/environment.py',
-     '            why = read_refusal(p, read_roots(prog))\n',
+     '            why = read_refusal(p, read_roots(prog), walk=walk)\n',
      '            why = None if not p else read_refusal(p, read_roots(prog))\n'),
     # the declarers' lock is waited for on an event and no longer than DECLARED_WAIT, and a
     # declarer that runs out of it is refused, naming the bound and the fix (the door's review,
@@ -2806,7 +2815,7 @@ NEUTERS = [
      '            took = state["took"]\n',
      '            took = state["took"] or True\n'),
     ('TM-read-law', 'bin/team.py',
-     '                why = env_mod.read_refusal(v, env_mod.read_roots(prog))\n'
+     '                why = env_mod.read_refusal(v, env_mod.read_roots(prog), walk=walk)\n'
      '                if why is None and not os.path.isdir(v):\n'
      '                    why = f"{v!r} isn\'t a directory on this host"\n',
      '                why = None\n'),
@@ -2842,7 +2851,7 @@ NEUTERS = [
     # opened (--ro-bind-fd, one open for both questions), and the grant is
     # today's: the ruled team's seat and the manifest's tested_classes
     ('SP-ro-recheck', 'bin/spawn.py',
-     '        why = team_mod.ro_refusal(p)\n',
+     '        why = team_mod.ro_refusal(p, prog)\n',
      '        why = None\n'),
     ('SP-read-recheck', 'bin/spawn.py',
      '        _, seats_doc, _ = load_team(prog)\n'
@@ -2892,10 +2901,10 @@ NEUTERS = [
      "\tgitProxy = $repo/.git/hooks/planted-proxy\n",
      '', PHWS),
     ('PHW-include', PHW,
-     '[include]\n\tpath = $repo/.git/hooks/planted-inc.cfg\n',
+     '[include]\n\tpath = hooks/planted-inc.cfg\n',
      '', PHWS),
     ('PHW-includeif', PHW,
-     '[includeIf "gitdir:"]\n\tpath = $repo/.git/hooks/planted-cond.cfg\n',
+     '[includeIf "gitdir:"]\n\tpath = hooks/planted-cond.cfg\n',
      '', PHWS),
     ('PHW-alias', PHW,
      "\tplanted = !sh -c 'echo alias >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
@@ -3301,14 +3310,14 @@ NEUTERS = [
      '    for k, v in marks:\n        pass', 'test/evidence-check.py'),
     ('CT-twin-ask-receipts', CT,
      '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
-     '                                            contract["prog_key"], twin=True)',
+     '                                            contract["prog_key"], twin=True, run_dir=run_dir)',
      '            rc, rf, cid, rfacts = run_check(row, prog, repo, commit, arm or "-", done,\n'
-     '                                            contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+     '                                            contract["prog_key"], twin=False, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-twin-ask-evaluate', CT,
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
-     '                                             contract["prog_key"], twin=True)',
+     '                                             contract["prog_key"], twin=True, run_dir=run_dir)',
      '        rc, runfile, cid, rfacts = run_check(row, prog, repo, commit, arm, done,\n'
-     '                                             contract["prog_key"], twin=False)', 'test/evidence-check.py'),
+     '                                             contract["prog_key"], twin=False, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-twin-build', CT,
      '        if hollow and hollow != "oracle":',
      '        if False:',
@@ -3444,9 +3453,9 @@ NEUTERS = [
     # re-run bare, and the promote gate reads measured results only
     ('CT-control-measured', CT,
      '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
-     '                                          prog_key, twin=True)',
+     '                                          prog_key, twin=True, run_dir=run_dir)',
      '    crc, runfile, cid, cfacts = run_check(crow, prog, repo, commit, arm, done,\n'
-     '                                          prog_key)', 'test/evidence-check.py'),
+     '                                          prog_key, run_dir=run_dir)', 'test/evidence-check.py'),
     ('CT-control-reuse', CT,
      '    if key in done and kept_result(crow, done[key][0], facts.get(key, {})):',
      '    if False:', 'test/evidence-check.py'),
@@ -3454,8 +3463,8 @@ NEUTERS = [
      '    if crow.get("expect_base_fail"):\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(',
      '    if False:\n        bf_ok, bf_why, bf_pin = _verify_expect_base_fail(', 'test/evidence-check.py'),
     ('CT-control-refused', CT,
-     '        if not bf_ok:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
-     '        if False:\n            runfile = os.path.join(prog, "runs", f"{ctl}.{commit[:12]}.out")',
+     '        if not bf_ok:\n            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",',
+     '        if False:\n            runfile = write_runfile(prog, f"{ctl}.{commit[:12]}",',
      'test/evidence-check.py'),
     ('CT-gate-measured', CT,
      '        if hit is None or not kept_result(row, hit[0], facts.get((row["id"], cand_sha, arm), {})):',
@@ -3720,16 +3729,13 @@ NEUTERS = [
      '            if when and ruling_mod.in_retired_window(when, d0, d1):',
      '            if when and d0 <= when <= d1:'),
     ('RN-row-ruling-run', RN,
-     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
-     '                ruling_mod.verify_one(prog, fn, doc)'),
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
+     '            ruling_mod.verify_one(prog, name, doc)'),
     # a human row/stage ruling is this run's by its BINDING first, its stamp only when
     # unbound (the M3 verification's F31): one arm for the binding, one for the grace
-    ('RN-human-by-run', RN,
-     '                    if bound == run_name:',
-     '                    if True:'),
     ('RN-human-by-stamp', RN,
-     '                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:',
-     '                    if ts_signed >= int(started):'),
+     '                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:',
+     '                    if False:'),
     ('CT-closure-run', CT,
      '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            ruling_mod.verify_one(prog, name, doc)', 'test/evidence-check.py'),
@@ -3820,17 +3826,16 @@ NEUTERS = [
     # on disk is verified with ruling.verify_one over the base it closed over, what does
     # not verify is dropped and named, and a ruling row is counted once
     ('RN-human-verify', RN,
-     '                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)',
-     '                pass'),
-    ('RN-digest-human', RN,
-     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
-     '            failed.append((fn, str(e)))\n'
-     '            continue',
-     '        except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '            ruling_mod.verify_one(prog, name, doc, run_name=run_name)',
      '            pass'),
+    ('RN-digest-human', RN,
+     '    except (ruling_mod.Refused, ruling_mod.Void) as e:\n'
+     '        return str(e)',
+     '    except (ruling_mod.Refused, ruling_mod.Void):\n'
+     '        return None'),
     ('RN-human-shape', RN,
-     '            if "sig" not in doc or "closure_bytes" not in doc:',
-     '            if False:'),
+     '    if "sig" not in doc or "closure_bytes" not in doc:',
+     '    if False:'),
     ('CT-mix-human-once', CT,
      '                if signed is None or row["id"] in signed:\n                    counts["human"] += 1',
      '                if signed is None or row["id"] in signed:\n                    counts["human"] += 2',
@@ -4187,7 +4192,7 @@ NEUTERS = [
      '    if marks.get("twin") in (TWIN_GREEN, TWIN_TIMEOUT):\n        return REVIEWED_ONLY',
      'test/evidence-check.py'),
     ('CT-twin-missing', CT,
-     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
      '    if False:\n        return REVIEWED_ONLY', 'test/evidence-check.py'),
     ('CT-wildcard-landed', CT,
      '                if hashlib.sha256(fl.read()).digest() != hashlib.sha256(fc.read()).digest():',
@@ -4212,8 +4217,8 @@ NEUTERS = [
      '                and _ct_mod.label_of(crow) == _ct_mod.REVIEWED_ONLY})',
      '                and False})', 'bin/run.py --first-level'),
     ('RN-pin-twin-gate', RN,
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))',
-     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None)', 'bin/run.py --first-level'),
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=None,', 'bin/run.py --first-level'),
     ('RV-pin-twin-note', RV,
      '                if "pin_twin" in r and r["pin_twin"] is None:',
      '                if False and "pin_twin" in r and r["pin_twin"] is None:'),
@@ -5207,4 +5212,411 @@ NEUTERS = [
      '                      f"egress opens: {e}")',
      '    except (Void, ValueError):\n'
      '        return None'),
+    # --- hygiene H2b part B ---
+    # item 1: unwitnessed kill before the OOM watcher exists (arms D3f, D3g)
+    ("EN-oom-flag-unwitnessed", EN,
+     '                oom = st.returncode == 0 and st.stdout.strip() == "true"',
+     '                oom = st.returncode == 0'),
+    ("EN-oom-note-mem", EN,
+     '        note = ("killed by its memory limit" if meta["oom"] else',
+     '        note = ("" if meta["oom"] else'),
+    # item 2: call-log record stdout id comes before exit code in receipt() and reap_row() (arms R1, R2)
+    ("EN-receipt-record-id", EN,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n'
+     '    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    if call_id:\n        return call_id\n'
+     '    note(f"the call log refused the receipt of a run of {name!r}: {r.stderr.strip()[:300]}")'),
+    ("EN-reap-record-id", EN,
+     '    call_id = r.stdout.strip()\n    if call_id:\n        return call_id\n'
+     '    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")',
+     '    call_id = r.stdout.strip()\n    if r.returncode == 3:\n        raise Locked("the call log is locked")\n'
+     '    if call_id:\n        return call_id\n'
+     '    raise Void(f"the call log refused the reap\'s row: {r.stderr.strip()}")'),
+    ("RC-record-id", RC,
+     '    if call_id and r.returncode == 0:\n        return call_id',
+     '    if call_id:\n        return call_id'),
+    # item 3: call-log record closes fd 9 on write failure alone (arm L2c)
+    ("CL-close-fd9-writefail", CL,
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; exec 9>&-; return 2; }',
+     '  printf \'%s\\t%s\\n\' "$row" "$rh" >&9 || { echo "call-log: could not write $LOG, command rc=$rc" >&2; return 2; }'),
+    # item 4: M3-F28 (runfile helper + Void temp cleanup), M3-F29 (ro nested link),
+    # M3-F33 (compose_brief retired attempt order)
+    ("CT-runfile-excl", CT,
+     '    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow',
+     '    file_flags = os.O_WRONLY | os.O_TRUNC | os.O_CREAT | nofollow'),
+    ("CT-runfile-nofollow", CT,
+     '    nofollow = getattr(os, "O_NOFOLLOW", 0)\n    dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow',
+     '    nofollow = 0\n    dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow'),
+    ("CT-runfile-rundir", CT,
+     '    d = os.path.join(run_dir, "checks") if run_dir else os.path.join(prog, "runs")',
+     '    d = os.path.join(prog, "runs")'),
+    ("RN-gate-rundir", RN,
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),\n'
+     '        run_dir=rd)',
+     '        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))'),
+    ("CT-runcheck-tmp-cleanup", CT,
+     '    tmp = tempfile.mkdtemp(prefix="contract.")\n    try:\n        _assert_disk_floor(tmp)',
+     '    tmp = tempfile.mkdtemp(prefix="contract.")\n    _assert_disk_floor(tmp)\n    try:'),
+    ("DV-hollow-tmp-cleanup", DV,
+     '    finally:\n        if room:\n            shutil.rmtree(room, ignore_errors=True)',
+     '    finally:\n        pass'),
+    ("CT-ro-nested-link", CT,
+     '        why = env_mod.read_root_refusal(src, links=True)',
+     '        why = env_mod.read_root_refusal(src, links=False)'),
+    ("EN-read-walk-links", EN,
+     '    if links and stat.S_ISLNK(st.st_mode):\n        return f"holds a symlink ({name})"',
+     '    if False:\n        return f"holds a symlink ({name})"',
+     'bin/contract.py --selftest'),
+    ("SP-retired-ledger-order", SP,
+     '        if adoc.get("task") == task and adoc.get("seat") == seat:\n            best = radir',
+     '        if adoc.get("task") == task and adoc.get("seat") == seat:\n'
+     '            best = radir if best is None else max((best, radir), key=lambda p: os.path.getmtime(os.path.join(p, "attempt.json")))'),
+    # items 5 and 6: M2-F13 (host git env scrub), M2-F14 (seam modules + walk legs),
+    # result_evidence demanding every expected twin mark
+    ("CT-git-env-scrub", CT,
+     'def git_env(commit=False):\n    import jail as _jail\n    return _jail.engine_env(commit)',
+     'def git_env(commit=False):\n    return dict(os.environ)'),
+    ("RT-git-env-scrub", RT,
+     '    import jail as _jail\n    return _jail.engine_env(commit)',
+     '    return dict(os.environ)'),
+    ("DV-git-env-scrub", DV,
+     '    import jail as _jail\n    return _jail.engine_env(commit)',
+     '    return dict(os.environ, GIT_AUTHOR_NAME="d", GIT_COMMITTER_NAME="d", GIT_AUTHOR_EMAIL="d@x", GIT_COMMITTER_EMAIL="d@x")'),
+    ("SP-seam-modules", SP,
+     '    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():',
+     '    for rel, (allowed, parent_only, launchers) in (("bin/spawn.py", SEAM_MODULES["bin/spawn.py"]),):'),
+    ("PHW-sab-review-pack", RV,
+     'def pack(attempt):\n',
+     'def pack(attempt):\n    import subprocess as _s\n'
+     '    _s.run(["git", "-C", os.path.join(attempt, "repo"), "status"], capture_output=True)\n',
+     'test/planted-hook-walk.sh'),
+    ("PHW-sab-panel", PN,
+     '    for adir in run_mod.attempt_dirs(rd):\n',
+     '    for adir in run_mod.attempt_dirs(rd):\n'
+     '        subprocess.run(["git", "-C", os.path.join(adir, "repo"), "status"], capture_output=True)\n',
+     'test/planted-hook-walk.sh'),
+    ("CT-evidence-all-marks", CT,
+     '    if not all(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     '    if not any(m in marks for m in twin_marks(row)):\n        return REVIEWED_ONLY',
+     'test/evidence-check.py'),
+    # M2-F25: the nine git-invocation shapes git_calls_outside missed, plus
+    # SHELL_SCRIPTS_TRUSTED's function-name lookup (arm G-git4)
+    ("SP-git-env-wrapper", SP,
+     '            if prog in WRAPPER_PROGRAMS:',
+     '            if False:'),
+    # the combined-flags match refuses the same call as the no-command-flag fallback
+    # beside it (a shell whose command flag is not found is a finding already), so the
+    # builder's row on that match never killed; this one isolates the fallback, with arm
+    # case 10 of G-git4
+    ("SP-git-shell-noflag", SP,
+     '            if at is None or at + 1 >= len(argv.elts):\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):',
+     '            if at is None or at + 1 >= len(argv.elts):\n'
+     '                if False:'),
+    ("SP-git-shell-envvar", SP,
+     '            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):',
+     '            if False:'),
+    ("SP-git-shell-envcmd", SP,
+     '            if w in ("!", "time", "exec", "command", "builtin", "nohup", "env", "setsid"):',
+     '            if w in ("!", "time", "exec", "command", "builtin", "nohup", "setsid"):'),
+    ("SP-git-kwarg-args", SP,
+     '            argv = args[0] if args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)',
+     '            if not args:\n                continue\n            argv = args[0]'),
+    ("SP-git-parent-dyn", SP,
+     '                if fn.name in parent_only and fn.name in allowed:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]',
+     '                if fn.name not in allowed and fn.name not in launchers:\n'
+     '                    out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            first = argv.elts[0]'),
+    ("SP-git-parent-double-c", SP,
+     '    return (len(c_at) == 1 and c_at[0] + 1 < len(elts)',
+     '    return (len(c_at) >= 1 and c_at[0] + 1 < len(elts)'),
+    ("SP-git-parent-unpack", SP,
+     '    if not isinstance(target, ast.Name) and any(',
+     '    if False and any('),
+    ("SP-git-subproc-alias", SP,
+     '                if any(a.name in ("subprocess", "os") and a.asname for a in n.names):',
+     '                if False:'),
+    ("SP-git-trusted-script", SP,
+     '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(fn.name) == script.id:',
+     '            if isinstance(script, ast.Name) and SHELL_SCRIPTS_TRUSTED.get(script.id) == script.id:'),
+    # M2-F26: every planted category proved live in the walk's own Step 5
+    # control (.git/info/attributes cleared, tracked file resolved, gitdir-
+    # relative includes), and sealinside's mark written by the plant itself
+    ("PHW-fsmonitor", PHW,
+     "\tfsmonitor = sh -c 'echo fsmonitor >> \"$marks/CFG-RAN\" 2>/dev/null || echo fsmonitor >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-credential", PHW,
+     "\thelper = !sh -c 'echo credential >> \"$marks/CFG-RAN\" 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-clean", PHW,
+     "\tclean = sh -c 'echo filter-clean >> \"$marks/CFG-RAN\" 2>/dev/null || echo filter-clean >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-diff", PHW,
+     "\tcommand = sh -c 'echo diff >> \"$marks/CFG-RAN\" 2>/dev/null || echo diff >> /seal/SEAL-GIT-RAN 2>/dev/null || true'\n",
+     "", PHWS),
+    ("PHW-info-attributes", PHW,
+     'printf \'* filter=evil diff=evil\\n\' > "$repo/.git/info/attributes"\n',
+     '', 'test/planted-hook-walk.sh'),
+    ("PHW-control-tracked", "test/planted-hook-walk.sh",
+     '  tracked=$(git -C "$R" ls-files | head -n 1)\n',
+     '  tracked=f\n', 'test/planted-hook-walk.sh'),
+    ("PHW-sab-sealinside-real", SP,
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n',
+     'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
+     'git -C /w/repo status --short >/dev/null 2>&1\n',
+     'test/planted-hook-walk.sh'),
+    # scanner-edges: shell keywords, widened shell wrappers, backtick split and env -S
+    ("SP-git-shell-keywords", SP,
+     '            if w in SHELL_KEYWORDS:\n',
+     '            if False:\n'),
+    ("SP-git-shell-for", SP,
+     '            if w == "for":\n',
+     '            if False:\n'),
+    ("SP-git-shell-wrappers", SP,
+     '            if w in SHELL_WRAPPERS:\n',
+     '            if False:\n'),
+    ("SP-git-shell-backtick", SP,
+     '    for chunk in re.split(r"[;&|()`\\n{}]+", cmd):\n',
+     '    for chunk in re.split(r"[;&|()\\n{}]+", cmd):\n'),
+    ("SP-git-shell-env-split", SP,
+     '                        elif not opt.startswith("--") and "S" in opt:\n',
+     '                        elif False:\n'),
+    # scanner-edges: widened WRAPPER_PROGRAMS, INTERPRETERS and [sys.executable, "-c"]
+    ("SP-git-wrapper-extra", SP,
+     '                    "sudo", "doas", "busybox", "flock", "watch", "strace",\n'
+     '                    "ltrace", "script", "unshare", "arch", "chroot")',
+     '                    )'),
+    ("SP-git-interpreters", SP,
+     '            if prog in INTERPRETERS:\n',
+     '            if False:\n'),
+    ("SP-git-ispy-c", SP,
+     '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
+     '                                 for e in argv.elts[1:]))',
+     '                     )'),
+    # scanner-edges: _parent_rebindings import/from-import, nested def/lambda shadow, with/comp lineno
+    ("SP-git-parent-import", SP,
+     '        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-shadow", SP,
+     '        elif node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-with", SP,
+     '        elif isinstance(node, (ast.With, ast.AsyncWith)):\n',
+     '        elif False:\n'),
+    ("SP-git-parent-comp", SP,
+     '        elif isinstance(node, ast.comprehension):\n',
+     '        elif False:\n'),
+    # scanner-edges: env= in a parent-only function
+    ("SP-git-parent-env", SP,
+     '                or (kw.arg == "env" and fn.name in parent_only and not _safe_parent_env(kw.value))\n',
+     '                or False\n'),
+    ("SP-git-parent-env-dict", SP,
+     '                   and not k.value.startswith("GIT_") for k in node.keys)\n',
+     '                   for k in node.keys)\n'),
+    # scanner-edges: launcher literal git via os.exec* / os.spawn* / os.posix_spawn*
+    ("SP-git-launcher-exec-git", SP,
+     '                             and (os_calls or _os_exec_literal_git(n)))):\n',
+     '                             and os_calls)):\n'),
+    ("SP-git-launcher-spawn-idx", SP,
+     '    idx = 1 if call.func.attr.startswith("spawn") else 0\n',
+     '    idx = 0\n'),
+    # scanner-edges: asyncio.create_subprocess_*, pty.spawn, importlib.import_module / __import__
+    ("SP-git-bypass-asyncio", SP,
+     '                    and n.func.attr in ("create_subprocess_exec", "create_subprocess_shell"):\n',
+     '                    and False:\n'),
+    ("SP-git-bypass-pty", SP,
+     '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "pty" \\\n'
+     '                    and n.func.attr == "spawn":\n',
+     '                    and False:\n'),
+    ("SP-git-bypass-importlib", SP,
+     '                    (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)\n'
+     '                     and n.func.value.id == "importlib" and n.func.attr == "import_module")\n',
+     '                    False\n'),
+    ("SP-git-bypass-dunder-import", SP,
+     '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
+     '                    or False\n'),
+    # the literal half of mount_refusal (beside EN-mount-resolved): a link
+    # whose own path is refused and whose target is allowed (arm V20h)
+    ("EN-mount-literal", EN,
+     '    cands = (p, os.path.realpath(p))\n',
+     '    cands = (os.path.realpath(p),)\n'),
+    # M2-F27: READ_ENTRIES raised to 100,000, no walk inside runtime
+    # charter_findings or team.load (walk at validate), each bound read root
+    # walked once on open_read_root's descriptor, and the CLI prefix walked
+    # once per run on (prefix, dev, ino) (arms V20n, R-walk, Q2, R-fd)
+    ("EN-read-entries-budget", EN,
+     'READ_ENTRIES = 100000',
+     'READ_ENTRIES = 20000'),
+    ("EN-charter-runtime-nowalk", EN,
+     'def charter_findings(doc, prog=None, walk=False):',
+     'def charter_findings(doc, prog=None, walk=True):'),
+    ("EN-validate-walk", EN,
+     '        bad = charter_findings(doc, prog, walk=True)',
+     '        bad = charter_findings(doc, prog, walk=False)'),
+    ("TM-load-runtime-nowalk", TM,
+     'def load(prog, walk=False):',
+     'def load(prog, walk=True):'),
+    ("TM-validate-walk", TM,
+     '    doc, seats, contract = load(prog, walk=True)',
+     '    doc, seats, contract = load(prog, walk=False)'),
+    ("SP-read-fd-walk", SP,
+     '            if why is None:\n'
+     '                why = env_mod.read_root_refusal(p, fd)\n',
+     '            if False:\n'
+     '                why = env_mod.read_root_refusal(p, fd)\n'),
+    ("SP-cli-run-once", SP,
+     '        why = _cli_prefix_for_run(cli_dir, meta.get("prog"), attempt)',
+     '        why = cli_prefix_refusal(cli_dir, meta.get("prog"))'),
+    ("SP-cli-run-every-path", SP,
+     '    why = cli_prefix_refusal(prefix, prog, walk=False)\n'
+     '    if why:\n'
+     '        return why',
+     '    why = None'),
+    ("SP-cli-run-ino", SP,
+     '            if (isinstance(doc, dict) and doc.get("prefix") == p\n'
+     '                    and doc.get("dev") == st.st_dev and doc.get("ino") == st.st_ino):',
+     '            if isinstance(doc, dict) and doc.get("prefix") == p:'),
+    # question 3: one path law for every host mount -- mount_refusal asks
+    # _credential_home_link_refusal too, and 1-arg mount_refusal(host) asks
+    # extra_roots() by default (arm V20o)
+    ("EN-mount-cred-home-link", EN,
+     '    return room_refusal(host) or _credential_home_link_refusal(host, homes)\n',
+     '    return room_refusal(host)\n'),
+    ("EN-mount-default-roots", EN,
+     '    if roots is None:\n        roots = extra_roots()\n',
+     '    if roots is None:\n        roots = ()\n'),
+    # question 5: legacy ro keeps its team.toml authority rule and meets read's
+    # host-safety fence -- /boot, /lib32 and /snap in JAIL_OWNED, mount_refusal
+    # and validate-time walk in ro_refusal, and --ro-bind-fd + fd walk in
+    # ro_binds (arms F1c, R-ro, R-recheck)
+    ("TM-jail-owned-boot", TM,
+     'JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib32",\n'
+     '              "/lib64", "/sbin", "/boot", "/snap", "/tmp", "/run", "/var", "/w",\n'
+     '              "/work", "/engine", "/env", "/prog", "/opt", "/root")',
+     'JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib",\n'
+     '              "/lib64", "/sbin", "/tmp", "/run", "/var", "/w",\n'
+     '              "/work", "/engine", "/env", "/prog", "/opt", "/root")'),
+    ("TM-ro-mountlaw", TM,
+     '    why = env_mod.mount_refusal(v, roots, homes)\n',
+     '    why = None\n'),
+    ("TM-ro-walk", TM,
+     '    if walk and os.path.isdir(p):\n',
+     '    if False:\n'),
+    ("SP-ro-fd", SP,
+     '            binds += ["--ro-bind-fd", str(fd), p]\n',
+     '            binds += ["--ro-bind", p, p]\n'),
+    ("SP-ro-fd-walk", SP,
+     '            held = env_mod.read_root_refusal(p, fd)\n',
+     '            held = None\n'),
+    # M2-F29: require_signed run_name/run_dir, _read_walk nested subpath,
+    # engine_roots symlinked files, relative paths and non-path broker vars,
+    # open_read_root O_CLOEXEC, jail_binds_for fd cleanup on error, and
+    # scrub_credential uppercase hex (arms F1e, V20k, R-roots, R-fd, E3)
+    ("EN-require-signed-run", EN,
+     '            ruling_mod.verify_one(prog, name, doc, run_name=rname)\n',
+     '            ruling_mod.verify_one(prog, name, doc)\n'),
+    ("EN-require-signed-rundir", EN,
+     '    rname = run_name if run_name is not None else (\n'
+     '        os.path.basename(os.path.normpath(run_dir)) if run_dir else None)\n',
+     '    rname = run_name\n'),
+    ("EN-read-walk-subpath", EN,
+     '                why, stop = _read_walk(sub, os.path.join(host, e.name), depth + 1, budget, links=links)\n',
+     '                why, stop = _read_walk(sub, host, depth + 1, budget, links=links)\n'),
+    ("TM-roots-symlink-file", TM,
+     '            out.append(os.path.dirname(os.path.realpath(af)))\n',
+     '            pass\n'),
+    ("TM-roots-relative-file", TM,
+     '            af = os.path.abspath(f)\n',
+     '            if not f.startswith("/"):\n                continue\n            af = f\n'),
+    ("TM-roots-relative-dir", TM,
+     '            ad = os.path.abspath(d)\n',
+     '            if not d.startswith("/"):\n                continue\n            ad = d\n'),
+    ("TM-roots-broker-nonpath", TM,
+     '             if k.startswith("OPERATOR_BROKER") and k not in non_path_broker\n'
+     '             and v and not v.startswith(("http://", "https://"))]\n',
+     '             if k.startswith("OPERATOR_BROKER") and v]\n'),
+    ("SP-open-cloexec", SP,
+     '            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)\n',
+     '            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n'),
+    ("SP-jail-binds-fd-cleanup", SP,
+     '    except Exception:\n        if not own:\n',
+     '    except Exception:\n        if False:\n'),
+    ("SP-jail-binds-fd-slice", SP,
+     '            del fds[start:]\n',
+     '            fds.clear()\n'),
+    ("SP-scrub-upper-hex", SP,
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode().upper()):',
+     '    for enc in (_b64.b64encode(cred.encode()).decode(),\n'
+     '                _b64a.hexlify(cred.encode()).decode()):'),
+    # hygiene H2c item 1: the last-byte check reads a NUL as unterminated, once per check
+    ("CL-unterm-nul-precheck", CL,
+     '''  [ -s "$LOG" ] && _unterminated "$LOG" \\''',
+     '''  [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ] \\'''),
+    ("CL-unterm-nul", CL,
+     '  if [ -s "$LOG" ] && _unterminated "$LOG"; then',
+     '  if [ -s "$LOG" ] && [ -n "$(tail -c 1 "$LOG")" ]; then'),
+    # hygiene H2c item 2: a declaration its own recorded command could not record
+    ("RC-store-cmd-rc", RC,
+     '    rollback()\n    if call_id:',
+     '    if call_id:'),
+    # hygiene H2c item 3: a ruling counts in the autonomy metrics only where it verifies
+    ("RN-human-verifies", RN,
+     '                if why is not None:',
+     '                if False:'),
+    # hygiene H2c item 4: team.py and wire.py run host git under the engine's environment
+    ("TM-git-env-scrub", TM,
+     '    return _jail_mod().engine_env(commit)',
+     '    return dict(os.environ)'),
+    ("WR-git-env-scrub", WR,
+     '    env = _jail.engine_env(commit=True)\n    if key:',
+     '    env = dict(os.environ)\n    if key:'),
+    # hygiene H2c item 5: the advance lock and the setup egress log open without a link
+    ("CT-adv-lock-nofollow", CT,
+     '                       os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)',
+     '                       os.O_WRONLY | os.O_CREAT | cloexec, 0o600)'),
+    ("CT-egress-log-nofollow", CT,
+     '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600)',
+     '            fd = os.open(p, os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)'),
+    # hygiene H2c item 6: the front door probes git on the engine's PATH, and a
+    # missing engine git is a Void naming the fix
+    ("CK-git-engine-path", "bin/check.py",
+     '    path, ver = probe_binary("git", path_env=ENGINE_PATH)',
+     '    path, ver = probe_binary("git")'),
+    ("CT-git-missing-void", CT,
+     '        return run_with_git(argv, vclass=Void, capture_output=True, text=True,\n'
+     '                            stdin=subprocess.DEVNULL, **kw)',
+     '        return subprocess.run(argv, capture_output=True, text=True,\n'
+     '                             stdin=subprocess.DEVNULL, **kw)'),
+    # hygiene H2c item 8: the brief's refused hosts follow the ledger, not an mtime
+    ("RN-refused-ledger-order", RN,
+     '            rows.append(((1, order.get(name, 0), name) if name in order else (0, 0, name),\n'
+     '                         seat, counts))',
+     '            rows.append((os.path.getmtime(adir), seat, counts))'),
+    # M3-F42: a baseline hollow twin that timed out, lacked its runner, died by a
+    # signal or was killed for memory measured nothing, so pin_twin answers None
+    # and the row is named unmeasured, never a red twin (arm P1 in evidence-check)
+    ('CT-pin-twin-unmeasured', CT,
+     '    if (green is False and type(rc) is int and rc != 0\n'
+     '            and not _twin_unmeasured(rc)):',
+     '    if green is False and type(rc) is int and rc != 0:', 'test/evidence-check.py'),
+    # M2-F34: a directory ABOVE a room root binds the rooms with it. One law in
+    # room_refusal serves every caller: the mount and read laws, the seat's ro
+    # path, and spawn's CLI prefix (arm V22e scripts TMPDIR outside the system
+    # trees and asks each)
+    ('EN-room-ancestor', EN,
+     '        for r in mine:\n'
+     '            if in_subtree(r, (c,)):',
+     '        for r in ():\n'
+     '            if in_subtree(r, (c,)):'),
 ]

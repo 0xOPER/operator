@@ -148,18 +148,23 @@ Rules (`bin/environment.py`, built):
   (`first-level: OK (26 checks, live container arms)`, and under the
   runner's own ceiling with the switch set: `ran=10 ok=10 fail=0 floor=7`);
   CI's first run with the switch has not happened as this is written.
-- A spec that mounts the host root, a container socket, a system directory, the
-  engine's own tree or state (an ancestor of either included, the law a seat's
-  `ro` paths keep), or anything outside its own list refuses at validate
-  (`bin/environment.py --selftest`, arms V3 to V7d; rows `EN-engine-tree`,
-  `EN-mount-default-state`, `TM-engine-ancestor`, `TM-engine-default-state`).
+- A spec that mounts the host root, a container socket, a system directory or
+  subtree, a path the door uses inside the environment, the engine's own tree,
+  state or program (an ancestor of any of them included, the law a seat's `ro`
+  and `read` paths keep), a credential or SSH directory, a home directory or
+  anything above one, anything inside another user's home, any path with a link
+  on it, or anything outside its own list refuses at validate (`bin/environment.py
+  --selftest`, arms V3 to V7e and V20o; rows `EN-engine-tree`,
+  `EN-mount-default-state`, `EN-mount-cred-home-link`, `TM-engine-ancestor`,
+  `TM-engine-default-state`).
   Each directory the engine's own rooms may live in (`/tmp` and the temp
   dir, `room_roots` in `bin/environment.py`) is the engine's own, whole, on
-  any host: no spec mounts it and no seat reads it or binds it `ro`, because
-  every door's socket room is inside it, while a directory below it is the
-  program's to name (`bin/environment.py --selftest`, arm V22; `bin/team.py
-  --selftest`, arm F1f; rows `EN-room-root`, `EN-room-root-real`,
-  `TM-room-root`).
+  any host, and so is every directory above one: no spec mounts it and no seat
+  reads it or binds it `ro`, because every door's socket room is inside it and
+  a recursive bind of its parent carries the room with it, while a directory
+  below it is the program's to name (`bin/environment.py --selftest`, arms V22
+  and V22e; `bin/team.py --selftest`, arm F1f; rows `EN-room-root`,
+  `EN-room-root-real`, `EN-room-ancestor`, `TM-room-root`).
 - Every run writes a receipt into the hash-chained call log: environment, image
   digest, argv hash, exit code, duration, runtime, and a fingerprint of what
   the run left in its work directory: every regular file's path and bytes,
@@ -189,12 +194,16 @@ Rules (`bin/environment.py`, built):
 - A kill has a cause only on a witness. A run that exits 137 by the door's
   own hand (its wall clock, the turn's end) is reported as such. Any other
   137 is a memory kill only when the daemon says so: its flag at the exit,
-  or its event stream read once after the exit (an `oom` action for that
-  container, waited for two seconds at most), because the daemon can publish
-  the exit before it sets the flag. With no witness the run is killed with
-  its cause unknown, and the front door's note says so (`--selftest`, arms
-  D3c, D3d; `--first-level`, arm L4b; rows `EN-oom-witness`, `EN-oom-unknown`,
-  `EN-oom-note`).
+  its event stream read once after the exit (an `oom` action for that
+  container, waited for ten seconds at most from the stream's first byte,
+  because the daemon can publish the exit before it sets the flag), or its
+  flag read once more immediately before the container goes. Those ten
+  seconds come out of an unwitnessed turn's own wall clock, never out of the
+  seat's `env_minutes` budget, which is charged the run's time and not the
+  witness's. With no witness the run is killed with its cause unknown, and
+  the front door's note says so (`--selftest`, arms D3c, D3d, D3f, D3g;
+  `--first-level`, arm L4b; rows `EN-oom-witness`, `EN-oom-unknown`,
+  `EN-oom-note`, `EN-oom-flag-unwitnessed`, `EN-oom-note-mem`).
 
 Rows gain `env = "<name>"`. A `run` row with an environment executes its check
 there, with the candidate export and the pinned oracle mounted.
@@ -397,11 +406,13 @@ worker's own prompts, where key-shaped strings are often honest fixtures.
 own path in the seat's jail. Signed, then granted: the charter lists the
 directories a program may read (`[reach].read`), a seat's `read` names one of
 them or a directory inside it, and `team validate` refuses anything else by
-name. Every path meets the environment's mount law and a stricter one: no
-link anywhere on the path; never `/`, a system path, a container socket, the
-engine's own tree, its state (so never a run directory) or the program, nor
-anything at or above them; never a credential or SSH directory; never a home
-directory or anything above one, and never inside another user's. The path
+name. Every path meets the environment's mount law — no link anywhere on the
+path; never `/`, a system path, a container socket, the engine's own tree, its
+state (so never a run directory) or the program, nor anything at or above them;
+never a credential or SSH directory; never a home directory or anything above
+one, and never inside another user's — and its root is walked so nothing
+holding a FIFO, a socket, a foreign mount or more entries than the walk's
+budget is bound. The path
 rides the attempt's metadata. The threat: a prompt-injected worker that can
 read a host directory and talk to the network can exfiltrate it. So beside a
 network grant a read grant needs the signed `rule-of-two` waiver on the arm
@@ -415,14 +426,21 @@ team's signature alone: no charter lists them, and it is not `read`. It was
 the stated exfiltration path with no waiver at all (measured: one turn read a
 host directory with the proxy in the same jail). So beside a `network` grant
 the door now asks for the same signed `rule-of-two` waiver, with the same
-named fix: the jail is not built without it. What `ro` binds on its own does
-not change. Each directory the engine's own rooms may live in (`/tmp` and the
-temp dir) is never read or bound `ro` whole, on any host: every door's socket
-room is inside it, and a directory below it is the program's to name. The CLI
+named fix: the jail is not built without it. `ro` keeps its authority rule
+(`team.toml` alone; no `[reach].read` entry and no `read` tested-class, so
+existing teams stay valid) and meets `read`'s host-safety fence: `/boot`,
+`/lib32` and `/snap` sit among `JAIL_OWNED`, `ro_refusal` asks the mount,
+credential, home and link laws and walks at validate, and `ro_binds` walks the
+opened descriptor and binds by `--ro-bind-fd` just as `read_binds` does. Each
+directory the engine's own rooms may live in (`/tmp` and the
+temp dir), and every directory above one, is never read or bound `ro` whole, on
+any host: every door's socket room is inside it, and a directory below it is the
+program's to name. The CLI
 prefix (`OPERATOR_CLI_DIR`, which every adapter jail binds whole, read-only, at
 `/opt/cli`) meets the same read path and holds law on its literal and resolved
 path before any jail is built: never `/`, a system path or subtree, a container
-socket, a room root, a home or anything above one, a credential or SSH
+socket, a room root or anything above one, a home or anything above one, a
+credential or SSH
 directory, another user's home, a link on its path, a FIFO, socket or foreign
 mount inside it, or anything touching the engine's state, tree, program or other
 configured engine roots.
@@ -464,6 +482,13 @@ cannot read outside a short list of launchers (`LAUNCHER_FUNCTIONS`, one
 comment each). Inside a parent-only function, `parent` may only be the
 parameter or `parent_of(...)`, and the seal's own script runs a closed list of
 subcommands (`SEAL_GIT_COMMANDS`).
+Since hygiene H2b part B the walk drives the review pack and the panel too,
+each with its own doctor; the same scan reads every module that acts after a
+worker's turn (`SEAM_MODULES`: the review pack, the panel, the driver, the
+door's client, the census, the fence composer and memory), methods included;
+and host git in `contract.py`, `ruling.py` and `derive.py` runs under the
+engine's own environment (`jail.engine_env`), so an ambient `GIT_DIR` or
+`GIT_CONFIG_*` reaches none of it.
 
 What a writable `.git` lets a worker plant, and why none of it reaches the
 host. There is no kill switch: a setting written into a config the worker can
@@ -968,6 +993,7 @@ control is removed.
 | the runner configs stay on every row's twin | a row with no oracle emptied them on its twin, the runner died there, and a hollow check kept `author-reachable` and slipped past the existence-class refusal | rows `CT-twin-configs`, `CT-config-names`, `CT-config-go` (`bin/contract.py --first-level`, arm N4h; `test/evidence-check.py`) |
 | the signed closure, verified at the digest and at both gates as at start | a program edited after the start, its rows swapped, still reported its labels and promoted | rows `CT-closure-verify`, `CT-promote-closure`, `RN-report-closure`, `RN-gate-closure` (`test/evidence-check.py`, arm N1f; `bin/run.py --selftest`, arms OP4f to OP4i) |
 | unknown is the weakest label | a derived row whose twin did not run kept `sealed` in the mix, a pin that failed left no record, and a task closed on rows nobody had measured | rows `CT-pin-twin-unrun-label`, `CT-gate-all-unknown`, `CT-promote-all-unknown`, `CT-held-record`, `RN-pin-twin-gate`, `RN-pin-error-record`, `RN-digest-unmeasured`: a row with `pin_twin is None` reads `reviewed-only` and is named (`test/evidence-check.py`, arms P2, P3, P5), and an all-unknown task passes neither the gate's evaluation nor the promote gate (arms P5b and N1g); the first level of `run.py`, arms FL2b3c and FL2b4 |
+| an unmeasured baseline twin is unknown, never a red | a derived row whose hollow twin at the pin timed out, lacked its runner, died by a signal or was killed for memory read `hollow-red` and earned `sealed`, the label a red twin earns | row `CT-pin-twin-unmeasured` (`test/evidence-check.py`, arms P1 and P1b: `pin_twin` asks the one helper `judge_twin` holds) |
 | a refused contract is not `none yet` | a digest that could not load the contract answered `none yet` and exit 0: no mix, no known red, no refusal | row `RN-report-refused` (`bin/run.py --selftest`, arm OP4k) |
 | `test_paths` is tests | a `test_paths` entry naming source was kept whole on the hollow twin and shielded from mutation, so a row whose tests never called the code passed the floor | rows `CT-test-paths-named`, `CT-twin-tests-named`, `CT-test-named-any` (`test/evidence-check.py`, arms F7, F7b) |
 | the sample is sized from the candidate's own run | the twins' time was counted with the candidate's, a slow suite's sample was one known mutant, and it read as a measured floor | rows `CT-mut-sample-min`, `CT-mut-own-time`, `CT-mut-sampled-line` (`test/evidence-check.py`, arms F8, F8b, F8c, F9) |
@@ -986,12 +1012,27 @@ control is removed.
 | the digest fails closed | a team file that no longer loaded read `none yet; claims ride the contract's rows on the candidate` with exit 0, and receipts that were not records were dropped in silence | rows `RN-report-error`, `RN-report-error-rc`, `RN-receipts-records` (`bin/run.py --selftest`, arm OP4p) |
 | the contract's own seat-write fence holds on every path | `_seat_allowed_writes` answered `None` for a read-only seat, for a seat the team does not name, for a missing or broken team file (any exception swallowed), and `None` switched the check off | rows `CT-seat-readonly`, `CT-seat-team-raises` (`test/evidence-check.py`, arms N13a to N13c) |
 | `done` and `advance` refuse a program whose machine rows are all unknown | both verbs printed the unrun rows and exited 0, so a program nobody had measured at the pin read done while the promote gate refused the same task | rows `CT-done-all-unknown`, `CT-advance-all-unknown`, `CT-advance-stage-unknown` (`test/evidence-check.py`, arms N15, N15b, N15c) |
+| a kill by the memory limit is witnessed, or named unknown | a runaway killed before the daemon's OOM watcher attaches was read by the fallback flag alone, and no arm held that a kill the stream never shows and whose flag stays `false` on both reads is `137` with `(killed, cause unknown)`, never red, never a kill by the limit and never a quiet run | rows `EN-oom-flag-unwitnessed`, `EN-oom-note-mem`, `EN-oom-flag`, `EN-oom-note` (`bin/environment.py --selftest`, arms D3f, D3g) |
+| the call log's record is read by its id first, and a failed write closes its lock | a recorded command exiting 3 after writing its row made `environment.receipt`, `environment.reap` and reach's declaration answer `Locked` with a row written; and `record`'s write-failure return left fd 9 open, which no row and no arm saw | rows `EN-receipt-record-id`, `EN-reap-record-id`, `RC-record-id` (`bin/environment.py --selftest`, arms R1, R2; `bin/reach.py --selftest`), `CL-close-fd9-writefail` (`bin/call-log.sh --selftest`, arm L2c) |
+| a row's run file is unique, opened without following a link and written under the run; a `Void` leaves no temp directory; no link sits nested in a row's `ro` directory; the brief's retired attempt is the ledger's last | two concurrent checks of one row shared `<prog>/runs/<id>.<commit>.out`, a link there was followed, and the write landed in the program directory mid-run; `run_check` and `hollow_of` left temp directories on `Void`; `ro_refusal` resolved the top-level entry alone; `compose_brief` ordered attempts by mtime, so a clock step-back gave a retry the failure tail of the attempt before | rows `CT-runfile-excl`, `CT-runfile-nofollow`, `CT-runfile-rundir`, `RN-gate-rundir`, `CT-runcheck-tmp-cleanup`, `DV-hollow-tmp-cleanup`, `CT-ro-nested-link`, `EN-read-walk-links`, `SP-retired-ledger-order` (`bin/contract.py --selftest`, arms K12 to K13b; `bin/derive.py --selftest`, arm K; `bin/run.py --selftest`, arms OP7a, OP7b; `bin/spawn.py --selftest`, arms Z4, Z4d) |
+| engine git runs under the engine's scrubbed environment in every module, and the static git scan reads every post-worker module | `contract.py`, `ruling.py` and `derive.py` ran host git under the operator's `os.environ`, honouring an ambient `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_CONFIG_*`; `git_calls_outside` read `bin/spawn.py` alone and the walk never drove the review pack or the panel | rows `CT-git-env-scrub`, `RT-git-env-scrub`, `DV-git-env-scrub` (each module's selftest, arm K14 in `contract.py`, I in `ruling.py`, K2 in `derive.py`), `SP-seam-modules` (`bin/spawn.py --selftest`, arm G-git4), `PHW-sab-review-pack`, `PHW-sab-panel` (`test/planted-hook-walk.sh --sabotage`, doctors `reviewpack` and `panelrender`) |
+| a green earns its label only when every twin mark the row expects is red | `result_evidence` asked for one expected mark, so a green with the hollow twin red and the oracle twin never run read `sealed` | row `CT-evidence-all-marks` (`test/evidence-check.py`, arm OC6c) |
+| a log is unterminated when its last byte is not a newline, a NUL included | both of `call-log.sh record`'s last-byte checks read the byte through command substitution, which drops a NUL, so a log ending in `0x00` passed both, the recorded command ran and the new row glued onto the half row, and `call-log.sh verify` broke | rows `CL-unterm-nul-precheck`, `CL-unterm-nul` (`bin/call-log.sh --selftest`, arms L1b, L2d) |
+| a declaration whose own recorded command failed grants nothing | `_store` returned the call id whatever the recorded command's exit code, while `declared_of` skips a row whose `_rc` is not 0, so `allow()` answered a live declaration the log refused to honour | row `RC-store-cmd-rc` (`bin/reach.py --selftest`, arm K) |
+| a ruling counts as a human intervention only where it verifies | `_compute_autonomy_metrics` parsed each ruling's envelope without `ruling.verify_one`, so an unsigned ruling bound to the run counted while `done["human"]` stayed 0 | row `RN-human-verifies` (`bin/run.py --selftest`, arm OP4q), with `RN-human-by-stamp`, `RN-human-verify`, `RN-digest-human`, `RN-human-shape` on the one helper both readers call |
+| engine host git runs under the engine's environment in every module, `team.py` and `wire.py` included | both ran host git under the operator's raw environment, so a planted `GIT_DIR` pointed `team validate`'s `ls-tree` and `show` at a decoy, and a planted `core.fsmonitor`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG_GLOBAL` and `GIT_SSH_COMMAND` fired in `wire pump` | rows `TM-git-env-scrub`, `WR-git-env-scrub` (their selftests' arms F2 and D2) |
+| the advance lock and the `[setup]` egress log are opened unique and without following a link | `with_lock` truncated whatever a link at `.advance.lock` named and leaked its descriptor, and the fixed egress-log path let the proxy append through a planted link | rows `CT-adv-lock-nofollow`, `CT-egress-log-nofollow` (`bin/contract.py --selftest`, arms K15a to K15d) |
+| the front door probes git on the engine's own PATH, and a missing engine git is a named Void | `probe_binary("git")` read the operator's `PATH` while the engine pins `/usr/bin:/bin`, so a git outside those passed the doctor and every engine tool died on `FileNotFoundError` naming no fix | rows `CK-git-engine-path` (`bin/check.py --selftest`, arm J), `CT-git-missing-void` (`bin/contract.py --selftest`, arm K16) |
+| the operator brief's refused hosts follow the ledger's order, never a directory mtime | a clock step-back reordered the first sixteen refused hosts, so a newer attempt's host fell past the operator-facing slice | row `RN-refused-ledger-order` (`bin/run.py --selftest`, arm OP1c2) |
+| an environment's host mounts and a seat's `ro` paths meet one path law: no credential directory, no home or anything above one, no other user's home, no link on the path; `ro` keeps its authority rule and is bound by the descriptor it was walked on; an arm ruling binds its run | `mount_refusal` asked neither the credential, the home nor the link law of a mount, and only the resolved path was asked; an `ro` path was asked none of it, `/boot`, `/lib32` and `/snap` passed `team load`, the bind was by path after the check, and `require_signed` verified an arm ruling without its run | `environment.py --selftest` (arms V20o, F1e), `team.py --selftest` (F1c), `spawn.py --selftest` (R-ro, R-recheck, R-fd); rows `EN-mount-cred-home-link`, `EN-require-signed-run`, `TM-ro-mountlaw`, `SP-ro-fd`, `SP-ro-fd-walk` |
 | jail and git-object write gate | host damage, out-of-grant writes, symlink and hook smuggling | the conformance cells, the import gate arms |
 | the read class: the charter's list, the path law, and the `rule-of-two` waiver, all held again where the jail is built | a prompt-injected worker exfiltrates a host directory beside a network grant, or reads the engine's own tree, a credential directory or a home | the read arms of the environment, reach, team and spawn selftests (20 neuter rows), the `read-allowed` cell; the same waiver for the older key `ro` beside `network`: the ro arms of the team and spawn selftests (3 neuter rows) |
+| a room root's ancestor is refused like the root | a directory above a room root bound whole carried the engine's rooms and every live door socket into a container or a worker jail (a `TMPDIR` outside the system trees) | row `EN-room-ancestor` (`bin/environment.py --selftest`, arm V22e scripts the temp dir outside the system trees and holds the refusal at every caller: the mount and read laws, the seat's `ro` path and `OPERATOR_CLI_DIR`) |
 | the CLI prefix (`OPERATOR_CLI_DIR`) meets the read law before any jail is built | `OPERATOR_CLI_DIR=$HOME/.local`, `/usr/local`, `/`, `$HOME` or a symlink exposes the engine's state (`call-log`, `signers/`, every run), the host's `/usr/local`, a home or a FIFO/socket inside every adapter jail at `/opt/cli` | rows `SP-cli-prefix-state`, `SP-cli-prefix-system`, `SP-cli-prefix-home`, `SP-cli-prefix-link`, `SP-cli-prefix-holds` (`bin/spawn.py --selftest`, arm Q2; `bin/spawn.py --first-level`, arm S-cli) |
 | the collector masks `_seat_broker_token(attempt)` beside `OPERATOR_CREDENTIAL` | a turned worker copies the broker's per-attempt HMAC seat token (`op-seat:...`) from its adapter env into `out/` and rides it into the engine-side record | row `SP-collect-seat-token` (`bin/spawn.py --selftest`, arm E3b; `bin/spawn.py --first-level`, arm F) |
 | open question for the owner (M2-F20): `opencode.json`'s `external_directory: allow` stays unconditional | kept unconditional under delegation because the jail and the charter bound what a seat reaches outside its tree once `OPERATOR_CLI_DIR` meets the read law (M2-F19) and conditional planting can only be proved by CI's conformance cells at the pin; the reviewer's alternative is to plant `external_directory: allow` only for a seat that holds a `read` or `ro` grant | none built; decision recorded for the owner (`config/adapters/opencode.toml`, row `SP-oc-external`) |
 | the delivery invariant: the engine runs git inside an attempt only while it builds it | a hook or config command planted in a writable `.git` (`core.fsmonitor`, a hook, a credential helper) runs on the host through the engine | `test/planted-hook-walk.sh`, its chain, re-drive and clone legs, each with a sabotage; `GIT_FUNCTIONS` and `GIT_PARENT_FUNCTIONS`, held by `bin/spawn.py --selftest` (4 neuter rows); the clone's own door, held by the spawn selftest and first-level (6 neuter rows); the `clone-allowed` cell |
+| the walk's verdict is printed after its last legs | a failing leg left both `planted-hook-walk: OK` and `planted-hook-walk: FAIL` in the output, so a reader saw a passing walk above its failure | `test/planted-hook-walk.sh` with the `--sabotage` doctors `reviewpack` and `panelrender`, which fail if the doctored walk reports its break and still printed an OK line; the move has no neuter row (a row on a print's position would kill a different guard), so the doctors' own check is the arm |
 | the ClientHello is read whole, and the name it carries is the host the CONNECT asked for (the M2 review's F17) | a ClientHello split over two handshake records hid its ECH extension in the second: the proxy read one record, the parser walked past the end of it in silence, and the records that carried the hidden name went upstream | `bin/egress-proxy.py --selftest`, arms K and K2 (a split inside the SNI, inside the handshake header, over four and over forty records; ECH in record two and ECH cut in two; a record of another type mid-flight; a client that closes first; a message past `HEAD_MAX`; every bound inside the message; a one-record ClientHello costs two reads and nothing after it); rows `EP-ech`, `EP-hello-next`, `EP-hello-forward`, `EP-hello-complete`, `EP-hello-type`, `EP-hello-close`, `EP-hello-stall`, `EP-hello-max`, `EP-hello-message`, `EP-hello-sid`, `EP-hello-suites`, `EP-hello-compression`, `EP-hello-extlen`, `EP-hello-extbody`, `EP-hello-extend`, `EP-hello-sni`, `EP-hello-snilen`, `EP-hello-named` |
 | an address is never a host name (the M2 review's F16, the proxy's half) | `NAME` accepted labels of digits and hex and `handle` asked nothing else, so `0x01010101`, `16843009`, `1.1`, `0177.0.0.1` and a dotted quad passed as names, the platform resolved them as IPv4 addresses, and under `*` with a deny list they were allowed: a worker reached a denied host by its address, directly or through a redirect. An allow rule could spell one too | `bin/egress-proxy.py --selftest`, arm L (the five forms refused under `*` with a deny list and the resolver never asked; `ok.test` and a leading-dot rule as before; an allow rule in an address form makes the policy Void; a deny rule in one is harmless; a name outside the label law refused); rows `EP-name-address`, `EP-policy-address`, `EP-hostname` |
 | the declared rule is verified, program-scoped, date-bounded, and serialized beside the log (the M2 review's F15) | `reach.logged` read the call log with `open()` without checking the SHA-256 chain, `CALL_LOG_TOKEN` HMAC, or `rc == 0`; `declared_of` accepted future-dated `at` stamps (e.g. 2099 for 73 years) and omitted program scoping (replaying program A's declaration into program B and spending B's `declared_max`); and `_declared_lock` locked per-program over the shared log | `bin/reach.py --selftest`, arms V1–V6 and D1–D4 (good log, edited row, removed middle row, malformed row, forged row under token, wrong token, plain row in token run, `rc=1` row, each compared against `call-log.sh verify`; reviewer's forged row, 2099 row, cross-program replay and no-`prog` row, 30 s vs 120 s skew at both ends and future, two programs sharing one `.reach-declared.lock` beside the resolved log); rows `RC-log-cols`, `RC-log-token`, `RC-log-hash`, `RC-log-chain`, `RC-declared-rc`, `RC-declared-prog`, `RC-declared-skew-early`, `RC-declared-skew-late`, `RC-declared-skew-future`, `RC-allow-lock-shared` |

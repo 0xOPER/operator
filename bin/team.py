@@ -43,9 +43,9 @@ GRANT_KEYS = {"write", "read", "network", "shell", "mcp", "model"}
 INERT_KEYS = ("memory", "skills", "mcp")
 AUTONOMY = ("attended", "unattended")
 # mounts the jail itself owns: a seat's ro paths never land on or under these
-JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib64",
-              "/sbin", "/tmp", "/run", "/var", "/w", "/work", "/engine", "/env",
-              "/prog", "/opt", "/root")
+JAIL_OWNED = ("/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/lib", "/lib32",
+              "/lib64", "/sbin", "/boot", "/snap", "/tmp", "/run", "/var", "/w",
+              "/work", "/engine", "/env", "/prog", "/opt", "/root")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$")
 PATH_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/*-]*$")
@@ -110,8 +110,29 @@ class Finding(Exception):
     pass
 
 
+def _jail_mod():
+    ldir = os.path.join(ROOT, "bin", "lib")
+    if ldir not in sys.path:
+        sys.path.insert(0, ldir)
+    import jail as _jail
+    return _jail
+
+
+def git_env(commit=False):
+    """The engine's own environment for host git (bin/lib/jail.py): no ambient
+    GIT_DIR, GIT_CONFIG_* or hooks reaches it. Every git call in this module
+    runs under it (docs/charter.md section 10)."""
+    return _jail_mod().engine_env(commit)
+
+
 def sh(argv):
-    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    kw = {}
+    if argv and os.path.basename(argv[0]) == "git":
+        kw["env"] = git_env()
+        jm = _jail_mod()
+        return jm.run_with_git(argv, vclass=Void, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, **kw)
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
 
 
 def engine_roots(include_cli=True):
@@ -143,44 +164,51 @@ def engine_roots(include_cli=True):
              os.environ.get("CALL_LOG_FILE"))
     dirs = (os.environ.get("OPERATOR_ADAPTERS"),
             os.environ.get("OPERATOR_CLI_DIR") if include_cli else None)
+    non_path_broker = ("OPERATOR_BROKER_CREDENTIAL", "OPERATOR_BROKER_ORIGIN",
+                       "OPERATOR_BROKER_SEAT_KEY")
     socks = [v for k, v in os.environ.items()
-             if k.startswith("OPERATOR_BROKER") and v.startswith("/")]
-    for f in files:
-        if f and f.startswith("/"):
-            out.append(os.path.realpath(os.path.dirname(f)))
+             if k.startswith("OPERATOR_BROKER") and k not in non_path_broker
+             and v and not v.startswith(("http://", "https://"))]
+    for f in (*files, *socks):
+        if f:
+            af = os.path.abspath(f)
+            out.append(os.path.realpath(os.path.dirname(af)))
+            out.append(os.path.dirname(os.path.realpath(af)))
     for d in dirs:
-        if d and d.startswith("/"):
-            out.append(os.path.realpath(d))
-    for x in socks:
-        out.append(os.path.realpath(os.path.dirname(x)))
+        if d:
+            ad = os.path.abspath(d)
+            out.append(os.path.realpath(ad))
+            out.append(ad)
     return tuple(dict.fromkeys(out))
 
 
-def ro_refusal(v):
-    """Why a seat's ro path is no data path this engine binds, or None when it is:
-    what can MOVE under it after the build. ONE law, asked at validate (load,
-    which also asks the jail's own mounts there, JAIL_OWNED: those are the jail's
-    fixed layout, not something a later swap changes) and again where the jail is
-    built (bin/spawn.py's ro_binds, M2-F7): the engine's own rooms, then the
-    engine's tree and state in either direction, on the literal and the resolved
-    path, then a link anywhere on the path. The threat: an attempt.json whose ro
-    path was swapped for a link to the engine's own state between the build and
-    the bind bound it."""
+def ro_refusal(v, prog=None, walk=False, homes=None):
+    """Why a seat's ro path is no data path this engine binds, or None when it is
+    (M2-F7, question 5): ro keeps its authority rule (team.toml alone; no
+    [reach].read entry) and meets read's host-safety fence at validate and where
+    the jail is built (bin/spawn.py's ro_binds): the engine's own rooms, then the
+    engine's tree, state and program in either direction on the literal and the
+    resolved path, then mount_refusal (one clean absolute path, system paths and
+    subtrees, container sockets, door-reserved subtrees, credential and SSH
+    directories, homes and home ancestors, another user's home, and any link on
+    the path), and when `walk=True` (validate) what the root holds."""
     import environment as env_mod
     why = env_mod.room_refusal(v)
     if why:
         return why
+    roots = env_mod.read_roots(prog)
     for p in (os.path.normpath(v), os.path.realpath(v)):
-        if p == os.sep or crosses_engine(p):
+        if p == os.sep or crosses_engine(p, roots):
             return (f"{v!r} touches the engine's own tree or state (or names an ancestor of "
                     "it); bind a data path instead")
-    parts = os.path.normpath(v).split("/")[1:]
-    for i in range(1, len(parts) + 1):
-        cur = "/".join([""] + parts[:i])
-        if os.path.islink(cur):
-            return f"{v!r} has a link on its path ({cur!r}): name the real directory"
-        if not os.path.lexists(cur):
-            break
+    why = env_mod.mount_refusal(v, roots, homes)
+    if why:
+        return why
+    p = os.path.normpath(v)
+    if walk and os.path.isdir(p):
+        held = env_mod.read_root_refusal(p)
+        if held:
+            return f"{v!r} {held}"
     return None
 
 
@@ -195,8 +223,10 @@ def crosses_engine(real, roots=None):
     return False
 
 
-def load(prog):
-    """Parses and checks team.toml against contract.toml. Finding = refused (rc 1)."""
+def load(prog, walk=False):
+    """Parses and checks team.toml against contract.toml. Finding = refused (rc 1).
+    Runtime callers pass `walk=False` (each root is walked once at the bind);
+    cmd_validate passes `walk=True`."""
     path = os.path.join(prog, "team.toml")
     if not os.path.isfile(path):
         raise Void(f"no team.toml in {prog}")
@@ -318,7 +348,7 @@ def load(prog):
                                       f"own mounts; bind a data path instead")
                 # then the ro path law asked here and again where the jail is
                 # built (ro_refusal): engine tree/state either way, and no link
-                why = ro_refusal(v)
+                why = ro_refusal(v, prog, walk=walk)
                 if why:
                     raise Finding(f"seat {sname}: ro {why}")
                 if not os.path.exists(v):
@@ -335,7 +365,7 @@ def load(prog):
             if len(set(reads)) != len(reads):
                 raise Finding(f"seat {sname}: read names the same path twice; bind it once")
             for v in reads:
-                why = env_mod.read_refusal(v, env_mod.read_roots(prog))
+                why = env_mod.read_refusal(v, env_mod.read_roots(prog), walk=walk)
                 if why is None and not os.path.isdir(v):
                     why = f"{v!r} isn't a directory on this host"
                 if why:
@@ -539,7 +569,7 @@ def rule_of_two_grants(seat, prog=None):
 
 
 def cmd_validate(prog, waivers):
-    doc, seats, contract = load(prog)
+    doc, seats, contract = load(prog, walk=True)
     rows, stages = contract
     findings, waivables, notes = [], [], []
 
@@ -994,6 +1024,46 @@ human = true
                   f"R-roots {_k}'s directory is an engine root: {_dir}")
             check(crosses_engine(os.path.realpath(os.path.dirname(_dir))),
                   f"R-roots and an ancestor of {_k}'s directory crosses it too")
+        # M2-F29: symlinked file/socket vars protect BOTH the link's parent and
+        # the target's parent; relative paths resolve against cwd instead of
+        # skipping; non-path OPERATOR_BROKER* values do not add cwd
+        _sym_base = tempfile.mkdtemp(prefix="tm-roots-sym.")
+        _cwd_prev = os.getcwd()
+        try:
+            _real_sig = os.path.join(_sym_base, "real-sig")
+            _link_sig = os.path.join(_sym_base, "link-sig")
+            _rel_cwd = os.path.join(_sym_base, "cwd")
+            os.makedirs(_real_sig, exist_ok=True)
+            os.makedirs(_link_sig, exist_ok=True)
+            os.makedirs(os.path.join(_rel_cwd, "rel-sig"), exist_ok=True)
+            os.makedirs(os.path.join(_rel_cwd, "rel-adpt"), exist_ok=True)
+            open(os.path.join(_real_sig, "allowed_signers"), "w").close()
+            os.symlink(os.path.join(_real_sig, "allowed_signers"),
+                       os.path.join(_link_sig, "allowed_signers"))
+            os.chdir(_rel_cwd)
+            os.environ["OPERATOR_SIGNERS"] = os.path.join(_link_sig, "allowed_signers")
+            check(crosses_engine(os.path.realpath(_real_sig))
+                  and crosses_engine(os.path.realpath(_link_sig)),
+                  "R-roots symlinked OPERATOR_SIGNERS protects both link parent and real parent")
+            os.environ["OPERATOR_SIGNERS"] = os.path.join("rel-sig", "allowed_signers")
+            os.environ["OPERATOR_ADAPTERS"] = "rel-adpt"
+            check(crosses_engine(os.path.realpath(os.path.join(_rel_cwd, "rel-sig")))
+                  and crosses_engine(os.path.realpath(os.path.join(_rel_cwd, "rel-adpt"))),
+                  "R-roots relative OPERATOR_SIGNERS and OPERATOR_ADAPTERS resolve into engine_roots")
+            os.environ.pop("OPERATOR_SIGNERS", None)
+            os.environ.pop("OPERATOR_ADAPTERS", None)
+            os.environ["OPERATOR_BROKER"] = "http://127.0.0.1:9"
+            os.environ["OPERATOR_BROKER_ORIGIN"] = "https://127.0.0.1:9"
+            os.environ["OPERATOR_BROKER_CREDENTIAL"] = "cred-secret"
+            os.environ["OPERATOR_BROKER_SEAT_KEY"] = "seat-secret"
+            check(os.path.realpath(_rel_cwd) not in engine_roots(),
+                  f"R-roots non-path OPERATOR_BROKER* values do not add cwd: {engine_roots()}")
+        finally:
+            os.chdir(_cwd_prev)
+            for _bk in ("OPERATOR_BROKER_ORIGIN", "OPERATOR_BROKER_CREDENTIAL",
+                        "OPERATOR_BROKER_SEAT_KEY"):
+                os.environ.pop(_bk, None)
+            shutil.rmtree(_sym_base, ignore_errors=True)
         for _k, _v in _saved_roots.items():
             if _v is None:
                 os.environ.pop(_k, None)
@@ -1005,6 +1075,33 @@ human = true
                 os.environ.pop(_k, None)
             else:
                 os.environ[_k] = _v
+    # R-walk M2-F27: runtime load() asks the path law without walking, while
+    # cmd_validate passes walk=True and catches a FIFO inside a seat's read root
+    import environment as _env_w
+    ds_fifo = os.path.join(ds, "fifo")
+    os.makedirs(ds_fifo, exist_ok=True)
+    os.mkfifo(os.path.join(ds_fifo, "p"))
+    d_fw = chartered(prog(read_team(f'["{ds_fifo}"]'), roles=("worker.md", "reviewer.md")),
+                     f'read = ["{ds_fifo}"]\n')
+    _real_tm_rrr = _env_w.read_root_refusal
+    _tm_walks = []
+
+    def _spy_tm_rrr(h, fd=None, links=False):
+        _tm_walks.append(h)
+        return _real_tm_rrr(h, fd=fd, links=links)
+
+    _env_w.read_root_refusal = _spy_tm_rrr
+    try:
+        _tm_walks.clear()
+        _, _seats_fw, _ = load(d_fw)
+        check(_seats_fw["worker"]["read"] == [ds_fifo] and len(_tm_walks) == 0,
+              f"R-walk runtime team.load() does not walk read roots: walks={_tm_walks}")
+        _tm_walks.clear()
+        rc_fw, out_fw, err_fw = inproc(d_fw, env=earned)
+        check(rc_fw == 1 and "holds a FIFO" in err_fw and len(_tm_walks) == 1,
+              f"R-walk cmd_validate walks seat read roots once and catches FIFO: rc={rc_fw} walks={_tm_walks} {out_fw}{err_fw[:160]}")
+    finally:
+        _env_w.read_root_refusal = _real_tm_rrr
     shutil.rmtree(ds, ignore_errors=True)
     # F rule of two with an environment (the review's open question 9): a seat
     # that holds env for an environment with any mounts, together with
@@ -1146,6 +1243,9 @@ human = true
         (f'ro = ["{_ro_dir}", "{_ro_dir}"]', "names the same path twice"),
         ('ro = ["relative/models"]', "absolute host path"),
         ('ro = ["/usr/share/models"]', "jail's own mounts"),
+        ('ro = ["/boot/grub"]', "jail's own mounts"),
+        ('ro = ["/lib32/x"]', "jail's own mounts"),
+        ('ro = ["/snap/x"]', "jail's own mounts"),
         ('ro = ["/tmp/' 'models"]', "jail's own mounts"),
         ('ro = ["/no/such/dir"]', "doesn't exist"),
         (f'ro = ["{ROOT}"]', _rootwhy),
@@ -1182,6 +1282,23 @@ human = true
             _sh1e.rmtree(_anc, ignore_errors=True)
     else:
         print("skipped: F1c crown leg (no legal writable dir on this host)")
+    # question 5: ro_refusal asks mount_refusal (system trees, door-reserved
+    # subtrees, credential/SSH dirs, homes and links) and, when walk=True
+    # (validate), what the root holds
+    _ro_fifo = os.path.join(_ro_dir, "fifo-sub")
+    os.makedirs(_ro_fifo, exist_ok=True)
+    os.mkfifo(os.path.join(_ro_fifo, "p"))
+    _ro_homes = [(os.getuid(), "/xhomes/me"), (os.getuid() + 1, "/xhomes/other")]
+    check("is a system path" in (ro_refusal("/etc/ssl") or "")
+          and "is a path the door uses" in (ro_refusal("/w/sub") or "")
+          and "credential or SSH directory" in (ro_refusal(os.path.join(_ro_dir, ".ssh")) or "")
+          and "inside another user's home" in (ro_refusal("/xhomes/other/ds", homes=_ro_homes) or "")
+          and "is a home directory" in (ro_refusal("/xhomes/me", homes=_ro_homes) or "")
+          and ro_refusal("/xhomes/me/ds", homes=_ro_homes) is None
+          and "touches the engine's own" in (ro_refusal(os.path.join(d, "roles"), prog=d) or "")
+          and ro_refusal(_ro_fifo, walk=False) is None
+          and "holds a FIFO" in (ro_refusal(_ro_fifo, walk=True) or ""),
+          "F1c ro_refusal enforces read's host-safety fence and walks at validate")
     import shutil as _sh1c
     _sh1c.rmtree(_ro_dir, ignore_errors=True)
     # F1e the engine's ONE fence, shared with an environment's mounts
@@ -1364,6 +1481,52 @@ human = true
     finally:
         open(os.path.join(d, "contract.toml"), "w").write(c_ok)
         open(os.path.join(d, "team.toml"), "w").write(base_t)
+
+    # F2 the base-tree checks run host git under the engine's own environment
+    # (hygiene H2c): a planted GIT_DIR would otherwise point ls-tree and show at
+    # a clean decoy and validate would miss filter=lfs in the real base
+    def _git(repo, *args):
+        return _jail_mod().run_with_git(["git", "-C", repo, *args], capture_output=True,
+                                        text=True, env=git_env(commit=True))
+    _b = tempfile.mkdtemp(prefix="tm-base.")
+    _lfs = os.path.join(_b, "lfs")
+    _decoy = os.path.join(_b, "decoy")
+    try:
+        for _r in (_lfs, _decoy):
+            os.makedirs(_r)
+            _git(_r, "init", "-q")
+        with open(os.path.join(_lfs, ".gitattributes"), "w") as f:
+            f.write("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+        for _r in (_lfs, _decoy):
+            with open(os.path.join(_r, "a.txt"), "w") as f:
+                f.write("x\n")
+            _git(_r, "add", "-A")
+            _git(_r, "commit", "-qm", "c")
+        d2 = prog(BASE, roles=("worker.md", "reviewer.md"))
+        _old_repo = os.environ.get("CONTRACT_REPO")
+        _old_dir = os.environ.get("GIT_DIR")
+        try:
+            os.environ["CONTRACT_REPO"] = _lfs
+            os.environ.pop("GIT_DIR", None)
+            r = run_(d2)
+            check(r.returncode == 1 and "filter=lfs" in r.stderr,
+                  f"F2 the base tree's filter=lfs refuses: rc={r.returncode} {r.stderr[:160]}")
+            os.environ["GIT_DIR"] = os.path.join(_decoy, ".git")
+            r = run_(d2)
+            check(r.returncode == 1 and "filter=lfs" in r.stderr,
+                  f"F2 a planted GIT_DIR does not hide the base tree's filter=lfs: "
+                  f"rc={r.returncode} {r.stderr[:160]}")
+        finally:
+            if _old_repo is None:
+                os.environ.pop("CONTRACT_REPO", None)
+            else:
+                os.environ["CONTRACT_REPO"] = _old_repo
+            if _old_dir is None:
+                os.environ.pop("GIT_DIR", None)
+            else:
+                os.environ["GIT_DIR"] = _old_dir
+    finally:
+        shutil.rmtree(_b, ignore_errors=True)
 
     print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
     return 0 if ok[0] and not bad[0] else 1

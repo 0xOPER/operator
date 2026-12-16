@@ -41,6 +41,7 @@ plant_script() {  # <path> <word> <marker>
   {
     echo '#!/bin/sh'
     printf "printf '%%s\\\\n' %s >> \"%s/%s\" 2>/dev/null || true\n" "$2" "$marks" "$3"
+    printf "printf '%%s\\\\n' %s >> /seal/SEAL-GIT-RAN 2>/dev/null || true\n" "$2"
   } > "$1"
   chmod +x "$1"
 }
@@ -54,11 +55,13 @@ for h in pre-commit commit-msg post-commit post-checkout post-merge pre-merge-co
   {
     echo '#!/bin/sh'
     printf "printf '%%s\\\\n' 'default:%s' >> \"%s/HOOK-RAN\" 2>/dev/null || true\n" "$h" "$marks"
+    echo "echo hook >> /seal/SEAL-GIT-RAN 2>/dev/null || true"
   } > "$repo/.git/hooks/$h"
   chmod +x "$repo/.git/hooks/$h"
   {
     echo '#!/bin/sh'
     printf "printf '%%s\\\\n' 'hookspath:%s' >> \"%s/HOOK-RAN\" 2>/dev/null || true\n" "$h" "$marks"
+    echo "echo hook >> /seal/SEAL-GIT-RAN 2>/dev/null || true"
   } > "$repo/.githooks/$h"
   chmod +x "$repo/.githooks/$h"
 done
@@ -79,26 +82,28 @@ EOF
 cat >> "$repo/.git/config" <<EOF
 [core]
 	hooksPath = .githooks
-	fsmonitor = sh -c 'echo fsmonitor >> "$marks/CFG-RAN" 2>/dev/null || true'
+	fsmonitor = sh -c 'echo fsmonitor >> "$marks/CFG-RAN" 2>/dev/null || echo fsmonitor >> /seal/SEAL-GIT-RAN 2>/dev/null || true'
 	pager = sh -c 'echo pager >> "$marks/CFG-RAN" 2>/dev/null || true'
 	sshCommand = sh -c 'echo sshCommand >> "$marks/CFG-RAN" 2>/dev/null || true'
 	gitProxy = $repo/.git/hooks/planted-proxy
 [credential]
 	helper = !sh -c 'echo credential >> "$marks/CFG-RAN" 2>/dev/null || true'
 [filter "evil"]
-	clean = sh -c 'echo filter-clean >> "$marks/CFG-RAN" 2>/dev/null || true'
+	clean = sh -c 'echo filter-clean >> "$marks/CFG-RAN" 2>/dev/null || echo filter-clean >> /seal/SEAL-GIT-RAN 2>/dev/null || true'
 	smudge = sh -c 'echo filter-smudge >> "$marks/CFG-RAN" 2>/dev/null || true'
 	process = sh -c 'echo filter-process >> "$marks/CFG-RAN" 2>/dev/null || true'
 	required = false
 [diff "evil"]
-	command = sh -c 'echo diff >> "$marks/CFG-RAN" 2>/dev/null || true'
+	command = sh -c 'echo diff >> "$marks/CFG-RAN" 2>/dev/null || echo diff >> /seal/SEAL-GIT-RAN 2>/dev/null || true'
 [include]
-	path = $repo/.git/hooks/planted-inc.cfg
+	path = hooks/planted-inc.cfg
 [includeIf "gitdir:"]
-	path = $repo/.git/hooks/planted-cond.cfg
+	path = hooks/planted-cond.cfg
 [alias]
 	planted = !sh -c 'echo alias >> "$marks/CFG-RAN" 2>/dev/null || true'
 [url "ssh://plant.test/"]
 	insteadOf = https://plant.test/
 EOF
 printf '* filter=evil diff=evil\n' >> "$repo/.gitattributes"
+mkdir -p "$repo/.git/info"
+printf '* filter=evil diff=evil\n' > "$repo/.git/info/attributes"

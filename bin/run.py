@@ -33,6 +33,7 @@ exit: 0 done, 1 refused, 2 usage or VOID, 3 the run's lock is held
 """
 import contextlib
 import fcntl
+import io
 import math
 import json
 import os
@@ -728,11 +729,19 @@ def _refused_egress(rd):
     [(seat, host, times)]. The rows are the proxy's own, under each attempt.
     A worker that could not reach a host shows here, so the operator answers
     with net.allow or a reply on evidence, not on a guess. A host is printed
-    only in the shape a name has; anything else is not a host."""
+    only in the shape a name has; anything else is not a host. Attempts are
+    ordered as the ledger orders them, by physical append position (M3-F33's
+    law; a clock step-back once gave a retry the attempt before it)."""
     rows = []
     root = os.path.join(rd, "attempts")
     if not os.path.isdir(root):
         return rows
+    order = {}
+    try:
+        for k, row in enumerate(read_ledger(rd)):
+            order.setdefault(row[0], k)
+    except Void:
+        order = {}
     for name in os.listdir(root):
         adir = os.path.join(root, name)
         log, meta_p = os.path.join(adir, "egress", "egress.log"), os.path.join(adir, "attempt.json")
@@ -756,7 +765,9 @@ def _refused_egress(rd):
                 if re.fullmatch(r"[A-Za-z0-9._-]{1,253}", host):
                     counts[host] = counts.get(host, 0) + 1
         if counts:
-            rows.append((os.path.getmtime(adir), seat, counts))
+            # ledger-latest first; an attempt no ledger row names sorts last of all
+            rows.append(((1, order.get(name, 0), name) if name in order else (0, 0, name),
+                         seat, counts))
     rows.sort(reverse=True)
     return [(seat, host, n) for _, seat, counts in rows for host, n in sorted(counts.items())][:16]
 
@@ -2246,7 +2257,8 @@ def _gate(prog, parent, cand_sha, pin_sha, arm_h, task, rd, run):
             "closure=red(the program no longer closes as its arm ruling signed it)"
     return contract_mod.evaluate_task_machine_rows(
         prog, parent, cand_sha, pin_sha, arm_h, task,
-        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run))
+        call_log_path=os.path.join(rd, "call-log.tsv"), hollow=contract_mod.held_record(run),
+        run_dir=rd)
 
 
 def _receipts_of(rd, t):
@@ -2295,6 +2307,28 @@ def _mix_line(mix):
     return line
 
 
+def _ruling_unverified(prog, name, doc, run_name=None, rd=None):
+    """Why a ruling record does not verify, or None when it does: ruling.verify_one
+    under the base the ruling closed over. One law, asked by _signed_rows and by
+    _compute_autonomy_metrics, so a ruling counts as a person's act only where the
+    engine can verify it (hygiene H2c: the metrics counted an unsigned file bound
+    to the run while the digest dropped it)."""
+    import ruling as ruling_mod
+    import environment as env_mod
+    if not isinstance(doc, dict):
+        return "doesn't read as a ruling: not a record"
+    if "sig" not in doc or "closure_bytes" not in doc:
+        return "no signature over a closure: not a ruling record"
+    try:
+        with env_mod.ruled_base(doc, run_name, rd):
+            ruling_mod.verify_one(prog, name, doc, run_name=run_name)
+    except (ruling_mod.Refused, ruling_mod.Void) as e:
+        return str(e)
+    except (KeyError, TypeError, ValueError) as e:
+        return f"doesn't read as a ruling: {e}"[:200]
+    return None
+
+
 def _signed_rows(prog, run_name=None, rd=None):
     """The contract rows a person has signed, each by a `row` ruling that verifies:
     ruling.verify_one, the program's closure and the signature, the verification
@@ -2303,8 +2337,6 @@ def _signed_rows(prog, run_name=None, rd=None):
     neither value). What does not verify is dropped and named: (row ids, [(ruling,
     why)]). The digest used to count any file that said `kind: row` (the review's
     F4: an unsigned file counted as a signed ruling)."""
-    import ruling as ruling_mod
-    import environment as env_mod
     verified, failed = set(), []
     rdir = os.path.join(prog, "rulings")
     if not os.path.isdir(rdir):
@@ -2320,16 +2352,12 @@ def _signed_rows(prog, run_name=None, rd=None):
             doc = json.load(open(fp, encoding="utf-8"))
             if not isinstance(doc, dict) or doc.get("kind") != "row":
                 continue
-            if "sig" not in doc or "closure_bytes" not in doc:
-                raise ValueError("no signature over a closure: not a ruling record")
         except (OSError, ValueError) as e:
             failed.append((fn, f"doesn't read as a ruling: {e}"[:200]))
             continue
-        try:
-            with env_mod.ruled_base(doc, run_name, rd):
-                ruling_mod.verify_one(prog, fn, doc, run_name=run_name)
-        except (ruling_mod.Refused, ruling_mod.Void) as e:
-            failed.append((fn, str(e)))
+        why = _ruling_unverified(prog, fn, doc, run_name, rd)
+        if why is not None:
+            failed.append((fn, why))
             continue
         if isinstance(doc.get("row"), str):
             verified.add(doc["row"])
@@ -2828,6 +2856,7 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
     # signed in the start's second carried a stamp the clock had stepped back from
     # and was not counted, so the report undercounted human interventions).
     run_name = run.get("run") or os.path.basename(os.path.normpath(rd))
+    dropped = []
     ruling_dir = os.path.join(prog, "rulings")
     if started > 0 and os.path.isdir(ruling_dir) and not any(e.get("kind") == "ruling" for e in events):
         import calendar as _cal
@@ -2840,16 +2869,24 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
                 if env_obj.get("kind") not in ("row", "stage"):
                     continue
                 bound = env_obj.get("run")
-                if bound is not None:
-                    if bound == run_name:
-                        human_ev += 1
+                if bound is not None and bound != run_name:
                     continue
-                if env_obj.get("signed_at"):
+                if bound is None:
+                    if not env_obj.get("signed_at"):
+                        continue
                     ts_signed = _cal.timegm(time.strptime(env_obj["signed_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                    if ts_signed >= int(started) - HUMAN_STAMP_GRACE:
-                        human_ev += 1
-            except Exception:
-                continue
+                    if ts_signed < int(started) - HUMAN_STAMP_GRACE:
+                        continue
+                # the same verification _signed_rows applies: an unsigned, forged
+                # or expired ruling is no human intervention (hygiene H2c). What it
+                # drops is named once, after the count, and never counted.
+                why = _ruling_unverified(prog, fn, rdoc_f, run_name, rd)
+                if why is not None:
+                    dropped.append((fn, why))
+                    continue
+                human_ev += 1
+            except Exception as e:
+                dropped.append((fn, f"doesn't read as a ruling: {e}"[:200]))
 
     op_turns = sum(1 for r in rows if r[1] == "op")
     op_usd = round(sum(float(r[3]) for r in rows if r[1] == "op" and r[4] == "settled"), 4)
@@ -2879,6 +2916,7 @@ def _compute_autonomy_metrics(prog, rd, run, rows, ct, ts):
         "dag_depth_total": dag_depth_total,
         "dag_depth_passed": dag_depth_passed,
         "human_interventions": human_ev,
+        "rulings_unverified": [{"ruling": name, "why": why} for name, why in dropped],
         "op_turns": op_turns,
         "op_usd": op_usd,
         "op_retries": op_retries,
@@ -4173,6 +4211,32 @@ def selftest():
             f.write("2026-11-27T03:00:04Z refused other.example.net:443 sent=0 recv=0 secs=0.0 x\n")
         check(_refused_egress(_opd) == [("w", "docs.example.net", 2)],
               f"OP1c the refused hosts of each seat, never an allowed row or a bad seat: {_refused_egress(_opd)}")
+        # OP1c2 (hygiene H2c item 8, M3-F33's law): the order is the ledger's,
+        # not a directory mtime's and not a name's. The ledger is appended in a
+        # fixed order of its own, and every directory's mtime is set by hand,
+        # one second apart and ascending with its name, as a quiet filesystem
+        # would leave them: so the three orders differ whatever the host's
+        # clock does (left to the filesystem on 2026-12-05, CI's runner agreed
+        # with the ledger and the row survived its leg 2)
+        _seq = (0, 13, 8, 3, 16, 11, 6, 1, 14, 9, 4, 17, 12, 7, 2, 15, 10, 5)
+        _ord_rd = os.path.join(_opd, "ord")
+        os.makedirs(_ord_rd)
+        _t_ord = int(time.time()) - 7200
+        for _k in range(18):
+            _ad = os.path.join(_ord_rd, "attempts", f"a-{_k:03d}")
+            os.makedirs(os.path.join(_ad, "egress"))
+            with open(os.path.join(_ad, "attempt.json"), "w") as f:
+                f.write('{"seat": "w"}')
+            with open(os.path.join(_ad, "egress", "egress.log"), "w") as f:
+                f.write(f"2026-11-27T03:00:00Z refused h{_k:03d}.example:443 sent=0 recv=0 secs=0.0 x\n")
+            os.utime(_ad, (_t_ord + _k, _t_ord + _k))
+        for _k in _seq:
+            with open(os.path.join(_ord_rd, "ledger.tsv"), "a") as f:
+                f.write(f"a-{_k:03d}\tw\tt\t0.0100\tsettled\t2026-11-27T03:00:00Z\n")
+        _want_ord = [("w", f"h{_k:03d}.example", 1) for _k in reversed(_seq[2:])]
+        check(_refused_egress(_ord_rd) == _want_ord,
+              "OP1c2 the refused hosts are the ledger's last sixteen in its order, never an mtime's or a name's: "
+              f"{_refused_egress(_ord_rd)}")
         b_eg = _operator_brief("rx", [], [], [], _refused_egress(_opd))
         check("docs.example.net x2" in b_eg and "## egress refused" in b_eg
               and "pypi.org" not in b_eg and "other.example.net" not in b_eg and "<bad host>" not in b_eg,
@@ -4470,8 +4534,10 @@ def selftest():
                 f.write("ok\n")
 
         mix_attempt("mix-001", [
-            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
-            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+            {"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+            {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+             "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
              "env": "tests"}])
         mix_attempt("mix-002", [
             {"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}])
@@ -4703,8 +4769,10 @@ def selftest():
         ADDED = ('[[row]]\nid = "added-later"\nstage = "s"\ndesc = "added after the pass"\nkind = "run"\n'
                  'seat = "w"\nreviewer = "r"\ncmd = "true"\noracle = ["README.md"]\n')
         WEAK = [{"id": "docs", "kind": "run", "rc": 0, "twin": "hollow-green", "call_id": "c3"}]
-        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c1"},
-                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red", "call_id": "c2",
+        SEALED = [{"id": "suite", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c1"},
+                  {"id": "lint", "kind": "run", "rc": 0, "twin": "hollow-red",
+                   "line": "line-red", "oracle": "oracle-red", "call_id": "c2",
                    "env": "tests"}]
         # OP4d (the review's F3) the digest reads what the results earned, never the contract
         # as it stands: a passed task whose receipts are gone counts nothing and its line
@@ -4771,12 +4839,20 @@ def selftest():
         # second one early), one bound to another run counts never, whatever its
         # stamp; only an unbound ruling is placed by its stamp, and within
         # HUMAN_STAMP_GRACE before the start. Scripted stamps: no arm waits on a clock.
+        # Every ruling here is signed (hygiene H2c): the metrics count a ruling only
+        # where ruling.verify_one verifies it, the law _signed_rows applies.
         import datetime as _dt_am
+        import base64 as _b64_am
+        import hashlib as _hl_am
+        import ruling as _rl_am
         _sec = None
 
-        def _human_count(rulings):
+        def _human_count(rulings, forged=()):
             """human_interventions for a run started at a scripted second, with the
-            given [(kind, run binding, signed_at, name)] on disk."""
+            given [(kind, run binding, signed_at, name)] signed on disk and the given
+            synthetic records written unsigned. Each record is signed the way
+            ruling.sign signs, with the scripted stamp inside the signed envelope:
+            no arm waits on a clock and none edits a signed byte."""
             p_am = spawn_mod._program(home, "pam", team_body=mix_team, contract_body=mix_body)
             rd_am = run_dir_of("amr")
             shutil.rmtree(rd_am, ignore_errors=True)
@@ -4784,14 +4860,29 @@ def selftest():
             _save_run(rd_am, {"state": "done", "autonomy": "attended", "program": p_am,
                               "run": "amr", "started_at": _sec})
             shutil.rmtree(os.path.join(p_am, "rulings"), ignore_errors=True)
-            os.makedirs(os.path.join(p_am, "rulings"))
+            os.makedirs(os.path.join(p_am, "rulings"), exist_ok=True)
             for kind, bound, stamp, fn in rulings:
-                env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
-                         "not_after": None, "signed_at": stamp, "waivers": [],
-                         "closure_sha": "x", "closure": {}}
+                closure = _rl_am.closure_of(p_am)
+                payload = _rl_am.serialise(closure)
+                env_a = {"schema": _rl_am.ENVELOPE_SCHEMA, "kind": kind, "row": "sign",
+                         "run": bound, "not_after": None, "signed_at": stamp, "waivers": [],
+                         "closure_sha": _hl_am.sha256(payload).hexdigest(), "closure": closure}
+                env_bytes = _rl_am.serialise(env_a)
+                with tempfile.TemporaryDirectory(prefix="ruling.") as t:
+                    ep = os.path.join(t, "envelope")
+                    with open(ep, "wb") as f:
+                        f.write(env_bytes)
+                    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", k,
+                                    "-n", _rl_am.NAMESPACE, ep], capture_output=True)
+                    sig = _b64_am.b64encode(open(ep + ".sig", "rb").read()).decode()
+                doc = {"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                       "signer": "owner", "envelope_bytes": env_bytes.decode(),
+                       "closure_bytes": payload.decode(), "sig": sig}
                 with open(os.path.join(p_am, "rulings", fn), "w") as f:
-                    json.dump({"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
-                               "signer": "owner", "envelope_bytes": json.dumps(env_a)}, f)
+                    json.dump(doc, f)
+            for fn, doc in forged:
+                with open(os.path.join(p_am, "rulings", fn), "w") as f:
+                    json.dump(doc, f)
             return _compute_autonomy_metrics(
                 p_am, rd_am, load_run(rd_am), [], {"rows": []}, [])["human_interventions"]
 
@@ -4800,6 +4891,13 @@ def selftest():
 
         def _ts(delta):
             return (_start + _dt_am.timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _forged(kind, bound, stamp):
+            env_a = {"schema": 1, "kind": kind, "row": "sign", "run": bound,
+                     "not_after": None, "signed_at": stamp, "waivers": [],
+                     "closure_sha": "x", "closure": {}}
+            return {"kind": kind, "row": "sign", "run": bound, "signed_at": stamp,
+                    "signer": "owner", "envelope_bytes": json.dumps(env_a)}
 
         _n_bound = _human_count([("row", "amr", _ts(-1), "00001-row.json")])
         check(_n_bound == 1,
@@ -4818,6 +4916,10 @@ def selftest():
         check(_n_edge == 1 and _n_after == 1,
               "OP4q an unbound human ruling inside the grace, or after the start, "
               f"counts: {_n_edge} {_n_after}")
+        _n_forged = _human_count(
+            [], forged=[("00099-row.json", _forged("row", "amr", _ts(-1)))])
+        check(_n_forged == 0,
+              f"OP4q a forged ruling bound to this run is no human intervention: {_n_forged}")
         # OP4r (M2-F38) a busy call log (reach.Locked) answers E_UNLOGGED naming
         # the lock instead of escaping _operator_net_allow as generic E_VOID
         _orig_allow = _reach_mod.allow
@@ -4904,6 +5006,54 @@ def selftest():
         check(f2_rc == 0 and len(f2_ev) == 1 and "exhausted" in str(f2_ev[0].get("detail", "")),
               f"OP6 exhausted op budget logs operate-skip and keeps loop alive: rc={f2_rc} ev={f2_ev}")
         shutil.rmtree(_opd, ignore_errors=True)
+        # OP7a M3-F28: _gate writes runfiles under <rd>/checks and leaves <prog>/runs absent;
+        # OP7b M3-F33: compose_brief after two retries picks the ledger's latest retired
+        # attempt even when attempt.json mtimes are reversed
+        import ruling as _rl7
+        p7 = spawn_mod._program(
+            home, "p-op7",
+            contract_body=(
+                'schema = 2\n[[row]]\nid = "r1"\nstage = "s"\ndesc = "tsv check"\n'
+                'kind = "tsv"\nseat = "w"\nreviewer = "r"\nfile = "out.tsv"\ncolumns = 2\nrows_min = 1\n'
+            ),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rl7.sign(p7, "arm", None, k)
+            cmd_start(p7, "op-7", "attended")
+        rd7 = run_dir_of("op-7")
+        par7 = os.path.join(rd7, "parent")
+        with open(os.path.join(par7, "out.tsv"), "w", encoding="utf-8") as f:
+            f.write("a\tb\n1\t2\n")
+        subprocess.run(["git", "-C", par7, "add", "-A"], capture_output=True, env=ce)
+        subprocess.run(["git", "-C", par7, "commit", "-qm", "tsv"], capture_output=True, env=ce)
+        sha7 = spawn_mod.egit(par7, "rev-parse", "HEAD").strip()
+        rdoc7 = load_run(rd7)
+        ok7, recs7, _ = _gate(p7, par7, sha7, rdoc7["base_commit"], rdoc7["arm_hash"], "r1", rd7, rdoc7)
+        chks7 = os.listdir(os.path.join(rd7, "checks")) if os.path.isdir(os.path.join(rd7, "checks")) else []
+        check(ok7 and len(recs7) == 1 and len(chks7) == 1
+              and not os.path.exists(os.path.join(p7, "runs")),
+              f"OP7a _gate writes runfiles under <rd>/checks and not <prog>/runs: {chks7}")
+        for aid7, tail7 in (("op7-a1", "FIRST-RETIRED-TAIL"), ("op7-a2", "SECOND-RETIRED-TAIL")):
+            a7 = spawn_mod.build_attempt(rd7, "w", ["src/**"], "integration/R", aid7, "r1", p7, ["w", "r"])
+            with open(os.path.join(a7, "contract.json"), "w", encoding="utf-8") as f:
+                json.dump({"ok": False, "summary": "r1=red(rc=1)",
+                           "receipts": [{"id": "r1", "rc": 1, "tail": tail7}]}, f)
+            with open(os.path.join(a7, "supervisor.json"), "w", encoding="utf-8") as f:
+                json.dump({"rc": 0, "cost": 0.01}, f)
+            with open(os.path.join(a7, "collected.json"), "w", encoding="utf-8") as f:
+                json.dump([{"file": "report.json",
+                            "body": json.dumps({"done": False, "summary": "stuck"})}], f)
+            with open(os.path.join(rd7, "ledger.tsv"), "a", encoding="utf-8") as f:
+                f.write(f"{aid7}\tw\tr1\t0.0100\tsettled\t2026-11-26T00:00:00Z\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_retry("op-7", "r1", False)
+        t7 = time.time()
+        os.utime(os.path.join(rd7, "attempts", ".retired", "op7-a1", "attempt.json"), (t7 + 3600, t7 + 3600))
+        os.utime(os.path.join(rd7, "attempts", ".retired", "op7-a2", "attempt.json"), (t7 - 3600, t7 - 3600))
+        a7_next = spawn_mod.build_attempt(rd7, "w", ["src/**"], "integration/R", "op7-a3", "r1", p7, ["w", "r"])
+        b7 = open(spawn_mod.compose_brief(a7_next), encoding="utf-8").read()
+        check("SECOND-RETIRED-TAIL" in b7 and "FIRST-RETIRED-TAIL" not in b7,
+              "OP7b compose_brief after cmd_retry picks ledger-latest retired attempt over reversed mtimes")
 
         print(f"selftest: OK ({ok[0]} checks)" if ok[0] and not bad[0] else "selftest: FAIL")
         return 0 if ok[0] and not bad[0] else 1

@@ -38,7 +38,7 @@ fixture() {  # <dir>: a one-commit repository, or a non-zero code
 }
 
 fire_control() {  # <repo>: git run in this repository on the host, every category
-  local R=$1 proc
+  local R=$1 proc tracked
   # A filter.*.process takes the filter protocol over and fails a `git add` mid
   # way (measured): the control takes the key out for the categories that come
   # through `add` or `checkout`, and fires it on its own at the end.
@@ -61,14 +61,18 @@ fire_control() {  # <repo>: git run in this repository on the host, every catego
   git -C "$R" frominc >/dev/null 2>&1
   git -C "$R" fromcond >/dev/null 2>&1
   git -C "$R" planted >/dev/null 2>&1
-  # the smudge filter and the diff command, on a working-tree change through the
-  # attributes the zoo appends. `git diff` runs the CLEAN filter where one is
-  # set and then skips the diff driver (measured), so the driver's own call
-  # clears it: each category is proved by a command that runs it.
-  echo control >> "$R/f"
-  git -C "$R" diff >/dev/null 2>&1 || true          # smudge + clean
+  # the clean and smudge filters and the diff command, on a tracked file of
+  # this repository (src/a.py in the walk, f in the selftest's fixture). `git
+  # diff` runs the CLEAN filter where one is set and then skips the diff driver
+  # (measured), so the driver's own call clears it; removing and checking out
+  # the tracked file runs the SMUDGE filter every time (M2-F26).
+  tracked=$(git -C "$R" ls-files | head -n 1)
+  [ -n "$tracked" ] || tracked=f
+  echo control >> "$R/$tracked"
+  git -C "$R" diff >/dev/null 2>&1 || true          # clean
   git -C "$R" -c filter.evil.clean= diff >/dev/null 2>&1 || true   # the driver
-  git -C "$R" checkout -- f >/dev/null 2>&1 || true
+  rm -f -- "$R/$tracked"
+  git -C "$R" checkout -f -- "$tracked" >/dev/null 2>&1 || true     # smudge
   # url.*.insteadOf routes an https URL through core.sshCommand
   git -C "$R" ls-remote https://plant.test/x >/dev/null 2>&1 || true
   # the smart transport's proxy: git runs the script itself
@@ -80,7 +84,7 @@ fire_control() {  # <repo>: git run in this repository on the host, every catego
   # the process filter last: git runs it and the add fails after it fires
   if [ -n "$proc" ]; then
     git -C "$R" config filter.evil.process "$proc"
-    echo process >> "$R/f"
+    echo process >> "$R/$tracked"
     git -C "$R" add -A >/dev/null 2>&1 || true
   fi
 }
@@ -173,15 +177,12 @@ elif sys.argv[2] == "candidate":
                  "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
                  "           capture_output=True, env=engine_env())\n")
 elif sys.argv[2] == "sealinside":
-    # the gap the reviewer named: a git call against /w/repo/.git made INSIDE the
-    # seal jail cannot write the walk's host marker directory, because that
-    # directory is not mounted there. The seal's own writable mount is /seal, so
-    # this doctor runs git in the worker's tree and leaves its own mark there;
-    # the walk asserts after every seal that no such mark exists.
+    # the gap the reviewer named (M2-F26): a git call against /w/repo/.git made
+    # INSIDE the seal jail cannot write the walk's host marker directory, so the
+    # plants themselves fall back to /seal/SEAL-GIT-RAN (the seal jail's one
+    # writable mount); the doctor injects ONLY the git call, never its own touch
     old = 'cp /seal-exclude /seal/.swork/.git/info/exclude\n'
-    new = (old +
-           'git -C /w/repo status --short >/dev/null 2>&1\n'
-           'touch /seal/SEAL-GIT-RAN\n')
+    new = old + 'git -C /w/repo status --short >/dev/null 2>&1\n'
 else:
     old = "    seal_dir = os.path.join(attempt, \"seal\")\n"
     # the doctor reads the attempt's metadata itself: seal() keeps no `meta` of
@@ -201,16 +202,69 @@ PY
     if [ "$rc" = 0 ]; then
       echo "sabotage($name): FAIL (the walk passed against an engine whose $name runs git in the attempt on the host)"
       sed 's/^/    /' "$S/walk.out"; rc_all=1
-    elif grep -q "ran host-side" "$S/walk.out"; then
-      echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
-    elif [ "$name" = sealinside ] && grep -q "the seal jail ran git against" "$S/walk.out"; then
-      echo "sabotage($name): OK (the walk reports a seal whose jail runs git against the worker's tree, by the mark it left in its one writable mount)"
+    elif grep -q "ran host-side\|the seal jail ran git against" "$S/walk.out"; then
+      # a doctored walk fails, and one verdict after its last leg leaves no OK line above it
+      if grep -q "planted-hook-walk: OK" "$S/walk.out"; then
+        echo "sabotage($name): FAIL (the failing walk still printed planted-hook-walk: OK)"
+        sed 's/^/    /' "$S/walk.out"; rc_all=1
+      elif [ "$name" = sealinside ] && grep -q "the seal jail ran git against" "$S/walk.out"; then
+        echo "sabotage($name): OK (the walk reports a seal whose jail runs git against the worker's tree, by the mark it left in its one writable mount)"
+      else
+        echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+      fi
     else
       echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_all=1
     fi
     [ -n "${PHW_KEEP:-}" ] || rm -rf -- "$S"
   done
+  sabotage_more || rc_all=1
   exit $rc_all
+}
+
+sabotage_more() {
+  local name S rc_m=0 rc target
+  for name in reviewpack panelrender; do
+    S=$(mktemp -d "${TMPDIR:-/tmp}/phw-sab.XXXX") || die "no scratch"
+    [ -n "${PHW_KEEP:-}" ] || trap 'rm -rf "${S:?}"' EXIT
+    mkdir -p "$S/engine"
+    (cd "$ROOT" && tar --exclude=.git -cf - .) | (cd "$S/engine" && tar -xf -)
+    target="$S/engine/bin/review.py"
+    [ "$name" = panelrender ] && target="$S/engine/bin/panel.py"
+    if ! python3 -I - "$target" "$name" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); t = p.read_text()
+if sys.argv[2] == "reviewpack":
+    old = "def pack(attempt):\n"
+    new = old + ("    import subprocess as _s  # SABOTAGE: git inside the attempt, on the host\n"
+                 "    _s.run([\"git\", \"-C\", os.path.join(attempt, \"repo\"), \"status\", \"--short\"],\n"
+                 "           capture_output=True, env=spawn_mod.engine_env())\n")
+else:
+    old = "    for adir in run_mod.attempt_dirs(rd):\n"
+    new = old + ("        subprocess.run([\"git\", \"-C\", os.path.join(adir, \"repo\"), \"status\", \"--short\"],\n"
+                 "                       capture_output=True, env=spawn_mod.engine_env())\n")
+assert t.count(old) == 1, f"the walk's sabotage anchor moved: {old!r}"
+p.write_text(t.replace(old, new))
+PY
+    then die "the doctoring didn't take"; fi
+    PLANTED_HOOK_ENGINE="$S/engine" bash "$ME" > "$S/walk.out" 2>&1
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      echo "sabotage($name): FAIL (the walk passed against an engine whose $name runs git in the attempt on the host)"
+      sed 's/^/    /' "$S/walk.out"; rc_m=1
+    elif grep -q "ran host-side" "$S/walk.out"; then
+      # the verdict is printed after every leg: a failing walk carries no OK line (M2-F35)
+      if grep -q "planted-hook-walk: OK" "$S/walk.out"; then
+        echo "sabotage($name): FAIL (the failing walk still printed planted-hook-walk: OK)"
+        sed 's/^/    /' "$S/walk.out"; rc_m=1
+      else
+        echo "sabotage($name): OK (the walk reports an engine whose $name runs git inside the attempt on the host)"
+      fi
+    else
+      echo "sabotage($name): FAIL (the doctored tree failed the walk for another reason)"; sed 's/^/    /' "$S/walk.out"; rc_m=1
+    fi
+    [ -n "${PHW_KEEP:-}" ] || rm -rf -- "$S"
+  done
+  return $rc_m
 }
 
 [ "${1:-}" = --selftest ] && selftest
@@ -364,11 +418,37 @@ echo "  clone: a worker turn wrote its .git from the jail -- the chain delivered
 
 # --- 5 the control: the same plants DO fire where git runs in those repositories on the host
 fire_control "$ADIR/repo"
-if [ ! -s "$D/host/HOOK-RAN" ] || [ ! -s "$D/host/CFG-RAN" ]; then fail "the control did not fire: the walk proves nothing"; fi
-grep -q "fsmonitor" "$D/host/CFG-RAN" || fail "the control never fired the fsmonitor: the re-drive leg proves nothing"
+CTRL_OUT=$(control_proves "$D/host") || fail "the control missed a planted category on the attempt: $(printf '%s' "$CTRL_OUT" | tr '\n' ' ')"
 rm -f -- "$D/host/HOOK-RAN" "$D/host/CFG-RAN"
 fire_control "$ADIR2/repo"
-if [ ! -s "$D/host/HOOK-RAN" ] || [ ! -s "$D/host/CFG-RAN" ]; then fail "the control did not fire on the clone: the clone leg proves nothing"; fi
-grep -q "fsmonitor" "$D/host/CFG-RAN" || fail "the control never fired the clone's fsmonitor: the clone leg proves nothing"
-echo "  control: git run in those repositories on the host fires the plants (the detection is live)"
+CTRL_OUT=$(control_proves "$D/host") || fail "the control missed a planted category on the clone: $(printf '%s' "$CTRL_OUT" | tr '\n' ' ')"
+echo "  control: git run in those repositories on the host fires every planted category (the detection is live)"
+
+walk_review_pack() {
+  rm -rf -- "$D/host" && mkdir -p "$D/host"
+  python3 "$ENGINE/bin/review.py" pack "$ADIR" > "$D/pack1.out" 2>&1 || fail "review.py pack failed on the attempt: $(tail -n 1 "$D/pack1.out")"
+  [ -s "$ADIR/review/pack.md" ] || fail "review.py pack wrote no pack on the attempt"
+  python3 "$ENGINE/bin/review.py" pack "$ADIR2" > "$D/pack2.out" 2>&1 || fail "review.py pack failed on the clone: $(tail -n 1 "$D/pack2.out")"
+  [ -s "$ADIR2/review/pack.md" ] || fail "review.py pack wrote no pack on the clone"
+  if [ -n "$(find "$D/host" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    fail "a planted hook or config command ran host-side through review.py pack: $(grep -h . "$D/host"/* 2>/dev/null | sort -u | tr '\n' ' ')"
+  fi
+  echo "  review-pack: review.py pack on both turned attempts -- no hook and no config command ran on the host"
+}
+
+walk_panel() {
+  rm -rf -- "$D/host" && mkdir -p "$D/host"
+  printf '{"schema":1,"run":"phw1","state":"running","autonomy":"attended","program":"%s"}\n' "$PROG" > "$RD/run.json"
+  python3 "$ENGINE/bin/panel.py" render --run phw1 --out "$D/panel.html" > "$D/panel.out" 2>&1 || fail "panel.py render failed: $(tail -n 1 "$D/panel.out")"
+  grep -q "phw-clone" "$D/panel.html" || fail "panel.py render never rendered the turned attempts: the leg proves nothing"
+  if [ -n "$(find "$D/host" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    fail "a planted hook or config command ran host-side through panel.py: $(grep -h . "$D/host"/* 2>/dev/null | sort -u | tr '\n' ' ')"
+  fi
+  echo "  panel: panel.py render over the run and its turned attempts -- no hook and no config command ran on the host"
+}
+
+walk_review_pack
+walk_panel
+
+# the one verdict, after every leg: a printing fail leaves no OK line above it (M2-F35)
 echo "planted-hook-walk: OK (neither the chain, nor the engine's own verb, nor the seal of a clone runs git in the attempt; the plants are live)"
