@@ -467,6 +467,11 @@ def cmd_verify(prog, named):
     print(f"verified: {target[0][0]} kind={d['kind']} row={d.get('row') or '-'} signer={d['signer']}")
 
 
+def verified_arm_hash(doc):
+    """The short closure hash of an already verified arm ruling."""
+    return hashlib.sha256(doc["closure_bytes"].encode()).hexdigest()[:16]
+
+
 def arm_hash_of(prog):
     """The newest arm ruling that still verifies, as a 16-hex closure hash, or None."""
     for name, doc in reversed(list_rulings(prog)):
@@ -476,7 +481,7 @@ def arm_hash_of(prog):
             verify_one(prog, name, doc)
         except (Refused, Void):
             continue
-        return hashlib.sha256(doc["closure_bytes"].encode()).hexdigest()[:16]
+        return verified_arm_hash(doc)
     return None
 
 

@@ -382,12 +382,12 @@ def report_of(adir):
 
 SKIP_FILE = "skips.tsv"     # <run>/skips.tsv: one row per skip or defer (verb, task, reason,
                             # actor, time, the call log's receipt, and whether the hold answered
-                            # a red verdict -- the only hold that stands over one). A row an
-                            # older engine wrote carries six fields and answers no verdict
+                            # a red verdict, then its numbered record when answered). Older
+                            # six-field rows answer nothing, seven-field rows have no binding.
 SKIP_VERBS = ("task.skip", "task.defer")
 
 
-def skip_rows(rd):
+def skip_rows(rd, *, with_record=False):
     """The run's skips and defers, oldest first, each as a dict: (state, task, reason,
     actor, ts, the call log's receipt, over). A `spawn` row lifts a task's deferral. A
     row the engine cannot read is a Void, never a task that reads unskipped."""
@@ -398,11 +398,13 @@ def skip_rows(rd):
     with open(p, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             parts = line.rstrip("\n").split("\t")
-            if len(parts) not in (6, 7) or parts[0] not in ("skipped", "deferred", "spawn"):
+            if len(parts) not in (6, 7, 8) or parts[0] not in ("skipped", "deferred", "spawn"):
                 raise Void(f"{SKIP_FILE} line {n} is not a hold row; inspect {p} by hand")
             out.append({"state": parts[0], "task": parts[1], "reason": parts[2],
                         "actor": parts[3], "ts": parts[4], "receipt": parts[5],
-                        "over": parts[6] if len(parts) == 7 else "-"})
+                        "over": parts[6] if len(parts) >= 7 else "-"})
+            if with_record and len(parts) == 8:
+                out[-1]["record"] = parts[7]
     return out
 
 
@@ -411,7 +413,7 @@ def skip_state_of(rd, task):
     deferral is lifted by the manager's next dispatch of the task (a `spawn` row for it)
     and either is superseded by a later hold of the task."""
     held = None
-    for r in skip_rows(rd):
+    for r in skip_rows(rd, with_record=True):
         if r["task"] != task:
             continue
         if r["state"] == "spawn":
@@ -439,7 +441,7 @@ def closed_for_done(tasks):
 def note_skip(rd, verb, task, reason, receipt, actor="op"):
     """The digest's row for one task.skip or one task.defer: written after the door's own
     call-log row, so it carries that row's receipt; returns the row as written. The row's
-    last field says whether the hold ANSWERED a red verdict (one on disk when the hold was
+    seventh field says whether the hold ANSWERED a red verdict (one on disk when the hold was
     placed): only such a hold stands over it (task_states) and only such a hold archives
     its file (_auto_resolve_on_hold); a verdict that lands after the hold wins whatever
     the stamps say. The file law is note_claim's: a symlink refuses, the write never
@@ -459,8 +461,10 @@ def note_skip(rd, verb, task, reason, receipt, actor="op"):
         raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")
     fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\t".join([state, task, reason[:500], actor, ts,
-                           receipt or "-", over]) + "\n")
+        fields = [state, task, reason[:500], actor, ts, receipt or "-", over]
+        if over == "red" and hit_v:
+            fields.append(hit_v[0])
+        f.write("\t".join(fields) + "\n")
     row = {"state": state, "task": task, "reason": reason[:500], "actor": actor,
            "ts": ts, "receipt": receipt or "-", "over": over}
     log_event(rd, "task-hold", verb=verb, task=task, reason=reason[:500], actor=actor,
@@ -822,6 +826,11 @@ def request_review(rd, run_name, verb, task, prog):
             if not src_adir:
                 return _op_refusal(
                     "E_ENGINE", f"REFUSED {verb} {task}: no attempt exists for task {task!r}; nothing to review")
+            # Reassignment changes the active worker immediately. The previous
+            # seat's evidence and retry allowance stay with its own attempt.
+            if not t_cur or latest_attempt(rd, t_cur["seat"], task) != os.path.basename(src_adir):
+                return _op_refusal("E_ENGINE", f"REFUSED {verb} {task}: the current worker "
+                                   "has no matching attempt to review")
             cpath = os.path.join(src_adir, "contract.json")
             if os.path.islink(cpath):
                 return _op_refusal("E_VOID", f"REFUSED {verb}: VOID {cpath} is a link")
@@ -872,7 +881,7 @@ def request_review(rd, run_name, verb, task, prog):
                 return f"{verb} {task}: pack ready for human reviewer {who} ({os.path.basename(pack_p)})"
             # The manager and the tick share the checked worker's one retry.
             # Only an owner can request a new turn after both attempts failed.
-            wait_doc = _review_wait_doc(rd, {"seat": trows[0].get("seat"), "task": task})
+            wait_doc = _review_wait_doc(rd, t_cur)
             if wait_doc and wait_doc[0] == "failed":
                 return _op_refusal(
                     "E_PROTECTED", f"REFUSED {verb} {task}: two reviewer turns returned no verdict. "
@@ -1333,7 +1342,7 @@ def env_run(rd, run_name, verb, env_name, cmd, prog, attempt=None, seat="op",
 # --- task states (computed, never stored) ----------------------------------------------
 
 
-def _verdict_escalation(rd, parent, task, candidate=None):
+def _verdict_escalation(rd, parent, task, candidate=None, verdicts=None):
     """The detail of the escalated state a red or changes verdict earns for `task`,
     or None: the verdict must be the adapter reviewer's own turn (a rev- attempt) or
     a human record that verifies against the current candidate. task_states and the
@@ -1359,13 +1368,16 @@ def _verdict_escalation(rd, parent, task, candidate=None):
               and review_mod.verify_record(hit[1], rd) is None)
     if not (is_rev or is_hum):
         return None
+    if verdicts is not None:
+        verdicts[task] = hit
     return (f"the reviewer verdicted {hit[1]['verdict']}: "
             f"{str(hit[1].get('note'))[:120]}")
 
 
-def task_states(prog, rd):
+def task_states(prog, rd, *, verdicts=None):
     """Tasks from the contract, grouped by seat, stage and deps (the roadmap's
-    task rule), each with the state the ledger and the parent's refs compute."""
+    task rule), each with the state the ledger and the parent's refs compute.
+    A caller filing escalations can collect the exact records behind them."""
     doc, seats, contract = spawn_mod.load_team(prog)
     import contract as _ct_plan
     rows = _ct_plan.load(prog, run_dir=rd)["rows"] if _ct_plan.has_plan(rd) else contract[0]
@@ -1447,7 +1459,7 @@ def task_states(prog, rd):
                                       f"{str(cdoc.get('summary') or '')[:120]}")
                     if not contract_red:
                         try:
-                            v_earned = _verdict_escalation(rd, parent, tid, candidate)
+                            v_earned = _verdict_escalation(rd, parent, tid, candidate, verdicts)
                             if v_earned:
                                 st = "escalated"
                                 detail = v_earned
@@ -1501,8 +1513,12 @@ def task_states(prog, rd):
             # verdict was on disk at the hold's own act -- D3: the manager may skip past
             # a review, and the verdict stays in the receipts and the digest; a hold
             # placed before the verdict, the review's P2-1, never masks it)
-            v_earned = _verdict_escalation(rd, parent, tid, candidate)
-            if v_earned and held.get("over") != "red":
+            # Compare the record that actually produced this state. Two
+            # consecutive reds on one candidate may share the same timestamp.
+            hold_verdicts = verdicts if verdicts is not None else {}
+            v_earned = _verdict_escalation(rd, parent, tid, candidate, hold_verdicts)
+            if v_earned and (held["over"] != "red"
+                             or ("record" in held and held["record"] != hold_verdicts[tid][0])):
                 rec_t["state"], rec_t["detail"] = "escalated", v_earned
             elif st != "passed":
                 rec_t["state"], rec_t["detail"] = held["state"], (f"{held['reason']} ({held['ts']}, "
@@ -1718,7 +1734,7 @@ def cmd_start(prog, run_name, autonomy, source=None, charter=None, goal=None):
     if source and not old_cr:
         os.environ["CONTRACT_REPO"] = source
     try:
-        spawn_mod.verify(prog, next(iter(seats)), run_name)  # closure, seat, STOP
+        arm = spawn_mod.verify(prog, next(iter(seats)), run_name)  # closure, seat, STOP
     finally:
         if old_cr is None:
             os.environ.pop("CONTRACT_REPO", None)
@@ -1745,12 +1761,10 @@ def cmd_start(prog, run_name, autonomy, source=None, charter=None, goal=None):
         seeded_rows = _goal_contract_rows(os.path.join(rd, "parent"), base_commit,
                                           goal, worker, reviewer)
         seed_ver = _seed_goal_plan(prog, rd, seeded_rows)
-    arm_hash = "-"
-    try:
-        import ruling as _ruling_mod
-        arm_hash = _ruling_mod.arm_hash_of(prog) or "-"
-    except Exception:
-        arm_hash = "-"
+    # Use the exact ruling verified against --from above. Looking it up
+    # again after restoring CONTRACT_REPO loses the signed base.
+    import ruling as _ruling_mod
+    arm_hash = _ruling_mod.verified_arm_hash(arm)
     tmp = os.path.join(rd, "run.json") + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"state": "running", "autonomy": autonomy, "program": os.path.abspath(prog),
@@ -2105,10 +2119,11 @@ def _operator_brief(run_name, states, escs, verdict_notes, refused=(), prog=None
         "the task naming exactly what must happen and who must do it. Few "
         "actions, each one earned by the evidence below.",
         "",
-        "DELIVERY FACTS: a reply only ever rides a task's NEXT attempt -- "
-        "replying to an escalated task without ALSO retrying it queues mail "
-        "nobody can read; when you reply guidance to an escalated task, "
-        "retry it in the same directive so the mail delivers. A task at "
+        "DELIVERY FACTS: a reply rides the task's next attempt. Retry an "
+        "escalated task on its current seat when your guidance lets it proceed. "
+        "After reassign to a fresh seat, do not retry or spawn the task. "
+        "The next tick dispatches ready work automatically. The state view "
+        "predates your calls. A task at "
         "'ready ... awaiting <human> sign' is a ruling row: it waits for a "
         "signature, replies do nothing to it, resolve nothing.",
         "",
@@ -2623,12 +2638,34 @@ def _escalate_situation(rd, run_name, situation, task, aid, detail, who=None, pa
     raise Refused(f"no escalation situation {situation!r}")
 
 
+def _file_review_verdict(rd, run_name, task, worker, record, verdict, reviewer=None):
+    """File a negative verdict once, even when the owner resolves it before
+    the next tick. A later numbered record is a new decision on this task."""
+    detail = f"the reviewer verdicted {verdict}"
+    for e in read_events(rd):
+        if e.get("kind") != "escalate" or e.get("task") != task or e.get("detail") != detail:
+            continue
+        if e.get("record") == record:
+            return
+        # Older events named only the attempt (worker inline, reviewer on retry).
+        if not e.get("record") and e.get("attempt") and e["attempt"] in (worker, reviewer):
+            return
+    if not _open_escalation(rd, f"review_{verdict}", f"{detail} on {task}\n"):
+        if verdict == "red":
+            escalate_file(rd, "review_red", f"{detail} on {task}",
+                          f"read reviews/ and rework, then run.py retry {run_name} {task}")
+        else:
+            _escalate_situation(rd, run_name, "review_changes", task, reviewer or worker, "",
+                                verdict_v=verdict)
+    log_event(rd, "escalate", attempt=reviewer or worker, task=task, detail=detail, record=record)
+
+
 def _has_active_review_red(rd, task):
     """Return True if an active review_red escalation exists for `task`."""
     esc_dir = os.path.join(rd, "escalations")
     if not os.path.isdir(esc_dir):
         return False
-    needle = f"on {task}"
+    needle = re.compile(rf"\bon {re.escape(task)}(?![a-z0-9._-])")
     for n in os.listdir(esc_dir):
         if not n.endswith(".md"):
             continue
@@ -2639,7 +2676,7 @@ def _has_active_review_red(rd, task):
             body = open(p, encoding="utf-8", errors="replace").read(1024)
         except OSError:
             continue
-        if _escalation_kind(n, body) == "review_red" and needle in body:
+        if _escalation_kind(n, body) == "review_red" and needle.search(body):
             return True
     return False
 
@@ -2838,7 +2875,9 @@ def _execute_operator_action(rd, run_name, act, prog):
                 return _op_refusal(
                     "E_RETRY_CAP",
                     f"REFUSED retry {task}: retry ceiling {prior_retries}/{max_r} reached")
-            cmd_retry(run_name, task, False, source="op")
+            result = cmd_retry(run_name, task, False, source="op")
+            if isinstance(result, OpRefusal):
+                return result
             return f"retry {task}: ok"
         if verb == "reply":
             task = act.get("task")
@@ -3165,7 +3204,8 @@ def _retry_locked(run_name, task, as_json, rd, source="human"):
     if not spawn_mod.ID_RE.fullmatch(task or ""):
         die(f"task {task!r} isn't a task id", "name the contract row", 2)
     prog = run_mod_prog(rd)
-    tasks = {t["task"]: t for t in task_states(prog, rd)}
+    verdicts = {}
+    tasks = {t["task"]: t for t in task_states(prog, rd, verdicts=verdicts)}
     t = tasks.get(task)
     if t is None:
         die(f"no task {task!r} on this run's contract", "list them: "
@@ -3175,6 +3215,14 @@ def _retry_locked(run_name, task, as_json, rd, source="human"):
             "retry answers a failed turn; nothing to retry here", 2)
     seat = t["seat"]
     latest = latest_attempt(rd, seat, task)
+    # The manager can request review and retry in the same turn, before
+    # another tick can file the verdict. Check under the retirement lock.
+    if source == "op" and task in verdicts:
+        record, doc = verdicts[task]
+        _file_review_verdict(rd, run_name, task, latest, record, doc["verdict"], doc.get("attempt"))
+        if _has_active_review_red(rd, task):
+            return _op_refusal("E_PROTECTED", f"REFUSED retry {task}: protected review_red "
+                               "escalation requires human review")
     if latest:
         row = ledger_of_attempt(rd, latest)
         if row and row[4] not in ("settled", "released"):
@@ -3550,10 +3598,16 @@ def cmd_loop(prog, run_name, interval=5.0, max_ticks=0):
             if st == "done-uncontained":
                 print("loop: terminal state=done-uncontained")
                 return 1
-            if st == "running" and closed_for_done(tasks_now):
+            # The post-tick manager can close the last deferred non-goal
+            # while paused. It leaves no ready task for auto-resume.
+            if st in ("running", "paused") and closed_for_done(tasks_now):
                 def _mark_done():
                     r_cur = load_run(rd)
-                    if r_cur.get("state") == "running" and not os.path.exists(os.path.join(rd, "STOP")):
+                    if (r_cur.get("state") == st
+                            and (st == "running" or r_cur.get("autonomy") == "unattended")
+                            and not r_cur.get("halt") and not _has_active_unresolvable(rd)
+                            and not os.path.exists(os.path.join(rd, "STOP"))
+                            and closed_for_done(task_states(prog, rd))):
                         r_cur["state"] = "done"
                         r_cur["finished_at"] = time.time()
                         if _save_run(rd, r_cur):
@@ -3619,11 +3673,19 @@ def _tick(prog, run_name, rd, run):
             fix = ("clear the halt: " + _halt_fix(run_name, rd))
         die(f"the run is {run.get('state')}, not running", fix)
     rows = settle(rd, prog)
-    tasks = task_states(prog, rd)
+    verdicts = {}
+    tasks = task_states(prog, rd, verdicts=verdicts)
     escalated = [t for t in tasks if t["state"] == "escalated"]
     seen = {(e.get("task"), e.get("detail")) for e in read_events(rd)
             if e.get("kind") == "escalate"}
     for t in escalated:
+        # A verdict recorded outside the tick already reads escalated, so
+        # the reviewing pass never sees it. Held tasks have their own pass.
+        if t["task"] in verdicts and not t.get("hold"):
+            record, doc = verdicts[t["task"]]
+            _file_review_verdict(rd, run_name, t["task"], latest_attempt(rd, t["seat"], t["task"]),
+                                 record, doc["verdict"], doc.get("attempt"))
+            continue
         if (t["task"], t["detail"]) not in seen:
             log_event(rd, "escalate", task=t["task"], seat=t["seat"], detail=t["detail"])
     # a pause is a transition: it lands only through the pager, and a backend
@@ -3885,21 +3947,28 @@ def _drive(prog, run_name, rd, tasks, adapters):
         if not (is_adapter or is_human):
             continue
         v = hit[1]["verdict"]
-        if t["task"] in held_any and t["state"] != "reviewing" and v != "green":
-            # a held task whose red/changes verdict already wrote its escalation is
-            # consumed once, not once a tick: the state stays escalated behind the
-            # hold, so the event is the record that the verdict was read
-            if any(e.get("kind") == "escalate" and e.get("task") == t["task"]
-                   and e.get("detail") == f"the reviewer verdicted {v}"
-                   for e in read_events(rd)):
-                continue
+        # The hold already answered this red. A verdict that arrived after
+        # the hold reads escalated and must still be filed.
+        if v != "green" and t["state"] in ("skipped", "deferred"):
+            continue
         w_aid = latest_attempt(rd, t["seat"], t["task"])
+        cpath = os.path.join(rd, "attempts", w_aid, "contract.json") if w_aid else None
+        if is_adapter and cpath and not os.path.islink(cpath) and os.path.isfile(cpath):
+            # A retired attempt's verdict stays in reviews/. The reviewing
+            # pass must ignore it just as task_states did for this worker.
+            try:
+                with open(cpath, encoding="utf-8") as f:
+                    checked = json.load(f)
+            except (ValueError, OSError):
+                checked = None  # the promotion gate reports an unreadable receipt
+            if (isinstance(checked, dict) and checked.get("candidate")
+                    and checked["candidate"] != hit[1].get("candidate")):
+                continue
         if v == "green":
             # the engine promotes nothing its own checks have not certified (the
             # review's P1-1): the worker attempt must hold the machine checks'
             # record, whatever the verdict says. The task stays unpromoted and its
             # detail names why; it is escalated so a retry can re-drive the checks.
-            cpath = os.path.join(rd, "attempts", w_aid, "contract.json") if w_aid else None
             if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):
                 msg = (f"the engine did not promote {t['task']}: attempt {w_aid or '-'} holds no "
                        "contract.json -- the machine checks have not run on it, whatever the "
@@ -3937,17 +4006,7 @@ def _drive(prog, run_name, rd, tasks, adapters):
                 drove.append({"attempt": ev_aid, "task": t["task"],
                               "result": str(r)})
             else:
-                log_event(rd, "escalate", attempt=ev_aid,
-                          task=t["task"],
-                          detail=f"the reviewer verdicted {v}")
-                if v == "red":
-                    escalate_file(rd, "review_red",
-                                  f"the reviewer verdicted {v} on {t['task']}",
-                                  f"read reviews/ and rework, then run.py retry "
-                                  f"{run_name} {t['task']}")
-                else:
-                    _escalate_situation(rd, run_name, "review_changes", t["task"],
-                                        ev_aid, "", verdict_v=v)
+                _file_review_verdict(rd, run_name, t["task"], w_aid, hit[0], v, ev_aid)
         except (spawn_mod.Refused, spawn_mod.Void, Refused, Void,
                 contract_mod.Void, contract_mod.Finding, OSError) as e:
             w_aid = latest_attempt(rd, t["seat"], t["task"])
@@ -4135,23 +4194,14 @@ def _drive(prog, run_name, rd, tasks, adapters):
                     log_event(rd, "stop-drive", task=task, phase="review",
                               detail="STOP stands; the review waits")
                     break
-                _, verdict_v = review_mod.dispatch(run_name, task,
-                                                   TURN_TIMEOUT, locked=True)
+                record_path, verdict_v = review_mod.dispatch(run_name, task,
+                                                             TURN_TIMEOUT, locked=True)
                 settle(rd, prog)
             if verdict_v != "green":
                 # a red or changes verdict asks for rework: the task
                 # escalates with the verdict's own words instead of parking
                 # at reviewing forever (the review round fired the park)
-                log_event(rd, "escalate", attempt=aid, task=task,
-                          detail=f"the reviewer verdicted {verdict_v}")
-                if verdict_v == "red":
-                    escalate_file(rd, "review_red",
-                                  f"the reviewer verdicted {verdict_v} on {task}",
-                                  f"read reviews/ and rework, then run.py retry "
-                                  f"{run_name} {task}")
-                else:
-                    _escalate_situation(rd, run_name, "review_changes", task, aid, "",
-                                        verdict_v=verdict_v)
+                _file_review_verdict(rd, run_name, task, aid, os.path.basename(record_path), verdict_v)
                 continue
             r = _promote_checked(parent, task)
             if str(r) == "promoted":
@@ -5947,6 +5997,7 @@ def selftest():
             f.write("# escalation: review_red\n\nthe reviewer verdicted red on r1x\n")
         res_rr_res = _execute_operator_action(rd, "r1", {"verb": "resolve", "file": "20260101T000099Z-review_red.md"}, prog)
         res_rr_ret = _execute_operator_action(rd, "r1", {"verb": "retry", "task": "r1x"}, prog)
+        check(not _has_active_review_red(rd, "r1"), "C_rr r1x's red verdict does not block r1")
         os.unlink(rr_file)
         check(res_rr_res.startswith("REFUSED") and res_rr_ret.startswith("REFUSED") and "review_red" in res_rr_ret,
               f"C_rr review_red blocks autonomous op resolve and retry: {res_rr_res} | {res_rr_ret}")
@@ -6721,6 +6772,8 @@ def selftest():
               "OP the brief carries the states, the escalation, nonce fences, and the law")
         check('"verb": "net.allow"' in b_op and "net.allow" in b_op.split("DELIVERY FACTS")[0],
               "OP the brief offers net.allow and states its bounds")
+        check("After reassign to a fresh seat, do not retry or spawn" in b_op,
+              "OP the brief distinguishes a handoff from a retry on the original seat")
         # OP the brief names the door (M4): how to call it, where a refusal explains
         # itself, and every verb's shape, rendered from the table the door validates with
         import ctl as _ctl_mod
@@ -7191,6 +7244,45 @@ def selftest():
         check(len([n for n in os.listdir(os.path.join(rd_df, "escalations"))
                    if n.endswith("-needs_input.md") or "-needs_input-" in n]) == 1,
               "OP2 a resume never duplicates the deferral question")
+        # The manager can answer that question by skipping the last non-goal
+        # after the tick paused. Revalidate its answer under the completion lock.
+        op_df, lock_df = cmd_operate, with_lock
+
+        def _skip_last(run_name):
+            note_skip(rd_df, "task.skip", "t2", "outside scope", "r-3")
+            _auto_resolve_on_hold(rd_df, "t2", "r-3", False)
+            globals()["with_lock"] = _lock_after_skip
+
+        def _lock_after_skip(rd_x, fn):
+            if change_df == "reopen":
+                note_skip(rd_x, "task.defer", "t2", "waiting again", "r-4")
+            elif change_df == "protected":
+                escalate_file(rd_x, "retry_cap", "task t2 reached its cap", "ask owner")
+            elif change_df == "stop":
+                open(os.path.join(rd_x, "STOP"), "w").close()
+            elif change_df == "halt":
+                _save_run(rd_x, dict(load_run(rd_x), halt=[MANAGER_HALT]))
+            elif change_df == "stopped":
+                _save_run(rd_x, dict(load_run(rd_x), state="stopped"))
+            return lock_df(rd_x, fn)
+
+        for change_df in ("reopen", "protected", "stop", "halt", "stopped", "clean"):
+            cmd_resume("deferonly")
+            note_skip(rd_df, "task.defer", "t2", "waiting for the API", "r-2")
+            try:
+                globals()["cmd_operate"] = _skip_last
+                rc_df = cmd_loop(prog_dag, "deferonly", interval=0.05, max_ticks=1)
+            finally:
+                globals()["cmd_operate"], globals()["with_lock"] = op_df, lock_df
+            if change_df == "protected":
+                protected_df = _open_escalation(rd_df, "retry_cap", "task t2")
+                check(bool(protected_df), "OP2 the completion lock saw the new owner question")
+                if protected_df:
+                    cmd_resolve("deferonly", protected_df, False)
+            expected_df = {"clean": "done", "stopped": "stopped"}.get(change_df, "paused")
+            check(load_run(rd_df)["state"] == expected_df and rc_df == int(change_df != "clean")
+                  and not _open_escalation(rd_df, "needs_input", ask_df),
+                  f"OP2 completion after the manager skips the last deferral: {change_df}")
         rd_wait = run_dir_of("deferdep")
         os.makedirs(os.path.join(rd_wait, "attempts"))
         _save_run(rd_wait, {"state": "running", "autonomy": "attended", "program": prog_dag,
@@ -7504,6 +7596,73 @@ def selftest():
             json.dump([{"file": "report.json", "body": json.dumps({"done": True, "summary": "s"})}], f)
         with open(os.path.join(_a_rw, "contract.json"), "w") as f:
             json.dump({"ok": True, "candidate": "b" * 40}, f)
+        # A verdict can land between ticks, e.g. a dispatch after a reviewer
+        # outage. The manager can ask to retry before the next tick, too.
+        for late, verdict in (("lateop", "red"), ("latered", "red"), ("latechanges", "changes"),
+                              ("latehold", "red"), ("lateold", "red")):
+            rd_late = run_dir_of(late)
+            a_late = os.path.join(rd_late, "attempts", _w_rw)
+            shutil.copytree(_a_rw, a_late)
+            shutil.copy(os.path.join(rd_cap, "ledger.tsv"), rd_late)
+            _save_run(rd_late, {"state": "running", "autonomy": "attended", "program": prog_cap,
+                                "run": late, "started_at": time.time()})
+            with open(os.path.join(a_late, "attempt.json"), "w") as f:
+                json.dump({"prog": prog_cap, "task": "t1", "seat": "w", "id": _w_rw}, f)
+            late_reviews = os.path.join(rd_late, "reviews")
+            os.makedirs(late_reviews)
+            late_record = {"attempt": "rev-t1-1", "task": "t1", "run": late, "verdict": verdict,
+                           "candidate": ("a" if late == "lateold" else "b") * 40}
+            with open(os.path.join(late_reviews, "t1-001.json"), "w") as f:
+                json.dump(late_record, f)
+            action_late = {"verb": "retry", "task": "t1"}
+            if late == "lateop":
+                answer = _execute_operator_action(rd_late, late, action_late, prog_cap)
+                check(getattr(answer, "code", "") == "E_PROTECTED" and os.path.isdir(a_late)
+                      and _has_active_review_red(rd_late, "t1"),
+                      f"OP2 same-turn retry cannot retire a worker under a new red verdict: {answer}")
+                continue
+            if late == "latehold":
+                note_skip(rd_late, "task.skip", "t1", "out of scope", "hold-1")
+            cmd_tick(prog_cap, late)
+            if late in ("lateold", "latehold"):
+                check(not _has_active_review_red(rd_late, "t1")
+                      and task_states(prog_cap, rd_late)[0]["state"] ==
+                      ("skipped" if late == "latehold" else "reviewing"),
+                      f"OP2 {late} cannot reopen a stale or answered verdict")
+                if late == "latehold":
+                    # Same task, candidate and verdict, but the holder saw only record 1.
+                    with open(os.path.join(late_reviews, "t1-002.json"), "w") as f:
+                        json.dump(dict(late_record, attempt="rev-t1-2"), f)
+                    landed = task_states(prog_cap, rd_late)
+                    _drive(prog_cap, late, rd_late, landed, os.path.join(ROOT, "config", "adapters"))
+                    check(landed[0]["state"] == "escalated" and _has_active_review_red(rd_late, "t1")
+                          and any(e.get("record") == "t1-002.json" for e in read_events(rd_late)),
+                          "OP2 a hold on the first red cannot hide the second from the drive")
+                    for last, expected in (("", "escalated"), ("\tred", "skipped")):
+                        with open(os.path.join(rd_late, SKIP_FILE), "w") as f:
+                            f.write(f"skipped\tt1\tout of scope\top\tthen\thold-1{last}\n")
+                        check(task_states(prog_cap, rd_late)[0]["state"] == expected,
+                              f"OP2 older holds retain their original meaning: {expected}")
+                continue
+            opened = _open_escalation(rd_late, "review_" + verdict, "on t1\n")
+            check(opened and any(e.get("record") == "t1-001.json" for e in read_events(rd_late)),
+                  f"OP2 an out-of-band {verdict} gets its own question: {opened}")
+            if opened:
+                cmd_resolve(late, opened, False)
+                cmd_resume(late)
+                cmd_tick(prog_cap, late)
+                check(not _open_escalation(rd_late, "review_" + verdict, "on t1\n")
+                      and sum(e.get("record") == "t1-001.json" for e in read_events(rd_late)) == 1,
+                      f"OP2 the resolved {verdict} verdict stays answered")
+                if verdict == "red":
+                    with open(os.path.join(late_reviews, "t1-002.json"), "w") as f:
+                        json.dump(dict(late_record, attempt="rev-t1-2"), f)
+                    cmd_resume(late)
+                    cmd_tick(prog_cap, late)
+                    check(_has_active_review_red(rd_late, "t1"), "OP2 a later red verdict is a fresh ask")
+                else:
+                    check(_execute_operator_action(rd_late, late, action_late, prog_cap) == "retry t1: ok",
+                          "OP2 the manager can retry after review_changes")
         _rv_calls = []
         _rv_raise = [None]
 
@@ -9937,7 +10096,8 @@ def first_level():
                           and spawn_mod.egit(parent_f, "rev-parse", ref_f).strip() == other
                           and not os.path.isfile(os.path.join(ad_f, "promoted")),
                           f"FL2f a stale review needs new work on the new base: {after}")
-                    cmd_retry(name_f, "impl", False)
+                    if after["state"] == "escalated":
+                        cmd_retry(name_f, "impl", False)
                     check(task_states(prog_l, rd_f)[0]["state"] == "ready",
                           "FL2f the stale worker can be retried")
                 elif recover:
@@ -9987,6 +10147,11 @@ def first_level():
             with contextlib.redirect_stdout(buf_kr):
                 cmd_start(prog_kr, kr_run, "attended", source=kr_src)
             run_kr = load_run(run_dir_of(kr_run))
+            import hashlib
+            import ruling as ruling_kr
+            arm_kr = ruling_kr.newest(prog_kr, "arm")[1]
+            check(run_kr["arm_hash"] == hashlib.sha256(arm_kr["closure_bytes"].encode()).hexdigest()[:16],
+                  "FL2b a start with --from records the signed closure of that exact base")
             buf_rep = _io.StringIO()
             with contextlib.redirect_stdout(buf_rep):
                 cmd_report(prog_kr, kr_run, True)

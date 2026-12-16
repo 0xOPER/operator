@@ -1357,6 +1357,43 @@ NEUTERS = [
      '                settle(rd, prog)',
      '            except review_mod.ReviewTurnFailed as e:\n'
      '                pass', CDS),
+    # Out-of-band reviews use the same escalation and protected retry rules.
+    ("RN-verdict-collect", RN,
+     '        verdicts[task] = hit',
+     '        pass'),
+    ("RN-verdict-tick", RN,
+     '        if t["task"] in verdicts and not t.get("hold"):',
+     '        if False:'),
+    ("RN-verdict-locked", RN,
+     '    if source == "op" and task in verdicts:',
+     '    if False:'),
+    ("RN-verdict-protected", RN,
+     '        if _has_active_review_red(rd, task):\n            return _op_refusal("E_PROTECTED",',
+     '        if False:\n            return _op_refusal("E_PROTECTED",'),
+    ("RN-verdict-task-id", RN,
+     '    needle = re.compile(rf"\\bon {re.escape(task)}(?![a-z0-9._-])")',
+     '    needle = re.compile(rf"\\bon {re.escape(task)}")'),
+    ("RN-verdict-resolved", RN,
+     '        if e.get("record") == record:',
+     '        if False:'),
+    ("RN-verdict-new", RN,
+     '        if e.get("record") == record:',
+     '        if e.get("record"):'),
+    ("RN-verdict-held", RN,
+     '        if v != "green" and t["state"] in ("skipped", "deferred"):',
+     '        if False:'),
+    ("RN-verdict-candidate", RN,
+     '                    and checked["candidate"] != hit[1].get("candidate")):',
+     '                    and False):'),
+    ("CD-review-current-worker", RN,
+     '            if not t_cur or latest_attempt(rd, t_cur["seat"], task) != os.path.basename(src_adir):',
+     '            if False:', CDS),
+    ("RN-reassign-delivery", RN,
+     '        "After reassign to a fresh seat, do not retry or spawn the task. "',
+     '        "Always retry an escalated task. "'),
+    ("RN-start-source-hash", RN,
+     '    arm_hash = _ruling_mod.verified_arm_hash(arm)',
+     '    arm_hash = _ruling_mod.arm_hash_of(prog) or "-"', "bin/run.py --first-level"),
     ("RN-turn-stale", RN,
      '    if result == "stale":',
      '    if False:', "bin/run.py --first-level"),
@@ -1392,6 +1429,21 @@ NEUTERS = [
      '                or (t["state"] == "reviewing" and not _review_can_retry(rd, t, _review_wait_doc(rd, t), None))',
      '                or t["state"] == "reviewing"'),
     # Deferred work remains open. Page only when it is all that remains.
+    ("RN-deferred-done", RN,
+     '            if st in ("running", "paused") and closed_for_done(tasks_now):',
+     '            if st == "running" and closed_for_done(tasks_now):'),
+    ("RN-deferred-recheck", RN,
+     '                            and closed_for_done(task_states(prog, rd))):',
+     '                            and True):'),
+    ("RN-deferred-protected", RN,
+     '                            and not r_cur.get("halt") and not _has_active_unresolvable(rd)',
+     '                            and not r_cur.get("halt")'),
+    ("RN-deferred-halt", RN,
+     '                            and not r_cur.get("halt") and not _has_active_unresolvable(rd)',
+     '                            and not _has_active_unresolvable(rd)'),
+    ("RN-deferred-stopped", RN,
+     '                    if (r_cur.get("state") == st',
+     '                    if (True'),
     ("RN-deferred-pause", RN,
      '    if (not retrying and any(t["state"] == "deferred" for t in tasks)',
      '    if (False'),
@@ -1660,7 +1712,7 @@ NEUTERS = [
     # an adapter reviewer verdicts in its OWN turn; skipping the turn leaves
     # the task reviewing and the FL2 verdict arm dies
     ("RN-drive-reviewer-turn", RN,
-     '                _, verdict_v = review_mod.dispatch(run_name, task,\n                                                   TURN_TIMEOUT, locked=True)',
+     '                record_path, verdict_v = review_mod.dispatch(run_name, task,\n                                                             TURN_TIMEOUT, locked=True)',
      '                pass  # no reviewer turn, verdict stays green',
      "bin/run.py --first-level"),
     # promotion writes its marker: without the FILE a promoted task reads
@@ -1668,16 +1720,28 @@ NEUTERS = [
     # row breaks the CONDITION, since neutering only the write left the open
     # creating an empty marker the arms happily read)
     ("RN-drive-marker", RN,
-     '                _, verdict_v = review_mod.dispatch(run_name, task,\n'
-     '                                                   TURN_TIMEOUT, locked=True)\n'
+     '                record_path, verdict_v = review_mod.dispatch(run_name, task,\n'
+     '                                                             TURN_TIMEOUT, locked=True)\n'
      '                settle(rd, prog)\n'
      '            if verdict_v != "green":',
-     '                _, verdict_v = review_mod.dispatch(run_name, task,\n'
-     '                                                   TURN_TIMEOUT, locked=True)\n'
+     '                record_path, verdict_v = review_mod.dispatch(run_name, task,\n'
+     '                                                             TURN_TIMEOUT, locked=True)\n'
      '                settle(rd, prog)\n'
      '            if verdict_v == "green":', "bin/run.py --first-level"),
 
     # A failed review turn names the checked candidate. Policy refusals remain final.
+    ("RV-turn-timeout", RV,
+     '    if supervisor.get("timed_out"):',
+     '    if False:'),
+    ("RV-turn-disk", RV,
+     '    if not isinstance(supervisor, dict) or supervisor.get("disk_stopped"):',
+     '    if not isinstance(supervisor, dict):'),
+    ("RV-turn-rc", RV,
+     '    if type(rc) is not int or rc != state:',
+     '    if type(rc) is not int:'),
+    ("RV-turn-status", RV,
+     '    if type(rc) is not int or rc != state:',
+     '    if rc != state:'),
     ("RV-turn-candidate", RV,
      '        self.candidate = candidate',
      '        self.candidate = ""'),
@@ -6729,10 +6793,21 @@ NEUTERS += [
      '    cur = states.get(task)\n'
      '    if False:', CDS),
     ("CD-hold-masks-verdict", RN,
-     '            v_earned = _verdict_escalation(rd, parent, tid, candidate)\n'
-     '            if v_earned and held.get("over") != "red":',
-     '            v_earned = _verdict_escalation(rd, parent, tid, candidate)\n'
-     '            if v_earned and False:', CDS),
+     '            if v_earned and (held["over"] != "red"\n'
+     '                             or ("record" in held and held["record"] != hold_verdicts[tid][0])):',
+     '            if False:', CDS),
+    ("RN-hold-write-record", RN,
+     '        if over == "red" and hit_v:',
+     '        if False:'),
+    ("RN-hold-read-record", RN,
+     '            if with_record and len(parts) == 8:',
+     '            if False:'),
+    ("RN-hold-exact-record", RN,
+     '                             or ("record" in held and held["record"] != hold_verdicts[tid][0])):',
+     '                             or False):'),
+    ("RN-hold-legacy", RN,
+     '                        "over": parts[6] if len(parts) >= 7 else "-"})',
+     '                        "over": parts[6] if len(parts) == 8 else "-"})'),
     ("CD-hold-consume", RN,
      '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
      '    for t in [x for x in tasks if x["state"] == "reviewing"\n'

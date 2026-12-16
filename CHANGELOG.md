@@ -96,6 +96,9 @@ All notable changes to OPERATOR are documented in this file.
 
 ### Fixes
 - A reviewer that fails to return a verdict gets one more turn on the same checked candidate. The worker keeps its passing attempt. Each review has its own reservation and uses the worker's evidence. A second failure pauses an otherwise idle run for inspection.
+- Runs started with `--from` record the exact signed closure verified at startup. Previously the second lookup could lose the base repository and store a dash in the check receipts.
+- A hold answering a red review records the verdict it answered. A later decision on the same task can still open a question. Older six- and seven-field hold rows remain readable.
+- The manager now gets explicit guidance to let the next tick dispatch a newly reassigned task. A review request cannot use the previous worker's pack. A timeout discards any premature verdict. A late red or changes verdict opens one question per decision, and stale candidates can be retried against the new base.
 - An idle run waiting on deferred work now pages and pauses. The manager receives a question it can act on, even if a deferral blocked the remaining tasks. A protected escalation makes the loop page the owner before pausing. The loop retries a refused page and checks that the same run still needs help after delivery.
 - Device validation checks normalized names and resolved targets, including a final check before launch. Reassignment now edits the current plan under its lock. A manager report can add follow-up actions without repeating calls that succeeded earlier in the turn.
 - A late pager response respects a resume, a productive manager turn or STOP. A stop during a tick keeps the run stopped and prevents a prepared adapter from launching. Repeated requests and record-only budget changes leave manager backoff in place.

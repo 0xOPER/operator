@@ -700,13 +700,22 @@ budget still blocks dispatch. A second failure leaves the review pending
 and an idle run pages and pauses. Inspect the reviewer before using
 `review.py dispatch <run> <task>` and resuming. A red verdict, a request for
 changes or a policy refusal does not grant an automatic review retry.
+The manager and the tick share this allowance. A review that times out
+cannot deliver a verdict, even if its report arrived before the timeout.
+A later verdict recorded outside a tick still opens the corresponding
+question. If another task has advanced integration, the worker must try
+again on the new base before its change can land.
 
 **Deferred work.** A deferral keeps the task open. When no task can run or
 retry and deferred work remains, the tick pages and pauses. Unless a protected
 question takes priority, it opens one `needs_input` question per deferred task
 so the manager can use `spawn` to lift the deferral or `task.skip` to close an
 eligible non-goal with a reason. A blocked dependent cannot keep this run
-ticking indefinitely.
+ticking indefinitely. If the manager skips the last deferred non-goal on
+an unattended run, the loop rechecks the task graph and outstanding owner
+questions under the run lock before marking it done. New holds answering a
+red review name its numbered record so a later decision still counts. Older
+holds keep their original meaning.
 
 **The loop breaker.** When an idle graph waits on a protected escalation, the
 loop pages the owner before pausing. A refused page leaves the loop running

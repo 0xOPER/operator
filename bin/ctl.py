@@ -3369,11 +3369,11 @@ def selftest():
         with open(os.path.join(prog_c8, "charter.toml"), "w", encoding="utf-8") as f:
             f.write(CHARTER)
 
-        def _seed_c8(run_n, tid="t_hum", ok_contract=True, make_cand=True):
+        def _seed_c8(run_n, tid="t_hum", ok_contract=True, make_cand=True, fixture=prog_c8):
             rd_8, _, _ = spawn_mod._world(home, run_n, {"src/a.py": "v=1\n"})
-            _fixture_run(prog_c8, run_n)
+            _fixture_run(fixture, run_n)
             adir_8 = spawn_mod.build_attempt(rd_8, "w", ["src/**"], "integration/R",
-                                             f"w-{tid}", tid, prog_c8, ["w", "r_cl", "own", OP_SEAT])
+                                             f"w-{tid}", tid, fixture, ["w", "r_cl", "own", OP_SEAT])
             with open(os.path.join(adir_8, "repo", "src", "a.py"), "w", encoding="utf-8") as f:
                 f.write("v=2\n")
             spawn_mod._seal_room(adir_8)
@@ -3427,7 +3427,16 @@ def selftest():
         # The manager shares the tick's retry allowance. Simulate only the
         # adapter exit so the real reservation, pack and settlement all run.
         from unittest.mock import patch
-        rd_c8f, adir_c8f = _seed_c8("c8-failed", "t_ad")
+        # Use the valid subset for reassign. The other rows deliberately
+        # contain missing and ineligible reviewers to test refusal paths.
+        retry_ct = ct_c8.split('[[row]]\nid = "t_ghost"')[0]
+        retry_prog = spawn_mod._program(home, name="ctlretry", team_body=team_c8, contract_body=retry_ct)
+        for role in ("op.md", "r.md"):
+            with open(os.path.join(retry_prog, "roles", role), "w", encoding="utf-8") as f:
+                f.write("You are a seat.\n")
+        with open(os.path.join(retry_prog, "charter.toml"), "w", encoding="utf-8") as f:
+            f.write(CHARTER)
+        rd_c8f, adir_c8f = _seed_c8("c8-failed", "t_ad", fixture=retry_prog)
         cand_c8f = review_mod._ref_now(rd_c8f, "t_ad")
         with open(os.path.join(adir_c8f, "contract.json"), "w", encoding="utf-8") as f:
             json.dump({"ok": True, "candidate": cand_c8f, "receipts": []}, f)
@@ -3454,13 +3463,22 @@ def selftest():
             second_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
             third_c8f = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
         finished_c8f = run_mod._review_wait_doc(rd_c8f, task_c8f)
-        states_c8f = {t["task"]: t["state"] for t in run_mod.task_states(prog_c8, rd_c8f)}
+        states_c8f = {t["task"]: t["state"] for t in run_mod.task_states(retry_prog, rd_c8f)}
         check(refused(second_c8f, "E_ENGINE") and refused(third_c8f, "E_PROTECTED")
               and finished_c8f and finished_c8f[0] == "failed"
               and not run_mod._review_can_retry(rd_c8f, task_c8f, finished_c8f, None)
               and states_c8f["t_ad"] == "reviewing"
               and [r[4] for r in run_mod.read_ledger(rd_c8f) if r[1] == "r_cl"] == ["settled", "settled"],
               f"C8 two failed requests leave the checked worker whole and stop both retries: {_brief(third_c8f)}")
+        # Reassigning the task cannot unlock the exhausted worker's pack.
+        moved_seat = _ask(Door(_op_attempt(rd_c8f)),
+                          {"verb": "reassign", "task": "t_ad", "seat": "r_oa"})
+        with patch.object(review_mod, "dispatch") as redispatch:
+            old_seat = _ask(Door(_op_attempt(rd_c8f)), req_c8f)
+        check(moved_seat.get("ok") and refused(old_seat, "E_ENGINE")
+              and "current worker" in old_seat["result"] and not redispatch.called,
+              f"C8 the previous seat cannot borrow the new seat's review: "
+              f"{_brief(moved_seat)} {_brief(old_seat)}")
         # refusal twins: reviewer key, unreviewed row, shell reviewer, same-family pair, contract red, red verdict, no candidate
         rd_c8_cre, _ = _seed_c8("c8-cred", "t_ad", ok_contract=False)
         rd_c8_noc, _ = _seed_c8("c8-nocand", "t_ad", make_cand=False)

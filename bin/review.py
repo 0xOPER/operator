@@ -1063,9 +1063,20 @@ def dispatch(run_name, task, timeout_s, locked=False):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    rc = state if isinstance(state, int) else (state or {}).get("rc")
-    if type(rc) is not int:
-        raise Refused("the review turn has no exit status")
+    # cmd_adapter returns zero for a killed process. Its report may
+    # already exist, so check the supervisor before reading any verdict.
+    try:
+        with open(os.path.join(adir, "supervisor.json"), encoding="utf-8") as f:
+            supervisor = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Refused("the review turn has no readable supervisor record") from e
+    if not isinstance(supervisor, dict) or supervisor.get("disk_stopped"):
+        raise Refused("the reviewer stopped for disk space or lost its supervisor record")
+    if supervisor.get("timed_out"):
+        raise ReviewTurnFailed(cand, "the review turn timed out without a valid verdict")
+    rc = supervisor.get("rc")
+    if type(rc) is not int or rc != state:
+        raise Refused("the review turn has no consistent exit status")
     if rc != 0:
         raise ReviewTurnFailed(cand, f"the review turn exited {rc}; no verdict comes "
                                      "from a failed turn")
@@ -1737,12 +1748,17 @@ def selftest():
 
         def turn(adir_r, timeout):
             with open(os.path.join(adir_r, "supervisor.json"), "w") as f:
-                json.dump({"rc": rc_r}, f)
+                json.dump(rc_r if isinstance(rc_r, dict) else {"rc": rc_r}, f)
             with open(os.path.join(adir_r, "compiled", "pack.md"), encoding="utf-8") as f:
                 seen_turns.append((os.path.basename(adir_r), "attempt r-1000 seat w " in f.read()))
-            return rc_r
+            return 0 if isinstance(rc_r, dict) else rc_r
 
+        early_red = {"body": '{"verdict":"red"}'}
         cases = ((1, {}, "failed"),
+                 ({"rc": None, "timed_out": True}, early_red, "failed"),
+                 ({"rc": None, "timed_out": True, "disk_stopped": True}, early_red, "refused"),
+                 ({"rc": 1}, early_red, "refused"),
+                 ({"rc": False}, early_red, "refused"),
                  (0, {"refused": "No such file or directory"}, "failed"),
                  (0, {"refused": "not strict json"}, "failed"),
                  (0, {"body": "[1]"}, "failed"),
