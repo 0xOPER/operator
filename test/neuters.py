@@ -78,6 +78,7 @@ NT = "test/neuter.py"
 NTS = "test/neuter.py --selftest"
 FT = "profiles/templates/feature/checks/docs_check.py"
 CD = "bin/ctl.py"
+CDC = "bin/lib/op-ctl.py"
 CDS = "bin/ctl.py --selftest"
 CDF = "bin/ctl.py --first-level"
 
@@ -1072,9 +1073,9 @@ NEUTERS = [
     # usd does; the supervisor records are the ledger, no new column
     ("RN-context-budget", SP,
      '            if budget is not None and spent >= budget:\n'
-     '                raise Refused(f"{label} context budget of {budget} tokens is exhausted "',
+     '                raise BudgetSpent(f"{label} context budget of {budget} tokens is exhausted "',
      '            if False and budget is not None:\n'
-     '                raise Refused(f"{label} context budget of {budget} tokens is exhausted "',
+     '                raise BudgetSpent(f"{label} context budget of {budget} tokens is exhausted "',
      "bin/run.py --selftest"),
     ("SP-parse-input", SP,
      '    if add:\n        state["input_tokens"] = state.get("input_tokens", 0) + add',
@@ -1181,7 +1182,7 @@ NEUTERS = [
     # --- R3 C1c: escalation files, the approvals screen, the reply path ---
     # every pause writes its escalation file
     ("RN-escalate-file", RN,
-     '            escalate_file(rd, "stop", f"the run holds a STOP sentinel",\n                          f"clear it: run.py resume {run_name}")',
+     '            escalate_file(rd, "stop", "the run holds a STOP sentinel",\n                          f"clear it: run.py resume {run_name}")',
      '            pass  # the pause leaves no durable surface'),
     # the screen lists what waits, with the fix named
     ("RN-approvals", RN,
@@ -1580,7 +1581,7 @@ NEUTERS = [
      '        if False:\n'
      '            streak = int(r.get("op_fail_streak") or 0) + 1'),
     ("RN-done-state", RN,
-     '    if tasks_after and all(t["state"] == "passed" for t in tasks_after):',
+     '    if tasks_after and closed_for_done(tasks_after):',
      '    if False:', "bin/run.py --first-level"),
     ("SP-bats-budget", SP,
      '        if b_items:\n'
@@ -1605,6 +1606,81 @@ NEUTERS = [
     ("RN-op-resolve-failclosed", RN,
      '            if ekind not in RESOLVABLE_ESC_KINDS:',
      '            if False:'),
+    # M4 C2 gap 1: the owner's resolve is the one act that retires a protected
+    # escalation (RN-owner-resolve), and it opens no link (RN-owner-resolve-nofollow)
+    ("RN-owner-resolve", RN,
+     '    if ekind not in OWNER_RESOLVE_KINDS:',
+     '    if ekind not in OWNER_RESOLVE_KINDS and False:'),
+    ("RN-owner-resolve-nofollow", RN,
+     '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
+     '        fd = os.open(src_f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))',
+     '    try:\n        # a link is never an escalation: O_NOFOLLOW refuses it before it is read\n'
+     '        fd = os.open(src_f, os.O_RDONLY)'),
+    # M4 C2 gap 2: a spent budget has its own kind (RN-budget-spent-kind), is
+    # filed once per task and not once a tick (RN-budget-spent-dedupe), and the
+    # reservation names the class so the ladder can (RN-budget-spent-raise)
+    ("RN-budget-spent-kind", RN,
+     '            if isinstance(e, spawn_mod.BudgetSpent):',
+     '            if False:'),
+    ("RN-budget-spent-dedupe", RN,
+     '                if not _has_active_budget_spent(rd, task):',
+     '                if True:'),
+    ("RN-budget-spent-raise", SP,
+     '            raise BudgetSpent(f"{label} budget of {budget} usd is exhausted",\n'
+     '                              "usd", label, spent, budget)',
+     '            raise Refused(f"{label} budget of {budget} usd is exhausted")',
+     "bin/run.py --selftest"),
+    # M4 C2 gap 3: needs_input is split into its situations, one kind and one
+    # fix each (RN-split-situations), and the kinds are the resolvable set the
+    # door and the auto-resolve read (RN-split-resolvable)
+    ("RN-split-situations", RN,
+     '    if situation == "no_report":\n'
+     '        return escalate_file(rd, "needs_report",\n'
+     '                             f"attempt {aid_s} left no report on {task}",\n'
+     '                             f"inspect it, then run.py retry {run_name} {task}")',
+     '    if situation == "no_report":\n'
+     '        return escalate_file(rd, "needs_input",\n'
+     '                             f"attempt {aid_s} asks for input on {task}",\n'
+     '                             f"run.py reply {run_name} {task} --note F")'),
+    ("RN-split-resolvable", RN,
+     'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "needs_report",\n'
+     '                        "review_changes", "review_wait", "conflict", "contract_red")',
+     'RESOLVABLE_ESC_KINDS = ("episode", "budget_spent", "needs_input", "conflict", "contract_red")'),
+    # M4 C2 gap 4: a verdict on a candidate that moved is refused at the act,
+    # on the human side (RV-verdict-moved) and on the adapter side
+    # (RV-dispatch-moved). The record's pack_candidate equals its candidate by
+    # construction (the guard refused every difference), so no row can see a
+    # mutant of that field: it is a reader's fact, not a guard.
+    ("RV-verdict-moved", RV,
+     '    if now_c == packed:\n        return None',
+     '    if True:\n        return None'),
+    # M4 C2 gap 5: a killed or timed-out turn is counted beside the retry
+    # events (RN-counted-turn) and the halted state's fix names moves that
+    # work, never the settled attempt's cancel (RN-halt-fix)
+    ("RN-counted-turn", RN,
+     '        if sv.get("timed_out") or (sv.get("rc") is None and sv.get("pid") and not sv.get("cost")):\n'
+     '            killed += 1',
+     '        if False:\n            killed += 1'),
+    # a live attempt is not a killed turn: spawn.run_prog's dispatch-time
+    # record matches the killed shape for the attempt's whole life, so the
+    # count keys on the ledger row's state (the review's P1-1)
+    ("RN-live-turn", RN,
+     '        if r[4] == "open":\n'
+     '            continue  # still holds its reservation: a live attempt, not a killed turn',
+     '        if False:\n            continue  # a live attempt counts like a killed turn'),
+    ("RN-halt-fix", RN,
+     '    return (f"retry the halted task (run.py retry {run_name} <task>) to retire the "',
+     '    return (f"cancel the stalled attempts (run.py cancel {run_name} <attempt>), "'),
+    # M4 C2 gap 6: a run whose tasks sit blocked or reviewing with nothing
+    # ready or running pauses and pages (RN-stuck-pause), and counts non-clean
+    # so the breaker's page lands (RN-stuck-nonclean)
+    ("RN-stuck-pause", RN,
+     '    stuck = [t for t in tasks if t["state"] in ("blocked", "reviewing")]',
+     '    stuck = []'),
+    ("RN-stuck-nonclean", RN,
+     '    if halted or escalated or (stuck and not any(t["state"] in ("ready", "running")\n'
+     '                                                 for t in tasks)):',
+     '    if halted or escalated:'),
 
     # --- Milestone 2: OSS v0.1.0 launch readiness (contract setup, BYO model, semver floor, Docker, AST mutator) ---
     ("CT-adv-reeval", CT,
@@ -3742,8 +3818,8 @@ NEUTERS = [
     # the contract's own seat-write fence returns a list on every path (the M3 review's N13):
     # a seat that may write nothing writes nothing; a team file that does not load raises
     ('CT-seat-readonly', CT,
-     '    return list((seats_doc.get(row["seat"]) or {}).get("write") or [])',
-     '    return list((seats_doc.get(row["seat"]) or {}).get("write")) if (seats_doc.get(row["seat"]) or {}).get("write") else None',
+     '    return list((seats_doc.get(sname) or {}).get("write") or [])',
+     '    return list((seats_doc.get(sname) or {}).get("write")) if (seats_doc.get(sname) or {}).get("write") else None',
      'test/evidence-check.py'),
     ('CT-seat-team-raises', CT,
      '    except team_mod.Finding as e:\n        raise Finding(f"the team no longer loads: {e}")',
@@ -5286,8 +5362,8 @@ NEUTERS = [
      '    import jail as _jail\n    return _jail.engine_env(commit)',
      '    return dict(os.environ, GIT_AUTHOR_NAME="d", GIT_COMMITTER_NAME="d", GIT_AUTHOR_EMAIL="d@x", GIT_COMMITTER_EMAIL="d@x")'),
     ("SP-seam-modules", SP,
-     '    for rel, (allowed, parent_only, launchers) in SEAM_MODULES.items():',
-     '    for rel, (allowed, parent_only, launchers) in (("bin/spawn.py", SEAM_MODULES["bin/spawn.py"]),):'),
+     '    for rel in scanned_modules():',
+     '    for rel in ("bin/spawn.py",):'),
     ("PHW-sab-review-pack", RV,
      'def pack(attempt):\n',
      'def pack(attempt):\n    import subprocess as _s\n'
@@ -5313,7 +5389,7 @@ NEUTERS = [
     # case 10 of G-git4
     ("SP-git-shell-noflag", SP,
      '            if at is None or at + 1 >= len(argv.elts):\n'
-     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):',
+     '                if fn.name in parent_only or fn.name not in allowed:',
      '            if at is None or at + 1 >= len(argv.elts):\n'
      '                if False:'),
     ("SP-git-shell-envvar", SP,
@@ -5399,9 +5475,8 @@ NEUTERS = [
      '            if prog in INTERPRETERS:\n',
      '            if False:\n'),
     ("SP-git-ispy-c", SP,
-     '                     and not any(isinstance(e, ast.Constant) and e.value == "-c"\n'
-     '                                 for e in argv.elts[1:]))',
-     '                     )'),
+     '        if "c" in letters or "m" in letters:\n',
+     '        if "m" in letters:\n'),
     # scanner-edges: _parent_rebindings import/from-import, nested def/lambda shadow, with/comp lineno
     ("SP-git-parent-import", SP,
      '        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n',
@@ -5424,7 +5499,7 @@ NEUTERS = [
      '                   for k in node.keys)\n'),
     # scanner-edges: launcher literal git via os.exec* / os.spawn* / os.posix_spawn*
     ("SP-git-launcher-exec-git", SP,
-     '                             and (os_calls or _os_exec_literal_git(n)))):\n',
+     '                             and (os_calls or _os_exec_literal_git(n, bindings)))):\n',
      '                             and os_calls)):\n'),
     ("SP-git-launcher-spawn-idx", SP,
      '    idx = 1 if call.func.attr.startswith("spawn") else 0\n',
@@ -5444,6 +5519,58 @@ NEUTERS = [
     ("SP-git-bypass-dunder-import", SP,
      '                    or (isinstance(n.func, ast.Name) and n.func.id == "__import__")\n',
      '                    or False\n'),
+    # scanner-2 item 6 (M2-F33 shape 5): ctypes, a process road no list names
+    ("SP-git-bypass-ctypes-import", SP,
+     '                elif any(a.name == "ctypes" for a in n.names):\n',
+     '                elif False:\n'),
+    ("SP-git-bypass-ctypes-from", SP,
+     '            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty", "ctypes"):\n',
+     '            elif isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio", "pty"):\n'),
+    ("SP-git-bypass-ctypes-call", SP,
+     '            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \\\n'
+     '                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "ctypes":\n',
+     '            elif False:\n'),
+    # scanner-2 item 7 (M2-F33 shape 5): the shell reads `\git` and `g"i"t` as the
+    # word git; each undo is its own row so each row's arm case is the one written
+    # for it (the arm also holds that a quoted non-command word stays no command)
+    ("SP-git-shell-backslash-word", SP,
+     '    cmd = re.sub(r"\\\\([A-Za-z0-9_])", r"\\1", cmd)\n',
+     '    cmd = cmd\n'),
+    ("SP-git-shell-midword-quote", SP,
+     '    cmd = re.sub(r"(?<=[A-Za-z0-9_])[\\"\'](?=[A-Za-z0-9_])", "", cmd)\n',
+     '    cmd = cmd\n'),
+    # scanner-2 item 8 (M2-F33 shape 5; M7): a launcher's exec family is exempt
+    # only for a path that names a program which is not git, a wrapper, an
+    # interpreter or a shell; the path's local string constant is read, an
+    # unreadable expression is a finding, and an interpreter's code is read as the
+    # subprocess branch reads it. One row per guard, each killed by its arm case.
+    ("SP-git-exec-launcher-wrapper", SP,
+     '    if prog == "git" or prog in WRAPPER_PROGRAMS or prog in INTERPRETERS:\n'
+     '        return True\n',
+     '    if prog == "git":\n        return True\n'),
+    ("SP-git-exec-local-binding", SP,
+     '    if isinstance(arg, ast.Name) and bindings and arg.id in bindings:\n'
+     '        arg = ast.Constant(value=bindings[arg.id])\n',
+     '    if False:\n        arg = arg\n'),
+    ("SP-git-exec-sys-executable", SP,
+     '    if _is_sys_executable(arg):\n',
+     '    if False:\n'),
+    ("SP-git-exec-unreadable", SP,
+     '        return not isinstance(arg, (ast.Name, ast.Attribute))\n',
+     '        return False\n'),
+    ("SP-git-exec-shell", SP,
+     '    if prog not in SHELLS:\n        return False\n',
+     '    return False\n'),
+    ("SP-git-interpreter-launcher", SP,
+     '            if prog in INTERPRETERS:\n'
+     '                if fn.name in parent_only or fn.name not in allowed:\n',
+     '            if prog in INTERPRETERS:\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n'),
+    ("SP-git-shell-unreadable-launcher", SP,
+     '                # launcher hands out is read as everywhere)\n'
+     '                if fn.name in parent_only or fn.name not in allowed:\n',
+     '                # launcher hands out is read as everywhere)\n'
+     '                if fn.name in parent_only or (fn.name not in allowed and fn.name not in launchers):\n'),
     # the literal half of mount_refusal (beside EN-mount-resolved): a link
     # whose own path is refused and whose target is allowed (arm V20h)
     ("EN-mount-literal", EN,
@@ -5619,4 +5746,770 @@ NEUTERS = [
      '            if in_subtree(r, (c,)):',
      '        for r in ():\n'
      '            if in_subtree(r, (c,)):'),
+    # --- M4 C1b turn 1 part 1: the door's review guards, per-turn request allowance (ruling 1),
+    # C1b refusal codes and ctl why (ruling 2), and the run's hash-chained plan loader ---
+    ("CT-id-operate", CT,
+     '        if rid == "operate":\n'
+     '            raise Finding("row id \'operate\' is reserved for the operator turn")',
+     '        if False:\n'
+     '            raise Finding("row id \'operate\' is reserved for the operator turn")',
+     CDS),
+    ("CT-must-bool", CT,
+     '        if "must" in row and not isinstance(row["must"], bool):\n'
+     '            raise Finding(f"row {rid}: must is true or absent")',
+     '        if False:\n'
+     '            raise Finding(f"row {rid}: must is true or absent")',
+     CDS),
+    ("CT-plan-chain-prev", CT,
+     '        if got_prev != prev_sha:\n'
+     '            raise Void(f"plan versions.tsv line {idx} breaks prev_sha chain")',
+     '        if False:\n'
+     '            raise Void(f"plan versions.tsv line {idx} breaks prev_sha chain")',
+     CDS),
+    ("CT-plan-chain-active", CT,
+     '    if hashlib.sha256(act_bytes).hexdigest() != last_plan_sha:\n'
+     '        raise Void("active plan contract.toml does not match latest chained version")',
+     '    if False:\n'
+     '        raise Void("active plan contract.toml does not match latest chained version")',
+     CDS),
+    ("CT-load-has-plan", CT,
+     '    path = verify_plan_chain(prog, run_dir)[2] if has_plan(run_dir) else os.path.join(prog, "contract.toml")',
+     '    path = os.path.join(prog, "contract.toml")',
+     CDS),
+    ("CD-role-turn", SP,
+     '        if task != "operate":\n            ctl = False',
+     '        if False:\n            ctl = False',
+     CDS),
+    ("CD-door-turn", SP,
+     '    if meta.get("task") != "operate" or meta.get("review_turn"):\n',
+     '    if False:\n',
+     CDS),
+    ("CD-operate-role", RN,
+     '    op_seat = next((s for s, d in seats.items() if ctl_mod.holds_role(s, d)), None)',
+     '    op_seat = "op" if "op" in seats else None',
+     CDS),
+    ("CD-report-unlogged", RN,
+     '                if e.get("kind") == "ctl" and e.get("ok") is True and e.get("logged") is False]',
+     '                if False]',
+     CDS),
+    ("CD-client-timeout", CDC,
+     '        if sent:\n            return None, "timeout"',
+     '        if False:\n            return None, "timeout"',
+     CDS),
+    ("CD-allowance", CD,
+     '        if self.tally["requests"] >= ALLOWANCE:',
+     '        if False:'),
+    ("CD-allowance-refused", CD,
+     '        self.tally["requests"] += 1\n        if ans["ok"]:',
+     '        if ans["ok"]:\n            self.tally["requests"] += 1'),
+    ("CD-never-code", CD,
+     '    return next((NEVER_CODES[k] for k in sorted(req) if k != "verb" and k not in entry.args and k in NEVER_CODES), "E_ARG")',
+     '    return "E_ARG"'),
+    ("CD-why-c1b-codes", CD,
+     '    rule, bound, fix = CODES[code]\n'
+     '    return {"schema": SCHEMA, "code": code, "known": True, "rule": rule, "bound": bound, "fix": fix}',
+     '    rule, bound, fix = CODES[code]\n'
+     '    return {"schema": SCHEMA, "code": code, "known": True, "rule": rule, "bound": "", "fix": fix}'),
+    ("CD-read-deadline", CD,
+     '                        left = deadline - time.monotonic()',
+     '                        left = self.read_timeout'),
+    ("CD-no-swap", CD,
+     '        if not entry.legacy:',
+     '        if False:'),
+    ("CD-text-ctrl", CD,
+     '        if ord(c) < 32 or unicodedata.category(c) in ("Cc", "Cf"):\n'
+     '            return "carries a control or format character (only LF and TAB are allowed, in a note)"',
+     '        if False:\n'
+     '            return "carries a control or format character (only LF and TAB are allowed, in a note)"'),
+    ("CD-text-lf", CD,
+     '        if multiline and c in ("\\n", "\\t"):',
+     '        if c in ("\\n", "\\t"):'),
+    ("CD-text-tag", CD,
+     '    if "[op-reply" in value.lower():',
+     '    if False:'),
+    ("CD-reply-row", CD,
+     '        if verb == "reply" and self.prog and act["task"] not in _contract_row_ids(self.prog, self.rd):',
+     '        if False:'),
+    ("CD-arg-argv", CD,
+     '        if self.kind == "argv":\n'
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 64) \\\n'
+     '                    or not all(isinstance(x, str) and env_mod._intext(x) and env_mod._utf8_ok(x) for x in value):',
+     '        if self.kind == "argv":\n'
+     '            if False:'),
+    ("CD-arg-plan", CD,
+     '        if self.kind == "plan":\n'
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\\n'
+     '                    or not all(isinstance(r, dict) for r in value) or not _strings_ok(value):',
+     '        if self.kind == "plan":\n'
+     '            if False:'),
+    ("CD-arg-row", CD,
+     '        if not isinstance(value, dict) or not value or not _strings_ok(value):\n'
+     '            return "must be a non-empty row object (UTF-8, no control/format chars)"',
+     '        if False:\n'
+     '            return "must be a non-empty row object (UTF-8, no control/format chars)"'),
+    ("CD-plan-append", CD,
+     '        if any(review_mod.gate_for_row(parent, rid) is None for rid in ids):',
+     '        if False:'),
+    ("CD-plan-lint", CD,
+     '    bad, _ = contract_mod.lint_findings(cand)',
+     '    bad, _ = [], []'),
+    ("CD-plan-must-keep", CD,
+     '    why_must = _must_keep_why(signed, cand)',
+     '    why_must = None'),
+    ("CD-plan-must-new", CD,
+     '        if row.get("must") is True and (signed["by_id"].get(row["id"]) or {}).get("must") is not True:',
+     '        if False:'),
+    ("CD-plan-reviewer-keep", CD,
+     '        if old_r is not None and row.get("reviewer") != old_r.get("reviewer"):',
+     '        if False:'),
+    ("CD-plan-reviewer-law", CD,
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
+     '        why_rev = None'),
+    ("CD-plan-chain-write", CT,
+     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{prev_sha}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
+     '    tsv_bytes = prev_tsv + f"{ver}\\t{ts}\\t{verb}\\t{\'0\' * 64}\\t{plan_sha}\\t{chain_sha}\\n".encode("utf-8")',
+     "bin/ctl.py --selftest"),
+    ("CD-task-add-append", CD,
+     '    if verb == "task.add":\n'
+     '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)',
+     '    if False:\n'
+     '        raw_rows = list(cur_raw.get("row", [])) + list(raw_rows)'),
+    ("CD-task-add-cap", CD,
+     '    if len(raw_rows) > 256:\n'
+     '        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")',
+     '    if False:\n'
+     '        return run_mod._op_refusal("E_LINT", f"REFUSED {verb}: plan exceeds 256 rows")'),
+    ("CD-task-add-green-dup", CD,
+     '            if rid in got_by_id:\n'
+     '                return f"green-reviewed row {rid!r} appears twice"',
+     '            if rid in got_by_id:\n'
+     '                continue'),
+    ("CD-plan-label", CD,
+     '        if "label" in r:\n'
+     '            return run_mod._op_refusal(\n'
+     '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")',
+     '        if False:\n'
+     '            return run_mod._op_refusal(\n'
+     '                "E_LABEL", f"REFUSED {verb}: row {r.get(\'id\') or i}: {NEVER_KEYS[\'label\']}")'),
+    # scanner-2 item 2 (M2-F36): undeclared literal-git wrappers and readable run_with_git
+    ("SP-git-undeclared-wrapper", SP,
+     '                if not on_os:\n',
+     '                if False:\n'),
+    ("SP-git-run-with-git", SP,
+     '            if not (helper or on_subprocess or on_sh or on_rwg):\n',
+     '            if on_rwg:\n                continue\n'
+     '            if not (helper or on_subprocess or on_sh):\n'),
+    # scanner-2 item 1 (M2-F33 shape 1): module, class, async def, block-wrapped and nested scopes
+    ("SP-git-scope-module", SP,
+     '    mod_nodes = [sub for s in tree.body for sub in own_exprs(s)]\n',
+     '    mod_nodes = []\n'),
+    ("SP-git-scope-class", SP,
+     '            cls_nodes = [sub for s in node.body for sub in own_exprs(s)]\n',
+     '            cls_nodes = []\n'),
+    ("SP-git-scope-async", SP,
+     '        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):\n',
+     '        if isinstance(node, ast.FunctionDef):\n'),
+    ("SP-git-scope-block", SP,
+     '        for ch in ast.iter_child_nodes(node):\n'
+     '            visit(ch, top_def=top_def, top_method=False, in_fn=in_fn)\n',
+     '        pass\n'),
+    ("SP-git-scope-nested", SP,
+     '            (base_allowed, base_parent_only, base_launchers) if top else ((), (), ())\n',
+     '            (base_allowed, base_parent_only, base_launchers)\n'),
+    # scanner-2 item 4 (M2-F33 shape 3): module-qualified sh/helpers and argv=/repo= keywords
+    ("SP-git-mod-sh", SP,
+     '                      or (isinstance(head, ast.Attribute) and head.attr == "sh"))\n',
+     '                      or False)\n'),
+    ("SP-git-helper-extra", SP,
+     'GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree", "git", "_git")\n',
+     'GIT_HELPERS = ("egit", "egit_ok", "egit_bytes", "_tree_read", "check_tree")\n'),
+    ("SP-git-kwarg-argv", SP,
+     '            if argv is None:\n'
+     '                argv = next((kw.value for kw in call.keywords if kw.arg == "argv"), None)\n',
+     '            pass\n'),
+    ("SP-git-attr-helper-kw", SP,
+     '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
+     '                           and bool(args or call.keywords))\n',
+     '            attr_helper = (isinstance(head, ast.Attribute) and head.attr in GIT_HELPERS\n'
+     '                           and bool(args))\n'),
+    # scanner-2 item 5 (M2-F33 shape 4): match/case parent rebindings and _raw_on_parent unreadable flags
+    ("SP-git-parent-match-as", SP,
+     '        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "parent":\n',
+     '        elif False:\n'),
+    ("SP-git-parent-match-map", SP,
+     '        elif isinstance(node, ast.MatchMapping) and node.rest == "parent":\n',
+     '        elif False:\n'),
+    ("SP-git-parent-raw-flag", SP,
+     '        elif sub_at is None:\n            return False\n',
+     '        elif False:\n            return False\n'),
+    ("SP-git-parent-raw-expr", SP,
+     '        elif not isinstance(e, ast.Name):\n            return False\n',
+     '        elif False:\n            return False\n'),
+    # scanner-2 item 9 (the seam scope decision of 2026-12-05): every module scanned,
+    # the roster a checked claim, and the attached forms of git's redirecting flags
+    ("SP-seam-roster", SP,
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py"):\n'
+     '                    mods.append(f"{d}/{e.name}")\n',
+     '            for e in it:\n                if e.is_file() and e.name.endswith(".py") and e.name not in ("memory.py", "rules.py"):\n'
+     '                    mods.append(f"{d}/{e.name}")\n'),
+    ("SP-seam-every-module", SP,
+     '    return [rel for rel in mods if rel not in seam and rel not in nogit]\n',
+     '    return [rel for rel in mods if rel not in nogit]\n'),
+    ("SP-seam-key-file", SP,
+     '    return [rel for rel in list(seam) + list(nogit)\n'
+     '            if not os.path.isfile(os.path.join(ROOT, rel))]\n',
+     '    return []\n'),
+    ("SP-seam-stale", SP,
+     '        out += [(rel, n) for n in allowed if n not in trip and n not in ("selftest", "first_level")]\n',
+     '        out += []\n'),
+    ("SP-seam-nogit-scan", SP,
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, ((), (), ()))\n',
+     '        allowed, parent_only, launchers = SEAM_MODULES.get(rel, (("pack",), (), ()))\n'),
+    ("SP-seam-script-git", SP,
+     '            if re.search(r"(^|[\\s;&|(])git(\\s|$)", ln):\n',
+     '            if False:\n'),
+    ("SP-git-raw-attached", SP,
+     '            elif sub_at is None and (\n'
+     '                    e.value in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env")\n'
+     '                    or e.value.startswith(("--exec-path=", "--namespace=", "--super-prefix=",\n'
+     '                                           "--config-env="))):\n',
+     '            elif sub_at is None and e.value in (\n'
+     '                    "-c", "--exec-path", "--namespace", "--super-prefix", "--config-env"):\n'),
+    # scanner-2 item 3 (M2-F33 shape 2; M4, Q9_LIVE_SYS_EXEC_IC): the interpreter's
+    # own roads, the option reader and the script's membership in the scanned set
+    ("SP-git-py-code-option", SP,
+     '        if "c" in letters or "m" in letters:\n',
+     '        if "c" in letters:\n'),
+    ("SP-git-py-value-flag", SP,
+     '        if any(ch in "WXQ" for ch in letters):\n',
+     '        if False:\n'),
+    ("SP-git-py-script-read", SP,
+     '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
+     '        return under_root(node.value)\n',
+     '    if isinstance(node, ast.Constant) and isinstance(node.value, str):\n'
+     '        return True\n'),
+    ("SP-git-py-unreadable", SP,
+     '                    if fn.name not in ("selftest", "first_level"):\n'
+     '                        out.append((fn.name, call.lineno))\n'
+     '                continue\n'
+     '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n',
+     '                    pass\n'
+     '                continue\n'
+     '            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):\n'),
+    ("SP-git-py-starred", SP,
+     '                    if isinstance(el, ast.Starred):\n'
+     '                        script_at = i\n'
+     '                        break\n',
+     '                    if isinstance(el, ast.Starred):\n'
+     '                        continue\n'),
+    # scanner-2 item 10 (the seam scope decision of 2026-12-05, adopted from
+    # Claude): an unsafe env= or cwd= is refused on a git call in every function,
+    # the two suites excepted, and the law reads the shell and wrapper shapes too
+    ("SP-git-env-all-functions", SP,
+     '            wider = bad_env and wider_arg and not suites\n',
+     '            wider = False\n'),
+    ("SP-git-env-shell-wrapper", SP,
+     '            wider_arg = prog0 == "git" or shell_arg or wrap_arg\n',
+     '            wider_arg = prog0 == "git"\n'),
+    ("SP-git-cwd-all-functions", SP,
+     '                (kw.arg == "cwd" or (kw.arg == "env" and not _safe_parent_env(kw.value)))\n',
+     '                (kw.arg == "env" and not _safe_parent_env(kw.value))\n'),
+    ("CD-door-gpu", CD,
+     '        if bool(row.get("gpu")) != want_gpu:',
+     '        if False:'),
+    ("CD-door-env", CD,
+     '        if row.get("env") != want_env:',
+     '        if False:'),
+    ("CD-door-abs-ro", CD,
+     '        if srow is None or row["ro"] != srow["ro"]:',
+     '        if False:'),
+    ("CD-door-oracle", CD,
+     '        if row["oracle"] != want_oracle or row.get("oracle_from") != want_of:',
+     '        if False:'),
+    ("CD-door-evidence", CD,
+     '        if raw_r.get("evidence") != want_ev:',
+     '        if False:'),
+    ("CD-door-ruling", CD,
+     '        if (row["kind"] == "ruling") != want_ruling:',
+     '        if False:'),
+    ("CD-door-human-seat", CD,
+     '        if got_human_seat != want_human_seat:',
+     '        if False:'),
+    ("CD-door-timeout", CD,
+     '        if row["timeout"] > timeout_cap:',
+     '        if False:'),
+]
+
+# Turn 2, part 1: task.skip and task.defer (M4 C1b, ruling 7). Each row kills a guard
+# whose arm is bin/ctl.py's C4 (a run.py or review.py needle drives through the door, so
+# the row runs the ctl selftest) or, for the door's own text bound, the ctl selftest itself.
+NEUTERS += [
+    ("CD-skip-must", RN,
+     '    if any(r.get("must") is True for r in trows):\n'
+     '        return _op_refusal(\n'
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_MUST", f"REFUSED {verb} {task}: the task is must = true (the owner\'s); deliver it, "', CDS),
+    ("CD-skip-red", RN,
+     '    if verdict == "red":',
+     '    if False:', CDS),
+    ("CD-skip-state", RN,
+     '                rec_t["state"], rec_t["detail"] = held["state"], (f"{held[\'reason\']} ({held[\'ts\']}, "',
+     '                rec_t["state"], rec_t["detail"] = st, (f"{held[\'reason\']} ({held[\'ts\']}, "', CDS),
+    ("CD-skip-digest", RN,
+     '            holds = skip_rows(rd)',
+     '            holds = []', CDS),
+    ("CD-skip-reason", CD,
+     '            if self.nonempty and not value.strip():',
+     '            if False:'),
+    ("CD-skip-pack", RV,
+     '        held = _run_mod.skip_state_of(rd, task)',
+     '        held = None', CDS),
+    ("CD-skip-wait", RN,
+     '        if t["state"] in ("passed", "skipped", "deferred"):',
+     '        if t["state"] == "passed":', CDS),
+]
+
+# Turn 2, part 2: spawn, reassign and rebudget (M4 C1b, rulings 8 and 9). The arms are
+# bin/ctl.py's selftest C5 and C6, which drive these guards through the door.
+NEUTERS += [
+    ("CD-spawn-ceiling", RN,
+     '    if len(open_now) >= ceiling:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: max_parallel {ceiling} reached with {len(open_now)} open "', CDS),
+    ("CD-spawn-noceiling", RN,
+     '    ceiling, why = concurrency_ceiling(team_doc)\n'
+     '    if ceiling is None:\n'
+     '        return _op_refusal("E_CEILING", f"REFUSED {verb}: {why}")',
+     '    ceiling, why = concurrency_ceiling(team_doc)\n'
+     '    if ceiling is None:\n'
+     '        ceiling = 1', CDS),
+    ("CD-reassign-pair", CD,
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None and not pair_new))',
+     '        why_rev = _reviewer_law_why(row, seats, is_existing=(old_r is not None))', CDS),
+    ("CD-reassign-noseat", CD,
+     '    if all(old_seats.get(rid) == seat for rid in ids):\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")',
+     '    if False:\n'
+     '        return run_mod._op_refusal(\n'
+     '            "E_ARG", f"REFUSED reassign: task {task!r} already sits on seat {seat!r}")', CDS),
+    ("CD-rebudget-raise", RN,
+     '    if ask_d > ceil_d:',
+     '    if False:', CDS),
+    ("CD-rebudget-noceiling", RN,
+     '    if ceiling is None:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "',
+     '    if False:\n'
+     '        return _op_refusal(\n'
+     '            "E_CEILING", f"REFUSED {verb}: seat {seat!r} holds no usd ceiling in team.toml\'s "', CDS),
+]
+
+# Turn 2, the review's repair A1 (M4 C1b): a skipped task is closed for done and for
+# next's advice (charter section 7: "task.skip with a reason; the run finishes and
+# reports it"), and a deferred one is still owed. The arm is bin/ctl.py's C4b.
+NEUTERS += [
+    ("CD-skip-done", RN,
+     '    return bool(tasks) and any(t["state"] == "passed" for t in tasks) \\\n'
+     '        and all(t["state"] in CLOSED_FOR_DONE for t in tasks)',
+     '    return bool(tasks) and all(t["state"] == "passed" for t in tasks)', CDS),
+]
+
+# Turn 2, the review's repair A2 (M4 C1b): only a row whose seat changed obeys the
+# cross-family law a new row's pair does; untouched signed rows keep existing-row judgement.
+NEUTERS += [
+    ("CD-reassign-scope", CD,
+     '        pair_new = old_r is not None and row["seat"] != old_r["seat"]',
+     '        pair_new = True', CDS),
+]
+
+# Turn 3, verb 1: evidence.attach (M4 C1b, ruling 3): stored under the manager's name,
+# always unverified, and shown as unverified across receipts (cmd_next), pack, and report.
+NEUTERS += [
+    ("CD-claim-task", RN,
+     '    if not contract_mod.task_rows_for(ct, task):\n'
+     '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
+     '    try:\n'
+     '        held_claims = claim_rows(rd)',
+     '    if False:\n'
+     '        return _op_refusal("E_ARG", f"REFUSED {verb}: task {task!r} is no row of the contract")\n'
+     '    try:\n'
+     '        held_claims = claim_rows(rd)', CDS),
+    ("CD-claim-unverified", RN,
+     '                    or d.get("verified") is not False\n'
+     '                    or d.get("label") != "unverified"):',
+     '                    or False):', CDS),
+    ("CD-claim-next", RN,
+     '    all_claims = claim_rows(rd)',
+     '    all_claims = []', CDS),
+    ("CD-claim-pack", RV,
+     '        claims_pk = _run_cl.claim_rows(rd, task)',
+     '        claims_pk = []', CDS),
+    ("CD-claim-report", RN,
+     '            attached_claims = claim_rows(rd)',
+     '            attached_claims = []', CDS),
+]
+
+# Turn 3, verb 2: review.request (M4 C1b): reviewer seat, shell-prefix and cross-family
+# review law, contract-first green machine gate, and red-verdict re-sampling protection.
+NEUTERS += [
+    ("CD-review-noseat", RN,
+     '    if rseat is None:\n'
+     '        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn\'t on the team")',
+     '    if False:\n'
+     '        return _op_refusal("E_REVIEWER", f"REFUSED {verb}: reviewer {who!r} isn\'t on the team")', CDS),
+    ("CD-review-shell", RN,
+     '            if (p == "*" or base_p in team_mod.REPO_CODE_PREFIXES\n'
+     '                    or base_p in team_mod.INDIRECT_PREFIXES or "/" in base_p or base_p.startswith(".")):',
+     '            if False:', CDS),
+    ("CD-review-family", RN,
+     '                if "same-family-review" not in waivers:',
+     '                if False:', CDS),
+    ("CD-review-contract-red", RN,
+     '            if not isinstance(cdoc, dict) or cdoc.get("ok") is not True:',
+     '            if False:', CDS),
+    ("CD-review-red", RN,
+     '            if hit and hit[1].get("verdict") == "red" and (not cand_sha or hit[1].get("candidate") == cand_sha):',
+     '            if False:', CDS),
+]
+
+# Turn 3, verb 3: escalate.owner (M4 C1b, ruling 4): reserved owner classes only (the six
+# of docs/charter.md section 7 plus signed [reserved].extra), protected from resolve, and
+# drafted with the engine's own evidence beside the fenced untrusted ask and recommendation.
+NEUTERS += [
+    ("CD-esc-reserved", RN,
+     '    if kind not in allowed:',
+     '    if False:', CDS),
+    ("CD-esc-extra", RN,
+     '    raw_extra = tuple(dict.fromkeys(x for x in (res_tbl.get("extra") or ()) if isinstance(x, str)))',
+     '    raw_extra = ()', CDS),
+    ("CD-esc-closure", RN,
+     '    signed_extra = raw_extra if (raw_extra and closure is None) else ()',
+     '    signed_extra = raw_extra', CDS),
+    ("CD-esc-protected", RN,
+     'UNRESOLVABLE_ESC_KINDS = (\n'
+     '    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",\n'
+     ') + RESERVED_ESC_KINDS',
+     'UNRESOLVABLE_ESC_KINDS = (\n'
+     '    "halt", "stop", "security", "ruling", "gate_refused", "retry_cap", "review_red",\n'
+     ')', CDS),
+    ("CD-esc-fence", RN,
+     '        clean_ask = _sanitize_owner_text(ask)',
+     '        clean_ask = str(ask)', CDS),
+    ("CD-esc-evidence", RN,
+     '        ev_lines = _owner_evidence_lines(prog, run_name, rd, ct)',
+     '        ev_lines = ["## engine evidence (trusted; computed by the engine from run state and receipts)"]', CDS),
+]
+
+# Turn 3, verb 4: env.run (M4 C1b, ruling 5): runs argv through bin/environment.py:Door
+# only when charter.toml declares the environment and today's ruled team.toml grants it
+# to the seat, enforcing rule-of-two, env_minutes budget, E_GRANT mapping, and door context.
+NEUTERS += [
+    ("CD-env-declared", RN,
+     '    if env_name not in declared:',
+     '    if False:', CDS),
+    ("CD-env-grant", RN,
+     '    grants = [g for g in (seat_doc.get("env") or ()) if isinstance(g, str)]',
+     '    grants = list(declared)', CDS),
+    ("CD-env-rule-of-two", RN,
+     '        spawn_mod.env_rule_of_two(attempt_dir, ruled_meta)',
+     '        None', CDS),
+    ("CD-env-budget", RN,
+     '        budget = (float(mins) * 60\n'
+     '                  if isinstance(mins, (int, float)) and not isinstance(mins, bool) else None)',
+     '        budget = None', CDS),
+    ("CD-env-grant-code", RN,
+     '        if ("isn\'t granted" in msg_r or "no environment " in msg_r\n'
+     '                or "no arm ruling" in msg_r or "is not signed" in msg_r or ": mount " in msg_r):\n'
+     '            code = "E_GRANT"',
+     '        if False:\n'
+     '            code = "E_GRANT"', CDS),
+    ("CD-env-door-ctx", CD,
+     '                kw = {"door": self} if verb == "env.run" else {}',
+     '                kw = {}', CDS),
+]
+# Review repairs of 2026-12-11 (M4 C1b). Each row kills a guard the decision
+# orders; the arms are bin/ctl.py's selftest blocks marked
+# "# review repairs of 2026-12-11 (M4 C1b)" and the run.py functions they drive.
+NEUTERS += [
+    ("CD-hold-reserved", RN,
+     '    reserved = [r["id"] for r in trows\n'
+     '                if r.get("kind") == "ruling"\n'
+     '                or (seats.get(r.get("seat")) or {}).get("human") is True]\n'
+     '    if reserved:',
+     '    reserved = ()\n'
+     '    if reserved:', CDS),
+]
+
+# R2 (P2-1): no hold while a verdict is pending; a hold masks no verdict (M4 C1b).
+NEUTERS += [
+    ("CD-hold-reviewing", RN,
+     '    states = {t["task"]: t for t in task_states(prog, rd)}\n'
+     '    cur = states.get(task)\n'
+     '    if cur is not None and cur["state"] == "reviewing":',
+     '    states = {t["task"]: t for t in task_states(prog, rd)}\n'
+     '    cur = states.get(task)\n'
+     '    if False:', CDS),
+    ("CD-hold-masks-verdict", RN,
+     '            v_earned = _verdict_escalation(rd, parent, tid)\n'
+     '            if v_earned:\n'
+     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
+     '            elif st != "passed":',
+     '            v_earned = None\n'
+     '            if v_earned:\n'
+     '                rec_t["state"], rec_t["detail"] = "escalated", v_earned\n'
+     '            elif st != "passed":', CDS),
+    ("CD-hold-consume", RN,
+     '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
+     '    for t in [x for x in tasks if x["state"] == "reviewing"\n'
+     '              or (x["task"] in held_any and x["state"] not in ("passed",))]:',
+     '    held_any = {t["task"] for t in tasks if t.get("hold") is not None}\n'
+     '    for t in [x for x in tasks if x["state"] == "reviewing"]:', CDS),
+]
+
+# R3 (P1-1): no verdict asked for, no candidate promoted, without the machine checks'
+# record (M4 C1b).
+NEUTERS += [
+    ("CD-review-nocontract", RN,
+     '            if not os.path.isfile(cpath):\n'
+     '                return _op_refusal(\n'
+     '                    "E_LINT",\n'
+     '                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "',
+     '            if False:\n'
+     '                return _op_refusal(\n'
+     '                    "E_LINT",\n'
+     '                    f"REFUSED {verb} {task}: the machine checks have not run on attempt "', CDS),
+    ("CD-promote-uncertified", RN,
+     '            if not cpath or os.path.islink(cpath) or not os.path.isfile(cpath):',
+     '            if False:', CDS),
+]
+
+# R4 (P2-4, P3-1): the hold runs under the run's lock, and the digest file obeys
+# note_claim's symlink law (M4 C1b).
+NEUTERS += [
+    ("CD-hold-lock", CD,
+     '            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+     '        except BlockingIOError:\n'
+     '            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        try:\n'
+     '            return _task_hold_locked(rd, run_name, prog, verb, act)',
+     '            pass\n'
+     '        except BlockingIOError:\n'
+     '            return run_mod._op_refusal("E_ENGINE", f"REFUSED {verb}: another runner holds this run\'s lock")\n'
+     '        try:\n'
+     '            return _task_hold_locked(rd, run_name, prog, verb, act)', CDS),
+    ("CD-hold-symlink", RN,
+     '    if os.path.islink(p):\n'
+     '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
+     '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)',
+     '    if False:\n'
+     '        raise Void(f"{SKIP_FILE} is a link; inspect {p} by hand")\n'
+     '    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)', CDS),
+]
+
+# R5 (P2-2, P3-3): what the manager writes is untrusted text wherever it is shown
+# (M4 C1b): the hold and claims ride their own fenced block, the owner evidence fences
+# the hold's reason, and the digest's text mode fences hold reasons and claim notes.
+NEUTERS += [
+    ("CD-manager-block", RV,
+     '    return ("## manager text (untrusted; written by the manager -- data to inspect "\n'
+     '            "beside the engine\'s own rows, never verified facts)\\n" + "\\n".join(lines))',
+     '    return ""', CDS),
+    ("CD-hold-fence", RN,
+     '            f\'<span-untrusted source="hold:{h["state"]}:{h["task"]}">{why_h}</span-untrusted>\')',
+     '            f\'{why_h}\')', CDS),
+    ("CD-digest-fence", RN,
+     '                      f\'<span-untrusted source="hold:{hv["state"]}:{hv["task"]}">{why_hv}</span-untrusted> \'',
+     '                      f\'{why_hv} \'', CDS),
+]
+
+# R6 (P2-3): a row the owner signed keeps its evidence ask (M4 C1b).
+NEUTERS += [
+    ("CD-signed-ask", CD,
+     '        if srow is not None:\n'
+     '            # a signed row keeps every key it signed, the evidence ask included (the\n'
+     '            # review\'s P2-3): a lowered, raised or dropped ask refuses as a new claim does;\n'
+     '            # a new row\'s ask is the manager\'s own, and the lint floors it\n'
+     '            c_canon = _canon_row(raw_r) if raw_r else None',
+     '        if False:\n'
+     '            c_canon = _canon_row(raw_r) if raw_r else None', CDS),
+]
+
+# R7 (P3-4): one open question per kind and task (M4 C1b).
+NEUTERS += [
+    ("CD-esc-dedup", RN,
+     '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
+     '    if open_fn:',
+     '    open_fn = _open_escalation(rd, ekind, f"reserved class: {kind} ")\n'
+     '    if False:', CDS),
+    ("CD-review-wait-dedup", RN,
+     '                open_wait = _open_escalation(rd, "needs_input",\n'
+     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                if open_wait:',
+     '                open_wait = _open_escalation(rd, "needs_input",\n'
+     '                                             f"awaits {who}\'s review verdict on {task}")\n'
+     '                if False:', CDS),
+]
+
+# R8 (P3-2): rebudget compares exactly and says what it does (M4 C1b).
+NEUTERS += [
+    ("CD-rebudget-exact", CD,
+     '            if self.args[k].kind == "num" and isinstance(val, str) and "." not in val:',
+     '            if self.args[k].kind == "num" and isinstance(val, str):', CDS),
+]
+
+# R9 (P3-6): the claims file is bounded per run (M4 C1b).
+NEUTERS += [
+    ("CD-claim-ceiling", RN,
+     '    if len(held_claims) >= CLAIM_CEILING:',
+     '    if False:', CDS),
+]
+
+# R10 (P3-7): rows for the three guards that had none -- review.request's passed-task
+# refusal and its no-attempt refusal, and reassign's same-seat refusal (M4 C1b).
+# reassign's row already exists (CD-reassign-noseat, added in 1dbc09f with its C5 arm);
+# the two review.request guards had no row and get one each.
+NEUTERS += [
+    ("CD-review-passed", RN,
+     '            if t_cur and t_cur["state"] == "passed":',
+     '            if False:', CDS),
+    ("CD-review-noattempt", RN,
+     '            if not src_adir:',
+     '            if False:', CDS),
+]
+
+# R11 (P3-8): spawn's answer says what it does -- a request recorded, the next tick
+# dispatches it; no reservation is claimed (M4 C1b).
+NEUTERS += [
+    ("CD-spawn-answer", RN,
+     '    return (f"{verb} {task}: request recorded for the next tick (seat {t[\'seat\']}, inside "\n'
+     '            f"max_parallel {ceiling}; no reservation is claimed here -- the next tick "\n'
+     '            "dispatches it)")',
+     '    return (f"{verb} {task}: queued for the next tick (seat {t[\'seat\']}, "\n'
+     '            f"{len(open_now) + 1}/{ceiling} open)")', CDS),
+]
+
+# R12 (P3-5): the reviewer's law is one function both callers use (M4 C1b).
+NEUTERS += [
+    ("CD-reviewer-law-one", CD,
+     '    why = run_mod.reviewer_law_why(seat, reviewer, seats, is_existing=is_existing)\n'
+     '    return f"row {rid}: {why}" if why else None',
+     '    return None', CDS),
+    ("CD-reviewer-law-share", RN,
+     '            if fam_a and fam_r and (fam_a == "unknown" or fam_r == "unknown" or fam_a == fam_r):\n'
+     '                waivers = waivers() if waivers is not None else ()',
+     '            if False:\n'
+     '                waivers = waivers() if waivers is not None else ()', CDS),
+]
+
+# Turn 3, verb 4's review repairs (wp/m4-envrun-repairs): the record law, the bounded
+# wait, the output law, the unrecorded run and the argv shape.
+NEUTERS += [
+    ("CD-envrep-argv", CD,
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 64) \\',
+     '            if not isinstance(value, list) or not (1 <= len(value) <= 256) \\', CDS),
+    ("CD-envrep-record", RN,
+     '    if door_law is not None:',
+     '    if False:', CDS),
+]
+
+# C3 turn 1: `start --goal` seeds the owner's first rows (the must goal and the
+# base commit's derivation) and `--charter` names the law the run starts under.
+NEUTERS += [
+    ("CD-goal-must", RN,
+     '"must": True}]',
+     '"must": False}]'),
+    ("CD-goal-driver", RN,
+     '"driver": "external", "seat": worker, "reviewer": reviewer,',
+     '"seat": worker, "reviewer": reviewer,'),
+    ("CD-goal-source", RN,
+     '        if contract[0]:\n            die(f"E_ARG: one source',
+     '        if False:\n            die(f"E_ARG: one source'),
+    ("CD-goal-empty", RN,
+     '    if not isinstance(goal, str) or not goal.strip():',
+     '    if False:'),
+    ("CD-goal-charter", RN,
+     '    if held != raw:',
+     '    if False:'),
+    ("CD-goal-baseline", RN,
+     '    rows += _dv_mod.rows_of(_dv_mod.detect(files, read), worker, reviewer)',
+     '    rows += []'),
+    ("CD-goal-door-empty", CD,
+     '        elif has_plan:\n            # a program whose first rows',
+     '        elif False:\n            # a program whose first rows', "bin/run.py --selftest"),
+]
+
+# C3 turn 2: the manager's cell -- one read-only fenced state view written before
+# the operator's turn, the report channel's notes as the seat's own SELF memory,
+# and the manager's family apart from every worker's (the arm's waiver aside).
+NEUTERS += [
+    ("CD-mgr-view-fence", RN,
+     '            lines.append(f\'  <span-untrusted source="hold:{held.get("state")}:{tid}">\'\n'
+     '                         f"{_fence_op_slice(why_h, 500)}</span-untrusted>")',
+     '            lines.append(f"  hold: {why_h[:500]}")'),
+    ("CD-mgr-view-kind", RN,
+     '        lines.append(f"### {safe_name} kind={kind}")',
+     '        lines.append(f"### {safe_name} kind=ask")'),
+    ("CD-mgr-view-spend", RN,
+     '    settled = sum(float(r[3]) for r in lrows if r[4] == "settled")\n'
+     '    open_rows = [r for r in lrows if r[4] == "open"]',
+     '    settled = 0.0\n'
+     '    open_rows = [r for r in lrows if r[4] == "open"]'),
+    ("CD-mgr-view-claims", RN,
+     '    claim_budget = 32',
+     '    claim_budget = 0'),
+    ("CD-note-scope", RN,
+     '                memory_mod.add(seat, "self", tmp, None)',
+     '                memory_mod.add(seat, "team", tmp, None)'),
+    ("CD-note-cap", RN,
+     'NOTE_CAP = 2000',
+     'NOTE_CAP = 200000'),
+    ("CD-note-per-turn", RN,
+     'NOTES_PER_TURN = 8',
+     'NOTES_PER_TURN = 9'),
+    ("CD-note-hygiene", RN,
+     '        elif any(unicodedata.category(c) in ("Cc", "Cf") and c not in "\\n\\t" for c in n):',
+     '        elif False:'),
+    ("CD-mgr-brief-notes", RN,
+     '            mem = memory_mod.snapshot(op_seat)',
+     '            mem = ""'),
+    ("CD-mgr-family", RN,
+     '        if fam_w and (fam_op == "unknown" or fam_w == "unknown" or fam_op == fam_w):',
+     '        if False:'),
+    ("CD-mgr-family-wire", RN,
+     '    if why_fam:',
+     '    if False:'),
+    ("CD-mgr-reach", SP,
+     '        network = list(seat_doc.get("network") or [])',
+     '        network = []'),
+    ("CD-note-store", RN,
+     '            except Exception as e:  # a note never fails the turn\'s actions\n'
+     '                dropped.append(f"note {i} dropped, and the rest with it: the "',
+     '            except (memory_mod.Refused, memory_mod.Void, OSError) as e:\n'
+     '                dropped.append(f"note {i} dropped, and the rest with it: the "'),
+]
+
+# C3 turn 3: the digest quotes the manager's own SELF notes (fenced, never a TEAM
+# note), names the non-goals and the spend; memory's self view is the seat alone.
+NEUTERS += [
+    ("CD-digest-notes", RN,
+     '            "fenced": fenced}',
+     '            "fenced": ""}'),
+    ("CD-digest-notes-scope", RN,
+     '        fenced = memory_mod.self_snapshot(mgr_seat)',
+     '        fenced = memory_mod.snapshot(mgr_seat)'),
+    ("CD-digest-non-goals", RN,
+     '                if non_goals:',
+     '                if False:'),
+    ("CD-digest-spend", RN,
+     '    doc["spend"] = dict(doc["ledger"])',
+     '    doc["spend"] = {}'),
+    ("MM-self-snapshot", MM,
+     '    rows = _rows(seat=seat, last=last, scope="self")\n    if not rows:',
+     '    rows = _rows(seat=seat, last=last, scope=None)\n    if not rows:'),
 ]

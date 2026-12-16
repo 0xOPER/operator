@@ -317,27 +317,26 @@ def pump(remote, key):
     works -- https, ssh, a mounted directory."""
     import spawn as spawn_mod
     wd = tempfile.mkdtemp(prefix="wire-pump.")
-    env = git_env(key)
-    r = sh(["git", "init", "-q", wd], env=env)
+    r = sh(["git", "init", "-q", wd], env=git_env(key))
     if r.returncode != 0:
         raise Void("the relay workspace wouldn't init")
     for fn in sorted(os.listdir(spool("outbox"))):
         if fn.endswith(".json"):
             sh(["cp", os.path.join(spool("outbox"), fn), wd])
-    sh(["git", "-C", wd, "add", "-A"], env=env)
+    sh(["git", "-C", wd, "add", "-A"], env=git_env(key))
     sh(["git", "-C", wd, "-c", "user.email=wire@operator", "-c", "user.name=wire",
         "commit", "-qm", f"wire out {time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"],
-       env=env)
-    r = sh(["git", "-C", wd, "push", "-q", remote, "HEAD:refs/heads/outbox"], env=env)
+       env=git_env(key))
+    r = sh(["git", "-C", wd, "push", "-q", remote, "HEAD:refs/heads/outbox"], env=git_env(key))
     if r.returncode != 0:
         import shutil
         shutil.rmtree(wd, ignore_errors=True)
         raise Refused(f"the relay push refused: {r.stderr.strip()[:160]}")
-    r = sh(["git", "-C", wd, "fetch", "-q", remote, "inbox"], env=env)
+    r = sh(["git", "-C", wd, "fetch", "-q", remote, "inbox"], env=git_env(key))
     if r.returncode != 0:
         return {"pushed": len(os.listdir(spool("outbox"))), "pulled": 0,
                 "note": "the relay holds no inbox branch yet"}
-    r = sh(["git", "-C", wd, "checkout", "-q", "FETCH_HEAD"], env=env)
+    r = sh(["git", "-C", wd, "checkout", "-q", "FETCH_HEAD"], env=git_env(key))
     got = 0
     inbox = spool("inbox")
     for fn in sorted(os.listdir(wd)):
@@ -528,8 +527,14 @@ def selftest():
             # planted one rides GIT_SSH_COMMAND for the no-key path to test
             os.environ["GIT_SSH_COMMAND"] = sshs
             worked, why2 = True, ""
+            # a relay of its own for this pump: each pump builds a root commit, so a
+            # second push to the first relay's outbox is no fast-forward. It passes only
+            # when both pumps land in the same second (then the two commits are one),
+            # which is a clock race and not what this arm asks
+            relay2 = os.path.join(base, "relay-env.git")
+            sh(["git", "init", "-q", "--bare", relay2])
             try:
-                out2 = pump(relay, None)
+                out2 = pump(relay2, None)
                 worked = bool(out2.get("pushed"))
             except (Void, Refused) as e:
                 worked, why2 = False, str(e)

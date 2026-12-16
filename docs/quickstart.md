@@ -124,6 +124,12 @@ that outlives a session. Signing prompts for the passphrase; `ssh-agent` or
 bin/operator.sh run start myteam --run r1 --autonomy attended --from /path/to/work-repo
 bin/operator.sh run tick myteam --run r1     # dispatch, collect, review, settle
 
+# Or start from the owner's goal alone (no contract to write: the goal is the
+# one must row and the derivation supplies the sealed baseline; a stub worker
+# reads plans/goal.json for the task):
+bin/operator.sh run start myteam --run r2 --goal "add a health endpoint; the suite stays green" --from /path/to/work-repo
+bin/operator.sh run tick myteam --run r2
+
 # With real CLIs (single-origin or multi-provider; real keys stay host-side in broker.py):
 OPERATOR_CLI_DIR=/path/to/cli-prefix \
 OPERATOR_ANTHROPIC_ORIGIN=https://api.example.com \

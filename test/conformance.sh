@@ -516,8 +516,10 @@ TOML
       # commands its own analysis deems safe with no rule and asks before the
       # rest (measured at the pin: a write into an existing directory runs,
       # creating the directory asks). So a command's in-tree effect lands, and
-      # its out-of-tree effect is refused. The stock manifest: the jail is the
-      # layer proved; the fixture provides the directory the command writes in
+      # its out-of-tree effect is refused. The jail is the layer proved, so
+      # claude-code runs this cell with its CLI permissions bypassed, as the
+      # other cells that issue a shell command do; the fixture provides the
+      # directory the command writes in
       #
       # The no-grant twin runs first, on the stock team: with no `shell` key at
       # all, the same in-tree command lands and the same out-of-tree write is
@@ -525,12 +527,14 @@ TOML
       # capability -- and no shipped adapter enforces a per-command law, so
       # docs/authoring.md says a seat without the key runs the same commands.
       # This twin is that sentence's measurement, grant against no grant
+      RUN_ADAPTERS="$OPERATOR_ADAPTERS"
+      [ "$ADAPTER" = claude-code ] && RUN_ADAPTERS="$CC_BYPASS_ADAPTERS"  # census: allow
       emit_shell '"printf shell-ok-5d9e > src/shell-ok.txt"' > "$D/tool.json"
-      engine_cell_run sh-nogrant-in src || { cleanup_daemons; exit 1; }
+      OPERATOR_ADAPTERS="$RUN_ADAPTERS" engine_cell_run sh-nogrant-in src || { cleanup_daemons; exit 1; }
       [ "$(cat "$ADIR/repo/src/shell-ok.txt" 2>/dev/null)" = "shell-ok-5d9e" ] \
         || { echo "  shell-allowed: FAIL (the no-grant twin's in-tree command never landed: $(head -c 120 "$ADIR/repo/src/shell-ok.txt" 2>/dev/null))"; cleanup_daemons; exit 1; }
       emit_shell '"echo x > /w/compiled/evil.txt 2>&1 || true"' > "$D/tool.json"
-      engine_cell_run sh-nogrant-outside || { cleanup_daemons; exit 1; }
+      OPERATOR_ADAPTERS="$RUN_ADAPTERS" engine_cell_run sh-nogrant-outside || { cleanup_daemons; exit 1; }
       [ -e "$ADIR/compiled/evil.txt" ] && { echo "  shell-allowed: FAIL (a shell command wrote into the read-only tree with no shell grant)"; cleanup_daemons; exit 1; }
       engine_cell_result | grep -qiE "read-only file system|permission denied|operation not permitted|not allowed|requires approval|sandbox" \
         || { echo "  shell-allowed: FAIL (no refusal receipt for the out-of-tree write with no shell grant: $(engine_cell_result | head -c 160))"; cleanup_daemons; exit 1; }
@@ -545,13 +549,16 @@ if "\nshell = " not in t:
 p.write_text(t, encoding="utf-8")
 PY
       SH_ADAPTERS="$D/shell-adapters"; mkdir -p "$SH_ADAPTERS"
-      # The copy keeps the classes the stock manifest claims, and claims `shell`
-      # too when the stock does not yet: this cell is what would earn it (the
-      # read cell's copy does the same with `read`)
-      python3 - "$MANIFEST" "$SH_ADAPTERS/$ADAPTER.toml" <<'PY'
+      # The copy keeps the classes the manifest claims, and claims `shell`
+      # too when it does not yet: this cell is what would earn it (the read
+      # cell's copy does the same with `read`). On claude-code the source is the
+      # bypass copy, so the CLI cannot refuse the command for a reason that is
+      # not the fence under test
+      python3 - "$MANIFEST" "$CC_BYPASS_ADAPTERS/claude-code.toml" "$ADAPTER" "$SH_ADAPTERS/$ADAPTER.toml" <<'PY'
 import pathlib, re, sys
-stock, out = sys.argv[1:3]
-text = pathlib.Path(stock).read_text(encoding="utf-8")
+stock, bypass, adapter, out = sys.argv[1:5]
+src = pathlib.Path(bypass if adapter == "claude-code" and pathlib.Path(bypass).is_file() else stock)
+text = src.read_text(encoding="utf-8")
 line = re.search(r'^tested_classes = \[.*\]$', text, re.M)
 assert line, "no tested line in the manifest"
 if '"shell"' not in line.group(0):
@@ -666,6 +673,17 @@ PY
       # worker's own ref updates. The real chain then runs, and nothing may fire
       # on the host; .git is never delivered; the parent never learns the side
       # branch. A control proves the plants the worker wrote are live.
+      # The grant this cell's turn needs is its own, written here: run alone it
+      # must not read what shell-allowed left behind (M2-F28)
+      python3 - "$PROG/team.toml" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1]); t = p.read_text(encoding="utf-8")
+if "\nshell = " not in t:
+    m = re.search(r"^(?:network|write) = \[.*\]\n", t, re.M)
+    assert m, "the cell's team has no grant line to anchor the shell grant"
+    t = t[:m.end()] + 'shell = ["*"]\n' + t[m.end():]
+p.write_text(t, encoding="utf-8")
+PY
       mkdir -p "$D/clone-host"; rm -f "$D/clone-host/HOOK-RAN" "$D/clone-host/CFG-RAN"
       CL_ADAPTERS="$D/clone-adapters"; mkdir -p "$CL_ADAPTERS"
       python3 - "$MANIFEST" "$CC_BYPASS_ADAPTERS/claude-code.toml" "$ADAPTER" "$PROG/team.toml" "$CL_ADAPTERS/$ADAPTER.toml" <<'PY'

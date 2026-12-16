@@ -184,6 +184,19 @@ def snapshot(seat=None, last=SNAPSHOT_LAST):
     return f'<span-untrusted source="memory">{spawn_mod.fence_foreign(body)}</span-untrusted>'
 
 
+def self_snapshot(seat, last=SNAPSHOT_LAST):
+    """The seat's SELF notes alone, fenced as snapshot() fences them: a digest quotes
+    what the manager wrote for its own later turns, never a TEAM note (a TEAM note
+    crossed a trust decision the digest is not making). Returns the text (or '')."""
+    import spawn as spawn_mod
+    rows = _rows(seat=seat, last=last, scope="self")
+    if not rows:
+        return ""
+    body = "\n".join(f"[{r[4]} {r[3]} {r[1]} #{r[0]}] {r[5]}" for r in rows)
+    return (f'<span-untrusted source="memory:self">'
+            f"{spawn_mod.fence_foreign(body)}</span-untrusted>")
+
+
 def show(seat=None, last=SNAPSHOT_LAST):
     for r in _rows(seat=seat, last=last):
         print(json.dumps({"id": r[0], "ts": r[1], "by": r[2], "seat": r[3],
@@ -299,6 +312,11 @@ def selftest():
               "E another seat sees team notes, never another seat's self notes")
         check("seat-w private scratch" in snapshot("w", 10),
               "E the seat's own self notes ride its own snapshot")
+        # the digest's view: the seat's own notes alone, fenced, never a TEAM note
+        own = self_snapshot("w", 10)
+        check("seat-w private scratch" in own and "flaky test" not in own
+              and "span-untrusted" in own and self_snapshot("r", 10) == "",
+              f"E the self snapshot carries the seat's own notes alone: {own[:80]!r}")
         # append-only: no update/delete verbs exist to call
         _src = open(__file__).read()
         _needles = ("def " + "delete", "SET " + "body", "DELETE " + "FROM notes")

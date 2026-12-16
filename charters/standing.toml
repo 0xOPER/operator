@@ -1,0 +1,25 @@
+# The standing charter (docs/charter.md section 9): a dev-reach charter used
+# across many runs. [standing].not_after is the owner's date -- this example
+# stands until 2035-01-01T00:00:00Z; a charter past its date refuses and names
+# it, so a standing charter is re-signed, not silently renewed. [reserved].extra
+# (commented below) names anything the owner wants asked beyond the six.
+#
+# The purse is the owner's and is not shipped here; a standing charter usually
+# carries the wider purse. Until the purse is built, a program with this charter
+# and no [purse] table runs on team.toml's seat budgets.
+schema = 1
+name = "standing"
+
+[standing]
+not_after = "2035-01-01T00:00:00Z"
+
+[reach]
+profile = "dev"
+declared_max = 10
+declared_ttl = 3600
+
+[evidence]
+min_mutation_kill = 0.3
+
+# [reserved]
+# extra = ["campaign-name"]

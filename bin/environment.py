@@ -1902,8 +1902,10 @@ def _signed_world(base):
     core = os.path.join(base, "core")
     os.makedirs(core)
     write(os.path.join(core, "VERSION"), "0.1\n")
+    import spawn as _spawn
     for a in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "core"]):
-        subprocess.run(["git", "-C", core, *a], capture_output=True, env=_git_env())
+        subprocess.run(["git", "-C", core, *a], capture_output=True,
+                       env=_spawn.engine_env(commit=True))
     key = os.path.join(base, "k")
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "env", "-f", key],
                    check=True, capture_output=True)

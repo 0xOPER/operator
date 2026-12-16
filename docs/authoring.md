@@ -50,18 +50,20 @@ Shipped templates default to `adapter = "stub"` and omit `[seat.op]`. Starting a
 
 - **Empty repo grants:** `[seat.op]` carries no `write` grants; its attempts are never sealed, imported, or promoted into the repository.
 - **Adapter requirement:** `[seat.op]` delivers its directive JSON via `/w/repo/report-out.json`, so choose an adapter whose manifest defines `report_mount` (`claude-code`, `opencode`, or `zcode`; `codex` and `stub` do not mount it). An adapter without it can still act, through the manager's door below: a turn that ran a verb through the door is not failed for leaving no report.
-- **Bounded effect:** The engine consumes only `report.json` from an operator turn and accepts at most 8 whitelisted directives per turn from 6 verbs: `retry`, `reply`, `resolve`, `cancel`, `stop`, and `net.allow` (`{"seat": "<seat>", "host": "<host>"}`: one host on 443 for a seat that already holds a network grant, inside the charter's `declared_max` and `declared_ttl`, never a denied host; `docs/charter.md`). The same six verbs go through the manager's door, below, by the same functions: one request at a time, each answered in JSON and logged.
-- **Evidence in the brief:** the brief lists the hosts the charter's proxy refused in the run's attempts, per seat with a count, fenced as untrusted, so `net.allow` answers on evidence. Host guards block `resolve` (and autonomous `retry` on `review_red`) for protected escalations (`halt`, `stop`, `security`, `ruling`, `gate_refused`, `retry_cap`, `review_red`) and enforce `MAX_TASK_RETRIES = 3`.
+- **Bounded effect:** The engine consumes only `report.json` from an operator turn and accepts at most 8 whitelisted directives per turn from 6 verbs on that report channel: `retry`, `reply`, `resolve`, `cancel`, `stop`, and `net.allow` (`{"seat": "<seat>", "host": "<host>"}`: one host on 443 for a seat that already holds a network grant, inside the charter's `declared_max` and `declared_ttl`, never a denied host; `docs/charter.md`). Those six plus the charter's eleven executive verbs (seventeen in all) go through the manager's door, below, with its own per-turn allowance of 8 requests (refused requests counted): one request at a time, each answered in JSON and logged.
+- **Evidence in the brief:** the brief lists the hosts the charter's proxy refused in the run's attempts, per seat with a count, fenced as untrusted, so `net.allow` answers on evidence. Host guards block `resolve` (and autonomous `retry` on `review_red`) for protected escalations (`halt`, `stop`, `security`, `ruling`, `gate_refused`, `retry_cap`, `review_red`, and the reserved owner kinds `escalate.owner` drafts) and enforce `MAX_TASK_RETRIES = 3`.
 
 ### The manager's door (`operator ctl`)
 
 The seat that holds the operator role (today `[seat.op]` with an adapter) gets
-one more thing in its jail: the engine's door (`bin/ctl.py`;
+one more thing in its jail on its operator turns alone (never on a worker or
+review turn of the seat): the engine's door (`bin/ctl.py`;
 `docs/charter.md` section 6). Its turn's jail carries a socket,
 `/op-ctld.sock` (`OPERATOR_CTL_SOCKET`), served by the engine from outside it,
 and `operator` first on the PATH, so nothing in the CLI tree an operator names
-(`OPERATOR_CLI_DIR`) shadows it. No other seat's jail has either: a worker
-cannot reach the operator's socket, by its jail path or by its own.
+(`OPERATOR_CLI_DIR`) shadows it. No other seat's jail, and no non-operator turn
+of `[seat.op]`, has either: a worker cannot reach the operator's socket, by its
+jail path or by its own.
 
 ```sh
 operator ctl retry task=build
@@ -83,39 +85,73 @@ as one JSON object beside, or instead of, `key=value`.
 A request carries the verb and its arguments; nothing else in it is trusted.
 The run, the seat and the attempt are the door's own, read from the attempt it
 serves. One request runs at a time per seat and the others wait in a bounded
-queue (8). A request is at most 512 KiB and one JSON object nested at most 64
-deep. A verb runs only when the call log can take its row: each request,
+queue (8), under one monotonic read deadline (10 s) across the whole request
+read. At most 8 requests a turn go through the door, refused requests counted
+(`E_ALLOWANCE`; the report transport above keeps its own cap of 8 directives).
+A time-out in the client after the request was sent answers `E_VOID` (60 s
+wait: the request may still run, so read the run's events and call log before
+asking again), never `E_CLOSED` (which means the turn is over and nothing ran).
+A request is at most 512 KiB and one JSON object nested at most 64
+deep; text arguments refuse control and Unicode format characters and any
+repetition of the `[op-reply` advisory tag (LF and TAB are allowed only in
+multiline `note` and `ask`, never in single-line `reason` or `recommendation`).
+A verb runs only when the call log can take its row: each request,
 refused or not, is then one hash-chained row with the label `ctl` (keys `run`,
 `seat`, `attempt`, `verb`, `args` -- the arguments' SHA-256, never the
 arguments --, `result`, `code`; the row's stdout hash is the answer's) and one
-`ctl` event in the run.
+`ctl` event in the run (if the log refuses the row after the verb ran, the verb
+stands, the answer is `E_VOID` with `logged: false`, and `run.py report` names
+it as `a verb ran unlogged`).
 
 The report directive (above) still works in a turn that holds the door: both
-transports call the same functions. A turn that ran a verb through the door may
-leave the report empty or write none. `stop` through the door ends the turn
-that asked: its row is written engine-side, its answer may not reach the
-jail, and the door closes with it, so nothing more is served in that turn.
+transports call the same functions for the six legacy verbs, and the process
+`stdout`/`stderr` capture swap stays scoped around those six CLI functions alone
+(a known process-wide window during their execution; the eleven new verbs return
+their words and never touch the process streams). A turn that ran a verb through
+the door may leave the report empty or write none. `stop` through the door ends
+the turn that asked: its row is written engine-side, its answer may not reach
+the jail, and the door closes with it, so nothing more is served in that turn.
 
 | Verb | Takes | Bound | Never |
 |---|---|---|---|
+| `plan.set plan=<plan>` | `plan` (`--json`) | 1..256 rows linted in memory under `<run>/.lock`, timeout within the signed ceiling, hash-chained under `<run>/plan/`; a new row is work for a worker seat only, and a signed row keeps every signed claim and evidence ask | alter a green-reviewed task (`E_APPEND_ONLY`), drop or author a `must` (`E_MUST`) or `ruling` (`E_LABEL`) row, claim `gpu`/`env` (`E_GRANT`) or `oracle`/`oracle_from`/`evidence` (`E_LABEL`), assign a human seat (`E_LINT`), lower a signed row's `min_mutation_kill`, `test_paths`, `min_tests`, `runner` or `mutable_configs`, or swap a reviewer (`E_REVIEWER`) |
+| `task.add row=<row>` | `row` (`--json`) | one worker row linted in memory against the active plan (up to 256 rows and the signed timeout ceiling), appended as a hash-chained version | shadow a green-reviewed row, author a `must` or `ruling` row, claim `gpu`, `env`, `oracle`, `oracle_from` or `evidence`, assign a human seat, or pick a disallowed or same-family reviewer |
+| `task.skip task=<id> reason=<text>` | `task`, `reason` (1..500 chars, one line) | one contract task under `<run>/.lock`; row in `skips.tsv` with its call-log receipt, fenced wherever shown (a run ends `done` when all tasks are `passed` or `skipped` with at least one `passed`) | on a `must` task (`E_MUST`), over a red verdict or while a verdict is pending (`E_PROTECTED`), or on a task carrying a `ruling` row or human seat (`E_RESERVED`); erases nothing and masks no verdict |
+| `task.defer task=<id> reason=<text>` | `task`, `reason` (1..500 chars, one line) | one contract task under `<run>/.lock`; row in `skips.tsv`, lifted by `spawn` (stays owed, so the run does not end `done` on it) | same nevers as `task.skip` |
+| `spawn task=<id>` | `task` | records a dispatch request for a ready or deferred task inside `team.toml`'s `max_parallel` ceiling (absent ceiling refuses `E_CEILING`); the next tick dispatches | choose a reviewer (`E_REVIEWER`), dispatch a passed task (`E_ENGINE`), or exceed `max_parallel` (`E_CEILING`) |
+| `reassign task=<id> seat=<id>` | `task`, `seat` | moves a task's rows to another worker seat through the chained plan pipeline, keeping the reviewer and every signed claim and evidence ask, under the cross-family law on moved rows | choose or swap a reviewer (`E_REVIEWER`), move a green-reviewed task (`E_APPEND_ONLY`), or move to the same (`E_ARG`) or a human seat (`E_LINT`) |
+| `rebudget seat=<id> usd=<num>` | `seat`, `usd` (`num` >= 0) | records an allocation at or below the seat's `usd` ceiling in `team.toml` by exact comparison (absent ceiling refuses `E_CEILING`; enforcement is C2's purse) | raise a ceiling (`E_CEILING`) |
+| `env.run env=<id> argv=<argv>` | `env`, `argv` (`--json`, 1..64 strings) | runs `argv` through `bin/environment.py`'s door when today's `team.toml` grants `env` to `[seat.op]` and `charter.toml` signs `[[environment.<env>]]` (`rule-of-two` waived beside `network` when mounting), inside `budget.env_minutes`, filing `env:<env>`; a record of an earlier turn in the attempt's `envd/sock` is used only when it is the engine's own (the line `environment.Door.start` writes: an `op-envd-*` room's `s.sock` under a room root), read once without following a link; a record that is not the engine's own, or that names a door which does not answer, refuses `E_VOID` and opens no second door; an absent record alone opens the box's own door; the grant is judged before the record | widen an `env` grant, run an undeclared or unsigned environment, mount a host path (`mounts` is `E_GRANT`), pass extra keys, or see a container socket |
+| `review.request task=<id>` | `task` | asks the contract row's reviewer seat on a candidate whose `contract.json` machine checks ran and passed, under `<run>/.lock` and the cross-family law (one open human-review wait per task) | pick a friendlier reviewer (`E_REVIEWER`), ask when machine checks have not run or are red (`E_LINT`), or re-sample an existing red verdict (`E_PROTECTED`) |
+| `evidence.attach task=<id> note=<text>` | `task`, `note` (1..2000 chars, multiline) | stores an unverified claim under the manager seat's name (`evidence-claims.jsonl`), fenced as unverified in the receipts, pack and digest; at most 64 claims per run (`E_CEILING`) | label or upgrade evidence, forge `sealed` (`E_LABEL`), or satisfy a machine check or review gate |
+| `escalate.owner kind=<id> ask=<text> recommendation=<text>` | `kind`, `ask` (1..2000 chars), `recommendation` (1..500 chars, one line) | drafts a protected owner escalation for the six reserved classes of `docs/charter.md` section 7 (plus signed `[reserved].extra`), fenced beside trusted engine evidence; one open question per kind and task | ask a non-reserved question or trust an unsigned `[reserved].extra` (`E_RESERVED`), or resolve or retire an escalation |
 | `retry task=<id>` | `task` | the per-task retry ceiling (3; run.json's `max_retries` replaces it), and never over an active review_red | retry past a red review or the ceiling: a protected escalation stays |
-| `reply task=<id> [note=<text>]` | `task`, `note` (optional) | a note of 2000 characters, riding the task's next attempt as mail tagged advisory | instruct as an authority: the note is tagged advisory and alters no grant, contract or ruling |
-| `resolve file=<file>` | `file` | a live escalation of a resolvable kind, by its bare file name | resolve a protected escalation: halt, stop, security, ruling, gate_refused, retry_cap, review_red |
+| `reply task=<id> [note=<text>]` | `task`, `note` (optional) | a note of 2000 characters on a row of the run's contract, riding the task's next attempt as mail tagged advisory | instruct as an authority: the note is tagged advisory and alters no grant, contract or ruling |
+| `resolve file=<file>` | `file` | a live escalation of a resolvable kind, by its bare file name | resolve a protected escalation: halt, stop, security, ruling, gate_refused, retry_cap, review_red, and the reserved owner kinds |
 | `cancel attempt=<id>` | `attempt` | one open reservation whose worker is provably dead | release a live worker's slot |
 | `stop [reason=<text>]` | `reason` (optional) | the whole run: every live jail dies and the STOP sentinel holds | resume: STOP is one-way for every model (the owner resumes) |
 | `net.allow seat=<id> host=<host>` | `seat`, `host` | the declared rule: one host on 443, for a seat that holds a network grant, inside declared_max for declared_ttl | touch the deny classes, or open a grant a seat does not hold |
 
-A refusal names its fix, and one code names one rule; `operator ctl why <code>`
-prints the rule, the bound and the fix:
+A refusal names its fix, and one code names one rule (twenty-six codes in all);
+`operator ctl why <code>` prints the rule, the bound and the fix:
 
 | Code | Rule | Bound | Fix |
 |---|---|---|---|
 | `E_SHAPE` | a request is one JSON object | UTF-8 JSON, one object, nested at most 64 deep | `operator ctl <verb> key=value ...` (`operator ctl help` lists the verbs and what each takes) |
 | `E_SIZE` | a request is bounded | 512 KiB (524288 bytes) | shorten the arguments: what a verb's own bound cannot carry belongs in a file the task reads |
-| `E_VERB` | only a verb of the table goes through the door | the table: `operator ctl help`, or `ctl.py verbs` | `operator ctl help` lists the verbs; the six reserved questions are the owner's and no verb reaches them |
+| `E_ALLOWANCE` | requests through the door are capped per turn, refusals counted | 8 requests per operator turn (`ALLOWANCE`) | finish this turn; the allowance resets on the seat's next turn (until the purse prices requests) |
+| `E_VERB` | only a verb of the table goes through the door | the table: `operator ctl help`, or `ctl.py verbs` | `operator ctl help` lists the verbs; the six reserved questions are the owner's and no verb decides them |
 | `E_ARG` | every argument is one the verb takes, in its shape | the verb's own shape: `operator ctl help <verb>` | pass only the verb's arguments |
-| `E_PROTECTED` | a protected escalation is the owner's | halt, stop, security, ruling, gate_refused, retry_cap, review_red | resolve nothing and wait for the owner (`run.py resume <run>` after the owner's resolve); reply to the task naming what must happen |
-| `E_KIND` | an escalation of a kind the engine does not know fails closed | episode, needs_input, conflict, contract_red resolve; anything else does not | leave the file: a person reads it and names its kind |
+| `E_MUST` | a `must` task is the owner's and cannot be skipped, deferred, dropped or authored by a model | rows marked `must = true` in `contract.toml` (the owner's goal) | deliver, rework or reassign the task, or ask the owner through `operator ctl escalate.owner` |
+| `E_APPEND_ONLY` | checks on a green-reviewed task are append-only, and a signed row keeps its evidence ask | existing rows of a green-reviewed task stay unchanged (only new rows may join); a signed row keeps `min_mutation_kill`, `test_paths`, `min_tests`, `runner` and `mutable_configs` | keep existing green-reviewed rows and signed evidence asks unchanged and add new rows only, or ask the owner to amend `contract.toml` and sign |
+| `E_REVIEWER` | the reviewer law is the signed contract's and team's: no verb picks or swaps a friendlier reviewer | an existing row keeps its reviewer; a new or moved row obeys the cross-family and reviewer-seat law; `review.request` dispatches only the contract row's reviewer | keep the row's reviewer, omit `reviewer` on `spawn`, `reassign` and `review.request`, or name a cross-family reviewer seat on new rows |
+| `E_LABEL` | evidence labels, pinned oracles and ruling rows are structural or signed in `contract.toml` | door rows carry no `oracle`, `oracle_from`, `evidence` or `kind = "ruling"` (reading `author-reachable`, measured by twins); `evidence.attach` stores an unverified claim | omit `label`, `evidence`, `oracle` and `oracle_from` on door requests and new rows (keep signed rows' values unchanged), and ask human questions via `operator ctl escalate.owner` |
+| `E_CEILING` | every allocation, dispatch, claim count, environment budget and row timeout stays inside the signed ceilings | row `timeout` at most the signed contract's largest timeout (or 600 s); `team.toml` `max_parallel`, seat `usd` and `env_minutes`; at most 64 `evidence.attach` claims per run; missing ceilings are never invented | stay at or below the signed ceiling, or ask the owner through `operator ctl escalate.owner` |
+| `E_GRANT` | a seat or check acts only inside the grants, devices and environments the owner signed | row `gpu` and `env` come from signed `contract.toml` alone; `env.run` needs `[seat.op]`'s `env` grant in `team.toml`, a signed `[[environment.<name>]]` spec, and `rule-of-two` waived beside `network` when mounting; no verb mounts a host path | keep signed rows' `gpu` and `env` unchanged, omit `mounts` and extra grant keys, and for `env.run` use an environment `[seat.op]`'s `env` grant names and `charter.toml` signs |
+| `E_LINT` | every plan row must validate and pass lint, and `review.request` requires green machine checks | `contract.py load` and `lint`, repo-relative `ro` paths on every row kind, worker seats only on new rows, and a ran-and-green `contract.json` before `review.request` | fix the named finding or run machine checks green before requesting review |
+| `E_RESERVED` | owner-reserved questions belong to the owner alone | `escalate.owner` takes only the six reserved classes of `docs/charter.md` section 7 (plus signed `[reserved].extra`), and `task.skip`/`task.defer` refuse any task carrying a `ruling` row, a human seat or a pending human verdict | handle non-reserved work with manager verbs, and ask owner-reserved questions through `operator ctl escalate.owner` |
+| `E_PROTECTED` | a protected escalation, a pending verdict, and a task's red verdict are not closed or masked by a verb | halt, stop, security, ruling, gate_refused, retry_cap, review_red, and the reserved owner kinds; no skip, defer, or repeat `review.request` over a red verdict, and no skip or defer while a verdict is pending (`reviewing`) | resolve nothing and wait for the owner (`run.py resume <run>` after the owner's resolve), wait for a pending verdict, or rework a red-verdicted task |
+| `E_KIND` | an escalation of a kind the engine does not know fails closed | episode, budget_spent, needs_input, needs_report, review_changes, review_wait, conflict and contract_red resolve; anything else does not | leave the file: a person reads it and names its kind |
 | `E_NO_ESCALATION` | resolve names a live escalation file | a bare `.md` name under `<run>/escalations/`, a regular file, no link | `operator ctl resolve file=<name>`; list them: `run.py status <run>` |
 | `E_UNREADABLE` | the escalation file must read | its first 2048 bytes | inspect the file under `<run>/escalations/` by hand |
 | `E_RETRY_CAP` | retries of one task are capped | 3 per task (`MAX_TASK_RETRIES`; run.json's `max_retries` replaces it) | reply to the task: the guidance rides its next dispatch. The owner reviews `attempts/.retired/` for the task, or raises the ceiling |
@@ -124,23 +160,61 @@ prints the rule, the bound and the fix:
 | `E_UNLOGGED` | a verb runs only when the call log can take its row | one row per request, through `bin/call-log.sh` | make the call log writable and unlocked (`CALL_LOG_FILE`, its directory), then ask again |
 | `E_CLOSED` | the door is open only for the seat's turn | the turn | ask again in the seat's next turn: the door opens with it |
 | `E_NOSOCKET` | only the seat that holds the operator role has a door | `[seat.op]` with an adapter in `team.toml` | the owner adds the seat (the operator seat, above) |
-| `E_VOID` | the door did not answer, or could not record its answer | one answer per request | ask again; if it stays silent, the run's events and the call log say why |
+| `E_VOID` | the door did not answer in time, or could not record its answer | 60 s client wait, one answer per request | read the run's events and the call log before asking again: the request may still run |
 | `E_USAGE` | the client sends one verb and the arguments it takes | `operator ctl <verb> [key=value ...] [--json FILE]`; `operator ctl why <code>`; `operator ctl help [<verb>]` | `operator ctl help` lists the verbs and what each takes |
 | `E_TABLE` | `help` and `why` read the table the engine renders into the jail | `/engine/ctl-table.json`, written when the door opens | ask inside the operator's turn; if the table stays missing, say so in the report |
 
-A key no verb takes is `E_ARG`, and the refusal says which never it touched:
-`run` and `attempt` are the door's own; `reviewer`, `verdict`, `label`,
-`write`, `network`, `env`, `cmd`, `test_paths`, `ceiling`, `max_retries`,
-`usd` and `deny` are the owner's or the engine's.
+A key no verb takes is refused by name with the code of the never it touched:
+`reviewer` answers `E_REVIEWER`; `label` answers `E_LABEL`; `ceiling`,
+`max_retries` and `usd` answer `E_CEILING`; `write`, `network`, `env` (on verbs
+that take none) and `mounts` answer `E_GRANT`; and `run`, `attempt`, `verdict`,
+`cmd`, `test_paths`, `deny` or any unknown key answer `E_ARG`.
 
-The other verbs of the charter's table (`plan.set`, `task.add`, `task.skip`,
-`task.defer`, `spawn`, `reassign`, `rebudget`, `env.run`, `review.request`,
-`evidence.attach`, `escalate.owner`) are not through the door yet: each is
-`E_VERB`. A verb that lands is one entry in `VERBS` (`bin/ctl.py`): its
-argument shape, its bound, its never and the function it calls. The door
-validates, bounds and logs it from the entry; the jail's brief and `help`
-render from it; and the plan's abuse table has an arm per row that demands the
-verb's never the day it lands (`ABUSE`, `bin/ctl.py --selftest`).
+### The manager's cell
+
+The operator seat's turn is its own cell: one page the engine writes before
+every operator turn, its own notes, and the charter's reach.
+
+- **The state view (`/w/compiled/state.md`)** is written by the engine before
+  the operator's turn and bound read-only in the jail beside the brief. It
+  lists every task with its state, seat, stage, deps, detail, hold and evidence
+  mix, the aggregate mix of the tasks that passed, the ledger's spend (settled
+  and open, by seat), and every live escalation with its kind. The manager's or
+  a worker's own text inside it (a hold reason, a claim note, an escalation's
+  ask) is fenced and labelled untrusted, as the reviewer's pack fences it; the
+  engine's counts sit outside the fences. The page is a view, not a channel:
+  the door is `operator ctl`, and the report is still the turn's one file.
+- **Notes:** a `notes` list in the operator turn's report writes the seat's
+  own notes to program memory (`bin/memory.py`) as SELF scope: at most 8 a
+  turn, each at most 2000 characters, no control or format characters. They are
+  read back only by the same seat's later turns, fenced in its brief: never
+  TEAM, never promoted by a model, and never obeyed. A note the engine drops is
+  one `operate-note-dropped` event naming it and why.
+- **The model family** of `[seat.op]` must differ from every worker's (any
+  other non-human seat with write grants) by default; an unclassified model
+  fails closed. The check is `run.manager_family_why`, `reviewer_law_why`'s own
+  predicate, and the arm ruling's `same-family-review` waiver is the one
+  exception. A row on the operator seat obeys `reviewer_law_why` like any
+  seat's.
+- **The charter's reach:** what `charter.toml` declares for `[seat.op]` (its
+  `network` grant under `[reach]`) is what its jail gets, through the same
+  `build_attempt`/`egress_plan` path as any seat's; nothing in `bin/reach.py`
+  is manager-specific.
+
+What an author and a manager need to know of the table: in `contract.toml`,
+`must = true` marks an owner-required row that no model may drop, author, skip
+or defer (row id `operate` is reserved for the operator turn); a new row added
+through `plan.set` or `task.add` is work for a worker seat only (carrying no
+`gpu`, `env`, `oracle`, `oracle_from`, `evidence` or `ruling`, reading
+`author-reachable` and measured by twins), while an owner-signed row keeps every
+signed claim and evidence ask across `plan.set` and `reassign`; a run closes
+`done` when every task is `passed` or `skipped` and at least one task `passed`
+(never when every task was skipped, and never while a deferred task stays owed);
+and `[seat.op]` needs `env = ["<name>"]` in `team.toml` (sharing per-turn
+`budget.env_minutes` with the environment door) before `env.run` may call that
+signed environment. Every verb is one entry in `VERBS` (`bin/ctl.py`), rendered
+into `/engine/ctl-table.json` and the operator brief, with every row of the
+plan's abuse table green (`ABUSE` and `EXTRA_ABUSE`, `bin/ctl.py --selftest`).
 
 Every seat key: `role`, `adapter`, `human`, `write`, `read`, `see`, `network`,
 `shell`, `mcp`, `memory`, `skills`, `budget`, `model`, `repo_context`, `gpu`,
@@ -356,6 +430,7 @@ mutable_configs = []                # optional: allowlisted runner configs left 
                                     # tests must kill this share of the mutants (below)
 # gpu = true                        # optional: mount host nvidia devices (Voids if absent)
 # env = "tests"                     # optional: run the check in a signed environment (below)
+# must = true                       # optional: owner-required row (no model drops, skips or defers it; id "operate" reserved)
 
 [[row]]
 id = "scope.changed"
@@ -559,6 +634,29 @@ naming an earlier candidate -- certifies nothing and refuses by name. Red
 refuses with the attempt standing as evidence; `--changes` re-dispatches with
 the prior round riding the next pack.
 
+### The owner's goal (`start --goal`)
+
+`run.py start <program-dir> --goal "<text>"` starts a program whose
+`contract.toml` holds no rows: the run's first plan version (`v0001`) is
+written from the owner's words and the base commit's derivation, and no model
+writes it. The goal is one `must` row (id `goal`, `driver = "external"`): its
+green is the reviewer's cross-family verdict against the goal's own text.
+Every row `derive` finds at the base commit joins it in the same task (its seat,
+stage and deps), so the task closes on the sealed baseline green and the
+verdict together. The worker is the team's first seat with write grants (the
+operator seat included when it holds them); the reviewer is the first other
+seat `run.reviewer_law_why` allows, a known cross-family pair preferred. Without
+`--goal`, `start` is unchanged and reads the program's contract as before; with
+`--goal` and a program that already holds rows, `start` refuses (`E_ARG`): one
+source of the run's first rows, never two. Later versions are the manager's,
+through `operator ctl`, append-only against the goal.
+
+`--charter <file>` names the charter this run starts under: the file must be a
+valid charter and exactly the program's own `charter.toml`, byte for byte (the
+arm ruling closes over it; the start never edits a ruled program). A program
+that should carry another charter is re-signed with it, not rewritten by a
+start.
+
 ### A derived baseline
 
 `bin/operator.sh derive rows <work-repo> --seat <seat> --reviewer <seat>` reads
@@ -650,6 +748,18 @@ is signed. The JSON report carries the same under `done`, `task_evidence`,
 `reviewed_only_rows` and `known_red`. A task whose machine rows are all
 `reviewed-only` says on its line that it closes on reviewed-only evidence only.
 
+### The digest at the run's end
+
+`run.py report` says, beside the evidence mix: what is done (`tasks_done=N/M`), the
+non-goals and why (every `task.skip` and `task.defer` with the manager's reason,
+fenced as its own text), the spend (`spend: $X settled across N attempt(s), N
+context tokens`; `ledger` and `spend` in the JSON), and what the manager noted for
+next time: the operator seat's SELF notes from program memory, quoted fenced
+(`source="memory:self"`) and labelled as the manager's own, never facts. A TEAM
+note never rides it; a program with no store has no notes; a store that refuses is
+named and the digest still builds. Between runs, program memory is the only thing
+kept.
+
 ### The seat's shell (`shell`)
 
 `shell = ["*"]` is a declaration: the seat says it uses shell-class
@@ -670,10 +780,9 @@ The `shell-allowed` conformance cell measures the granted side at the pins
 (`test/conformance.sh <adapter> shell-allowed`, run by CI's conformance job
 for `claude-code`, `codex` and `opencode`). Its no-grant twin runs the same
 two commands on a seat with no `shell` key and expects the same two answers.
-That twin is new in this change and has not run in CI as this is written, so
-"a seat with no `shell` key runs the same commands" rests, until it is green,
-on two measurements that are not it: the engine's (above), and `claude-code`
-at the pin running a write into an existing directory with no rule. The
+CI runs that twin green on all three adapters (first on 2026-12-05);
+`claude-code` runs it with the CLI's permissions bypassed, so the jail is what
+it measures, beside the engine's own measurement above. The
 grammar still takes a prefix or `*` (`bin/team.py`), for an adapter that can
 keep a law. The key gates one shell-class feature, the writable clone
 (below): it is asked for where the worker jail is built, and the key opens

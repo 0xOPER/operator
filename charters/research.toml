@@ -1,0 +1,18 @@
+# The `research` charter (docs/charter.md section 9): the dev reach plus the
+# `web` category -- any global address on 80 and 443, rate and size capped by
+# the proxy. No environments.
+#
+# The purse is the owner's and is not shipped here. Until the purse is built, a
+# program with this charter and no [purse] table runs on team.toml's seat
+# budgets. Fill [purse] (usd, minutes, context, concurrency) before a run that
+# needs ceilings.
+schema = 1
+name = "research"
+
+[reach]
+profile = "research"
+declared_max = 10
+declared_ttl = 3600
+
+[evidence]
+min_mutation_kill = 0.3

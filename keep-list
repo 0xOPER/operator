@@ -66,6 +66,10 @@ bin/tool-fence-hook.py
 bin/untrusted-span-fence.py
 bin/upstream.py
 bin/wire.py
+charters/closed.toml
+charters/dev.toml
+charters/research.toml
+charters/standing.toml
 claims-rekor.json
 claims.pub
 config/adapters/claude-code.toml
