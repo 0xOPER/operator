@@ -104,7 +104,12 @@ def run_test(tree, tool, cmd, tmpdir=None):
 def parses(path):
     if path.suffix == ".tsv":  # a rule file: its tool's selftest reads it
         return True
-    cmd = [sys.executable, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"] if path.suffix == ".py" else ["bash", "-n"]
+    if path.suffix == ".toml":  # a manifest: its own grammar, not the shell's
+        cmd = [sys.executable, "-c", "import sys,tomllib; tomllib.load(open(sys.argv[1], 'rb'))"]
+    elif path.suffix == ".py":
+        cmd = [sys.executable, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"]
+    else:
+        cmd = ["bash", "-n"]
     return subprocess.run([*cmd, str(path)], capture_output=True).returncode == 0
 
 
